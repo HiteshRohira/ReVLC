@@ -31,7 +31,7 @@ const KEY: &str = match option_env!("REVLC_POSTHOG_KEY") {
 };
 const HOST: &str = match option_env!("REVLC_POSTHOG_HOST") {
     Some(host) => host,
-    None => "https://us.i.posthog.com",
+    None => "https://eu.i.posthog.com",
 };
 
 /// Sends at least this often while events are waiting...
