@@ -10,6 +10,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 
 ## Playback
 - [x] Play / pause / stop, seek bar, jump with keyboard (±5 s, ±30 s, 0–90%)
+- [x] Click the video to play or pause, double-click for fullscreen
 - [x] Playback speed (0.25×–4×)
 - [x] Frame step
 - [x] Previous / next, restart on "previous" after 3 s
