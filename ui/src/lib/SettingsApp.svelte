@@ -195,7 +195,7 @@
           </div>
         </Row>
         <Row label="Show chapters on the seek bar" help="Split the seek bar where the file has chapter markers.">{@render toggle("seekbarChapters")}</Row>
-        <Row label="Preview frames on the seek bar" help="Show a frame of the video while hovering or dragging the seek bar. Made in the background for local files.">{@render toggle("seekbarPreview")}</Row>
+        <Row label="Preview frames on the seek bar" help="Show a frame of the video while hovering or dragging the seek bar. Made in the background for local files and videos on the web.">{@render toggle("seekbarPreview")}</Row>
       </div>
       <h3>Playback</h3>
       <div class="group">
