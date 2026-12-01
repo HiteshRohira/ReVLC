@@ -48,6 +48,11 @@ test("names that aren't release names are left alone", () => {
     "Charlotte's Web",
     "Song (Live 2019)",
     "Artist - Track",
+    "Top 10x100 challenge",
+    "Friends 1x05",
+    "Costa Rica in 4K 60fps HDR ULTRA HD",
+    "Shot on iPhone 15 Pro in 4K",
+    "Pink Floyd - The Wall (FLAC)",
   ]) {
     assert.equal(releaseTitle(name), null, name);
   }

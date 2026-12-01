@@ -67,6 +67,8 @@ export function releaseTitle(name: string): string | null {
     const code = `S${pad(season)}E${pad(episode)}${last ? `-E${pad(last)}` : ""}`;
     // The episode's own title, up to the first tag or release word.
     const rest = s.slice(ep.index + ep[0].length).trim().split(" ");
+    // "1x05" is ordinary text too ("Top 10x100 challenge") without tags after it.
+    if (ep[4] !== undefined && !rest.some(isTag)) return null;
     const end = rest.findIndex((t) => isTag(t) || RELEASE_WORD.test(bare(t)) || YEAR.test(t));
     const title = trim(rest.slice(0, end < 0 ? rest.length : end).join(" "));
     // With no tags after it, what follows might not be a title at all.
@@ -84,6 +86,14 @@ export function releaseTitle(name: string): string | null {
   // "Blade Runner 2049 2017" and "2012 2009" keep the year in their title.
   let yearAt = -1;
   for (let i = 1; i < tagAt; i++) if (YEAR.test(tokens[i])) yearAt = i;
+  // Without a year, a tag or two can be in a plain name ("Shot on iPhone in
+  // 4K", "Costa Rica in 4K 60fps HDR ULTRA HD"): what follows a release's
+  // title is mostly tags.
+  if (yearAt < 0) {
+    const after = tokens.slice(tagAt).filter((t) => !/^[\d.]+$/.test(bare(t)));
+    const tags = after.filter(isTag).length;
+    if (tags < 2 || tags * 2 < after.length) return null;
+  }
   const title = trim(tokens.slice(0, yearAt > 0 ? yearAt : tagAt).join(" "));
   if (!title) return null;
   return yearAt > 0 ? `${title} (${YEAR.exec(tokens[yearAt])![1]})` : title;
