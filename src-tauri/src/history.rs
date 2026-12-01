@@ -11,6 +11,8 @@ const MAX_ENTRIES: usize = 60;
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Don't offer to resume within this many ms of the start or the end.
 const RESUME_MARGIN: i64 = 15_000;
+/// Subtitle files remembered for one entry.
+const MAX_SUBTITLE_FILES: usize = 8;
 
 /// Whether media that ended had played to `reached` ms (its last time update
 /// before the end) close enough to its `length` to count as watched: within a
@@ -32,6 +34,48 @@ pub struct Entry {
     /// Unix time of the last update, in seconds.
     pub updated: u64,
     pub finished: bool,
+    /// The audio and subtitle tracks last picked, to pick again next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<TrackPick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<TrackPick>,
+    /// Subtitle files added to it, oldest first, to add again next time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_files: Vec<String>,
+}
+
+/// A track the user picked: by the engine's id and name, since the same
+/// media lists its tracks the same way each time it's opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackPick {
+    /// None at all (subtitles off).
+    Off,
+    Track { id: i32, name: String },
+    /// A subtitle file added to it, by its URI.
+    File(String),
+}
+
+impl TrackPick {
+    /// The id to select in `tracks` for this pick, if it's there.
+    pub fn find(&self, tracks: &[crate::engine::Track]) -> Option<i32> {
+        match self {
+            TrackPick::Off => Some(-1),
+            TrackPick::Track { id, name } => tracks
+                .iter()
+                .find(|t| t.id == *id && t.name == *name)
+                .or_else(|| tracks.iter().find(|t| t.name == *name))
+                .map(|t| t.id),
+            TrackPick::File(_) => None,
+        }
+    }
+}
+
+/// Which kind of track a [`TrackPick`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Audio,
+    Subtitle,
 }
 
 /// An entry as sent to the UI, with the path of its thumbnail if there is one.
@@ -103,6 +147,9 @@ impl History {
                 length: 0,
                 updated: 0,
                 finished: false,
+                audio: None,
+                subtitle: None,
+                subtitle_files: Vec::new(),
             },
         };
         self.entries.insert(0, Entry { updated: now(), ..entry });
@@ -116,6 +163,40 @@ impl History {
         if let Some(e) = self.find(uri) {
             e.title = title.to_string();
             self.dirty = true;
+        }
+    }
+
+    /// Remembers `pick` as `uri`'s audio or subtitle track.
+    pub fn set_track(&mut self, uri: &str, kind: TrackKind, pick: TrackPick) {
+        if let Some(e) = self.find(uri) {
+            let slot = match kind {
+                TrackKind::Audio => &mut e.audio,
+                TrackKind::Subtitle => &mut e.subtitle,
+            };
+            if slot.as_ref() != Some(&pick) {
+                *slot = Some(pick);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Remembers a subtitle file added to `uri`, as the subtitles it shows.
+    pub fn add_subtitle_file(&mut self, uri: &str, file: &str) {
+        if let Some(e) = self.find(uri) {
+            e.subtitle_files.retain(|f| f != file);
+            e.subtitle_files.push(file.to_string());
+            let extra = e.subtitle_files.len().saturating_sub(MAX_SUBTITLE_FILES);
+            e.subtitle_files.drain(..extra);
+            e.subtitle = Some(TrackPick::File(file.to_string()));
+            self.dirty = true;
+        }
+    }
+
+    /// The tracks and subtitle files remembered for `uri`.
+    pub fn tracks(&self, uri: &str) -> (Option<TrackPick>, Option<TrackPick>, Vec<String>) {
+        match self.entries.iter().find(|e| e.uri == uri) {
+            Some(e) => (e.audio.clone(), e.subtitle.clone(), e.subtitle_files.clone()),
+            None => (None, None, Vec::new()),
         }
     }
 
@@ -193,6 +274,48 @@ fn thumb_name(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Track;
+
+    #[test]
+    fn picked_tracks_are_remembered_and_found_again() {
+        let dir = std::env::temp_dir().join(format!("revlc-history-tracks-{}", std::process::id()));
+        let mut h = History::load(dir.clone(), dir.clone());
+        h.touch("https://example.com/film.mkv", "Film");
+        let pick = TrackPick::Track { id: 4, name: "English - SDH - [English]".into() };
+        h.set_track("https://example.com/film.mkv", TrackKind::Subtitle, pick.clone());
+        h.set_track("https://example.com/film.mkv", TrackKind::Audio, TrackPick::Track { id: 1, name: "Main".into() });
+        let (audio, subtitle, files) = h.tracks("https://example.com/film.mkv");
+        assert_eq!(subtitle, Some(pick.clone()));
+        assert!(audio.is_some() && files.is_empty());
+        // Unknown media remembers nothing.
+        h.set_track("https://example.com/other.mkv", TrackKind::Audio, TrackPick::Off);
+        assert_eq!(h.tracks("https://example.com/other.mkv"), (None, None, vec![]));
+
+        let track = |id, name: &str| Track { id, name: name.into() };
+        // Same id and name; then the name alone; never a different track.
+        assert_eq!(pick.find(&[track(3, "English - [English]"), track(4, "English - SDH - [English]")]), Some(4));
+        assert_eq!(pick.find(&[track(-1, "Disable"), track(7, "English - SDH - [English]")]), Some(7));
+        assert_eq!(pick.find(&[track(4, "French - [French]")]), None);
+        assert_eq!(TrackPick::Off.find(&[]), Some(-1));
+
+        // An added file becomes the pick, once each, the newest last.
+        for f in ["a.srt", "b.srt", "a.srt"] {
+            h.add_subtitle_file("https://example.com/film.mkv", f);
+        }
+        let (_, subtitle, files) = h.tracks("https://example.com/film.mkv");
+        assert_eq!(subtitle, Some(TrackPick::File("a.srt".into())));
+        assert_eq!(files, ["b.srt", "a.srt"]);
+        for i in 0..20 {
+            h.add_subtitle_file("https://example.com/film.mkv", &format!("{i}.srt"));
+        }
+        assert_eq!(h.tracks("https://example.com/film.mkv").2.len(), MAX_SUBTITLE_FILES);
+
+        // Old history files without them still load.
+        let old: Vec<Entry> =
+            serde_json::from_str(r#"[{"uri":"x","title":"x","position":0,"length":0,"updated":0,"finished":false}]"#).unwrap();
+        assert!(old[0].subtitle.is_none() && old[0].subtitle_files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_media_played_to_its_end_counts_as_watched() {
