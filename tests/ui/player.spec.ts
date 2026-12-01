@@ -225,12 +225,12 @@ test("chapters turned off leave the title and the seek preview alone too", async
   const hoverChase = () => page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2);
   await expect(title).toContainText("Opening");
   await hoverChase();
-  await expect(page.locator(".seek .tip")).toContainText("The chase");
+  await expect(page.locator(".seek .hint")).toContainText("The chase");
   await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: false }));
   await expect(title).not.toContainText("Opening");
   await hoverChase();
-  await expect(page.locator(".seek .tip")).toBeVisible();
-  await expect(page.locator(".seek .tip")).not.toContainText("The chase");
+  await expect(page.locator(".seek .hint")).toBeVisible();
+  await expect(page.locator(".seek .hint")).not.toContainText("The chase");
   await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: true }));
   await expect(title).toContainText("Opening");
 });
@@ -355,6 +355,33 @@ test("seek bar hover renders in-memory preview over custom protocol and focuses 
   await expect(preview).toBeVisible();
   await expect(preview).toHaveAttribute("src", /^http:\/\/scrub\.localhost\/7\/149\.jpg\?v=\d+$/);
   await expect.poll(() => preview.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(16);
+  await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
+});
+
+test("a video that makes no previews goes back to showing just the time", async ({ page }) => {
+  await page.evaluate(() => {
+    window.__mock.scrubPrepare = () => ({ run: 8, prefix: "http://scrub.localhost/8/", step: 2000, ready: [] });
+  });
+  await page.evaluate(() =>
+    window.__mock.emit("player://playlist", {
+      items: [{ uri: "https://example.com/film.mkv", title: "film.mkv" }],
+      current: 0,
+      repeat: "off",
+      shuffle: false,
+    }),
+  );
+  await expect.poll(async () => (await calls(page, "scrub_prepare")).length, { timeout: 6000 }).toBeGreaterThanOrEqual(1);
+  await page.mouse.move(100, 100);
+  await page.getByRole("slider", { name: "Seek" }).hover();
+  await expect(page.getByRole("status", { name: "Making preview" })).toBeVisible();
+
+  // The core finds it can't make any (no range requests, say).
+  await page.evaluate(() => window.__mock.emit("player://scrub-failed", { run: 8 }));
+  await page.mouse.move(100, 100);
+  await page.getByRole("slider", { name: "Seek" }).hover();
+  const tip = page.locator(".seek .hint");
+  await expect(tip).toBeVisible();
+  await expect(tip).not.toHaveClass(/framed/);
   await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
 });
 

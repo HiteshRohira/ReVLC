@@ -2144,7 +2144,9 @@ impl Session {
         // Local files, and video files on the web: not live streams (RTSP,
         // HLS and so on), which can't be read ahead of playback.
         if uri.contains("://") {
-            if !scrub::previewable_url(&uri) {
+            // Only the native decoders (Windows, macOS) make them: the
+            // fallbacks would download all of it alongside playback.
+            if !cfg!(any(windows, target_os = "macos")) || !scrub::previewable_url(&uri) {
                 return None;
             }
         } else if !Path::new(&uri).is_file() {
@@ -2322,6 +2324,11 @@ impl Session {
         // above: FFmpeg and libVLC would download all of it (more than once,
         // in parallel) alongside playback.
         if grid.uri.contains("://") {
+            if succeeded.is_empty() {
+                // None at all (no range support, a codec the decoders don't
+                // know): the seek bar goes back to showing just the time.
+                self.emit("player://scrub-failed", serde_json::json!({ "run": grid.run }));
+            }
             return;
         }
 

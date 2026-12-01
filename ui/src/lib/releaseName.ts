@@ -53,8 +53,10 @@ export function releaseTitle(name: string): string | null {
     .replace(/^(?:\[[^\]]*\]\s*)+/, "")
     .replace(/^(?:www\.)?[\w-]+\.(?:com|org|net|mx|to|in|me|cc|tv|xyz)\s+-\s+/i, "")
     .replace(/_/g, " ");
-  // Dots between words, as in "The.Matrix.1999.1080p".
-  if (!/\s/.test(s.trim())) s = s.replace(/\./g, " ");
+  // Dots between words, as in "The.Matrix.1999.1080p", also with a " (1)" or
+  // " [GROUP]" after them; not "Mr. Robot" or "S.W.A.T.".
+  const first = s.trim().split(/\s/)[0];
+  if (!/\s/.test(s.trim()) || first.split(".").filter((p) => p.length > 1).length >= 2) s = s.replace(/\./g, " ");
   s = s.replace(/\s+/g, " ").trim();
   const tokens = s.split(" ");
   const tagAt = tokens.findIndex((t, i) => i > 0 && isTag(t));
@@ -71,8 +73,10 @@ export function releaseTitle(name: string): string | null {
     if (ep[4] !== undefined && !rest.some(isTag)) return null;
     const end = rest.findIndex((t) => isTag(t) || RELEASE_WORD.test(bare(t)) || YEAR.test(t));
     const title = trim(rest.slice(0, end < 0 ? rest.length : end).join(" "));
-    // With no tags after it, what follows might not be a title at all.
-    return `${series} ${code}${title && end >= 0 ? ` · ${title}` : ""}`;
+    // With no tags after it, what follows might not be a title at all
+    // ("Breaking Bad - S05E14 - Ozymandias"): left as it is.
+    if (end < 0 && title) return null;
+    return `${series} ${code}${title ? ` · ${title}` : ""}`;
   }
   if (tagAt < 0) return null;
 
