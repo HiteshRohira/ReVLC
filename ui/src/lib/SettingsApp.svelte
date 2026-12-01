@@ -341,7 +341,7 @@
       <div class="group">
         <Row label="File caching">{@render number("fileCaching", "ms", 0, 60000)}</Row>
         <Row label="Network caching" help="Raise this if streams stutter.">{@render number("networkCaching", "ms", 0, 60000)}</Row>
-        <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB while one plays.">{@render toggle("webCache")}</Row>
+        <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB for each of the last three played.">{@render toggle("webCache")}</Row>
       </div>
     {:else if tab === "shortcuts"}
       <p class="intro">Click a shortcut and press new keys. <kbd>Delete</kbd> removes it, <kbd>Esc</kbd> cancels.</p>

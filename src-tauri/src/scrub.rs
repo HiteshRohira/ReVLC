@@ -46,10 +46,10 @@ pub fn step(length_ms: i64) -> i64 {
     secs.saturating_mul(1000).max(base)
 }
 
-/// URL schemes whose videos can have seek bar previews: files on the web or
-/// a file share, read ahead of playback. Not live or streaming protocols
-/// (RTSP, RTMP, UDP, …), nor discs or capture devices.
-const PREVIEW_SCHEMES: &[&str] = &["http", "https", "ftp", "ftps", "sftp", "smb", "nfs"];
+/// URL schemes whose videos can have seek bar previews: files on the web,
+/// whose keyframes are read with range requests. Not live or streaming
+/// protocols (RTSP, RTMP, UDP, …), nor discs or capture devices.
+const PREVIEW_SCHEMES: &[&str] = &["http", "https"];
 
 /// Whether a URL (not a local path) can have seek bar previews.
 pub fn previewable_url(uri: &str) -> bool {
@@ -218,7 +218,7 @@ mod tests {
     fn previews_for_files_on_the_web_not_streams() {
         assert!(previewable_url("https://example.com/movie.mkv"));
         assert!(previewable_url("HTTP://example.com/a.mp4?token=1"));
-        assert!(previewable_url("smb://nas/share/a.mkv"));
+        assert!(!previewable_url("smb://nas/share/a.mkv"));
         assert!(!previewable_url("rtsp://camera/stream"));
         assert!(!previewable_url("udp://@239.0.0.1:1234"));
         assert!(!previewable_url("https://example.com/live/index.m3u8?x=1"));

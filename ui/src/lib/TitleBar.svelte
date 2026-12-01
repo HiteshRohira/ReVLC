@@ -48,8 +48,8 @@
     const action = ACTION_BY_ID.get(id);
     if (action) action.run(host);
     else if (id === "settings") invoke("open_settings");
-    // Settings → Video brings them back; the home screen always has them.
-    else if (id === "hideMenus") settings.set({ playerMenus: false });
+    // Hidden, the home screen still has them, to show them again.
+    else if (id === "playerMenus") settings.set({ playerMenus: settings.value?.playerMenus === false });
     else invoke("app_menu_item", { id });
   }
 
@@ -103,7 +103,7 @@
             {#each m.items as [id, label], j}
               {#if id === "-"}<hr />{:else}
                 <button role="menuitem" class:on={active === j} onpointerenter={() => (active = j)} onclick={() => run(id)}>
-                  {label}<kbd>{id === "settings" ? formatBinding("Cmd+,") : formatBinding(bindings[id] ?? "")}</kbd>
+                  {id === "playerMenus" && settings.value?.playerMenus === false ? "Show Menus While Playing" : label}<kbd>{id === "settings" ? formatBinding("Cmd+,") : formatBinding(bindings[id] ?? "")}</kbd>
                 </button>
               {/if}
             {/each}

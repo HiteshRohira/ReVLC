@@ -156,6 +156,12 @@
   }
   .player.hidden {
     opacity: 0;
+  }
+  /* The hidden controls don't take clicks, but the video still does: a
+     press that wakes the controls and its release then land on the same
+     element, so they make a click (that pauses). */
+  .player.hidden .top,
+  .player.hidden .bottom {
     pointer-events: none;
   }
   .top {

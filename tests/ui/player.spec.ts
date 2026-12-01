@@ -184,6 +184,15 @@ test("a click on the video pauses; a double click goes fullscreen without pausin
   expect(await calls(page, "toggle_pause")).toHaveLength(1);
 });
 
+test("a click on the video pauses after the controls have faded, without moving the mouse first", async ({ page }) => {
+  await page.mouse.move(640, 400);
+  // The controls fade after 2.5 s without the mouse moving.
+  await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+});
+
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();

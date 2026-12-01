@@ -73,6 +73,10 @@ impl Seek for Source {
     }
 }
 
+/// The user agent for web requests, VLC's: servers that check it expect a
+/// player's, and libVLC sends this one when it plays the same file.
+pub const PLAYER_AGENT: &str = "VLC/3.0.24 LibVLC/3.0.24";
+
 fn client() -> Result<&'static reqwest::blocking::Client, String> {
     static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
     CLIENT
@@ -83,7 +87,7 @@ fn client() -> Result<&'static reqwest::blocking::Client, String> {
             reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(20))
-                .user_agent(concat!("ReVLC/", env!("CARGO_PKG_VERSION")))
+                .user_agent(PLAYER_AGENT)
                 .build()
                 .ok()
         })
@@ -111,17 +115,35 @@ impl HttpReader {
         }
         // Where a redirect landed, so each later range skips it.
         let mut reader = Self { origin: url.to_string(), url: landed, len: total, pos: 0, blocks: Vec::new() };
-        reader.remember(0, Arc::new(body));
+        // Kept only if whole: a server may answer a range in part.
+        if body.len() as u64 == BLOCK.min(total) {
+            reader.remember(0, Arc::new(body));
+        }
         Ok(reader)
     }
 
-    /// Bytes `start..=end`; once more on failure, from the original address,
-    /// since a redirect's target can expire.
-    fn get(&self, start: u64, end: u64) -> io::Result<Vec<u8>> {
-        fetch(&self.url, start, end)
-            .or_else(|_| fetch(&self.origin, start, end))
-            .map(|(body, ..)| body)
-            .map_err(io::Error::other)
+    /// Bytes `start..=end` (fewer at the end of the file), in as many
+    /// requests as the server needs; on a failure, once more from the
+    /// original address, since a redirect's target can expire.
+    fn get(&mut self, start: u64, end: u64) -> io::Result<Vec<u8>> {
+        let mut body = Vec::with_capacity((end - start + 1).min(64 * 1024 * 1024) as usize);
+        while start + (body.len() as u64) <= end.min(self.len.saturating_sub(1)) {
+            let from = start + body.len() as u64;
+            let part = match fetch(&self.url, from, end) {
+                Ok(part) => part,
+                Err(_) if self.url != self.origin => {
+                    let part = fetch(&self.origin, from, end).map_err(io::Error::other)?;
+                    self.url = part.2.clone();
+                    part
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            };
+            if part.0.is_empty() {
+                break;
+            }
+            body.extend_from_slice(&part.0);
+        }
+        Ok(body)
     }
 
     fn remember(&mut self, index: u64, bytes: Arc<Vec<u8>>) {
@@ -158,9 +180,11 @@ impl Read for HttpReader {
         // A big read in one request, not block by block.
         if want as u64 >= BLOCK {
             let body = self.get(self.pos, self.pos + want as u64 - 1)?;
-            buf[..want].copy_from_slice(&body);
-            self.pos += want as u64;
-            return Ok(want);
+            // Short if the file got shorter since it was opened.
+            let n = body.len().min(want);
+            buf[..n].copy_from_slice(&body[..n]);
+            self.pos += n as u64;
+            return Ok(n);
         }
         let mut done = 0;
         while done < want {
@@ -193,8 +217,9 @@ impl Seek for HttpReader {
 }
 
 
-/// Bytes `start..=end` of `url`, the whole file's size if the server says,
-/// and the address they came from after any redirects.
+/// Bytes from `start` up to `end` of `url` (a server may answer with fewer),
+/// the whole file's size if the server says, and the address they came from
+/// after any redirects.
 fn fetch(url: &str, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>, String), String> {
     let response = client()?
         .get(url)
@@ -216,7 +241,10 @@ fn fetch(url: &str, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>, Strin
         return Err(format!("asked for bytes from {start}, got them from {}", range.0));
     }
     let landed = response.url().to_string();
-    let want = end - start + 1;
+    if range.1 < start {
+        return Err("the server's reply has an empty range".into());
+    }
+    let want = range.1.min(end) - start + 1;
     let mut body = Vec::with_capacity(want.min(64 * 1024 * 1024) as usize);
     response.take(want).read_to_end(&mut body).map_err(|e| e.to_string())?;
     let expected = range.2.map_or(want, |total| want.min(total.saturating_sub(start)));
@@ -227,7 +255,7 @@ fn fetch(url: &str, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>, Strin
 }
 
 /// `bytes 0-499/1234` as `(0, 499, Some(1234))`; the size is `None` for `*`.
-fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes")?.trim_start();
     let (span, total) = rest.split_once('/')?;
     let (a, b) = span.split_once('-')?;
@@ -246,6 +274,11 @@ pub(crate) mod tests {
 
     /// Serves `data` over HTTP with range support on a local port; returns its URL.
     pub(crate) fn serve(data: Vec<u8>, ranges: bool) -> String {
+        serve_capped(data, ranges, usize::MAX)
+    }
+
+    /// Like [`serve`], answering each range with at most `cap` bytes, as some CDNs do.
+    pub(crate) fn serve_capped(data: Vec<u8>, ranges: bool, cap: usize) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let data = Arc::new(data);
@@ -273,7 +306,7 @@ pub(crate) mod tests {
                             if let Some(v) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
                                 let (a, b) = v.split_once('-').unwrap();
                                 let a: u64 = a.parse().unwrap();
-                                let b: u64 = b.parse::<u64>().unwrap_or(u64::MAX).min(data.len() as u64 - 1);
+                                let b: u64 = b.parse::<u64>().unwrap_or(u64::MAX).min(data.len() as u64 - 1).min(a.saturating_add(cap as u64 - 1));
                                 range = Some((a, b));
                             }
                         }
@@ -323,6 +356,19 @@ pub(crate) mod tests {
         let mut tail = Vec::new();
         src.read_to_end(&mut tail).unwrap();
         assert_eq!(&tail[..], &data[data.len() - 4..]);
+    }
+
+    #[test]
+    fn http_reads_whole_ranges_from_a_server_that_answers_in_parts() {
+        let data: Vec<u8> = (0..(BLOCK as usize * 2 + 77)).map(|i| (i * 11 % 251) as u8).collect();
+        let mut src = Source::open(&serve_capped(data.clone(), true, 100_000)).unwrap();
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).unwrap();
+        assert_eq!(all, data);
+        src.seek(SeekFrom::Start(5)).unwrap();
+        let mut big = vec![0u8; BLOCK as usize + 3];
+        src.read_exact(&mut big).unwrap();
+        assert_eq!(&big[..], &data[5..5 + BLOCK as usize + 3]);
     }
 
     #[test]
