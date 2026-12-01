@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listenHere as listen } from "./events";
 import { settings } from "./settings.svelte";
+import { releaseTitle } from "./releaseName";
 
 export type PlayState = "idle" | "opening" | "buffering" | "playing" | "paused" | "stopped" | "ended" | "error";
 export type Repeat = "off" | "all" | "one";
@@ -929,9 +930,11 @@ export function isSubtitle(path: string) {
 
 const MEDIA_EXT = /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|mpg|mpeg|wmv|flv|ogv|3gp|vob|mp3|m4a|aac|flac|wav|ogg|opus|wma|aiff)$/i;
 
-/** A display title: file names lose their extension. */
+/** A display title: file names lose their extension, and release names
+ *  ("Anora 2024 UHD BluRay 1080p …") their tags. */
 export function cleanTitle(title: string) {
-  return title.replace(MEDIA_EXT, "");
+  const name = title.replace(MEDIA_EXT, "");
+  return releaseTitle(name) ?? name;
 }
 
 /** libVLC calls the "no track" entry "Disable". */
