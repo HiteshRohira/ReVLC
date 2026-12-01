@@ -63,7 +63,7 @@ use engine::{
     Chapter, Engine, EngineEvent, EqualizerInfo, EventKind, Found, MediaInfo, Navigate, State, Stats,
     SubitemExpansion, Title, Tracks,
 };
-use history::{History, UiEntry};
+use history::{History, TrackKind, TrackPick, UiEntry};
 use library::{Library, LibraryItem, Song};
 use meta::MetaCache;
 use network::{Listing, Place, Server, Servers};
@@ -277,6 +277,8 @@ struct Session {
     /// Subtitle files added to what's playing, to add again when a settings
     /// change reopens it.
     subtitles: Mutex<Vec<String>>,
+    /// The tracks last picked for what's opening, to pick again once it lists them.
+    track_restore: Mutex<Option<TrackRestore>>,
     /// What the UI is told before it's listening, handed over with its
     /// first snapshot. `None` once it has been.
     early: Mutex<Option<Early>>,
@@ -345,6 +347,20 @@ fn unix_ms() -> u64 {
 /// Inputs that are live devices rather than media.
 fn is_capture(uri: &str) -> bool {
     ["avcapture://", "avaudiocapture://", "screen://", "dshow://"].iter().any(|s| uri.starts_with(s))
+}
+
+/// How long after media starts playing its remembered tracks are held:
+/// libVLC picks tracks of its own as their streams appear.
+const TRACK_RESTORE_HOLD: Duration = Duration::from_secs(3);
+
+/// The tracks remembered for the media being opened, to pick again.
+struct TrackRestore {
+    /// The media they're for.
+    generation: u64,
+    audio: Option<TrackPick>,
+    subtitle: Option<TrackPick>,
+    /// Until when they're held, from when it starts playing.
+    until: Option<Instant>,
 }
 
 /// Whether to remember `uri` in the history: not devices, and not URLs
@@ -608,6 +624,7 @@ impl Session {
                 for uri in self.subtitles().iter() {
                     let _ = self.engine.add_subtitle(uri, subtitles_on);
                 }
+                self.plan_track_restore(&item.uri, false);
             }
             (state, self.engine.generation())
         };
@@ -631,8 +648,94 @@ impl Session {
         // So it can't land on an item that's being replaced.
         let _transition = self.transition();
         self.engine.add_subtitle(&uri, true)?;
+        if let Some(r) = self.track_restore().as_mut() {
+            r.subtitle = None;
+        }
+        if let Some(media) = self.current_uri().filter(|u| in_history(u)) {
+            self.history().add_subtitle_file(&media, &uri);
+            self.save_history();
+        }
         self.subtitles().push(uri);
         Ok(())
+    }
+
+    fn track_restore(&self) -> MutexGuard<'_, Option<TrackRestore>> {
+        self.track_restore.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remembers the user's pick of track `id` for what's playing.
+    fn remember_track(&self, kind: TrackKind, id: i32) {
+        if let Some(r) = self.track_restore().as_mut() {
+            match kind {
+                TrackKind::Audio => r.audio = None,
+                TrackKind::Subtitle => r.subtitle = None,
+            }
+        }
+        let Some(uri) = self.current_uri().filter(|u| in_history(u)) else { return };
+        let pick = if id < 0 {
+            TrackPick::Off
+        } else {
+            let tracks = self.engine.tracks();
+            let list = match kind {
+                TrackKind::Audio => tracks.audio,
+                TrackKind::Subtitle => tracks.subtitles,
+            };
+            let Some(track) = list.into_iter().find(|t| t.id == id) else { return };
+            TrackPick::Track { id, name: track.name }
+        };
+        self.history().set_track(&uri, kind, pick);
+        self.save_history();
+    }
+
+    /// Gets ready to pick `uri`'s remembered tracks once the media just
+    /// opened lists them, after adding its subtitle files if `add_files`.
+    fn plan_track_restore(&self, uri: &str, add_files: bool) {
+        if !in_history(uri) {
+            *self.track_restore() = None;
+            return;
+        }
+        let (audio, subtitle, files) = self.history().tracks(uri);
+        if add_files {
+            for file in files {
+                let select = subtitle.as_ref() == Some(&TrackPick::File(file.clone()));
+                if self.engine.add_subtitle(&file, select).is_ok() {
+                    self.subtitles().push(file);
+                }
+            }
+        }
+        // A file is picked as it's added.
+        let subtitle = subtitle.filter(|p| !matches!(p, TrackPick::File(_)));
+        *self.track_restore() = (audio.is_some() || subtitle.is_some()).then(|| TrackRestore {
+            generation: self.engine.generation(),
+            audio,
+            subtitle,
+            until: None,
+        });
+    }
+
+    /// Picks the remembered tracks that what's playing lists now, if they
+    /// aren't already. `playing`: it has started, which starts the hold.
+    fn restore_tracks(&self, playing: bool) {
+        let mut restore = self.track_restore();
+        let Some(r) = restore.as_mut() else { return };
+        if r.generation != self.engine.generation() || r.until.is_some_and(|t| Instant::now() > t) {
+            *restore = None;
+            return;
+        }
+        if playing && r.until.is_none() {
+            r.until = Some(Instant::now() + TRACK_RESTORE_HOLD);
+        }
+        let tracks = self.engine.tracks();
+        if let Some(id) = r.audio.as_ref().and_then(|p| p.find(&tracks.audio))
+            && id != tracks.audio_current
+        {
+            self.engine.set_audio_track(id);
+        }
+        if let Some(id) = r.subtitle.as_ref().and_then(|p| p.find(&tracks.subtitles))
+            && id != tracks.subtitle_current
+        {
+            self.engine.set_subtitle_track(id);
+        }
     }
 
     fn quality(&self) -> MutexGuard<'_, quality::Quality> {
@@ -867,6 +970,11 @@ impl Session {
         self.emit_bookmarks();
         self.subtitles().clear();
         let result = self.engine.open(uri, &item.options, item.trusted);
+        if result.is_ok() {
+            self.plan_track_restore(uri, true);
+        } else {
+            *self.track_restore() = None;
+        }
         let resume_ms = match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(PendingSeek::Seek { ms, .. }) => Some(ms),
             _ => None,
@@ -1898,6 +2006,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         if has(EventKind::SnapshotTaken) && core.user_snapshot.swap(false, Ordering::AcqRel) {
             core.notice("info", "Snapshot saved");
         }
+        if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
+            core.restore_tracks(current(EventKind::Playing));
+        }
         if [EventKind::Playing, EventKind::Vout, EventKind::EsAdded, EventKind::EsDeleted, EventKind::EsSelected]
             .iter()
             .any(|&e| has(e))
@@ -2862,6 +2973,7 @@ fn set_rate(player: Player, rate: f32) -> Res {
 fn set_audio_track(player: Player, id: i32) -> Res {
     let core = player.core()?;
     core.engine.set_audio_track(id);
+    core.remember_track(TrackKind::Audio, id);
     core.emit_tracks();
     Ok(())
 }
@@ -2870,6 +2982,7 @@ fn set_audio_track(player: Player, id: i32) -> Res {
 fn set_subtitle_track(player: Player, id: i32) -> Res {
     let core = player.core()?;
     core.engine.set_subtitle_track(id);
+    core.remember_track(TrackKind::Subtitle, id);
     core.emit_tracks();
     Ok(())
 }
@@ -3693,6 +3806,7 @@ impl Session {
             transition: Mutex::default(),
             reloads: AtomicU64::new(0),
             subtitles: Mutex::new(Vec::new()),
+            track_restore: Mutex::new(None),
             early: Mutex::new(Some(Early::default())),
             quality: Mutex::default(),
             effects: Mutex::default(),
@@ -4845,6 +4959,83 @@ mod tests {
             ui.targets.lock().unwrap().as_slice(),
             [(a.label.clone(), "player://state".to_string()), (b.label.clone(), "player://playlist".to_string())]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picked_tracks_and_subtitle_files_come_back_next_time() {
+        let (core, mock, _, dir) = test_core("tracks");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let track = |id, name: &str| engine::Track { id, name: name.into() };
+        // What libVLC lists, and picks by itself, each time it opens the film.
+        let listed = || Tracks {
+            audio: vec![track(-1, "Disable"), track(1, "Main"), track(2, "Commentary")],
+            audio_current: 1,
+            subtitles: vec![track(-1, "Disable"), track(3, "English - [English]"), track(4, "English - SDH - [English]")],
+            subtitle_current: 3,
+            ..Tracks::default()
+        };
+        let film = dir.join("film.mkv").to_string_lossy().into_owned();
+        core.add(vec![film.clone()], true).unwrap();
+        *mock.tracks.lock().unwrap() = listed();
+
+        // The user picks the SDH subtitles and the commentary.
+        core.engine.set_subtitle_track(4);
+        core.remember_track(TrackKind::Subtitle, 4);
+        core.engine.set_audio_track(2);
+        core.remember_track(TrackKind::Audio, 2);
+
+        // Opened again, libVLC picks its own; once it lists them, they're picked again.
+        let reopen = || {
+            core.play_index(0).unwrap();
+            *mock.tracks.lock().unwrap() = listed();
+            mock.send_event(EventKind::EsAdded, 100.0, -1);
+        };
+        reopen();
+        assert!(wait_until(Duration::from_secs(2), || {
+            let t = mock.tracks.lock().unwrap();
+            t.subtitle_current == 4 && t.audio_current == 2
+        }));
+
+        // Libvlc picking its own as more streams appear, soon after it
+        // starts playing, is undone too.
+        *mock.state.lock().unwrap() = State::Playing;
+        mock.send_event(EventKind::Playing, 100.0, -1);
+        thread::sleep(Duration::from_millis(100));
+        mock.tracks.lock().unwrap().subtitle_current = 3;
+        mock.send_event(EventKind::EsSelected, 100.0, -1);
+        assert!(wait_until(Duration::from_secs(2), || mock.tracks.lock().unwrap().subtitle_current == 4));
+        // But not the user's own pick.
+        core.engine.set_subtitle_track(3);
+        core.remember_track(TrackKind::Subtitle, 3);
+        mock.send_event(EventKind::EsSelected, 100.0, -1);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(mock.tracks.lock().unwrap().subtitle_current, 3);
+
+        // Subtitles off stay off.
+        core.engine.set_subtitle_track(-1);
+        core.remember_track(TrackKind::Subtitle, -1);
+        reopen();
+        assert!(wait_until(Duration::from_secs(2), || mock.tracks.lock().unwrap().subtitle_current == -1));
+
+        // An added subtitle file is added again, and shown.
+        core.add_subtitle("file:///subs/film.en.srt".into()).unwrap();
+        mock.added_subtitles.lock().unwrap().clear();
+        core.play_index(0).unwrap();
+        assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), true)]);
+        assert_eq!(core.subtitles().as_slice(), ["file:///subs/film.en.srt"]);
+        // Picking an embedded track after keeps the file, unshown.
+        *mock.tracks.lock().unwrap() = listed();
+        core.remember_track(TrackKind::Subtitle, 4);
+        mock.added_subtitles.lock().unwrap().clear();
+        core.play_index(0).unwrap();
+        assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), false)]);
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
