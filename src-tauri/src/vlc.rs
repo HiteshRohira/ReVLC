@@ -651,6 +651,7 @@ impl VlcEngine {
         system_languages: &[String],
     ) -> Result<Self, LoadError> {
         let config = vlc_config(settings, system_languages);
+        crate::webcache::set_vlc_args(extra_args.iter().chain(user_args));
         let engine = Self::load(resource_dir, extra_args, user_args, &config)?;
         engine.apply_player_settings(settings);
         Ok(engine)
@@ -1023,7 +1024,7 @@ impl VlcEngine {
         self.buffering.store(0, Ordering::Relaxed);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
-        let cached = options.iter().all(|o| !o.trim_start_matches(':').starts_with("http-")).then(|| crate::webcache::wrap(uri)).flatten();
+        let cached = options.iter().all(|o| !crate::webcache::is_http_option(o)).then(|| crate::webcache::wrap(uri)).flatten();
         let location = cached.as_deref().unwrap_or(uri);
         let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
         unsafe {
@@ -1036,6 +1037,13 @@ impl VlcEngine {
                 return Err(format!("could not open {uri}: {}", errmsg(&self.api)));
             }
             let flags = if trusted { OPTION_TRUSTED | OPTION_UNIQUE } else { OPTION_UNIQUE };
+            // A connection to the cache that ends early (the network dropped
+            // for longer than the cache waits) picks up where it was, rather
+            // than reading as the end of the video.
+            if cached.is_some() {
+                let o = cstr(":http-reconnect");
+                (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
+            }
             for opt in options {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), flags);
@@ -2468,12 +2476,8 @@ impl Vlc {
         let api = &self.api;
         unsafe {
             let mp = (api.libvlc_media_player_new)(self.inst);
-            let remote = path.contains("://");
-            let media = if remote {
-                (api.libvlc_media_new_location)(self.inst, cstr(path).as_ptr())
-            } else {
-                (api.libvlc_media_new_path)(self.inst, path_cstr(path).as_ptr())
-            };
+            let c = path_cstr(path);
+            let media = (api.libvlc_media_new_path)(self.inst, c.as_ptr());
             if mp.is_null() || media.is_null() {
                 if !mp.is_null() {
                     (api.libvlc_media_player_release)(mp);
@@ -2485,8 +2489,8 @@ impl Vlc {
                 return Err("could not create the thumbnail player".into());
             }
             for opt in [
-                // No input cache to fill first: one frame is all it needs.
-                if remote { ":network-caching=300".to_string() } else { ":file-caching=0".to_string() },
+                // No input cache to fill first: the file is local.
+                ":file-caching=0".to_string(),
                 ":no-audio".to_string(),
                 ":no-spu".to_string(),
                 ":no-sub-autodetect-file".to_string(),

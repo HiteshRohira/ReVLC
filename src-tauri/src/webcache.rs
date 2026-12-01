@@ -30,15 +30,41 @@ const AHEAD: u64 = 4;
 const KEEP_SHARE: u64 = 32;
 const KEEP_MIN: u64 = 64 * 1024 * 1024;
 const KEEP_MAX: u64 = 256 * 1024 * 1024;
-/// Videos with a cache at once (one per window playing one, and a few recent).
-/// More in tests, which share the one server and run side by side.
-const SOURCES: usize = if cfg!(test) { 64 } else { 3 };
+/// Videos whose blocks stay in memory (one per window playing one, and a few
+/// recent). An older video keeps its address, so a window still playing it
+/// carries on; it just fetches again what it needs.
+const SOURCES: usize = 3;
+/// Addresses remembered at most; the oldest beyond this are forgotten.
+const ADDRESSES: usize = 64;
+/// Block fetches running at once for one video, read-ahead included.
+const FETCHES: usize = AHEAD as usize + 1;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// libVLC was started with HTTP options (a referrer, a user agent, a proxy)
+/// that only its own requests would carry.
+static VLC_HTTP_ARGS: AtomicBool = AtomicBool::new(false);
 
 /// Turns the cache on or off for videos opened from now on (a setting).
+/// Off also lets go of what's kept.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+    if !on && let Some(server) = SERVER.get().and_then(|s| s.as_ref()) {
+        for remote in server.sources.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            remote.forget();
+        }
+    }
+}
+
+/// Whether a libVLC option (`:http-referrer=…`, `--no-http-reconnect`, …)
+/// is about HTTP: then libVLC should make the requests itself.
+pub fn is_http_option(option: &str) -> bool {
+    let o = option.trim_start_matches([':', '-']).to_ascii_lowercase();
+    o.strip_prefix("no-").unwrap_or(&o).starts_with("http-")
+}
+
+/// Records the options libVLC itself was started with (see [`is_http_option`]).
+pub fn set_vlc_args<'a>(args: impl IntoIterator<Item = &'a String>) {
+    VLC_HTTP_ARGS.store(args.into_iter().any(|a| is_http_option(a)), Ordering::Relaxed);
 }
 
 /// File types played from a single seekable file, worth caching. Others (an
@@ -50,7 +76,7 @@ const VIDEO_EXTS: &[&str] = &[
 /// The address libVLC should play `uri` from: the cache's, for a video file
 /// on the web; `None` to play it directly.
 pub fn wrap(uri: &str) -> Option<String> {
-    if !ENABLED.load(Ordering::Relaxed) || !crate::container::source::is_http(uri) {
+    if !ENABLED.load(Ordering::Relaxed) || VLC_HTTP_ARGS.load(Ordering::Relaxed) || !crate::container::source::is_http(uri) {
         return None;
     }
     let path = uri.split(['?', '#']).next()?;
@@ -73,7 +99,7 @@ pub fn wrap(uri: &str) -> Option<String> {
             *id
         }
         None => {
-            if sources.len() >= SOURCES
+            if sources.len() >= ADDRESSES
                 && let Some(oldest) = sources.iter().min_by_key(|(_, s)| s.used.load(Ordering::Relaxed)).map(|(k, _)| *k)
             {
                 sources.remove(&oldest);
@@ -83,6 +109,12 @@ pub fn wrap(uri: &str) -> Option<String> {
             id
         }
     };
+    // Only the most recent few keep their blocks.
+    let mut by_use: Vec<_> = sources.values().collect();
+    by_use.sort_by_key(|s| std::cmp::Reverse(s.used.load(Ordering::Relaxed)));
+    for old in by_use.into_iter().skip(SOURCES) {
+        old.forget();
+    }
     // The file name stays last, so libVLC picks the demuxer and title from it.
     Some(format!("{}{id}/{name}", server.prefix()))
 }
@@ -132,9 +164,26 @@ fn tick() -> u64 {
     TICK.fetch_add(1, Ordering::Relaxed)
 }
 
-type Fetch = Arc<(Mutex<Option<Result<Arc<Vec<u8>>, String>>>, Condvar)>;
-/// Block index → its bytes, and when it was last used.
-type Blocks = HashMap<u64, (Arc<Vec<u8>>, u64)>;
+/// Why a block couldn't be had.
+#[derive(Clone, Debug)]
+enum Failure {
+    /// The server answers without ranges (`200 OK`, a 4xx): pass it through.
+    NoRanges(String),
+    /// Anything else (a timeout, a dropped connection, a 503): try again later.
+    Other(String),
+}
+
+type Fetched = Result<Arc<Vec<u8>>, Failure>;
+type Fetch = Arc<(Mutex<Option<Fetched>>, Condvar)>;
+
+/// The blocks kept, and those being fetched, under one lock so a block is
+/// never fetched twice at once.
+#[derive(Default)]
+struct Store {
+    /// Block index → its bytes, and when it was last used.
+    blocks: HashMap<u64, (Arc<Vec<u8>>, u64)>,
+    fetching: HashMap<u64, Fetch>,
+}
 
 /// One video on the web and the blocks of it kept so far.
 struct Remote {
@@ -144,13 +193,13 @@ struct Remote {
     /// `None` until the first block arrives; then the file's size, or
     /// `Err` when the server doesn't answer range requests.
     info: Mutex<Option<Result<Info, String>>>,
-    blocks: Mutex<Blocks>,
-    fetching: Mutex<HashMap<u64, Fetch>>,
+    store: Mutex<Store>,
     used: AtomicU64,
 }
 
 #[derive(Clone)]
 struct Info {
+    /// Never 0.
     len: u64,
     content_type: String,
 }
@@ -167,10 +216,13 @@ impl Remote {
             url: url.to_string(),
             resolved: Mutex::default(),
             info: Mutex::default(),
-            blocks: Mutex::default(),
-            fetching: Mutex::default(),
+            store: Mutex::default(),
             used: AtomicU64::new(tick()),
         }
+    }
+
+    fn forget(&self) {
+        self.store.lock().unwrap_or_else(|e| e.into_inner()).blocks.clear();
     }
 
     /// The file's size and type, fetching the first block to learn them.
@@ -180,41 +232,46 @@ impl Remote {
         }
         match self.block(0) {
             Ok(_) => {}
-            Err(e) => {
+            // Only a server that can't do ranges is passed through for good;
+            // after a passing failure the next request tries again.
+            Err(Failure::NoRanges(e)) => {
                 let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
-                // Not answered with a range: the server can't do them.
                 if info.is_none() {
                     *info = Some(Err(e));
                 }
             }
+            Err(Failure::Other(e)) => return Err(e),
         }
         self.info.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Err("no answer".into()))
     }
 
     /// Block `index`, from memory or the server; one request per block at a time.
-    fn block(self: &Arc<Self>, index: u64) -> Result<Arc<Vec<u8>>, String> {
+    fn block(self: &Arc<Self>, index: u64) -> Fetched {
         self.used.store(tick(), Ordering::Relaxed);
-        if let Some((bytes, used)) = self.blocks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&index) {
-            *used = tick();
-            return Ok(Arc::clone(bytes));
-        }
         let (fetch, mine) = {
-            let mut fetching = self.fetching.lock().unwrap_or_else(|e| e.into_inner());
-            match fetching.get(&index) {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((bytes, used)) = store.blocks.get_mut(&index) {
+                *used = tick();
+                return Ok(Arc::clone(bytes));
+            }
+            match store.fetching.get(&index) {
                 Some(f) => (Arc::clone(f), false),
                 None => {
                     let f: Fetch = Arc::default();
-                    fetching.insert(index, Arc::clone(&f));
+                    store.fetching.insert(index, Arc::clone(&f));
                     (f, true)
                 }
             }
         };
         if mine {
             let result = self.download(index).map(Arc::new);
-            if let Ok(bytes) = &result {
-                self.keep(index, Arc::clone(bytes));
+            {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(bytes) = &result {
+                    self.keep(&mut store, index, Arc::clone(bytes));
+                }
+                store.fetching.remove(&index);
             }
-            self.fetching.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
             *fetch.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
             fetch.1.notify_all();
             return result;
@@ -223,70 +280,115 @@ impl Remote {
         while done.is_none() {
             done = fetch.1.wait(done).unwrap_or_else(|e| e.into_inner());
         }
-        done.clone().unwrap_or_else(|| Err("no answer".into()))
+        done.clone().unwrap_or_else(|| Err(Failure::Other("no answer".into())))
     }
 
-    fn keep(&self, index: u64, bytes: Arc<Vec<u8>>) {
+    fn keep(&self, store: &mut Store, index: u64, bytes: Arc<Vec<u8>>) {
         let keep = match &*self.info.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(Ok(info)) => info.keep_blocks(),
             _ => (KEEP_MIN / BLOCK) as usize,
         };
-        let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        while blocks.len() >= keep.max(AHEAD as usize + 2) {
-            let Some(oldest) = blocks.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
-            blocks.remove(&oldest);
+        while store.blocks.len() >= keep.max(AHEAD as usize + 2) {
+            let Some(oldest) = store.blocks.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
+            store.blocks.remove(&oldest);
         }
-        blocks.insert(index, (bytes, tick()));
+        store.blocks.insert(index, (bytes, tick()));
     }
 
-    /// Starts fetching the blocks after `index` that aren't here yet.
+    /// Starts fetching the blocks after `index` that aren't here yet, a few
+    /// at a time: after a run of seeks, the newest position gets the bandwidth.
     fn read_ahead(self: &Arc<Self>, index: u64, len: u64) {
         let last = (len - 1) / BLOCK;
         for next in index + 1..=(index + AHEAD).min(last) {
-            let have = self.blocks.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&next)
-                || self.fetching.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&next);
-            if !have {
-                let me = Arc::clone(self);
-                let _ = thread::Builder::new().name("webcache-ahead".into()).spawn(move || {
-                    let _ = me.block(next);
-                });
+            {
+                let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                if store.fetching.len() >= FETCHES {
+                    return;
+                }
+                if store.blocks.contains_key(&next) || store.fetching.contains_key(&next) {
+                    continue;
+                }
             }
+            let me = Arc::clone(self);
+            let _ = thread::Builder::new().name("webcache-ahead".into()).spawn(move || {
+                let _ = me.block(next);
+            });
         }
     }
 
-    fn download(&self, index: u64) -> Result<Vec<u8>, String> {
+    fn download(&self, index: u64) -> Result<Vec<u8>, Failure> {
         let start = index * BLOCK;
         let known_len = match &*self.info.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(Ok(info)) => Some(info.len),
             _ => None,
         };
+        if known_len.is_some_and(|len| start >= len) {
+            return Err(Failure::Other("past the end".into()));
+        }
         let end = known_len.map_or(start + BLOCK, |len| (start + BLOCK).min(len)) - 1;
         let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // Once more on failure, from the original address: a redirect's
-        // target can expire, and a connection can drop.
-        self.request(resolved.as_deref().unwrap_or(&self.url), start, end).or_else(|_| self.request(&self.url, start, end))
+        match self.request(resolved.as_deref().unwrap_or(&self.url), start, end) {
+            Err(Failure::Other(_)) => {
+                // Once more, from the original address: a redirect's target
+                // can expire, and a connection can drop.
+                *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.request(&self.url, start, end)
+            }
+            other => other,
+        }
     }
 
-    fn request(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
-        let response = client()?
+    /// Bytes `start..=end` (fewer at the end of the file), in as many
+    /// requests as the server needs: some answer a range only in part.
+    fn request(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>, Failure> {
+        let mut body: Vec<u8> = Vec::with_capacity((end - start + 1) as usize);
+        let mut url = url.to_string();
+        while start + (body.len() as u64) <= end {
+            let from = start + body.len() as u64;
+            let (part, total) = self.request_part(&url, from, end)?;
+            if part.is_empty() {
+                return Err(Failure::Other("empty answer".into()));
+            }
+            body.extend_from_slice(&part);
+            if let Some(landed) = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                url = landed;
+            }
+            if start + body.len() as u64 >= total {
+                break;
+            }
+        }
+        Ok(body)
+    }
+
+    /// One range request: the bytes it gave (from `from`), and the file's size.
+    fn request_part(&self, url: &str, from: u64, end: u64) -> Result<(Vec<u8>, u64), Failure> {
+        let response = client()
+            .map_err(Failure::Other)?
             .get(url)
-            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
-            .map_err(|e| e.to_string())?;
-        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("no range support ({})", response.status()));
+            .map_err(|e| Failure::Other(e.to_string()))?;
+        let status = response.status();
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            // `200 OK` (no ranges) or a 4xx is the server's answer, not a
+            // passing hiccup: libVLC gets it as is.
+            return Err(if status.is_success() || status.is_client_error() {
+                Failure::NoRanges(format!("no range answer ({status})"))
+            } else {
+                Failure::Other(status.to_string())
+            });
         }
-        let total = response
+        let (got_from, got_to, total) = response
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit_once('/'))
-            .and_then(|(span, total)| {
-                let from: u64 = span.trim().strip_prefix("bytes")?.trim().split_once('-')?.0.trim().parse().ok()?;
-                (from == start).then(|| total.trim().parse::<u64>().ok())?
-            })
-            .ok_or("unusable Content-Range")?;
+            .and_then(crate::container::source::parse_content_range)
+            .ok_or_else(|| Failure::NoRanges("unusable Content-Range".into()))?;
+        let total = total.ok_or_else(|| Failure::NoRanges("unknown size".into()))?;
+        if got_from != from || total == 0 || from >= total || got_to < got_from {
+            return Err(Failure::NoRanges(format!("asked for {from}-{end}, got {got_from}-{got_to}/{total}")));
+        }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -296,17 +398,17 @@ impl Remote {
         if response.url().as_str() != url {
             *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.url().to_string());
         }
-        let want = end.min(total.saturating_sub(1)) - start + 1;
+        let want = got_to.min(end).min(total - 1) - from + 1;
         let mut body = Vec::with_capacity(want as usize);
-        response.take(want).read_to_end(&mut body).map_err(|e| e.to_string())?;
+        response.take(want).read_to_end(&mut body).map_err(|e| Failure::Other(e.to_string()))?;
         if (body.len() as u64) < want {
-            return Err(format!("got {} of {want} bytes", body.len()));
+            return Err(Failure::Other(format!("got {} of {want} bytes", body.len())));
         }
         let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(&*info, Some(Ok(_))) {
             *info = Some(Ok(Info { len: total, content_type }));
         }
-        Ok(body)
+        Ok((body, total))
     }
 }
 
@@ -321,8 +423,10 @@ fn client() -> Result<&'static reqwest::blocking::Client, String> {
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
                 .pool_idle_timeout(Duration::from_secs(90))
+                // Cookies a redirect sets, as libVLC keeps them.
+                .cookie_store(true)
                 // Servers that check it expect a player's.
-                .user_agent("VLC/3.0.24 LibVLC/3.0.24")
+                .user_agent(crate::container::source::PLAYER_AGENT)
                 .build()
                 .ok()
         })
@@ -334,7 +438,11 @@ fn client() -> Result<&'static reqwest::blocking::Client, String> {
 struct Request {
     head: bool,
     id: u64,
+    host: Option<String>,
     range: Option<(u64, Option<u64>)>,
+    /// Credentials libVLC sends after asking for them, for a server that
+    /// wanted a login (see [`pass_through`]).
+    authorization: Option<String>,
 }
 
 fn read_request(reader: &mut impl BufRead) -> Option<Request> {
@@ -343,24 +451,30 @@ fn read_request(reader: &mut impl BufRead) -> Option<Request> {
     let mut parts = line.split_whitespace();
     let method = parts.next()?;
     let path = parts.next()?;
-    let id = path.trim_start_matches('/').split('/').next()?.parse().ok()?;
-    let mut range = None;
-    loop {
+    let id = path.strip_prefix('/')?.split('/').next()?.parse().ok()?;
+    let (mut range, mut host, mut authorization) = (None, None, None);
+    // Headers are short; a request with too many is not libVLC's.
+    for _ in 0..64 {
         let mut header = String::new();
         if reader.read_line(&mut header).ok()? == 0 {
             return None;
         }
         let header = header.trim_end();
         if header.is_empty() {
-            break;
+            return Some(Request { head: method.eq_ignore_ascii_case("HEAD"), id, host, range, authorization });
         }
-        if let Some((name, value)) = header.split_once(':')
-            && name.trim().eq_ignore_ascii_case("range")
-        {
-            range = parse_range(value);
+        if let Some((name, value)) = header.split_once(':') {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("range") {
+                range = parse_range(value);
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_string());
+            }
         }
     }
-    Some(Request { head: method.eq_ignore_ascii_case("HEAD"), id, range })
+    None
 }
 
 /// `bytes=10-` as `(10, None)`, `bytes=10-20` as `(10, Some(20))`.
@@ -374,12 +488,20 @@ fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
 
 fn serve(stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok(read_half) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read_half);
     let mut out = stream;
     // One request per connection: libVLC opens a new one for each seek anyway.
     let Some(req) = read_request(&mut reader) else { return };
-    let remote = server().and_then(|s| s.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&req.id).cloned());
+    let Some(server) = server() else { return };
+    // Only for libVLC, not a web page that got 127.0.0.1 under another name.
+    let local = format!("127.0.0.1:{}", server.port);
+    if req.host.as_deref() != Some(local.as_str()) {
+        let _ = out.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&req.id).cloned();
     let Some(remote) = remote else {
         let _ = out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -388,6 +510,20 @@ fn serve(stream: TcpStream) {
         Ok(info) => serve_cached(&mut out, &remote, &info, &req),
         Err(_) => pass_through(&mut out, &remote.url, &req),
     }
+}
+
+/// Block `index`, tried a few times over several seconds: the connection to
+/// libVLC already promised the bytes, and closing it early reads as the end.
+fn block_patiently(remote: &Arc<Remote>, index: u64) -> Option<Arc<Vec<u8>>> {
+    for wait in [0, 500, 1500, 3000, 6000] {
+        thread::sleep(Duration::from_millis(wait));
+        match remote.block(index) {
+            Ok(block) => return Some(block),
+            Err(Failure::NoRanges(_)) => return None,
+            Err(Failure::Other(_)) => {}
+        }
+    }
+    None
 }
 
 fn serve_cached(out: &mut TcpStream, remote: &Arc<Remote>, info: &Info, req: &Request) {
@@ -416,8 +552,10 @@ fn serve_cached(out: &mut TcpStream, remote: &Arc<Remote>, info: &Info, req: &Re
     let mut pos = start;
     while pos <= end {
         let index = pos / BLOCK;
+        let Some(block) = block_patiently(remote, index) else { return };
+        // Ahead of what's needed now, once it's here, so it doesn't share
+        // the bandwidth with them.
         remote.read_ahead(index, len);
-        let Ok(block) = remote.block(index) else { return };
         let from = (pos - index * BLOCK) as usize;
         let to = (block.len() as u64).min(end - index * BLOCK + 1) as usize;
         if from >= to || out.write_all(&block[from..to]).is_err() {
@@ -435,13 +573,23 @@ fn pass_through(out: &mut TcpStream, url: &str, req: &Request) {
     if let Some((a, b)) = req.range {
         request = request.header(reqwest::header::RANGE, format!("bytes={a}-{}", b.map(|b| b.to_string()).unwrap_or_default()));
     }
+    if let Some(auth) = &req.authorization {
+        request = request.header(reqwest::header::AUTHORIZATION, auth);
+    }
     let Ok(mut response) = request.send() else {
         let _ = out.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
     let mut head = format!("HTTP/1.1 {}\r\n", response.status());
-    for name in [reqwest::header::CONTENT_TYPE, reqwest::header::CONTENT_LENGTH, reqwest::header::CONTENT_RANGE, reqwest::header::ACCEPT_RANGES] {
-        if let Some(v) = response.headers().get(&name).and_then(|v| v.to_str().ok()) {
+    for name in [
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::CONTENT_LENGTH,
+        reqwest::header::CONTENT_RANGE,
+        reqwest::header::ACCEPT_RANGES,
+        // So libVLC can ask for a login.
+        reqwest::header::WWW_AUTHENTICATE,
+    ] {
+        for v in response.headers().get_all(&name).iter().filter_map(|v| v.to_str().ok()) {
             head.push_str(&format!("{name}: {v}\r\n"));
         }
     }
@@ -523,6 +671,51 @@ mod tests {
         assert_ne!(wrap("https://example.com/other.mkv").unwrap(), a);
         assert_eq!(original(&a).as_deref(), Some("https://example.com/same.mkv"));
         assert_eq!(original("https://example.com/same.mkv"), None);
+    }
+
+    #[test]
+    fn a_server_that_answers_ranges_in_parts_is_cached_whole() {
+        let data: Vec<u8> = (0..(BLOCK as usize + 999)).map(|i| (i * 7 % 253) as u8).collect();
+        let upstream = crate::container::source::tests::serve_capped(data.clone(), true, 300_000).replace("video.mp4", "capped.mkv");
+        let (head, body) = get(&wrap(&upstream).unwrap(), Some("bytes=0-"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert_eq!(body, data);
+    }
+
+    #[test]
+    fn only_libvlc_on_this_machine_is_served() {
+        let local = wrap(&serve_upstream(vec![1; 5000], true).replace("video.mp4", "host.mkv")).unwrap();
+        let rest = local.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        let mut s = TcpStream::connect(host).unwrap();
+        write!(s, "GET /{path} HTTP/1.1
+Host: attacker.example:{}
+
+", host.rsplit(':').next().unwrap()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    }
+
+    #[test]
+    fn a_video_past_the_memory_limit_keeps_its_address() {
+        let first = wrap(&serve_upstream(vec![3; 9000], true).replace("video.mp4", "first.mkv")).unwrap();
+        for n in 0..SOURCES + 1 {
+            wrap(&format!("https://example.com/later-{n}.mkv")).unwrap();
+        }
+        let (head, body) = get(&first, Some("bytes=10-"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert_eq!(body, vec![3; 8990]);
+    }
+
+    #[test]
+    fn http_options_are_recognised() {
+        for o in [":http-referrer=https://a.example", "--http-user-agent=x", ":no-http-reconnect", ":HTTP-Cookie=a"] {
+            assert!(is_http_option(o), "{o}");
+        }
+        for o in [":network-caching=1000", ":start-time=5", "--fullscreen"] {
+            assert!(!is_http_option(o), "{o}");
+        }
     }
 
     #[test]

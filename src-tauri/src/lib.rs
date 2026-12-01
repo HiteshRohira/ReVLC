@@ -2030,8 +2030,8 @@ impl Session {
         if !ok {
             return None;
         }
-        // Local files, and videos on the web or a file share: not live
-        // streams (RTSP, UDP and so on), which can't be read ahead of playback.
+        // Local files, and video files on the web: not live streams (RTSP,
+        // HLS and so on), which can't be read ahead of playback.
         if uri.contains("://") {
             if !scrub::previewable_url(&uri) {
                 return None;
@@ -2207,10 +2207,16 @@ impl Session {
         if !need_fallback || cancel.is_cancelled() || self.scrub_run.load(Ordering::SeqCst) != grid.run {
             return;
         }
+        // A video on the web gets previews only from the keyframes read
+        // above: FFmpeg and libVLC would download all of it (more than once,
+        // in parallel) alongside playback.
+        if grid.uri.contains("://") {
+            return;
+        }
 
         // Past where a truncated file's data runs out there's nothing to show
         // (or play): count those slots as done so no fallback fills them.
-        let data_end = container::index_video_uri(&grid.uri)
+        let data_end = container::index_video(Path::new(&*grid.uri))
             .ok()
             .and_then(|m| m.video_tracks.get(grid.track).and_then(|t| t.data_end_ms));
         if let Some(end) = data_end {
@@ -2294,8 +2300,7 @@ impl Session {
     /// Joins all worker threads before returning so the coordinator's active
     /// permit stays held until every worker has exited.
     fn scrub_fill(self: &Arc<Self>, grid: ScrubGrid, have: &HashSet<i64>, cancel: Arc<keyframes::CancelToken>) {
-        // Each worker opens the media again: fewer over the network.
-        let workers: usize = if grid.uri.contains("://") { 2 } else { 4 };
+        const WORKERS: usize = 4;
         *grid.queue.lock().unwrap_or_else(|e| e.into_inner()) = scrub::order(grid.count as usize)
             .into_iter()
             .map(|k| k as i64)
@@ -2303,8 +2308,8 @@ impl Session {
             .map(|k| ScrubJob { at: scrub::time_at(grid.length, grid.step, k), k, exact: false })
             .collect();
         let plan = Arc::new(scrub::Plan::new());
-        let mut handles = Vec::with_capacity(workers);
-        for worker_id in 0..workers {
+        let mut workers = Vec::with_capacity(WORKERS);
+        for worker_id in 0..WORKERS {
             let (core, grid, plan, cancel) = (self.clone(), grid.clone(), plan.clone(), Arc::clone(&cancel));
             if let Ok(handle) = thread::Builder::new().name("scrub".into()).spawn(move || {
                 background_priority();
@@ -2358,10 +2363,10 @@ impl Session {
                     }
                 }
             }) {
-                handles.push(handle);
+                workers.push(handle);
             }
         }
-        for w in handles {
+        for w in workers {
             let _ = w.join();
         }
     }

@@ -85,7 +85,7 @@ export const MENUS: MenuDef[] = [
       ["cycleZoom", "Zoom"],
       ["resetZoom", "Reset Zoom"],
       SEP,
-      ["hideMenus", "Hide Menus While Playing"],
+      ["playerMenus", "Hide Menus While Playing"],
     ],
   },
   {

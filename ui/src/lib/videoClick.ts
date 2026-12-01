@@ -6,8 +6,9 @@ import { ui } from "./ui.svelte";
 // fullscreen doesn't stutter the video. A double click slower than that
 // wait undoes the pause it already made.
 const WAIT_MS = 220;
-/** How long after the first click a second one still counts as a double click. */
-const DOUBLE_MS = 600;
+/** How long after the first click a second one still counts as a double
+ *  click: the longest double-click time Windows and macOS let users set. */
+const DOUBLE_MS = 1000;
 
 let timer: ReturnType<typeof setTimeout> | undefined;
 let firstAt = 0;
@@ -16,9 +17,13 @@ let toggledAt = -Infinity;
 let closingMenu = false;
 
 // Capture, and registered before any component's listener, so it sees
-// whether a menu was open before the press closes it.
+// whether a menu, popover or dropdown was open before the press closes it.
 if (typeof window !== "undefined") {
-  window.addEventListener("pointerdown", () => (closingMenu = ui.openMenus > 0 || ui.menu !== null), { capture: true });
+  window.addEventListener(
+    "pointerdown",
+    () => (closingMenu = ui.openMenus > 0 || ui.menu !== null || !!document.querySelector('[role="menu"], [role="listbox"]')),
+    { capture: true },
+  );
 }
 
 /** On the video itself, or what stands in for it (the audio screen), not a control. */
@@ -45,6 +50,8 @@ export function videoClick(e: MouseEvent) {
   clearTimeout(timer);
   timer = setTimeout(() => {
     timer = undefined;
+    // Stopped (Back, Escape) in the meantime: nothing to pause.
+    if (!player.active) return;
     toggledAt = firstAt;
     player.togglePause();
   }, WAIT_MS);
