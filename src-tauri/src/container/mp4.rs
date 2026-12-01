@@ -6,12 +6,12 @@
 //! chapters, video track descriptions (`avcC`/`hvcC`/`av1C`/`vpcC`), rotation
 //! matrices, and exact `(pts_ms, file_offset, size)` tables for every keyframe.
 
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::engine::{Chapter, MediaMeta};
 
+use super::source::Source;
 use super::{ContainerKind, IndexedMedia, KeyframeEntry, MAX_PACKET_BYTES, VideoCodec, VideoTrackIndex, write_embedded_art};
 
 /// Maximum `moov` or metadata atom size we will buffer in memory (32 MiB).
@@ -30,17 +30,20 @@ pub fn parse_meta(path: &Path, art_dir: &Path) -> Result<MediaMeta, String> {
 }
 
 /// Full index: metadata, chapters, and per-video-track keyframe index tables.
-pub fn index(path: &Path) -> Result<IndexedMedia, String> {
-    parse_internal(path, None, true)
+pub fn index_source(source: Source) -> Result<IndexedMedia, String> {
+    parse_source(source, None, true)
 }
 
 fn parse_internal(path: &Path, art_dir: Option<&Path>, build_keyframes: bool) -> Result<IndexedMedia, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    parse_source(Source::file(path)?, art_dir, build_keyframes)
+}
+
+fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -> Result<IndexedMedia, String> {
+    let file_len = source.len();
     if file_len < 8 {
         return Err("MP4 file too small".into());
     }
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(source);
 
     // Locate the top-level `moov` box by walking box headers only.
     let mut pos: u64 = 0;

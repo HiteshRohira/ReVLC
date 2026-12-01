@@ -172,6 +172,42 @@ test("Space after clicking a button still pauses", async ({ page }) => {
   expect(await calls(page, "set_muted")).toHaveLength(1);
 });
 
+test("a click on the video pauses; a double click goes fullscreen without pausing", async ({ page }) => {
+  const video = page.locator(".player");
+  await video.click({ position: { x: 640, y: 400 } });
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  await video.dblclick({ position: { x: 640, y: 400 } });
+  await expect.poll(() => calls(page, "plugin:window|set_fullscreen")).toEqual([expect.objectContaining({ value: true })]);
+  // The pause waits to see whether a second click follows; it never comes.
+  await page.waitForTimeout(500);
+  expect(await calls(page, "toggle_pause")).toHaveLength(1);
+});
+
+test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
+  await page.locator(".player").click({ position: { x: 640, y: 400 } });
+  await expect(page.getByRole("menu", { name: "Settings" })).toHaveCount(0);
+  await page.waitForTimeout(500);
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
+test("the title-bar menus can be hidden while playing", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
+  await page.getByRole("button", { name: "Video", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^Hide Menus While Playing/ }).click();
+  await expect(page.getByRole("button", { name: "Media", exact: true })).toHaveCount(0);
+  expect((await calls(page, "settings_set")).at(-1)).toMatchObject({ settings: { playerMenus: false } });
+  // The title moves up next to the back button.
+  const back = (await page.getByRole("button", { name: "Back to home" }).boundingBox())!;
+  const title = (await page.locator(".top .title").boundingBox())!;
+  expect(title.x - (back.x + back.width)).toBeLessThan(20);
+  // Settings brings them back.
+  await page.evaluate(() => window.__mock.setSettings({ playerMenus: true }));
+  await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
+});
+
 test("a resume offer continues from where it says", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
   await expect(page.getByText("Continue from 2:00?")).toBeVisible();

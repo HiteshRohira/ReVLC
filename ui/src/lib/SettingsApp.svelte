@@ -47,10 +47,10 @@
   // Keys reset by each tab's "Restore defaults".
   const TAB_KEYS: Record<Exclude<Tab, "shortcuts">, (keyof Settings)[]> = {
     general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "autoUpdate", "analytics"],
-    video: ["video", "startFullscreen", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential"],
+    video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
     subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
-    input: ["hardwareDecoding", "fileCaching", "networkCaching", "skipLoopFilter"],
+    input: ["hardwareDecoding", "fileCaching", "networkCaching", "webCache", "skipLoopFilter"],
   };
 
   // VLC's colour choices for subtitle text, outline and background.
@@ -241,6 +241,9 @@
       <div class="group">
         <Row label="Enable video" help="Turn off to play only the audio of videos.">{@render toggle("video")}</Row>
         <Row label="Start in fullscreen">{@render toggle("startFullscreen")}</Row>
+        {#if !isMac}
+          <Row label="Show menus while playing" help="Media, Playback and the other menus, next to the title. They're always on the home screen.">{@render toggle("playerMenus")}</Row>
+        {/if}
         <Row label="Keep window on top">{@render toggle("alwaysOnTop")}</Row>
       </div>
       <h3>Deinterlacing</h3>
@@ -338,6 +341,7 @@
       <div class="group">
         <Row label="File caching">{@render number("fileCaching", "ms", 0, 60000)}</Row>
         <Row label="Network caching" help="Raise this if streams stutter.">{@render number("networkCaching", "ms", 0, 60000)}</Row>
+        <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB while one plays.">{@render toggle("webCache")}</Row>
       </div>
     {:else if tab === "shortcuts"}
       <p class="intro">Click a shortcut and press new keys. <kbd>Delete</kbd> removes it, <kbd>Esc</kbd> cancels.</p>
