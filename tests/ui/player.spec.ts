@@ -217,11 +217,20 @@ test("the title-bar menus can be hidden while playing", async ({ page }, info) =
   await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
 });
 
-test("chapters turned off leave the title alone too", async ({ page }) => {
+test("chapters turned off leave the title and the seek preview alone too", async ({ page }) => {
   const title = page.locator(".top .title");
+  const seek = page.getByRole("slider", { name: "Seek" });
+  const box = (await seek.boundingBox())!;
+  // Into the second chapter, "The chase" (5:00 of 9:56).
+  const hoverChase = () => page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2);
   await expect(title).toContainText("Opening");
+  await hoverChase();
+  await expect(page.locator(".seek .tip")).toContainText("The chase");
   await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: false }));
   await expect(title).not.toContainText("Opening");
+  await hoverChase();
+  await expect(page.locator(".seek .tip")).toBeVisible();
+  await expect(page.locator(".seek .tip")).not.toContainText("The chase");
   await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: true }));
   await expect(title).toContainText("Opening");
 });
