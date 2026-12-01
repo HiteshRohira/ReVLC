@@ -7,6 +7,7 @@
   import SettingsMenu from "./SettingsMenu.svelte";
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
+  import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
   import { modKey } from "./platform";
   import { videoClick, videoDoubleClick } from "./videoClick";
@@ -17,8 +18,11 @@
   const s = $derived(player.state);
   const VolumeIcon = $derived(s.muted || s.volume === 0 ? VolumeX : s.volume < 50 ? Volume1 : Volume2);
   // Placeholder names like "Chapter 01" add nothing next to the title.
+  // Chapters turned off for the seek bar are off here too.
   const chapterName = $derived(
-    player.chapters.length > 1 && player.chapter && !genericChapter(player.chapter.name) ? player.chapter.name : null,
+    settings.value?.seekbarChapters !== false && player.chapters.length > 1 && player.chapter && !genericChapter(player.chapter.name)
+      ? player.chapter.name
+      : null,
   );
   const subtitlesOn = $derived(player.tracks.subtitleCurrent !== -1 && player.tracks.subtitles.length > 0);
   let menusEl = $state<HTMLDivElement>();

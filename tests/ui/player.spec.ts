@@ -217,6 +217,15 @@ test("the title-bar menus can be hidden while playing", async ({ page }, info) =
   await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
 });
 
+test("chapters turned off leave the title alone too", async ({ page }) => {
+  const title = page.locator(".top .title");
+  await expect(title).toContainText("Opening");
+  await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: false }));
+  await expect(title).not.toContainText("Opening");
+  await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: true }));
+  await expect(title).toContainText("Opening");
+});
+
 test("a resume offer continues from where it says", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
   await expect(page.getByText("Continue from 2:00?")).toBeVisible();

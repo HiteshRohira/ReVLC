@@ -295,7 +295,7 @@
     </div>
   {/if}
   {#if hover !== null && enabled && fineAt === null && pull < 0.3}
-    {@const ch = player.chapters.length > 1 ? chapterAt(player.chapters, hover) : null}
+    {@const ch = player.chapters.length > 1 && settings.value?.seekbarChapters !== false ? chapterAt(player.chapters, hover) : null}
     <!-- No preview box while the zoomed strip is open: it shows the frames. -->
     {@const boxed = previews !== "off" && !fineOpen}
     <div class="tip" class:framed={boxed} style="left: clamp({boxed ? 92 : 60}px, {(hover / length) * 100}%, calc(100% - {boxed ? 92 : 60}px))">
