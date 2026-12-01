@@ -328,9 +328,9 @@ impl Remote {
         let end = known_len.map_or(start + BLOCK, |len| (start + BLOCK).min(len)) - 1;
         let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match self.request(resolved.as_deref().unwrap_or(&self.url), start, end) {
-            Err(Failure::Other(_)) => {
-                // Once more, from the original address: a redirect's target
-                // can expire, and a connection can drop.
+            // Once more, from the original address: a connection can drop,
+            // and a redirect's target can expire (often as a 403 or 410).
+            Err(e) if resolved.is_some() || matches!(e, Failure::Other(_)) => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.request(&self.url, start, end)
             }
@@ -372,8 +372,10 @@ impl Remote {
         let status = response.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             // `200 OK` (no ranges) or a 4xx is the server's answer, not a
-            // passing hiccup: libVLC gets it as is.
-            return Err(if status.is_success() || status.is_client_error() {
+            // passing hiccup: libVLC gets it as is. Except "too many
+            // requests" and a timeout, which pass.
+            let passing = [reqwest::StatusCode::TOO_MANY_REQUESTS, reqwest::StatusCode::REQUEST_TIMEOUT].contains(&status);
+            return Err(if !passing && (status.is_success() || status.is_client_error()) {
                 Failure::NoRanges(format!("no range answer ({status})"))
             } else {
                 Failure::Other(status.to_string())
@@ -680,6 +682,80 @@ mod tests {
         let (head, body) = get(&wrap(&upstream).unwrap(), Some("bytes=0-"));
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert_eq!(body, data);
+    }
+
+    #[test]
+    fn an_expired_redirect_target_is_found_again_from_the_original_address() {
+        use std::io::{BufRead, BufReader};
+        // `/orig.mkv` redirects to `/s<n>`; once `n` moves on, the old target answers 403.
+        let data: Vec<u8> = (0..(BLOCK as usize * 8)).map(|i| (i * 11 % 241) as u8).collect();
+        let data = Arc::new(data);
+        let target = Arc::new(AtomicU64::new(1));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        {
+            let (data, target) = (Arc::clone(&data), Arc::clone(&target));
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let (data, target) = (Arc::clone(&data), Arc::clone(&target));
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                            let mut range = (0, data.len() as u64 - 1);
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                let h = h.trim_end().to_ascii_lowercase();
+                                if h.is_empty() {
+                                    break;
+                                }
+                                if let Some((a, b)) = h.strip_prefix("range: bytes=").and_then(|v| v.split_once('-')) {
+                                    range = (a.parse().unwrap(), b.parse::<u64>().unwrap_or(u64::MAX).min(data.len() as u64 - 1));
+                                }
+                            }
+                            let now = target.load(Ordering::SeqCst);
+                            let head = if path == "/orig.mkv" {
+                                format!("HTTP/1.1 302 Found\r\nLocation: /s{now}\r\nContent-Length: 0\r\n\r\n")
+                            } else if path != format!("/s{now}") {
+                                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_string()
+                            } else {
+                                let (a, b) = range;
+                                let head = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\n\r\n",
+                                    b - a + 1,
+                                    data.len()
+                                );
+                                if stream.write_all(head.as_bytes()).is_err() || stream.write_all(&data[a as usize..=b as usize]).is_err() {
+                                    return;
+                                }
+                                continue;
+                            };
+                            if stream.write_all(head.as_bytes()).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let local = wrap(&format!("http://{addr}/orig.mkv")).unwrap();
+        let (_, body) = get(&local, Some("bytes=0-99"));
+        assert_eq!(body, &data[..100]);
+
+        // The target expires; a block not fetched yet is still had.
+        target.store(2, Ordering::SeqCst);
+        let at = BLOCK as usize * 7 + 5;
+        let (head, body) = get(&local, Some(&format!("bytes={at}-{}", at + 99)));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert_eq!(body, &data[at..at + 100]);
     }
 
     #[test]
