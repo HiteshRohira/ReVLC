@@ -9,6 +9,7 @@
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import { modKey } from "./platform";
+  import { videoClick, videoDoubleClick } from "./videoClick";
 
   // `menusWidth`: room to leave after the back button for the Windows and Linux menus.
   let { hidden, onfullscreen, onadd, menusWidth = 0 }: { hidden: boolean; onfullscreen: () => void; onadd: () => void; menusWidth?: number } = $props();
@@ -71,16 +72,17 @@
   <div class="loading" aria-hidden="true"><div class="ring"></div></div>
 {/if}
 
-<!-- Covers the video while the controls show, so it takes clicks on the video too. -->
+<!-- Covers the video while the controls show, so it takes clicks on the video too:
+     a click plays or pauses, a double click goes fullscreen. -->
 <div
   class="player"
   class:hidden
   role="presentation"
-  onclick={(e) => e.target === e.currentTarget && player.closeStrip?.()}
-  ondblclick={(e) => e.target === e.currentTarget && onfullscreen()}
+  onclick={videoClick}
+  ondblclick={(e) => videoDoubleClick(e, onfullscreen)}
 >
   {#if !player.showsVideo}
-    <div class="audio">
+    <div class="audio" data-backdrop>
       {#if !spinner}
         <Music2 size={56} strokeWidth={1.5} />
         <h1>{cleanTitle(player.current?.title ?? "")}</h1>

@@ -48,6 +48,8 @@
     const action = ACTION_BY_ID.get(id);
     if (action) action.run(host);
     else if (id === "settings") invoke("open_settings");
+    // Settings → Video brings them back; the home screen always has them.
+    else if (id === "hideMenus") settings.set({ playerMenus: false });
     else invoke("app_menu_item", { id });
   }
 

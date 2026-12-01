@@ -18,6 +18,8 @@ export interface Settings {
 
   video: boolean;
   startFullscreen: boolean;
+  /** Windows and Linux: the menus in the player's top row. */
+  playerMenus: boolean;
   alwaysOnTop: boolean;
   deinterlace: number;
   deinterlaceMode: string;
@@ -55,6 +57,8 @@ export interface Settings {
   hardwareDecoding: boolean;
   fileCaching: number;
   networkCaching: number;
+  /** Keep what's been downloaded of web videos, for quick seeking. */
+  webCache: boolean;
   skipLoopFilter: number;
 
   shortcuts: Record<string, string>;

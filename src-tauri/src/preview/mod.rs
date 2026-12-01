@@ -63,6 +63,24 @@ impl WarmSession {
     /// Opens a warm native preview session for 0-based video track `track_index`.
     pub fn open(path: &Path, track_index: usize) -> Result<Self, String> {
         let indexed = container::index_video(path)?;
+        Self::start(indexed, track_index, || PacketReader::from_source(container::Source::file(path)?))
+    }
+
+    /// Like [`WarmSession::open`], for a local path or an `http(s)://` URL,
+    /// which is read with range requests.
+    pub fn open_uri(uri: &str, track_index: usize) -> Result<Self, String> {
+        if !container::source::is_http(uri) {
+            return Self::open(Path::new(uri), track_index);
+        }
+        let indexed = container::index_video_uri(uri)?;
+        Self::start(indexed, track_index, || PacketReader::open(uri))
+    }
+
+    fn start(
+        indexed: container::IndexedMedia,
+        track_index: usize,
+        reader: impl FnOnce() -> Result<PacketReader, String>,
+    ) -> Result<Self, String> {
         let track = indexed
             .video_tracks
             .into_iter()
@@ -75,7 +93,7 @@ impl WarmSession {
             return Err("container has no indexed keyframes".into());
         }
         let decoder = NativeDecoder::open(&track)?;
-        let reader = PacketReader::open(path)?;
+        let reader = reader()?;
         Ok(Self {
             reader,
             decoder,
@@ -367,6 +385,14 @@ mod tests {
         assert!(p_start[1] > p_start[2] + 30, "expected green at 0.2s, got {p_start:?}");
         assert!(p_late[2] > p_late[1] + 30, "expected blue at 3.0s, got {p_late:?}");
 
+        // The same file over HTTP, read with range requests.
+        let url = crate::container::source::tests::serve(std::fs::read(&mp4).unwrap(), true);
+        let mut web = WarmSession::open_uri(&url, 0).expect("open H.264 MP4 over HTTP");
+        let (_, jpg_web) = web.decode_nearest(3000, scrub::WIDTH).expect("decode blue frame over HTTP");
+        let im_web = image::load_from_memory(&jpg_web).unwrap().to_rgb8();
+        let p_web = im_web.get_pixel(im_web.width() / 2, im_web.height() / 2);
+        assert!(p_web[2] > p_web[1] + 30, "expected blue at 3.0s over HTTP, got {p_web:?}");
+
         // 2. Two-track H.264 MKV (track 0 red, track 1 blue).
         let mkv = dir.join("two-tracks.mkv");
         let status = std::process::Command::new(&ffmpeg)
@@ -393,6 +419,13 @@ mod tests {
         let im1 = image::load_from_memory(&j1).unwrap().to_rgb8();
         let p1 = im1.get_pixel(im1.width() / 2, im1.height() / 2);
         assert!(p1[2] > 150 && p1[0] < 80, "track 1 should be blue, got {p1:?}");
+
+        let url = crate::container::source::tests::serve(std::fs::read(&mkv).unwrap(), true);
+        let mut web1 = WarmSession::open_uri(&url, 1).expect("open MKV track 1 over HTTP");
+        let (_, jw) = web1.decode_nearest(1000, scrub::WIDTH).expect("decode MKV track 1 over HTTP");
+        let imw = image::load_from_memory(&jw).unwrap().to_rgb8();
+        let pw = imw.get_pixel(imw.width() / 2, imw.height() / 2);
+        assert!(pw[2] > 150 && pw[0] < 80, "track 1 over HTTP should be blue, got {pw:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

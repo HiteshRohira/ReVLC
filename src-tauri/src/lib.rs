@@ -42,6 +42,7 @@ mod surface_windows;
 mod system_windows;
 mod updater;
 mod vlc;
+mod webcache;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -2025,12 +2026,17 @@ impl Session {
     fn scrub_source(&self) -> Option<ScrubSource> {
         let uri = self.current_uri()?;
         let length = self.engine.length();
-        // Only real local files can be indexed/decoded for seek previews.
-        let ok = self.settings().seekbar_preview && !uri.contains("://") && length > 0 && self.engine.has_video() && self.engine.seekable();
+        let ok = self.settings().seekbar_preview && length > 0 && self.engine.has_video() && self.engine.seekable();
         if !ok {
             return None;
         }
-        if !Path::new(&uri).is_file() {
+        // Local files, and videos on the web or a file share: not live
+        // streams (RTSP, UDP and so on), which can't be read ahead of playback.
+        if uri.contains("://") {
+            if !scrub::previewable_url(&uri) {
+                return None;
+            }
+        } else if !Path::new(&uri).is_file() {
             return None;
         }
         let current = self.engine.video_track();
@@ -2161,7 +2167,7 @@ impl Session {
         // Primary path: warm OS hardware decoder session (zero subprocesses, zero disk I/O).
         let mut succeeded: HashSet<i64> = HashSet::new();
         let mut need_fallback = true;
-        if let Ok(mut session) = preview::WarmSession::open(Path::new(&*grid.uri), grid.track) {
+        if let Ok(mut session) = preview::WarmSession::open_uri(&grid.uri, grid.track) {
             let mut consecutive_errors = 0usize;
             let mut aborted_by_errors = false;
             while let Some(k) = priority.pop_next() {
@@ -2204,7 +2210,7 @@ impl Session {
 
         // Past where a truncated file's data runs out there's nothing to show
         // (or play): count those slots as done so no fallback fills them.
-        let data_end = container::index_video(Path::new(&*grid.uri))
+        let data_end = container::index_video_uri(&grid.uri)
             .ok()
             .and_then(|m| m.video_tracks.get(grid.track).and_then(|t| t.data_end_ms));
         if let Some(end) = data_end {
@@ -2288,7 +2294,8 @@ impl Session {
     /// Joins all worker threads before returning so the coordinator's active
     /// permit stays held until every worker has exited.
     fn scrub_fill(self: &Arc<Self>, grid: ScrubGrid, have: &HashSet<i64>, cancel: Arc<keyframes::CancelToken>) {
-        const WORKERS: usize = 4;
+        // Each worker opens the media again: fewer over the network.
+        let workers: usize = if grid.uri.contains("://") { 2 } else { 4 };
         *grid.queue.lock().unwrap_or_else(|e| e.into_inner()) = scrub::order(grid.count as usize)
             .into_iter()
             .map(|k| k as i64)
@@ -2296,8 +2303,8 @@ impl Session {
             .map(|k| ScrubJob { at: scrub::time_at(grid.length, grid.step, k), k, exact: false })
             .collect();
         let plan = Arc::new(scrub::Plan::new());
-        let mut workers = Vec::with_capacity(WORKERS);
-        for worker_id in 0..WORKERS {
+        let mut handles = Vec::with_capacity(workers);
+        for worker_id in 0..workers {
             let (core, grid, plan, cancel) = (self.clone(), grid.clone(), plan.clone(), Arc::clone(&cancel));
             if let Ok(handle) = thread::Builder::new().name("scrub".into()).spawn(move || {
                 background_priority();
@@ -2351,10 +2358,10 @@ impl Session {
                     }
                 }
             }) {
-                workers.push(handle);
+                handles.push(handle);
             }
         }
-        for w in workers {
+        for w in handles {
             let _ = w.join();
         }
     }

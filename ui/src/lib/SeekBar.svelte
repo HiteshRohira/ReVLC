@@ -16,6 +16,14 @@
       ? `${player.current.uri}\n${player.tracks.videoCurrent}`
       : null,
   );
+  /** Mirrors `scrub::previewable_url` in the Rust core, which has the final say. */
+  function previewable(want: string) {
+    const uri = want.slice(0, want.lastIndexOf("\n"));
+    const m = /^([a-z][a-z0-9+.-]*):\/\/([^?#]*)/i.exec(uri);
+    if (!m) return !uri.includes("://");
+    const path = m[2].toLowerCase();
+    return ["http", "https", "ftp", "ftps", "sftp", "smb", "nfs"].includes(m[1].toLowerCase()) && !/\.(m3u8?|mpd)$/.test(path);
+  }
   /** Whether this video gets previews: "pending" until the player says, so the hover box can show it's coming. */
   let previews = $state<"pending" | "on" | "off">("off");
   $effect(() => {
@@ -27,8 +35,8 @@
       pull = 0;
       fineAt = null;
       player.cancelScrub();
-      // Only local files can have previews.
-      previews = wantFrames === null || wantFrames.includes("://") ? "off" : "pending";
+      // Local files and videos on the web or a share can have previews; live streams can't.
+      previews = wantFrames === null || !previewable(wantFrames) ? "off" : "pending";
     });
     if (wantFrames === null) return;
     // The video track may not be known yet when the length is, so ask again a few times.
