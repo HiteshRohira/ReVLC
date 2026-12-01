@@ -87,6 +87,8 @@ fn client() -> Result<&'static reqwest::blocking::Client, String> {
             reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(20))
+                // Cookies a redirect sets, as libVLC keeps them.
+                .cookie_store(true)
                 .user_agent(PLAYER_AGENT)
                 .build()
                 .ok()

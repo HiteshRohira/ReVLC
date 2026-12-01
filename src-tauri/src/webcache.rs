@@ -128,13 +128,15 @@ pub fn original(location: &str) -> Option<String> {
 
 struct Server {
     port: u16,
+    /// A random first part for every address, so they can't be guessed.
+    token: String,
     next_id: AtomicU64,
     sources: Mutex<HashMap<u64, Arc<Remote>>>,
 }
 
 impl Server {
     fn prefix(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.port)
+        format!("http://127.0.0.1:{}/{}/", self.port, self.token)
     }
 }
 
@@ -153,7 +155,8 @@ fn server() -> Option<&'static Server> {
                     }
                 })
                 .ok()?;
-            Some(Server { port, next_id: AtomicU64::new(1), sources: Mutex::default() })
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            Some(Server { port, token, next_id: AtomicU64::new(1), sources: Mutex::default() })
         })
         .as_ref()
 }
@@ -439,6 +442,8 @@ fn client() -> Result<&'static reqwest::blocking::Client, String> {
 /// What libVLC asked for.
 struct Request {
     head: bool,
+    /// The address's first part, which must be the server's.
+    token: String,
     id: u64,
     host: Option<String>,
     range: Option<(u64, Option<u64>)>,
@@ -453,7 +458,9 @@ fn read_request(reader: &mut impl BufRead) -> Option<Request> {
     let mut parts = line.split_whitespace();
     let method = parts.next()?;
     let path = parts.next()?;
-    let id = path.strip_prefix('/')?.split('/').next()?.parse().ok()?;
+    let mut parts = path.strip_prefix('/')?.split('/');
+    let token = parts.next()?.to_string();
+    let id = parts.next()?.parse().ok()?;
     let (mut range, mut host, mut authorization) = (None, None, None);
     // Headers are short; a request with too many is not libVLC's.
     for _ in 0..64 {
@@ -463,7 +470,7 @@ fn read_request(reader: &mut impl BufRead) -> Option<Request> {
         }
         let header = header.trim_end();
         if header.is_empty() {
-            return Some(Request { head: method.eq_ignore_ascii_case("HEAD"), id, host, range, authorization });
+            return Some(Request { head: method.eq_ignore_ascii_case("HEAD"), token, id, host, range, authorization });
         }
         if let Some((name, value)) = header.split_once(':') {
             let name = name.trim();
@@ -503,7 +510,11 @@ fn serve(stream: TcpStream) {
         let _ = out.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
-    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&req.id).cloned();
+    // And only at the addresses it was given: another program (or user) on
+    // this machine can't guess them.
+    let remote = (req.token == server.token)
+        .then(|| server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&req.id).cloned())
+        .flatten();
     let Some(remote) = remote else {
         let _ = out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -771,6 +782,14 @@ Host: attacker.example:{}
         let mut answer = String::new();
         s.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+
+        // Nor at an address it wasn't given: the first part is random.
+        let (token, rest) = path.split_once('/').unwrap();
+        assert_eq!(token.len(), 32);
+        let (head, _) = get(&format!("http://{host}/{}/{rest}", "0".repeat(32)), Some("bytes=0-"));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        let (head, _) = get(&local, Some("bytes=0-"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
     }
 
     #[test]

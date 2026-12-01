@@ -59,6 +59,12 @@
     };
   });
 
+  // A video that turns out to make no previews (a web server without range
+  // requests, a codec the decoders don't know) goes back to just the time.
+  $effect(() => {
+    if (previews === "on" && !player.scrub) previews = "off";
+  });
+
   // The preview frame under the pointer (the strip shows them while it's open).
   const hoverK = $derived.by(() => (hover === null || !player.scrub ? null : Math.round(hover / player.scrub.step)));
   const frame = $derived.by(() => (fineOpen || hover === null ? null : player.nearestScrubFrame(hover, length)));
@@ -298,7 +304,8 @@
     {@const ch = player.chapters.length > 1 && settings.value?.seekbarChapters !== false ? chapterAt(player.chapters, hover) : null}
     <!-- No preview box while the zoomed strip is open: it shows the frames. -->
     {@const boxed = previews !== "off" && !fineOpen}
-    <div class="tip" class:framed={boxed} style="left: clamp({boxed ? 92 : 60}px, {(hover / length) * 100}%, calc(100% - {boxed ? 92 : 60}px))">
+    <!-- Not "tip": that is the global tooltip, hidden unless shown. -->
+    <div class="hint" class:framed={boxed} style="left: clamp({boxed ? 92 : 60}px, {(hover / length) * 100}%, calc(100% - {boxed ? 92 : 60}px))">
       {#if frame}
         <img src={thumbUrl(frame, player.scrubVersion)} alt="Seek preview" draggable="false" />
       {:else if boxed}
@@ -408,7 +415,7 @@
   .seek:focus-visible .knob {
     transform: scale(1);
   }
-  .tip {
+  .hint {
     position: absolute;
     bottom: 24px;
     transform: translateX(-50%);
@@ -503,14 +510,14 @@
     font-size: 12px;
     font-weight: 600;
   }
-  .tip.framed {
+  .hint.framed {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 5px;
     padding: 4px 4px 5px;
   }
-  .tip img {
+  .hint img {
     display: block;
     width: 168px;
     max-height: 120px;

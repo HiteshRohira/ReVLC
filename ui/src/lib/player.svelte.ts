@@ -498,6 +498,10 @@ class Player {
         if (s.ready.has(e.payload.k)) this.scrubVersion++;
         else this.scrub = { ...s, ready: new Set(s.ready).add(e.payload.k) };
       }),
+      listen<{ run: number }>("player://scrub-failed", (e) => {
+        if (this.scrub?.run === e.payload.run) this.scrub = null;
+        else if (this.#scrubPreparing) this.#scrubFailed = e.payload.run;
+      }),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
       listen<string>("library://thumb", () => {
         this.thumbVersion++;
@@ -530,6 +534,8 @@ class Player {
   #scrubEpoch = 0;
   #scrubPreparing = false;
   #scrubPending = new Map<number, number[]>();
+  /** A run that made no previews at all, told while `scrub_prepare` was in flight. */
+  #scrubFailed: number | null = null;
 
   /** Starts making seek bar preview frames for what's playing (none when off or not a local video). */
   async prepareScrub() {
@@ -537,11 +543,12 @@ class Player {
     this.scrub = null;
     this.#scrubPreparing = true;
     this.#scrubPending.clear();
+    this.#scrubFailed = null;
     try {
       const info = await invoke<{ run: number; prefix: string; step: number; ready: number[] } | null>("scrub_prepare");
       if (epoch !== this.#scrubEpoch) return;
       this.#scrubPreparing = false;
-      if (!info) {
+      if (!info || info.run === this.#scrubFailed) {
         this.#scrubPending.clear();
         return;
       }

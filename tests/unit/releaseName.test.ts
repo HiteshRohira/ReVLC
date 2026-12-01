@@ -32,6 +32,9 @@ test("episodes keep the series, season, episode and episode title", () => {
     ["Friends 1x05 The One With the East German Laundry Detergent 720p BluRay", "Friends S01E05 · The One With the East German Laundry Detergent"],
     ["Shogun.2024.S01E01E02.1080p.WEB.h264", "Shogun S01E01-E02"],
     ["The.Bear.S03.1080p.HULU.WEB-DL.DDP5.1.H.264-NTb", "The Bear S03"],
+    ["Mirzapur.S01E02.Gooda.1080p.AMZN.WEB-DL (1)", "Mirzapur S01E02 · Gooda"],
+    ["The.Office.S02E01.The.Dundies.1080p.WEB-DL [GROUP]", "The Office S02E01 · The Dundies"],
+    ["Show.Name.S01E02.Title 1080p", "Show Name S01E02 · Title"],
   ];
   for (const [name, title] of cases) assert.equal(releaseTitle(name), title, name);
 });
@@ -53,6 +56,9 @@ test("names that aren't release names are left alone", () => {
     "Costa Rica in 4K 60fps HDR ULTRA HD",
     "Shot on iPhone 15 Pro in 4K",
     "Pink Floyd - The Wall (FLAC)",
+    "Breaking Bad - S05E14 - Ozymandias",
+    "The Office S02E01 The Dundies",
+    "Mr. Robot - S01E01 - eps1.0_hellofriend.mov",
   ]) {
     assert.equal(releaseTitle(name), null, name);
   }
