@@ -651,6 +651,7 @@ impl VlcEngine {
         system_languages: &[String],
     ) -> Result<Self, LoadError> {
         let config = vlc_config(settings, system_languages);
+        crate::webcache::set_vlc_args(extra_args.iter().chain(user_args));
         let engine = Self::load(resource_dir, extra_args, user_args, &config)?;
         engine.apply_player_settings(settings);
         Ok(engine)
@@ -705,6 +706,7 @@ impl VlcEngine {
     /// instance's options.
     fn apply_player_settings(&self, settings: &Settings) {
         self.set_hardware_decoding(settings.hardware_decoding);
+        crate::webcache::set_enabled(settings.web_cache);
         // libVLC's player has its own title-display default; apply ours.
         self.set_title_display(settings.show_title, settings.title_position, settings.title_timeout);
         if !settings.audio_device.is_empty() {
@@ -1020,9 +1022,13 @@ impl VlcEngine {
     /// `trusted`, libVLC ignores the unsafe ones (use for playlist files).
     pub fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
-        let c = if uri.contains("://") { cstr(uri) } else { path_cstr(uri) };
+        // A video file on the web plays through the local cache, unless its
+        // options set HTTP details (a referrer, say) only libVLC would send.
+        let cached = options.iter().all(|o| !crate::webcache::is_http_option(o)).then(|| crate::webcache::wrap(uri)).flatten();
+        let location = cached.as_deref().unwrap_or(uri);
+        let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
         unsafe {
-            let media = if uri.contains("://") {
+            let media = if location.contains("://") {
                 (self.api.libvlc_media_new_location)(self.inst, c.as_ptr())
             } else {
                 (self.api.libvlc_media_new_path)(self.inst, c.as_ptr())
@@ -1031,6 +1037,13 @@ impl VlcEngine {
                 return Err(format!("could not open {uri}: {}", errmsg(&self.api)));
             }
             let flags = if trusted { OPTION_TRUSTED | OPTION_UNIQUE } else { OPTION_UNIQUE };
+            // A connection to the cache that ends early (the network dropped
+            // for longer than the cache waits) picks up where it was, rather
+            // than reading as the end of the video.
+            if cached.is_some() {
+                let o = cstr(":http-reconnect");
+                (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
+            }
             for opt in options {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), flags);
@@ -1885,7 +1898,7 @@ impl Vlc {
         self.with_tracks(|media, tracks| unsafe {
             let mut info = MediaInfo::default();
             let mrl = (self.api.libvlc_media_get_mrl)(media);
-            info.location = text(mrl).unwrap_or_default();
+            info.location = text(mrl).map(|l| crate::webcache::original(&l).unwrap_or(l)).unwrap_or_default();
             if !mrl.is_null() {
                 (self.api.libvlc_free)(mrl as *mut c_void);
             }
@@ -2808,6 +2821,7 @@ impl Engine for VlcEngine {
         let old = previous.map(|p| vlc_config(p, system_languages));
         let mut changed = false;
         self.set_hardware_decoding(settings.hardware_decoding);
+        crate::webcache::set_enabled(settings.web_cache);
         for (i, (name, value)) in new.iter().enumerate() {
             if old.as_ref().is_none_or(|o| o[i].1 != *value) {
                 self.set_config(name, value);

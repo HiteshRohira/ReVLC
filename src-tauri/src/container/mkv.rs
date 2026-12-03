@@ -5,12 +5,12 @@
 //! `Tags`, and `Attachments` without scanning multi-gigabyte `Cluster` data.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::engine::{Chapter, MediaMeta};
 
+use super::source::Source;
 use super::{
     ContainerKind, IndexedMedia, KeyframeEntry, MAX_PACKET_BYTES, VideoCodec, VideoTrackIndex, parse_number_tag,
     write_embedded_art,
@@ -88,17 +88,20 @@ pub fn parse_meta(path: &Path, art_dir: &Path) -> Result<MediaMeta, String> {
 }
 
 /// Full index: metadata, chapters, video tracks, and keyframe `Cues` tables.
-pub fn index(path: &Path) -> Result<IndexedMedia, String> {
-    parse_internal(path, None, true)
+pub fn index_source(source: Source) -> Result<IndexedMedia, String> {
+    parse_source(source, None, true)
 }
 
 fn parse_internal(path: &Path, art_dir: Option<&Path>, build_keyframes: bool) -> Result<IndexedMedia, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    parse_source(Source::file(path)?, art_dir, build_keyframes)
+}
+
+fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -> Result<IndexedMedia, String> {
+    let file_len = source.len();
     if file_len < 12 {
         return Err("MKV file too small".into());
     }
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(source);
 
     // 1. Validate EBML header and find Segment start.
     let (ebml_id, ebml_size, ebml_data_pos) = read_element_header(&mut reader, file_len)?;
@@ -179,7 +182,7 @@ fn parse_internal(path: &Path, art_dir: Option<&Path>, build_keyframes: bool) ->
         if abs_pos >= seg_end {
             continue;
         }
-        let resolve = |r: &mut BufReader<File>, expected: u32| -> Option<(u64, u64)> {
+        let resolve = |r: &mut BufReader<Source>, expected: u32| -> Option<(u64, u64)> {
             r.seek(SeekFrom::Start(abs_pos)).ok()?;
             let (id, sz, data_pos) = read_element_header(r, seg_end).ok()?;
             (id == expected).then_some((data_pos, sz?))
@@ -742,7 +745,7 @@ fn parse_attachments(b: &[u8], art_dir: &Path, meta: &mut MediaMeta) {
 /// Seeks to the MKV `Cluster` referenced by `kf` and extracts the raw video
 /// frame payload for `track`, prepending any header-stripping bytes.
 pub fn read_keyframe_packet(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     file_len: u64,
     track: &VideoTrackIndex,
     kf: &KeyframeEntry,
@@ -818,7 +821,7 @@ pub fn read_keyframe_packet(
 }
 
 fn extract_block_if_matching(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     limit: u64,
     eid: u32,
     edata: u64,
@@ -832,7 +835,7 @@ fn extract_block_if_matching(
 
 /// Parses a `SimpleBlock` or `BlockGroup` -> `Block`. Returns `(matches_track, is_keyframe, frame_bytes)`.
 fn probe_block(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     limit: u64,
     eid: u32,
     edata: u64,
@@ -892,7 +895,7 @@ fn probe_block(
     None
 }
 
-fn read_exact_bounded(file: &mut File, pos: u64, len: usize) -> Option<Vec<u8>> {
+fn read_exact_bounded(file: &mut (impl Read + Seek), pos: u64, len: usize) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_PACKET_BYTES {
         return None;
     }
@@ -1115,7 +1118,7 @@ mod tests {
             keyframes: Vec::new(),
             data_end_ms: None,
         };
-        let mut f = File::open(&p).unwrap();
+        let mut f = std::fs::File::open(&p).unwrap();
         let (is_t1, is_kf1, _) = probe_block(&mut f, all.len() as u64, ID_BLOCK_GROUP, delta_off, bg_delta.len() as u64, &track).unwrap();
         assert!(is_t1 && !is_kf1, "BlockGroup with ReferenceBlock must not be a keyframe");
 
@@ -1137,7 +1140,7 @@ mod tests {
         std::fs::write(&cp, &cluster).unwrap();
         let stripped_track = VideoTrackIndex { header_strip: vec![0x00, 0x00, 0x00, 0x01], ..track };
         let kf = KeyframeEntry { pts_ms: 0, offset: 0, size: 0, cluster_rel_offset: None, block_number: None };
-        let mut cf = File::open(&cp).unwrap();
+        let mut cf = std::fs::File::open(&cp).unwrap();
         let extracted = read_keyframe_packet(&mut cf, cluster.len() as u64, &stripped_track, &kf).unwrap();
         assert_eq!(extracted, vec![0x00, 0x00, 0x00, 0x01, 0xAA, 0xBB]);
 

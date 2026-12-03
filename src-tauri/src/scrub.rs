@@ -46,6 +46,22 @@ pub fn step(length_ms: i64) -> i64 {
     secs.saturating_mul(1000).max(base)
 }
 
+/// URL schemes whose videos can have seek bar previews: files on the web,
+/// whose keyframes are read with range requests. Not live or streaming
+/// protocols (RTSP, RTMP, UDP, …), nor discs or capture devices.
+const PREVIEW_SCHEMES: &[&str] = &["http", "https"];
+
+/// Whether a URL (not a local path) can have seek bar previews.
+pub fn previewable_url(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else { return false };
+    if rest.is_empty() || !PREVIEW_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    // HLS and DASH playlists list segments; they aren't one seekable file.
+    let path = rest.split(['?', '#']).next().unwrap_or(rest).to_ascii_lowercase();
+    !(path.ends_with(".m3u8") || path.ends_with(".m3u") || path.ends_with(".mpd"))
+}
+
 /// Frame indexes coarse to fine: every 64th, then the halves in between,
 /// and so on, so the whole video has previews after only a few frames.
 pub fn order(count: usize) -> Vec<usize> {
@@ -196,6 +212,18 @@ mod tests {
         assert!(same_picture(&a, &b));
         assert!(!same_picture(&a, &c));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previews_for_files_on_the_web_not_streams() {
+        assert!(previewable_url("https://example.com/movie.mkv"));
+        assert!(previewable_url("HTTP://example.com/a.mp4?token=1"));
+        assert!(!previewable_url("smb://nas/share/a.mkv"));
+        assert!(!previewable_url("rtsp://camera/stream"));
+        assert!(!previewable_url("udp://@239.0.0.1:1234"));
+        assert!(!previewable_url("https://example.com/live/index.m3u8?x=1"));
+        assert!(!previewable_url("dvd:///D:/"));
+        assert!(!previewable_url(r"C:\videos\a.mp4"));
     }
 
     #[test]

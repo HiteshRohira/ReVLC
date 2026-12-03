@@ -50,6 +50,9 @@ pub struct Settings {
     // Video
     pub video: bool,
     pub start_fullscreen: bool,
+    /// Windows and Linux: the menus (Media, Playback, …) in the player's top
+    /// row, between the back button and the title.
+    pub player_menus: bool,
     pub always_on_top: bool,
     /// -1 automatic, 0 off, 1 on.
     pub deinterlace: i64,
@@ -96,6 +99,9 @@ pub struct Settings {
     pub hardware_decoding: bool,
     pub file_caching: i64,
     pub network_caching: i64,
+    /// Keep what's been downloaded of video files played from the web, so
+    /// seeking in them is quick (see `webcache`).
+    pub web_cache: bool,
     pub skip_loop_filter: i64,
 
     /// Action id → key binding, only for bindings the user changed.
@@ -117,6 +123,7 @@ impl Default for Settings {
 
             video: true,
             start_fullscreen: false,
+            player_menus: true,
             always_on_top: false,
             deinterlace: -1,
             deinterlace_mode: "auto".into(),
@@ -155,6 +162,7 @@ impl Default for Settings {
             hardware_decoding: true,
             file_caching: 1000,
             network_caching: 1000,
+            web_cache: true,
             skip_loop_filter: 0,
 
             shortcuts: BTreeMap::new(),

@@ -142,7 +142,14 @@ Seek bar previews use native OS hardware decoders on macOS (VideoToolbox) and
 Windows (Media Foundation + D3D11VA) with an in-memory LRU cache — no FFmpeg
 sidecar is bundled. On Linux, ReVLC uses the distribution's `ffmpeg` package
 (decoding keyframes on the GPU through VA-API or NVDEC where available) and
-falls back to libVLC if it isn't installed.
+falls back to libVLC if it isn't installed. Video files played over HTTP(S)
+get previews too, on macOS and Windows: their keyframes are read with range
+requests.
+
+Video files played over HTTP(S) go through a small local cache
+(`src-tauri/src/webcache.rs`) that keeps what's been downloaded, so seeking
+back and forth doesn't open a new connection for every step libVLC's demuxer
+takes. It can be turned off in Settings → Input & codecs.
 
 Use Rust stable and Node 22+. The package is written to
 `src-tauri/target/release/bundle/deb/`; no updater signing key is needed.

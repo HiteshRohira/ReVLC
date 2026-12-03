@@ -36,8 +36,9 @@ jobs:
       - id: scope
         uses: ./.github/actions/scope
 
-  # The download page's platform detection (site/*.test.js). Cheap, so it
-  # runs for every change, site-only ones included.
+  # The download page's platform detection (site/*.test.js) and the UI's
+  # plain functions (tests/unit). Cheap, so they run for every change, site-only
+  # ones included.
   site:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -47,6 +48,7 @@ jobs:
         with:
           node-version: 22
       - run: npm run test:site
+      - run: npm run test:unit
 
   checks:
     needs: scope

@@ -24,6 +24,7 @@
   import { theme } from "./lib/theme.svelte";
   import { ui } from "./lib/ui.svelte";
   import { updater } from "./lib/updater.svelte";
+  import { videoClick, videoDoubleClick } from "./lib/videoClick";
 
   const appWindow = getCurrentWindow();
   const IDLE_HIDE_MS = 2500;
@@ -34,8 +35,8 @@
 
   const showPlayer = $derived(theme.onboarded && player.active);
   // Windows and Linux keep their menus while playing (not in fullscreen),
-  // in the player's top row; the title starts after them.
-  const playerMenus = $derived(!isMac && !ui.fullscreen);
+  // in the player's top row, unless turned off; the title starts after them.
+  const playerMenus = $derived(!isMac && !ui.fullscreen && settings.value?.playerMenus !== false);
   let menusWidth = $state(0);
   // Hide the controls and cursor while video plays and the mouse is still.
   const controlsHidden = $derived(
@@ -310,8 +311,8 @@
     <div
       class="stage"
       role="presentation"
-      onclick={(e) => e.target === e.currentTarget && player.closeStrip?.()}
-      ondblclick={(e) => e.target === e.currentTarget && toggleFullscreen()}
+      onclick={videoClick}
+      ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
     ></div>
     <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} menusWidth={playerMenus ? menusWidth : 0} />
     {#if playerMenus}<TitleBar {host} overlay hidden={controlsHidden} bind:width={menusWidth} />{/if}

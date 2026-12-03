@@ -20,13 +20,13 @@ const SECOND = "/media/Sintel.mkv";
 const settingsDefaults: Json = {
   resume: "ask", stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
   autoUpdate: false, analytics: false,
-  video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
+  video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false,
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false,
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
   fontColor: 0xffffff, fontOpacity: 255, bold: false, outlineThickness: 4, outlineColor: 0, backgroundOpacity: 0,
   backgroundColor: 0, shadowOpacity: 128, subMargin: 0, showTitle: false, titleTimeout: 5000, titlePosition: 4,
-  hardwareDecoding: true, fileCaching: 1000, networkCaching: 1000, skipLoopFilter: 0, shortcuts: {},
+  hardwareDecoding: true, fileCaching: 1000, networkCaching: 1000, webCache: true, skipLoopFilter: 0, shortcuts: {},
 };
 
 const playing = scenario === "playing";
