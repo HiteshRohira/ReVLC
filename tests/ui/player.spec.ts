@@ -226,6 +226,12 @@ test("chapters turned off leave the title and the seek preview alone too", async
   await expect(title).toContainText("Opening");
   await hoverChase();
   await expect(page.locator(".seek .hint")).toContainText("The chase");
+  // The chapter sits on the time's line, not on a row of its own under it.
+  const time = (await page.locator(".seek .hint .tnum").boundingBox())!;
+  const chapter = (await page.locator(".seek .hint .ch").boundingBox())!;
+  expect(Math.abs(chapter.y - time.y)).toBeLessThan(2);
+  expect(chapter.x).toBeGreaterThan(time.x);
+  await expect(page.locator(".seek .hint .label")).toHaveText(/^\d+:\d\d · The chase$/);
   await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: false }));
   await expect(title).not.toContainText("Opening");
   await hoverChase();
