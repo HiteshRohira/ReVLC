@@ -1,15 +1,15 @@
 {
-  "version": "0.2.14",
-  "notes": "ReVLC remembers the volume between launches, like VLC. Each window keeps its own volume, and a new window starts at the one set last. Mute isn't saved.",
-  "pub_date": "2026-11-27T02:04:09Z",
+  "version": "0.2.15",
+  "notes": "Click the video to pause and double click for fullscreen. Web videos now get seek bar previews and faster seeking via a local cache. Audio and subtitle tracks are remembered per video, release filenames show as clean film or episode titles, and Windows/Linux title-bar menus can be hidden while playing.",
+  "pub_date": "2026-12-03T18:48:59Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejJkTmpUcndQMFJHMEdxYlAyanpCN0NYbElXdzFkYXZDWmZER0ZGVlo4OVF2dlBKUXYxNUtOeGVjQ3VTWWd0Ymh2T0pKeVFqTGFFUUhtMFI1YzBXOFFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NzQ0ODU1CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNApKVDdDWnVhVitOczZML0Z4ZS9wSlNYTElweExBdHBsSFc3Y0RLNG5UR0RlRHY5d2JMSEVaQW12T2tCajBkQ3FDQUpsMjcyWEVvWEx5QXYrYUdEUlpCUT09Cg==",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.14-alpha/ReVLC-0.2.14-alpha-arm64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejhGbHlJY3lrdUpKMWRIRmVBcDR3VkNiYStQeHQ5akZrRkY3Q1plQzlPZzl6N2VneFpCdEF1NnF5cnpSM0prcVM0RWhxK3R5NE5Wc2ViWlp5eTQrZ0E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzIzNDQ1CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNQpORnUxckQ5T1hsdXpVSnR3clFERU9rUkpFMU80OFlqcUZyUnhTZnFDUzVUY2VBT3ZLRXJsUytqWGJJWno2b3ZWbDNIczcySEdVbkdBL3NzVzYvRndDUT09Cg==",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.15-alpha/ReVLC-0.2.15-alpha-arm64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejZ0bU1oeFd2V2VZTzlzTEJ1M3gvandqcVVuSlJhS1VnUmJpcmtzQWFtTmRnVmJhdU5rdkFFcTMxU3JZUUNORGpTWVhrMXc5d2p1VmFrYkk2ODRKdHc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NzQ1MDIzCWZpbGU6UmVWTENfMC4yLjE0X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTQKNVZIVWltMnZKSHJVVFJ1bEJQSVord2JTUHRmNDVlb0t1elI3RGNiNEYxSkRQVHV5YlZoNExoaVVkb2ZCckx2RzdTazJTTWxvT0lyMkVKKzE5cGdERFE9PQo=",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.14-alpha/ReVLC-0.2.14-alpha-x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejZiSk5WcHVsU3ZkRkQ5OHU4L1l5QkRCcjJUSXFyWjFyUm1LVUZFY3F1U0tMMGpqcWlUZ1BERjdDaFR0Q1VQd1JUUXdYWERnTS9OK2dFY2ZIYzU5SmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzIzNjc0CWZpbGU6UmVWTENfMC4yLjE1X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTUKYlFlV2JFNjZGdzI0SkhqNGF4NmdGdnlaZzJSdUVURCtzejFEMWJGcldvcVdlc21FdkhIOWRMRy91d2c5K2ZQK2ZLYkdsbUs1cTNqVDVwbkhJUnozQ2c9PQo=",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.15-alpha/ReVLC-0.2.15-alpha-x64-setup.exe"
     }
   }
 }
