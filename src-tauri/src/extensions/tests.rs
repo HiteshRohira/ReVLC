@@ -1,0 +1,972 @@
+//! Tests for the extension host. Nothing here needs libVLC or a window:
+//! scripts talk to a [`Recorder`] that writes down what they asked for.
+
+use super::*;
+
+/// Records what scripts ask for.
+#[derive(Default)]
+pub(super) struct Recorder {
+    calls: Mutex<Vec<String>>,
+    pub playing: Mutex<Option<Playing>>,
+    pub position: Mutex<Position>,
+    pub queue: Mutex<Queue>,
+    pub dialogs: Mutex<Vec<DialogView>>,
+    pub data: Mutex<Option<PathBuf>>,
+}
+
+impl Recorder {
+    fn note(&self, call: impl Into<String>) {
+        self.calls.lock().unwrap().push(call.into());
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// The calls so far, forgetting them.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    /// The last view sent of dialog `id`.
+    pub fn dialog(&self, id: u64) -> Option<DialogView> {
+        self.dialogs.lock().unwrap().iter().rev().find(|d| d.id == id).cloned()
+    }
+}
+
+impl Host for Recorder {
+    fn log(&self, _: &str, level: Level, text: &str) {
+        self.note(format!("log {level:?} {text}"));
+    }
+    fn stopped(&self, extension: &str) {
+        self.note(format!("stopped {extension}"));
+    }
+    fn playing(&self) -> Option<Playing> {
+        self.playing.lock().unwrap().clone()
+    }
+    fn status(&self) -> Status {
+        Status::Paused
+    }
+    fn play(&self) {
+        self.note("play");
+    }
+    fn toggle_pause(&self) {
+        self.note("toggle_pause");
+    }
+    fn stop(&self) {
+        self.note("stop");
+    }
+    fn next(&self) {
+        self.note("next");
+    }
+    fn previous(&self) {
+        self.note("previous");
+    }
+    fn volume(&self) -> i32 {
+        128
+    }
+    fn set_volume(&self, volume: i32) {
+        self.note(format!("set_volume {volume}"));
+    }
+    fn message(&self, text: &str) {
+        self.note(format!("message {text}"));
+    }
+    fn position(&self) -> Position {
+        *self.position.lock().unwrap()
+    }
+    fn seek(&self, ms: i64) {
+        self.note(format!("seek {ms}"));
+    }
+    fn set_rate(&self, rate: f32) {
+        self.note(format!("set_rate {rate}"));
+    }
+    fn queue(&self) -> Queue {
+        self.queue.lock().unwrap().clone()
+    }
+    fn set_modes(&self, modes: Modes) {
+        self.note(format!("set_modes random={} loop={} repeat={}", modes.random, modes.loop_all, modes.repeat_one));
+        self.queue.lock().unwrap().modes = modes;
+    }
+    fn enqueue(&self, items: Vec<NewItem>, play: bool) -> Result<(), String> {
+        for item in items {
+            self.note(format!("enqueue {} {:?} {:?} play={play}", item.uri, item.name, item.options));
+        }
+        Ok(())
+    }
+    fn play_index(&self, index: usize) -> Result<(), String> {
+        self.note(format!("play_index {index}"));
+        Ok(())
+    }
+    fn clear(&self) {
+        self.note("clear");
+    }
+    fn add_subtitle(&self, location: &str) -> Result<(), String> {
+        self.note(format!("add_subtitle {location}"));
+        if location.is_empty() { Err("no file".into()) } else { Ok(()) }
+    }
+    fn dialog(&self, _: &str, dialog: &DialogView) {
+        self.note(format!("dialog {} {}", dialog.id, if dialog.visible { "shown" } else { "hidden" }));
+        self.dialogs.lock().unwrap().push(dialog.clone());
+    }
+    fn dialog_deleted(&self, _: &str, id: u64) {
+        self.note(format!("dialog_deleted {id}"));
+    }
+    fn data_dir(&self) -> PathBuf {
+        self.data.lock().unwrap().clone().unwrap_or_else(std::env::temp_dir)
+    }
+}
+
+/// A fresh folder for one test.
+pub(super) fn folder(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("revlc-extensions-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub(super) fn script(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+pub(super) fn quick() -> Limits {
+    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), memory: 8 << 20 }
+}
+
+const HELLO: &str = r#"
+function descriptor()
+  return { title = "Hello", version = "1.2", author = "A", description = "Says hello", shortdesc = "Hi",
+       url = "https://example.org", capabilities = { "menu", "input-listener", "something-new" } }
+end
+function activate() vlc.msg.info("activated") end
+function deactivate() vlc.msg.info("deactivated") end
+function menu() return { "First", "Second" } end
+function trigger_menu(id) vlc.msg.info("menu " .. id) end
+function input_changed() vlc.msg.info("input changed") end
+function playing_changed(status) vlc.msg.info("playing " .. status) end
+"#;
+
+#[test]
+fn a_descriptor_is_read() {
+    let dir = folder("descriptor");
+    let d = describe(&script(&dir, "hello.lua", HELLO)).unwrap();
+    assert_eq!(d.name, "hello.lua");
+    assert_eq!(d.title, "Hello");
+    assert_eq!(d.version.as_deref(), Some("1.2"));
+    assert_eq!(d.author.as_deref(), Some("A"));
+    assert_eq!(d.description.as_deref(), Some("Says hello"));
+    assert_eq!(d.shortdesc.as_deref(), Some("Hi"));
+    assert_eq!(d.url.as_deref(), Some("https://example.org"));
+    assert_eq!(d.capabilities, Capabilities { menu: true, input_listener: true, ..Default::default() });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_missing_title_is_the_file_name() {
+    let dir = folder("untitled");
+    let d = describe(&script(&dir, "plain.lua", "function descriptor() return {} end")).unwrap();
+    assert_eq!(d.title, "plain.lua");
+    assert_eq!(d.capabilities, Capabilities::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
+    let dir = folder("scan");
+    script(&dir, "b.lua", HELLO);
+    script(&dir, "a.lua", "function descriptor() return { title = 'A' } end");
+    script(&dir, "broken.lua", "function descriptor( return end");
+    script(&dir, "none.lua", "x = 1");
+    script(&dir, "wrong.lua", "function descriptor() return 3 end");
+    std::fs::write(dir.join("compiled.lua"), b"\x1bLuaQ\0\x01\x04").unwrap();
+    script(&dir, "notes.txt", "not an extension");
+    script(&dir, "old.luac", "function descriptor() return { title = 'no' } end");
+    std::fs::create_dir(dir.join("folder.lua")).unwrap();
+
+    let scan = scan(&dir);
+    assert_eq!(scan.found.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(), ["A", "Hello"]);
+    let failed: Vec<&str> = scan.failed.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(failed, ["broken.lua", "compiled.lua", "none.lua", "wrong.lua"]);
+    assert!(scan.failed[1].1.contains("compiled Lua"), "{}", scan.failed[1].1);
+    assert!(scan.failed[2].1.contains("descriptor() not found"), "{}", scan.failed[2].1);
+    assert!(scan.failed[3].1.contains("did not return a table"), "{}", scan.failed[3].1);
+
+    assert!(super::scan(&dir.join("missing")).found.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_descriptor_that_never_returns_is_stopped() {
+    let dir = folder("endless-descriptor");
+    let path = script(&dir, "loop.lua", "function descriptor() while true do end end");
+    let e = describe_within(&path, quick()).unwrap_err();
+    assert!(e.contains("took too long"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_hooks_run_in_order_and_only_the_declared_listeners() {
+    let dir = folder("lifecycle");
+    let d = describe(&script(&dir, "hello.lua", HELLO)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let extension = Extension::activate(&d, host.clone()).unwrap();
+    assert!(extension.is_alive());
+    assert_eq!(extension.menu().unwrap(), [(1, "First".to_string()), (2, "Second".to_string())]);
+    extension.trigger_menu(2);
+    extension.input_changed();
+    // Not declared in capabilities, so never called.
+    extension.playing_changed(2);
+    extension.meta_changed();
+    extension.deactivate();
+    assert_eq!(
+        host.calls(),
+        ["log Info activated", "log Info menu 2", "log Info input changed", "log Info deactivated", "stopped hello.lua"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scripts_reach_the_player_through_the_host() {
+    let dir = folder("host");
+    let source = r#"
+function descriptor() return { title = "Remote" } end
+function activate()
+  assert(vlc.input.is_playing())
+  local item = vlc.input.item()
+  vlc.msg.dbg(item:uri(), item:name(), item:duration(), item:metas().artist, tostring(item:is_preparsed()))
+  vlc.msg.warn(vlc.playlist.status(), vlc.volume.get())
+  vlc.playlist.play() vlc.playlist.pause() vlc.playlist.stop() vlc.playlist.next() vlc.playlist.prev()
+  vlc.volume.set(256)
+  vlc.osd.message("Hi", 1, "top", 1000000)
+  vlc.msg.err("done")
+end
+function deactivate() end
+"#;
+    let d = describe(&script(&dir, "remote.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    *host.playing.lock().unwrap() = Some(Playing {
+        uri: "file:///a/b.mkv".into(),
+        name: "b.mkv".into(),
+        duration: 12.5,
+        metas: vec![("artist".into(), "Someone".into())],
+    });
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(
+        host.calls(),
+        [
+            "log Debug file:///a/b.mkv", "log Debug b.mkv", "log Debug 12.5", "log Debug Someone", "log Debug true",
+            "log Warning paused", "log Warning 128",
+            "play", "toggle_pause", "stop", "next", "previous",
+            "set_volume 256", "message Hi", "log Error done", "stopped remote.lua",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn nothing_playing_is_nil() {
+    let dir = folder("idle");
+    let source = "function descriptor() return { title = 'Idle' } end\n\
+        function activate() vlc.msg.info(tostring(vlc.input.is_playing()), tostring(vlc.input.item())) end\n\
+        function deactivate() end";
+    let d = describe(&script(&dir, "idle.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(host.calls(), ["log Info false", "log Info nil", "stopped idle.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_that_cannot_activate_is_not_started() {
+    let dir = folder("no-activate");
+    let host = Arc::new(Recorder::default());
+    let d = describe(&script(&dir, "none.lua", "function descriptor() return { title = 'N' } end")).unwrap();
+    let e = Extension::activate(&d, host.clone()).err().unwrap();
+    assert!(e.contains("activate() not found"), "{e}");
+    let d = describe(&script(&dir, "fails.lua", "function descriptor() return { title = 'F' } end\nfunction activate() error('no luck') end")).unwrap();
+    let e = Extension::activate(&d, host.clone()).err().unwrap();
+    assert!(e.contains("no luck"), "{e}");
+    assert_eq!(host.calls(), ["stopped none.lua", "stopped fails.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_failing_hook_is_reported_and_the_extension_stays() {
+    let dir = folder("failing-hook");
+    let source = "function descriptor() return { title = 'F', capabilities = { 'menu' } } end\n\
+        function activate() end\nfunction deactivate() end\n\
+        function menu() return { 'One' } end\n\
+        function trigger_menu(id) error('bad click') end";
+    let d = describe(&script(&dir, "f.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let extension = Extension::activate(&d, host.clone()).unwrap();
+    extension.trigger_menu(1);
+    assert_eq!(extension.menu().unwrap(), [(1, "One".to_string())]);
+    assert!(extension.is_alive());
+    extension.deactivate();
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].starts_with("log Warning function trigger_menu(): ") && calls[0].contains("bad click"), "{calls:?}");
+    assert_eq!(calls[1], "stopped f.lua");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_stuck_script_is_stopped_without_its_deactivate() {
+    let dir = folder("stuck");
+    let source = "function descriptor() return { title = 'S' } end\n\
+        function activate() end\n\
+        function deactivate() vlc.msg.info('deactivated') end\n\
+        function trigger_menu(id) while true do end end";
+    let d = describe(&script(&dir, "s.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let extension = Extension::activate_within(&d, host.clone(), quick()).unwrap();
+    extension.trigger_menu(1);
+    let waited = Instant::now();
+    while extension.is_alive() && waited.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!extension.is_alive());
+    assert!(extension.menu().is_err());
+    assert_eq!(host.calls(), ["log Error The extension took too long and was stopped.", "stopped s.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn keep_alive_gives_a_long_hook_more_time() {
+    let dir = folder("keep-alive");
+    let source = "function descriptor() return { title = 'K' } end\n\
+        function activate()\n\
+          local started = os.clock()\n\
+          while os.clock() - started < 0.5 do vlc.keep_alive() end\n\
+        end\n\
+        function deactivate() end";
+    let d = describe(&script(&dir, "k.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    Extension::activate_within(&d, host.clone(), quick()).unwrap().deactivate();
+    assert_eq!(host.calls(), ["stopped k.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn vlc_deactivate_ends_the_extension_after_the_running_hook() {
+    let dir = folder("self-deactivate");
+    let source = "function descriptor() return { title = 'D' } end\n\
+        function activate() end\n\
+        function deactivate() vlc.msg.info('deactivated') end\n\
+        function trigger_menu(id) vlc.deactivate() vlc.msg.info('still here') end";
+    let d = describe(&script(&dir, "d.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let extension = Extension::activate(&d, host.clone()).unwrap();
+    extension.trigger_menu(1);
+    let waited = Instant::now();
+    while extension.is_alive() && waited.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.calls(), ["log Info still here", "log Info deactivated", "stopped d.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dropping_an_extension_ends_its_thread() {
+    let dir = folder("dropped");
+    let source = "function descriptor() return { title = 'X' } end\nfunction activate() end\nfunction deactivate() vlc.msg.info('deactivated') end";
+    let d = describe(&script(&dir, "x.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    drop(Extension::activate(&d, host.clone()).unwrap());
+    let waited = Instant::now();
+    while host.calls().is_empty() && waited.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.calls(), ["stopped x.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_trigger_only_extension_runs_once() {
+    let dir = folder("trigger");
+    let source = "function descriptor() return { title = 'T', capabilities = { 'trigger' } } end\nfunction trigger() vlc.playlist.next() end";
+    let d = describe(&script(&dir, "t.lua", source)).unwrap();
+    assert!(d.capabilities.trigger);
+    let host = Arc::new(Recorder::default());
+    trigger(&d, host.clone()).unwrap();
+    assert_eq!(host.calls(), ["next", "stopped t.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scripts_cannot_load_bytecode_modules_or_end_the_app() {
+    let dir = folder("limits");
+    std::fs::write(dir.join("chunk.bin"), b"\x1bLuaQ").unwrap();
+    // Forward slashes, so a Windows path needs no escaping in Lua.
+    let chunk = dir.join("chunk.bin").to_string_lossy().replace('\\', "/");
+    let source = r#"
+function descriptor() return { title = "L" } end
+function activate()
+  local f, e = loadstring("\27LuaQ")
+  vlc.msg.info(tostring(f), e)
+  vlc.msg.info(tostring(loadstring("return 1 + 1")()))
+  vlc.msg.info(type(load(function() return nil end)))
+  vlc.msg.info(tostring(string.dump), tostring(os.exit), tostring(debug), tostring(package), type(io))
+  vlc.msg.info(tostring(pcall(require, "socket")))
+  local f, e = loadfile("CHUNK")
+  vlc.msg.info(tostring(f), e, tostring(pcall(dofile, "CHUNK")))
+end
+function deactivate() end
+"#
+    .replace("CHUNK", &chunk);
+    let d = describe(&script(&dir, "l.lua", &source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(
+        host.calls(),
+        [
+            "log Info nil", "log Info binary chunks are not allowed",
+            "log Info 2",
+            "log Info function",
+            "log Info nil", "log Info nil", "log Info nil", "log Info nil", "log Info table",
+            "log Info false",
+            "log Info nil", "log Info binary chunks are not allowed", "log Info false",
+            "stopped l.lua",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_script_that_uses_too_much_memory_fails_its_hook() {
+    let dir = folder("memory");
+    let source = "function descriptor() return { title = 'M' } end\n\
+        function activate() local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1024) .. i end end";
+    let d = describe(&script(&dir, "m.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let limits = Limits { call: Duration::from_secs(30), ..quick() };
+    let e = Extension::activate_within(&d, host.clone(), limits).err().unwrap();
+    assert!(e.contains("memory"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+impl Extension {
+    /// The menu, waiting as long as any hook may take.
+    fn menu(&self) -> Result<Vec<(i64, String)>, String> {
+        self.menu_within(Duration::from_secs(30))
+    }
+}
+
+/// Waits up to 10 seconds for `done`.
+pub(super) fn wait_for(mut done: impl FnMut() -> bool) {
+    let waited = Instant::now();
+    while !done() && waited.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(done(), "timed out");
+}
+
+#[test]
+fn vlc_var_and_the_queue_reach_the_host() {
+    let dir = folder("var");
+    let data = dir.join("data");
+    let source = r#"
+function descriptor() return { title = "Q" } end
+function activate()
+  local input = vlc.object.input()
+  vlc.msg.info(vlc.var.get(input, "time"), vlc.var.get(input, "length"), vlc.var.get(input, "position"), vlc.var.get(input, "rate"), vlc.var.get(input, "state"))
+  vlc.var.set(input, "time", 30000000)
+  vlc.var.set(input, "position", 0.5)
+  vlc.var.set(input, "rate", 1.5)
+  vlc.msg.info(tostring(vlc.var.get(input, "nonsense")))
+  vlc.msg.info(vlc.playlist.add({ { path = "file:///a.mkv", name = "A", options = { ":start-time=5" } }, "https://x.org/b" }))
+  vlc.playlist.enqueue({ { path = "file:///c.mkv" } })
+  local list = vlc.playlist.get("playlist")
+  vlc.msg.info(#list.children, list.children[2].path, list.children[2].id, vlc.playlist.current())
+  vlc.msg.info(vlc.playlist.get(1).name, tostring(vlc.playlist.get(9)))
+  vlc.playlist.goto(2)
+  vlc.playlist.clear()
+  vlc.msg.info(tostring(vlc.playlist.random()), tostring(vlc.playlist.loop("on")), tostring(vlc.playlist.repeat_(true)))
+  vlc.msg.info(tostring(vlc.var.get(vlc.object.playlist(), "loop")), tostring(vlc.var.get(vlc.object.playlist(), "repeat")))
+  vlc.msg.info(vlc.volume.up(2), vlc.volume.down())
+  vlc.msg.info(tostring(vlc.input.add_subtitle("/subs/a.srt")), select(2, vlc.input.add_subtitle("")))
+  vlc.msg.info(tostring(vlc.config.userdatadir() == DATA), vlc.misc.version():sub(1, 2), tostring(vlc.misc.should_die()))
+end
+function deactivate() end
+"#
+    .replace("DATA", &format!("{:?}", data.to_string_lossy()));
+    let d = describe(&script(&dir, "q.lua", &source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    *host.data.lock().unwrap() = Some(data.clone());
+    *host.position.lock().unwrap() = Position { time: 60_000, length: 120_000, rate: 1.0 };
+    *host.queue.lock().unwrap() = Queue {
+        items: vec![QueueItem { uri: "file:///x.mkv".into(), name: "A name".into() }, QueueItem { uri: "file:///y.mkv".into(), name: "Y".into() }],
+        current: Some(1),
+        modes: Modes::default(),
+    };
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(
+        host.calls(),
+        [
+            "log Info 60000000", "log Info 120000000", "log Info 0.5", "log Info 1", "log Info 3",
+            "seek 30000", "seek 60000", "set_rate 1.5",
+            "log Info nil",
+            "enqueue file:///a.mkv Some(\"A\") [\":start-time=5\"] play=true", "enqueue https://x.org/b None [] play=true", "log Info 2",
+            "enqueue file:///c.mkv None [] play=false",
+            "log Info 2", "log Info file:///y.mkv", "log Info 2", "log Info 2",
+            "log Info A name", "log Info nil",
+            "play_index 1", "clear",
+            "set_modes random=true loop=false repeat=false", "set_modes random=true loop=true repeat=false",
+            "set_modes random=true loop=false repeat=true", "log Info true", "log Info true", "log Info true",
+            "log Info false", "log Info true",
+            "set_volume 154", "set_volume 115", "log Info 154", "log Info 115",
+            "add_subtitle /subs/a.srt", "add_subtitle ", "log Info true", "log Info no file",
+            "log Info true", "log Info 3.", "log Info false",
+            "stopped q.lua",
+        ]
+    );
+    assert!(data.is_dir());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dialogs_are_shown_and_their_buttons_see_what_was_typed() {
+    let dir = folder("dialog");
+    let source = r#"
+function descriptor() return { title = "D" } end
+local d, name, agree, size, list, label
+function activate()
+  d = vlc.dialog("Settings")
+  label = d:add_label("Hello", 1, 1, 2, 1)
+  name = d:add_text_input("initial", 1, 2)
+  agree = d:add_check_box("Agree", true, 2, 2)
+  size = d:add_dropdown()
+  size:add_value("Small", 10) size:add_value("Large", 20)
+  list = d:add_list()
+  list:add_value("one") list:add_value("two")
+  d:add_button("Go", go, 1, 9)
+  d:add_html("<b>bold</b>")
+end
+function go()
+  local id, text = size:get_value()
+  local picked = {}
+  for k, v in pairs(list:get_selection()) do picked[#picked + 1] = k .. "=" .. v end
+  vlc.msg.info(name:get_text(), tostring(agree:get_checked()), id, text, size:get_text(), table.concat(picked, ","))
+  label:set_text("Thanks, " .. name:get_text())
+end
+function close() vlc.msg.info("closed") end
+function deactivate() end
+"#;
+    let d = describe(&script(&dir, "d.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let extension = Extension::activate(&d, host.clone()).unwrap();
+    assert_eq!(host.take(), ["dialog 1 shown"]);
+    let view = host.dialog(1).unwrap();
+    assert_eq!(view.title, "Settings");
+    let summary: Vec<(u64, &str, &str, i32, i32, i32)> = view.widgets.iter().map(|w| (w.id, w.kind, w.text.as_str(), w.col, w.row, w.col_span)).collect();
+    assert_eq!(
+        summary,
+        [
+            (2, "label", "Hello", 1, 1, 2),
+            (3, "text", "initial", 1, 2, 1),
+            (4, "checkbox", "Agree", 2, 2, 1),
+            (5, "dropdown", "", 1, 3, 1),
+            (6, "list", "", 1, 4, 1),
+            (7, "button", "Go", 1, 9, 1),
+            (8, "html", "<b>bold</b>", 1, 10, 1),
+        ]
+    );
+    assert!(view.widgets[2].checked);
+    assert_eq!(view.widgets[3].values, [(10, "Small".to_string()), (20, "Large".to_string())]);
+    assert_eq!(view.widgets[3].selected, [10]);
+    assert_eq!(view.widgets[4].values, [(1, "one".to_string()), (2, "two".to_string())]);
+
+    let values = vec![
+        (3, WidgetValue::Text("typed".into())),
+        (4, WidgetValue::Checked(false)),
+        (5, WidgetValue::Selected(vec![20])),
+        (6, WidgetValue::Selected(vec![2, 99])),
+    ];
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: 7, values });
+    wait_for(|| host.calls().len() >= 7);
+    assert_eq!(
+        host.take(),
+        ["log Info typed", "log Info false", "log Info 20", "log Info Large", "log Info Large", "log Info 2=two", "dialog 1 shown"]
+    );
+    assert_eq!(host.dialog(1).unwrap().widgets[0].text, "Thanks, typed");
+    extension.dialog_event(DialogEvent::Closed { dialog: 1 });
+    extension.deactivate();
+    assert_eq!(host.calls(), ["log Info closed", "dialog_deleted 1", "stopped d.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_dialog_can_be_hidden_updated_and_deleted() {
+    let dir = folder("dialog-life");
+    let source = r#"
+function descriptor() return { title = "L" } end
+function activate()
+  local d = vlc.dialog("A")
+  d:hide()
+  d:set_title("B")
+  d:show()
+  local w = d:add_spin_icon()
+  w:animate()
+  d:update()
+  d:del_widget(w)
+  local ok, e = pcall(function() w:stop() end)
+  vlc.msg.info(tostring(ok), tostring(string.find(tostring(e), "deleted") ~= nil))
+  d:delete()
+  vlc.msg.info(tostring(pcall(function() d:show() end)))
+  vlc.dialog("Second")
+end
+function deactivate() end
+"#;
+    let d = describe(&script(&dir, "l.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    let extension = Extension::activate(&d, host.clone()).unwrap();
+    let views = host.dialogs.lock().unwrap().clone();
+    assert_eq!((views[1].title.as_str(), views[2].widgets[0].animating), ("B", true));
+    extension.deactivate();
+    assert_eq!(
+        host.calls(),
+        [
+            "dialog 1 hidden", "dialog 1 shown", "dialog 1 shown",
+            "log Info false", "log Info true", "log Info false",
+            "dialog_deleted 1", "dialog 3 shown",
+            "dialog_deleted 3", "stopped l.lua",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scripts_read_streams_and_use_the_string_helpers() {
+    let dir = folder("stream");
+    let text = dir.join("text.txt");
+    std::fs::write(&text, "first\r\nsecond\nthird").unwrap();
+    let source = r#"
+function descriptor() return { title = "S" } end
+function activate()
+  local s = vlc.stream(PATH)
+  vlc.msg.info(s:readline(), s:read(3), s:readline(), s:readline(), tostring(s:readline()))
+  local m = vlc.memory_stream("x\ny")
+  vlc.msg.info(m:readline(), m:readline())
+  local none, e = vlc.stream(MISSING)
+  vlc.msg.info(tostring(none), tostring(e ~= nil))
+  vlc.msg.info(vlc.strings.encode_uri_component("a b"), vlc.strings.decode_uri("a%20b"), vlc.strings.make_uri("/a b"),
+    vlc.strings.url_parse("http://h:8/p?q").port, vlc.net.url_parse("http://h/").host,
+    vlc.strings.resolve_xml_special_chars("&lt;&amp;"), vlc.strings.convert_xml_special_chars("<"))
+end
+function deactivate() end
+"#
+    .replace("PATH", &format!("{:?}", text.to_string_lossy()))
+    .replace("MISSING", &format!("{:?}", dir.join("missing.txt").to_string_lossy()));
+    let d = describe(&script(&dir, "s.lua", &source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(
+        host.calls(),
+        [
+            "log Info first", "log Info sec", "log Info ond", "log Info third", "log Info nil",
+            "log Info x", "log Info y",
+            "log Info nil", "log Info true",
+            "log Info a%20b", "log Info a b", "log Info file:///a%20b", "log Info 8", "log Info h", "log Info <&", "log Info &lt;",
+            "stopped s.lua",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A manager over a fresh folder, with how many times it said the list changed.
+fn manager(test: &str) -> (Arc<Manager>, Arc<Recorder>, PathBuf, Arc<std::sync::atomic::AtomicUsize>) {
+    let dir = folder(test);
+    std::fs::create_dir_all(dir.join("extensions")).unwrap();
+    let (host, changes) = (Arc::new(Recorder::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let manager = reopen(&dir, &host, &changes);
+    (manager, host, dir, changes)
+}
+
+/// The manager as the next launch makes it.
+fn reopen(dir: &Path, host: &Arc<Recorder>, changes: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<Manager> {
+    let counting = changes.clone();
+    Manager::new(dir.join("extensions"), dir.join("extensions.json"), host.clone(), move || {
+        counting.fetch_add(1, Ordering::Relaxed);
+    })
+}
+
+const ON: &str = r#"
+function descriptor() return { title = "On", capabilities = { "menu" } } end
+function activate() vlc.msg.info("on") end
+function deactivate() vlc.msg.info("off") end
+function menu() return { "Hello" } end
+function trigger_menu(id) if id == 2 then vlc.deactivate() end vlc.msg.info("menu " .. id) end
+"#;
+
+#[test]
+fn nothing_runs_until_allowed_and_a_changed_file_must_be_allowed_again() {
+    let (manager, host, dir, changes) = manager("allow");
+    let path = script(&dir.join("extensions"), "on.lua", ON);
+    let listing = manager.list();
+    let info = &listing.extensions[0];
+    assert_eq!((info.name.as_str(), info.title.as_str(), info.allowed, info.changed, info.active), ("on.lua", "On", false, false, false));
+    let e = manager.set_active("on.lua", true).unwrap_err();
+    assert!(e.contains("permission"), "{e}");
+    assert!(manager.menus().is_empty());
+    assert!(host.calls().is_empty());
+
+    manager.allow("on.lua", true).unwrap();
+    manager.set_active("on.lua", true).unwrap();
+    assert_eq!(host.take(), ["log Info on"]);
+    assert!(manager.list().extensions[0].active);
+    let menus = manager.menus();
+    assert_eq!((menus.len(), menus[0].active, menus[0].entries.clone()), (1, true, vec![(1, "Hello".to_string())]));
+    manager.trigger_menu("on.lua", 1).unwrap();
+    wait_for(|| host.calls() == ["log Info menu 1"]);
+    host.take();
+
+    // Changed on disk: no longer allowed, though the running copy goes on.
+    std::fs::write(&path, format!("{ON}\n-- changed")).unwrap();
+    let info = manager.list().extensions[0].clone();
+    assert_eq!((info.allowed, info.changed, info.active), (false, true, true));
+    assert!(manager.menus().is_empty());
+    manager.set_active("on.lua", false).unwrap();
+    assert_eq!(host.take(), ["log Info off", "stopped on.lua"]);
+    assert!(manager.set_active("on.lua", true).unwrap_err().contains("permission"));
+    manager.allow("on.lua", true).unwrap();
+    manager.set_active("on.lua", true).unwrap();
+    // Taking the permission back turns it off.
+    manager.allow("on.lua", false).unwrap();
+    assert_eq!(host.take(), ["log Info on", "log Info off", "stopped on.lua"]);
+    assert!(!manager.list().extensions[0].allowed);
+    assert!(changes.load(Ordering::Relaxed) > 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn extensions_that_were_on_start_again_unless_they_ended_themselves() {
+    let (manager, host, dir, changes) = manager("restore");
+    script(&dir.join("extensions"), "a.lua", ON);
+    script(&dir.join("extensions"), "b.lua", ON);
+    for name in ["a.lua", "b.lua"] {
+        manager.allow(name, true).unwrap();
+        manager.set_active(name, true).unwrap();
+    }
+    manager.shutdown();
+    drop(manager);
+    let manager = reopen(&dir, &host, &changes);
+    manager.restore();
+    let active: Vec<bool> = manager.list().extensions.iter().map(|e| e.active).collect();
+    assert_eq!(active, [true, true]);
+
+    // b turns itself off.
+    manager.trigger_menu("b.lua", 2).unwrap();
+    wait_for(|| !manager.list().extensions[1].active);
+    manager.shutdown();
+    let manager = reopen(&dir, &host, &changes);
+    manager.restore();
+    let active: Vec<bool> = manager.list().extensions.iter().map(|e| e.active).collect();
+    assert_eq!(active, [true, false]);
+    manager.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn trigger_only_extensions_run_once_when_chosen() {
+    let (manager, host, dir, _) = manager("trigger-manager");
+    script(&dir.join("extensions"), "t.lua", "function descriptor() return { title = 'T', capabilities = { 'trigger' } } end\nfunction trigger() vlc.playlist.next() end");
+    assert!(manager.trigger("t.lua").unwrap_err().contains("permission"));
+    manager.allow("t.lua", true).unwrap();
+    let menus = manager.menus();
+    assert_eq!((menus[0].trigger, menus[0].active), (true, false));
+    assert!(manager.set_active("t.lua", true).unwrap_err().contains("each time"));
+    manager.trigger("t.lua").unwrap();
+    assert_eq!(host.calls(), ["next", "stopped t.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn names_outside_the_extensions_folder_are_refused() {
+    let (manager, _, dir, _) = manager("names");
+    std::fs::write(dir.join("outside.lua"), ON).unwrap();
+    for name in ["../outside.lua", "sub/x.lua", "x.txt", ""] {
+        assert!(manager.allow(name, true).is_err(), "{name}");
+        assert!(manager.set_active(name, true).is_err(), "{name}");
+        assert!(manager.trigger(name).is_err(), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One of the example extensions in `examples/extensions`.
+fn example(name: &str) -> Descriptor {
+    describe(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/extensions").join(name)).unwrap()
+}
+
+/// A recorder with an episode playing, 30 minutes long, at its start.
+fn playing_episode(data: &Path) -> Arc<Recorder> {
+    let host = Arc::new(Recorder::default());
+    *host.data.lock().unwrap() = Some(data.to_path_buf());
+    *host.playing.lock().unwrap() = Some(Playing {
+        uri: "file:///shows/Show.S01E02.mkv".into(),
+        name: "Show S01E02".into(),
+        duration: 1800.0,
+        metas: vec![("title".into(), "The Pilot".into()), ("artist".into(), "Someone".into()), ("show_name".into(), "The Show".into())],
+    });
+    *host.position.lock().unwrap() = Position { time: 65_000, length: 1_800_000, rate: 1.0 };
+    host
+}
+
+#[test]
+fn every_example_extension_is_read() {
+    let scan = scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/extensions"));
+    assert!(scan.failed.is_empty(), "{:?}", scan.failed);
+    let titles: Vec<&str> = scan.found.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(titles, ["Note Timestamp", "Now Playing", "Queue Tools", "Skip Intro", "Speed Presets", "Wikipedia Lookup"]);
+    assert!(scan.found.iter().all(|d| d.version.is_some() && d.description.is_some()));
+}
+
+#[test]
+fn now_playing_announces_the_item_and_shows_its_details() {
+    let dir = folder("example-now-playing");
+    let host = playing_episode(&dir);
+    let extension = Extension::activate(&example("now_playing.lua"), host.clone()).unwrap();
+    assert_eq!(host.take(), ["message ▶ The Pilot — Someone"]);
+    extension.meta_changed();
+    extension.trigger_menu(1);
+    wait_for(|| host.calls().len() == 1);
+    assert_eq!(host.take(), ["dialog 1 shown"]);
+    let html = host.dialog(1).unwrap().widgets[0].text.clone();
+    for part in ["The Pilot", "Someone", "Show name", "30:00", "/shows/Show.S01E02.mkv"] {
+        assert!(html.contains(part), "{part} in {html}");
+    }
+    // Its Close button.
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: 4, values: vec![] });
+    extension.deactivate();
+    assert_eq!(host.calls(), ["dialog_deleted 1", "stopped now_playing.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn skip_intro_skips_once_and_saves_its_settings() {
+    let dir = folder("example-skip-intro");
+    let host = playing_episode(&dir);
+    *host.position.lock().unwrap() = Position { time: 0, length: 1_800_000, rate: 1.0 };
+    let extension = Extension::activate(&example("skip_intro.lua"), host.clone()).unwrap();
+    assert_eq!(host.take(), ["seek 90000", "message Skipped the intro (90 s)"]);
+    // Playing again after a pause: already dealt with.
+    extension.playing_changed(2);
+    extension.trigger_menu(1);
+    wait_for(|| host.calls().len() == 1);
+    assert_eq!(host.take(), ["dialog 1 shown"]);
+    let view = host.dialog(1).unwrap();
+    let id = |kind: &str, text: &str| view.widgets.iter().find(|w| w.kind == kind && (text.is_empty() || w.text == text)).unwrap().id;
+    let (seconds, minutes, enabled, save) = (id("text", "90"), id("text", "10"), id("checkbox", ""), id("button", "Save"));
+    let values = vec![(seconds, WidgetValue::Text("45".into())), (minutes, WidgetValue::Text("5".into())), (enabled, WidgetValue::Checked(false))];
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: save, values });
+    wait_for(|| host.calls().len() == 1);
+    assert_eq!(std::fs::read_to_string(dir.join("skip_intro.conf")).unwrap(), "seconds=45\nminimum=300\nenabled=false\n");
+    assert!(host.dialog(1).unwrap().widgets.iter().any(|w| w.text == "Saved."));
+    extension.deactivate();
+    host.take();
+
+    // Next time, the saved settings apply: skipping is paused.
+    let extension = Extension::activate(&example("skip_intro.lua"), host.clone()).unwrap();
+    extension.deactivate();
+    assert_eq!(host.take(), ["stopped skip_intro.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn speed_presets_list_speeds_and_set_one() {
+    let dir = folder("example-speed");
+    let host = playing_episode(&dir);
+    let extension = Extension::activate(&example("speed_presets.lua"), host.clone()).unwrap();
+    let menu = extension.menu().unwrap();
+    let labels: Vec<&str> = menu.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(labels, ["0.5×", "0.75×", "Normal speed  ✓", "1.25×", "1.5×", "1.75×", "2×", "3×"]);
+    extension.trigger_menu(5);
+    extension.deactivate();
+    assert_eq!(host.calls(), ["set_rate 1.5", "message Speed 1.5×", "stopped speed_presets.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn queue_tools_lists_plays_and_adds() {
+    let dir = folder("example-queue");
+    let host = playing_episode(&dir);
+    *host.queue.lock().unwrap() = Queue {
+        items: vec![QueueItem { uri: "/a.mkv".into(), name: "A".into() }, QueueItem { uri: "/b.mkv".into(), name: "B".into() }],
+        current: Some(0),
+        modes: Modes { loop_all: true, ..Modes::default() },
+    };
+    let extension = Extension::activate(&example("queue_tools.lua"), host.clone()).unwrap();
+    extension.trigger_menu(1);
+    wait_for(|| host.calls().len() == 1);
+    let view = host.dialog(1).unwrap();
+    let find = |kind: &str, text: &str| view.widgets.iter().find(|w| w.kind == kind && (text.is_empty() || w.text == text)).unwrap().clone();
+    assert_eq!(find("label", "").text, "2 items in the queue");
+    let list = find("list", "");
+    assert_eq!(list.values, [(1, "▶ A".to_string()), (2, "B".to_string())]);
+    assert!(find("checkbox", "Repeat the queue").checked);
+    let location = find("text", "");
+    host.take();
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: find("button", "Play selected").id, values: vec![(list.id, WidgetValue::Selected(vec![2]))] });
+    let values = vec![(location.id, WidgetValue::Text("  https://example.org/live.m3u8 ".into()))];
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: find("button", "Add to queue").id, values });
+    extension.deactivate();
+    assert_eq!(
+        host.calls(),
+        ["play_index 1", "dialog 1 shown", "enqueue https://example.org/live.m3u8 None [] play=false", "dialog 1 shown", "dialog_deleted 1", "stopped queue_tools.lua"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn note_timestamp_writes_the_position_down() {
+    let dir = folder("example-timestamp");
+    let host = playing_episode(&dir);
+    trigger(&example("note_timestamp.lua"), host.clone()).unwrap();
+    let notes = std::fs::read_to_string(dir.join("timestamps.txt")).unwrap();
+    assert!(notes.ends_with("\t0:01:05\tShow S01E02\tfile:///shows/Show.S01E02.mkv\n"), "{notes}");
+    let calls = host.calls();
+    assert_eq!(calls[1..], ["message Noted 0:01:05".to_string(), "stopped note_timestamp.lua".to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wikipedia_lookup_opens_with_a_guess_at_what_to_look_up() {
+    let dir = folder("example-wikipedia");
+    let host = playing_episode(&dir);
+    let extension = Extension::activate(&example("wikipedia_lookup.lua"), host.clone()).unwrap();
+    extension.trigger_menu(1);
+    wait_for(|| host.calls().len() == 1);
+    let view = host.dialog(1).unwrap();
+    assert_eq!(view.widgets[0].text, "The Show");
+    assert_eq!(view.widgets[1].values.len(), 6);
+    assert_eq!(view.widgets[1].selected, [1]);
+    // Nothing to look up: says so without going to the network.
+    let values = vec![(view.widgets[0].id, WidgetValue::Text("  ".into()))];
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: view.widgets[2].id, values });
+    wait_for(|| host.calls().len() == 2);
+    assert_eq!(host.dialog(1).unwrap().widgets[4].text, "<p>Type something to look up.</p>");
+    extension.deactivate();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Goes to wikipedia.org, so not run by default:
+/// `cargo nextest run --run-ignored only wikipedia_lookup_reads_a_real_article`.
+#[test]
+#[ignore = "uses the network"]
+fn wikipedia_lookup_reads_a_real_article() {
+    let dir = folder("example-wikipedia-online");
+    let host = playing_episode(&dir);
+    let extension = Extension::activate(&example("wikipedia_lookup.lua"), host.clone()).unwrap();
+    extension.trigger_menu(1);
+    wait_for(|| host.calls().len() == 1);
+    let view = host.dialog(1).unwrap();
+    let values = vec![(view.widgets[0].id, WidgetValue::Text("Big Buck Bunny".into())), (view.widgets[1].id, WidgetValue::Selected(vec![1]))];
+    extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: view.widgets[2].id, values });
+    wait_for(|| host.dialog(1).is_some_and(|d| d.widgets[4].text.contains("<h3>")));
+    let html = host.dialog(1).unwrap().widgets[4].text.clone();
+    assert!(html.contains("Big Buck Bunny") && html.contains("Blender"), "{html}");
+    println!("{html}");
+    extension.deactivate();
+    let _ = std::fs::remove_dir_all(dir);
+}

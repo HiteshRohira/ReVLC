@@ -3,10 +3,12 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { Captions, Cpu, Keyboard, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2 } from "@lucide/svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { Captions, Cpu, Keyboard, MonitorPlay, Puzzle, RotateCcw, SlidersHorizontal, Volume2 } from "@lucide/svelte";
   import { ACTIONS, FIXED_SHORTCUTS, effectiveBindings, eventBinding, formatBinding } from "./actions";
   import { settings, type Settings } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
+  import ExtensionsSettings from "./ExtensionsSettings.svelte";
   import Row from "./Row.svelte";
   import Select from "./Select.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -23,9 +25,13 @@
     { id: "subtitles", label: "Subtitles", icon: Captions },
     { id: "input", label: "Input & Codecs", icon: Cpu },
     { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
+    { id: "extensions", label: "Extensions", icon: Puzzle },
   ] as const;
   type Tab = (typeof TABS)[number]["id"];
-  let tab = $state<Tab>("general");
+  const isTab = (t: string | null): t is Tab => TABS.some((x) => x.id === t);
+  // The tab asked for when Settings opened, if any.
+  const asked = new URLSearchParams(location.search).get("tab");
+  let tab = $state<Tab>(isTab(asked) ? asked : "general");
   let version = $state("");
   getVersion().then((v) => (version = v));
   // The main window shows the result too, but it may be behind this one.
@@ -45,7 +51,7 @@
   });
 
   // Keys reset by each tab's "Restore defaults".
-  const TAB_KEYS: Record<Exclude<Tab, "shortcuts">, (keyof Settings)[]> = {
+  const TAB_KEYS: Record<Exclude<Tab, "shortcuts" | "extensions">, (keyof Settings)[]> = {
     general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "autoUpdate", "analytics"],
     video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
@@ -75,6 +81,7 @@
   // Whether this tab differs from the defaults, so "Restore defaults" has something to do.
   const tabChanged = $derived.by(() => {
     if (!v || !info) return false;
+    if (tab === "extensions") return false;
     if (tab === "shortcuts") return Object.keys(v.shortcuts).length > 0;
     return TAB_KEYS[tab].some((k) => JSON.stringify(v[k]) !== JSON.stringify(info.defaults[k]));
   });
@@ -127,6 +134,11 @@
   onMount(() => {
     settings.load();
     updater.start();
+    // Asked for a tab while already open.
+    const off = listen<string>("settings://tab", (e) => {
+      if (isTab(e.payload)) tab = e.payload;
+    });
+    return () => off.then((f) => f());
   });
 </script>
 
@@ -343,6 +355,8 @@
         <Row label="Network caching" help="Raise this if streams stutter.">{@render number("networkCaching", "ms", 0, 60000)}</Row>
         <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB for each of the last three played.">{@render toggle("webCache")}</Row>
       </div>
+    {:else if tab === "extensions"}
+      <ExtensionsSettings />
     {:else if tab === "shortcuts"}
       <p class="intro">Click a shortcut and press new keys. <kbd>Delete</kbd> removes it, <kbd>Esc</kbd> cancels.</p>
       {#if conflict}<p class="conflict">{conflict}</p>{/if}
@@ -369,7 +383,7 @@
 
     {#if tabChanged}
       <footer>
-        <button class="btn" onclick={() => (tab === "shortcuts" ? settings.set({ shortcuts: {} }) : settings.reset(TAB_KEYS[tab]))}>
+        <button class="btn" onclick={() => (tab === "shortcuts" ? settings.set({ shortcuts: {} }) : tab !== "extensions" && settings.reset(TAB_KEYS[tab]))}>
           <RotateCcw size={14} /> Restore {tabLabel} defaults
         </button>
       </footer>

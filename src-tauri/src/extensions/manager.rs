@@ -1,0 +1,539 @@
+//! What the app uses to run extensions: which are in the extensions folder,
+//! which the user allowed, and which are running.
+//!
+//! Nothing runs unasked. An extension's code runs only once the user has
+//! allowed it, and only the version of the file they allowed: a file that
+//! changes afterwards has to be allowed again. (Reading the list does run
+//! each script's top level and `descriptor()`, with no libraries, as VLC
+//! does, so that the list can show titles.) An allowed extension runs with
+//! the user's rights, as in VLC: it can read and write files and start
+//! programs.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{describe, scan, DialogEvent, DialogView, Extension, Host, Level, Modes, NewItem, Playing, Position, Queue, Status};
+
+/// How long to wait for a busy extension's menu before showing it as busy.
+const MENU_WAIT: Duration = Duration::from_secs(3);
+/// How long turning an extension off waits for its `deactivate()`.
+const DEACTIVATE_WAIT: Duration = Duration::from_secs(5);
+/// How long quitting waits for every extension's `deactivate()`.
+const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// How many log lines are kept, for every extension together.
+const LOG_LINES: usize = 300;
+
+/// What is remembered between launches, in `extensions.json`.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    /// The extensions the user allowed, with the SHA-256 of the file they allowed.
+    #[serde(default)]
+    allowed: BTreeMap<String, String>,
+    /// The extensions that were on, to start again at launch.
+    #[serde(default)]
+    active: Vec<String>,
+}
+
+/// One extension, for the list in Settings.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Info {
+    /// The file name, which identifies it.
+    pub name: String,
+    pub title: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub shortdesc: Option<String>,
+    pub url: Option<String>,
+    /// Runs once each time it is chosen, rather than being turned on.
+    pub trigger: bool,
+    pub allowed: bool,
+    /// Allowed once, but the file has changed since.
+    pub changed: bool,
+    pub active: bool,
+    /// Why it last failed or was stopped.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Failed {
+    pub file: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Listing {
+    pub folder: String,
+    pub extensions: Vec<Info>,
+    /// The `.lua` files that could not be read as an extension.
+    pub failed: Vec<Failed>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LogLine {
+    pub extension: String,
+    pub level: Level,
+    pub text: String,
+}
+
+/// One allowed extension in the Extensions menu.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuGroup {
+    pub name: String,
+    pub title: String,
+    /// Runs once when chosen, rather than being turned on and off.
+    pub trigger: bool,
+    pub active: bool,
+    /// The entries of its `menu()`, while it is on: id and label.
+    pub entries: Vec<(i64, String)>,
+    /// Why there are no entries: it is busy, or its menu() failed.
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    saved: Saved,
+    /// The last scan of the folder, by file name.
+    found: BTreeMap<String, super::Descriptor>,
+    failed: Vec<(String, String)>,
+    running: HashMap<String, Arc<Extension>>,
+    errors: HashMap<String, String>,
+    log: VecDeque<LogLine>,
+    /// Set while quitting: extensions ending then stay on for next time.
+    closing: bool,
+}
+
+pub struct Manager {
+    folder: PathBuf,
+    state_file: PathBuf,
+    host: Arc<dyn Host>,
+    /// Tells the UI the list or a menu changed.
+    changed: Box<dyn Fn() + Send + Sync>,
+    me: Weak<Manager>,
+    /// Held while turning an extension on or off, so two changes to one
+    /// can't interleave. Never taken by anything an extension's thread
+    /// does, so it can be held while waiting for one.
+    changes: Mutex<()>,
+    inner: Mutex<Inner>,
+}
+
+/// The SHA-256 of a file, in hex.
+fn hash(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Only a `.lua` file directly in the extensions folder can be named.
+fn checked_name(name: &str) -> Result<&str, String> {
+    let plain = Path::new(name).file_name().is_some_and(|n| n == name) && !name.contains(['/', '\\']);
+    if plain && name.to_ascii_lowercase().ends_with(".lua") { Ok(name) } else { Err(format!("“{name}” is not an extension file")) }
+}
+
+impl Manager {
+    /// Extensions are read from `folder`; what the user allowed is kept in
+    /// `state_file`. `changed` is called whenever the list changes.
+    pub fn new(folder: PathBuf, state_file: PathBuf, host: Arc<dyn Host>, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        let saved = match crate::store::read_json::<Saved>(&state_file) {
+            Ok(Some(saved)) => saved,
+            // A damaged file is set aside: nothing is allowed until the user says so again.
+            _ => Saved::default(),
+        };
+        Arc::new_cyclic(|me| Self {
+            folder,
+            state_file,
+            host,
+            changed: Box::new(changed),
+            me: me.clone(),
+            changes: Mutex::new(()),
+            inner: Mutex::new(Inner { saved, ..Default::default() }),
+        })
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, inner: &Inner) {
+        if let Err(e) = crate::store::write_json(&self.state_file, &inner.saved, true) {
+            eprintln!("revlc: could not save the extensions' state: {e}");
+        }
+    }
+
+    /// The host scripts see: the app's, plus the bookkeeping here.
+    fn relay(&self) -> Arc<dyn Host> {
+        Arc::new(Relay { manager: self.me.clone(), host: self.host.clone() })
+    }
+
+    /// Reads the folder again.
+    fn refresh(&self) {
+        let found = scan(&self.folder);
+        let mut inner = self.inner();
+        inner.found = found.found.into_iter().map(|d| (d.name.clone(), d)).collect();
+        inner.failed = found.failed;
+    }
+
+    /// Whether the user allowed this version of the extension's file.
+    fn is_allowed(inner: &Inner, descriptor: &super::Descriptor) -> bool {
+        inner.saved.allowed.get(&descriptor.name).is_some_and(|allowed| hash(&descriptor.path).as_ref() == Some(allowed))
+    }
+
+    /// Every extension in the folder, read again.
+    pub fn list(&self) -> Listing {
+        self.refresh();
+        let inner = self.inner();
+        let extensions = inner
+            .found
+            .values()
+            .map(|d| {
+                let allowed = Self::is_allowed(&inner, d);
+                Info {
+                    name: d.name.clone(),
+                    title: d.title.clone(),
+                    version: d.version.clone(),
+                    author: d.author.clone(),
+                    description: d.description.clone(),
+                    shortdesc: d.shortdesc.clone(),
+                    url: d.url.clone(),
+                    trigger: d.capabilities.trigger,
+                    allowed,
+                    changed: !allowed && inner.saved.allowed.contains_key(&d.name),
+                    active: inner.running.get(&d.name).is_some_and(|e| e.is_alive()),
+                    error: inner.errors.get(&d.name).cloned(),
+                }
+            })
+            .collect();
+        let failed = inner.failed.iter().map(|(file, error)| Failed { file: file.clone(), error: error.clone() }).collect();
+        Listing { folder: self.folder.to_string_lossy().into_owned(), extensions, failed }
+    }
+
+    /// The extension's descriptor, read from its file now.
+    fn fresh(&self, name: &str) -> Result<super::Descriptor, String> {
+        let descriptor = describe(&self.folder.join(checked_name(name)?))?;
+        self.inner().found.insert(descriptor.name.clone(), descriptor.clone());
+        Ok(descriptor)
+    }
+
+    /// Allows the extension to run, as its file is now, or takes that back
+    /// (turning it off).
+    pub fn allow(&self, name: &str, allowed: bool) -> Result<(), String> {
+        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let stopping = {
+            let mut inner = self.inner();
+            let stopping = if allowed {
+                let path = self.folder.join(checked_name(name)?);
+                let hash = hash(&path).ok_or_else(|| format!("{name} is no longer in the extensions folder"))?;
+                inner.saved.allowed.insert(name.to_string(), hash);
+                inner.errors.remove(name);
+                None
+            } else {
+                inner.saved.allowed.remove(name);
+                inner.saved.active.retain(|n| n != name);
+                inner.running.remove(name)
+            };
+            self.save(&inner);
+            stopping
+        };
+        if let Some(extension) = stopping {
+            extension.deactivate_within(DEACTIVATE_WAIT);
+        }
+        (self.changed)();
+        Ok(())
+    }
+
+    /// Turns an allowed extension on or off.
+    pub fn set_active(&self, name: &str, active: bool) -> Result<(), String> {
+        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let result = if active { self.start(name) } else { self.stop(name) };
+        (self.changed)();
+        result
+    }
+
+    fn start(&self, name: &str) -> Result<(), String> {
+        let descriptor = self.fresh(name)?;
+        {
+            let inner = self.inner();
+            if !Self::is_allowed(&inner, &descriptor) {
+                return Err(format!("{} needs your permission to run first, in Settings → Extensions", descriptor.title));
+            }
+            if descriptor.capabilities.trigger {
+                return Err(format!("{} runs each time it is chosen from the Extensions menu", descriptor.title));
+            }
+            if inner.running.get(name).is_some_and(|e| e.is_alive()) {
+                return Ok(());
+            }
+        }
+        // Not under the lock: activate() may call back into the host.
+        match Extension::activate(&descriptor, self.relay()) {
+            Ok(extension) => {
+                let mut inner = self.inner();
+                inner.running.insert(name.to_string(), Arc::new(extension));
+                inner.errors.remove(name);
+                if !inner.saved.active.iter().any(|n| n == name) {
+                    inner.saved.active.push(name.to_string());
+                }
+                self.save(&inner);
+                Ok(())
+            }
+            Err(e) => {
+                self.inner().errors.insert(name.to_string(), e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    fn stop(&self, name: &str) -> Result<(), String> {
+        let extension = {
+            let mut inner = self.inner();
+            inner.saved.active.retain(|n| n != name);
+            self.save(&inner);
+            inner.running.remove(name)
+        };
+        if let Some(extension) = extension {
+            extension.deactivate_within(DEACTIVATE_WAIT);
+        }
+        Ok(())
+    }
+
+    /// Runs a trigger-only extension once. Waits for it.
+    pub fn trigger(&self, name: &str) -> Result<(), String> {
+        let descriptor = self.fresh(name)?;
+        if !Self::is_allowed(&self.inner(), &descriptor) {
+            return Err(format!("{} needs your permission to run first, in Settings → Extensions", descriptor.title));
+        }
+        if !descriptor.capabilities.trigger {
+            return Err(format!("{} is turned on and off rather than run once", descriptor.title));
+        }
+        let result = super::trigger(&descriptor, self.relay());
+        if let Err(e) = &result {
+            self.inner().errors.insert(name.to_string(), e.clone());
+        }
+        result
+    }
+
+    /// The allowed extensions, with the menu entries of those that are on.
+    pub fn menus(&self) -> Vec<MenuGroup> {
+        if self.inner().found.is_empty() {
+            self.refresh();
+        }
+        let groups: Vec<(super::Descriptor, Option<Arc<Extension>>)> = {
+            let inner = self.inner();
+            inner
+                .found
+                .values()
+                .filter(|d| Self::is_allowed(&inner, d))
+                .map(|d| (d.clone(), inner.running.get(&d.name).filter(|e| e.is_alive()).cloned()))
+                .collect()
+        };
+        // Not under the lock: each menu() runs on its extension's thread.
+        groups
+            .into_iter()
+            .map(|(d, running)| {
+                let (entries, error) = match &running {
+                    Some(extension) if d.capabilities.menu => match extension.menu_within(MENU_WAIT) {
+                        Ok(entries) => (entries, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    },
+                    _ => (Vec::new(), None),
+                };
+                MenuGroup { name: d.name, title: d.title, trigger: d.capabilities.trigger, active: running.is_some(), entries, error }
+            })
+            .collect()
+    }
+
+    /// Whether any extension is on, so events need sending.
+    pub fn any_running(&self) -> bool {
+        !self.inner().running.is_empty()
+    }
+
+    fn running(&self, name: &str) -> Option<Arc<Extension>> {
+        self.inner().running.get(name).cloned()
+    }
+
+    fn every_running(&self) -> Vec<Arc<Extension>> {
+        self.inner().running.values().cloned().collect()
+    }
+
+    pub fn trigger_menu(&self, name: &str, id: i64) -> Result<(), String> {
+        self.running(name).ok_or_else(|| format!("{name} is not on"))?.trigger_menu(id);
+        Ok(())
+    }
+
+    pub fn dialog_event(&self, name: &str, event: DialogEvent) -> Result<(), String> {
+        self.running(name).ok_or_else(|| format!("{name} is not on"))?.dialog_event(event);
+        Ok(())
+    }
+
+    /// Something else is playing now.
+    pub fn input_changed(&self) {
+        self.every_running().iter().for_each(|e| e.input_changed());
+    }
+
+    pub fn playing_changed(&self, status: i32) {
+        self.every_running().iter().for_each(|e| e.playing_changed(status));
+    }
+
+    pub fn meta_changed(&self) {
+        self.every_running().iter().for_each(|e| e.meta_changed());
+    }
+
+    /// Turns on the extensions that were on when ReVLC last quit, if the
+    /// user still allows them as their files are now.
+    pub fn restore(&self) {
+        self.refresh();
+        let names = self.inner().saved.active.clone();
+        for name in names {
+            if let Err(e) = self.set_active(&name, true) {
+                eprintln!("revlc: extension {name} did not start again: {e}");
+                // Not to be tried at every launch from now on.
+                let mut inner = self.inner();
+                inner.saved.active.retain(|n| n != &name);
+                self.save(&inner);
+            }
+        }
+    }
+
+    /// Ends every extension, running their `deactivate()` for a moment.
+    /// They stay on for the next launch.
+    pub fn shutdown(&self) {
+        let running: Vec<Arc<Extension>> = {
+            let mut inner = self.inner();
+            inner.closing = true;
+            inner.running.drain().map(|(_, e)| e).collect()
+        };
+        std::thread::scope(|scope| {
+            for extension in &running {
+                scope.spawn(|| extension.deactivate_within(QUIT_WAIT));
+            }
+        });
+    }
+
+    pub fn log(&self) -> Vec<LogLine> {
+        self.inner().log.iter().cloned().collect()
+    }
+
+    fn note(&self, extension: &str, level: Level, text: &str) {
+        let mut inner = self.inner();
+        if inner.log.len() >= LOG_LINES {
+            inner.log.pop_front();
+        }
+        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: text.to_string() });
+        if level == Level::Error {
+            inner.errors.insert(extension.to_string(), text.to_string());
+        }
+    }
+
+    /// An extension's thread ended. If it ended by itself (`vlc.deactivate()`
+    /// or a time limit) it is now off.
+    fn stopped(&self, name: &str) {
+        {
+            let mut inner = self.inner();
+            if inner.closing {
+                return;
+            }
+            if inner.running.get(name).is_some_and(|e| !e.is_alive()) {
+                inner.running.remove(name);
+                inner.saved.active.retain(|n| n != name);
+                self.save(&inner);
+            }
+        }
+        (self.changed)();
+    }
+}
+
+/// The host each script sees: the app's, plus the manager's bookkeeping.
+struct Relay {
+    manager: Weak<Manager>,
+    host: Arc<dyn Host>,
+}
+
+impl Host for Relay {
+    fn log(&self, extension: &str, level: Level, text: &str) {
+        if let Some(manager) = self.manager.upgrade() {
+            manager.note(extension, level, text);
+        }
+        self.host.log(extension, level, text);
+    }
+    fn stopped(&self, extension: &str) {
+        self.host.stopped(extension);
+        if let Some(manager) = self.manager.upgrade() {
+            manager.stopped(extension);
+        }
+    }
+    fn playing(&self) -> Option<Playing> {
+        self.host.playing()
+    }
+    fn status(&self) -> Status {
+        self.host.status()
+    }
+    fn play(&self) {
+        self.host.play()
+    }
+    fn toggle_pause(&self) {
+        self.host.toggle_pause()
+    }
+    fn stop(&self) {
+        self.host.stop()
+    }
+    fn next(&self) {
+        self.host.next()
+    }
+    fn previous(&self) {
+        self.host.previous()
+    }
+    fn volume(&self) -> i32 {
+        self.host.volume()
+    }
+    fn set_volume(&self, volume: i32) {
+        self.host.set_volume(volume)
+    }
+    fn message(&self, text: &str) {
+        self.host.message(text)
+    }
+    fn position(&self) -> Position {
+        self.host.position()
+    }
+    fn seek(&self, ms: i64) {
+        self.host.seek(ms)
+    }
+    fn set_rate(&self, rate: f32) {
+        self.host.set_rate(rate)
+    }
+    fn queue(&self) -> Queue {
+        self.host.queue()
+    }
+    fn set_modes(&self, modes: Modes) {
+        self.host.set_modes(modes)
+    }
+    fn enqueue(&self, items: Vec<NewItem>, play: bool) -> Result<(), String> {
+        self.host.enqueue(items, play)
+    }
+    fn play_index(&self, index: usize) -> Result<(), String> {
+        self.host.play_index(index)
+    }
+    fn clear(&self) {
+        self.host.clear()
+    }
+    fn add_subtitle(&self, location: &str) -> Result<(), String> {
+        self.host.add_subtitle(location)
+    }
+    fn dialog(&self, extension: &str, dialog: &DialogView) {
+        self.host.dialog(extension, dialog)
+    }
+    fn dialog_deleted(&self, extension: &str, id: u64) {
+        self.host.dialog_deleted(extension, id)
+    }
+    fn data_dir(&self) -> PathBuf {
+        self.host.data_dir()
+    }
+}

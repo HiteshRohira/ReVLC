@@ -30,6 +30,10 @@ tauri-plugin-updater = "2"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "json", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }
+# Runs VLC-style Lua extensions (extensions/): Lua 5.1, the version VLC 3 uses, built from source.
+mlua = { version = "0.12", features = ["lua51", "vendored"] }
+# Remembers which version of an extension the user allowed to run.
+sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -126,9 +126,9 @@ src-tauri/src/extensions.rs
   are not loaded. `require` reports that modules are not available until the
   phase that adds ReVLC's own text modules.
 
-## Trust model (decision for the maintainer)
+## Trust model
 
-Proposed, and assumed by the phase outlines below:
+Confirmed by the maintainer on 2026-12-04, as was Lua 5.1:
 
 - **An extension runs with the user's rights**, as in VLC: it can read and
   write files and start programs. This is what lets existing extensions work.

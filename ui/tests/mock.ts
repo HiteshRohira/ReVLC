@@ -98,6 +98,25 @@ const folders: Record<string, Json[]> = {
   "ftp://nas.local/films": [{ uri: "ftp://nas.local/films/Trailer.mp4", name: "Trailer.mp4", dir: false }],
 };
 
+/** The extensions folder: one with a menu, one run each time, one not allowed. */
+const extension = (name: string, title: string, more: Json = {}): Json => ({
+  name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
+  trigger: false, allowed: true, changed: false, active: false, error: null, ...more,
+});
+const extensionList: Json[] = [
+  extension("now_playing.lua", "Now Playing", { active: true }),
+  extension("note_timestamp.lua", "Note Timestamp", { trigger: true }),
+  extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
+];
+const extensionMenus: Record<string, [number, string][]> = { "now_playing.lua": [[1, "Show details"], [2, "Show on video"]] };
+function setExtension(name: unknown, patch: Json) {
+  const x = extensionList.find((e) => e.name === name);
+  if (!x) throw `No extension called ${name}`;
+  Object.assign(x, patch);
+  if (!x.allowed) x.active = false;
+  void push("extensions://changed", null);
+}
+
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];
 /** Commands the mock doesn't know: a test fails on any. */
@@ -233,6 +252,15 @@ const handlers: Record<string, (args: Json) => unknown> = {
   set_muted: (a) => setState({ muted: a.muted }),
   set_rate: (a) => setState({ rate: a.rate }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
+  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "broken.lua:3: unexpected symbol" }] }),
+  extensions_menus: () =>
+    extensionList
+      .filter((x) => x.allowed)
+      .map((x) => ({ name: x.name, title: x.title, trigger: x.trigger, active: x.active, entries: x.active ? (extensionMenus[x.name as string] ?? []) : [], error: null })),
+  extensions_log: () => [{ extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
+  extensions_dialogs: () => [],
+  extension_allow: (a) => setExtension(a.name, { allowed: a.allowed }),
+  extension_set_active: (a) => setExtension(a.name, { active: a.active }),
 };
 
 /**
@@ -241,7 +269,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
+  "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extensions_open_folder", "hide_cursor",
   "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",

@@ -1,0 +1,161 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+
+/** Mirrors `Info` in src-tauri/src/extensions/manager.rs. */
+export interface ExtensionInfo {
+  name: string;
+  title: string;
+  version: string | null;
+  author: string | null;
+  description: string | null;
+  shortdesc: string | null;
+  url: string | null;
+  /** Runs once each time it is chosen, rather than being turned on. */
+  trigger: boolean;
+  allowed: boolean;
+  /** Allowed once, but the file has changed since. */
+  changed: boolean;
+  active: boolean;
+  error: string | null;
+}
+
+export interface Listing {
+  folder: string;
+  extensions: ExtensionInfo[];
+  failed: { file: string; error: string }[];
+}
+
+/** One allowed extension in the Extensions panel. */
+export interface MenuGroup {
+  name: string;
+  title: string;
+  trigger: boolean;
+  active: boolean;
+  entries: [id: number, label: string][];
+  error: string | null;
+}
+
+export interface LogLine {
+  extension: string;
+  level: "debug" | "info" | "warning" | "error";
+  text: string;
+}
+
+/** Mirrors `WidgetView` in src-tauri/src/extensions/dialog.rs. */
+export interface Widget {
+  id: number;
+  kind: "label" | "button" | "html" | "text" | "password" | "checkbox" | "dropdown" | "list" | "image" | "spin";
+  text: string;
+  col: number;
+  row: number;
+  colSpan: number;
+  rowSpan: number;
+  checked: boolean;
+  values: [id: number, text: string][];
+  selected: number[];
+  animating: boolean;
+}
+
+export interface DialogView {
+  id: number;
+  title: string;
+  visible: boolean;
+  widgets: Widget[];
+}
+
+/** A dialog an extension shows, and the window it shows in. */
+export interface ShownDialog {
+  window: string;
+  extension: string;
+  dialog: DialogView;
+}
+
+/** What a field holds, as the backend's `WidgetValue`. */
+export type WidgetValue = { kind: "text"; value: string } | { kind: "checked"; value: boolean } | { kind: "selected"; value: number[] };
+
+const key = (d: { extension: string; dialog: { id: number } }) => `${d.extension}:${d.dialog.id}`;
+
+class Extensions {
+  /** This window's extension dialogs, by extension and id. */
+  dialogs = $state<Record<string, ShownDialog>>({});
+  #started = false;
+
+  /** Starts showing this window's extension dialogs. */
+  start() {
+    if (this.#started) return;
+    this.#started = true;
+    const label = getCurrentWebview().label;
+    const show = (d: ShownDialog) => {
+      const k = key(d);
+      if (d.window === label && d.dialog.visible) this.dialogs[k] = d;
+      else delete this.dialogs[k];
+    };
+    listen<ShownDialog>("extensions://dialog", (e) => show(e.payload));
+    listen<{ extension: string; id: number }>("extensions://dialog-deleted", (e) => {
+      delete this.dialogs[`${e.payload.extension}:${e.payload.id}`];
+    });
+    // Dialogs from before this page loaded.
+    invoke<ShownDialog[]>("extensions_dialogs").then((list) => list.forEach(show), () => {});
+  }
+
+  press(d: ShownDialog, button: number, values: [number, WidgetValue][]) {
+    return invoke("extension_dialog_event", { extension: d.extension, dialog: d.dialog.id, input: { kind: "pressed", button, values } });
+  }
+
+  close(d: ShownDialog) {
+    delete this.dialogs[key(d)];
+    return invoke("extension_dialog_event", { extension: d.extension, dialog: d.dialog.id, input: { kind: "closed" } });
+  }
+
+  list = () => invoke<Listing>("extensions_list");
+  menus = () => invoke<MenuGroup[]>("extensions_menus");
+  log = () => invoke<LogLine[]>("extensions_log");
+  allow = (name: string, allowed: boolean) => invoke("extension_allow", { name, allowed });
+  setActive = (name: string, active: boolean) => invoke("extension_set_active", { name, active });
+  trigger = (name: string) => invoke("extension_trigger", { name });
+  menuItem = (name: string, id: number) => invoke("extension_menu_item", { name, id });
+  openFolder = () => invoke("extensions_open_folder");
+  /** Settings, on its Extensions tab. */
+  manage = () => invoke("open_settings", { tab: "extensions" });
+  /** Calls `changed` whenever extensions are turned on or off, or allowed. */
+  onChanged = (changed: () => void) => listen("extensions://changed", changed);
+}
+
+export const extensions = new Extensions();
+
+/** Only these tags are kept from an extension's HTML, with no attributes: its text is not trusted. */
+const ALLOWED_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "S", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "H1", "H2", "H3", "H4", "H5", "H6", "TABLE", "THEAD", "TBODY", "TR", "TD", "TH", "PRE", "CODE", "SMALL", "BIG", "CENTER", "HR", "FONT", "A", "BLOCKQUOTE"]);
+
+/**
+ * Copies `source` into `target`, keeping text and the allowed tags and
+ * dropping every attribute, script and style. Links keep their text only.
+ */
+function copySafe(source: Node, target: Node) {
+  for (const node of source.childNodes) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      target.appendChild(document.createTextNode(node.textContent ?? ""));
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      const tag = (node as Element).tagName;
+      if (ALLOWED_TAGS.has(tag)) {
+        const copy = document.createElement(tag === "A" || tag === "FONT" || tag === "CENTER" ? "span" : tag.toLowerCase());
+        copySafe(node, copy);
+        target.appendChild(copy);
+      } else if (tag !== "SCRIPT" && tag !== "STYLE" && tag !== "TEMPLATE") {
+        copySafe(node, target);
+      }
+    }
+  }
+}
+
+/** Shows an extension's HTML in `element`, sanitised (see {@link copySafe}). */
+export function safeHtml(element: HTMLElement, html: string) {
+  const render = (html: string) => {
+    // A document that is never shown: nothing in it loads or runs.
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    element.replaceChildren();
+    copySafe(parsed.body, element);
+  };
+  render(html);
+  return { update: render };
+}

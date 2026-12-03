@@ -5,6 +5,8 @@ mod container;
 mod disc;
 mod effects;
 mod engine;
+mod extension_host;
+mod extensions;
 mod history;
 mod keyframes;
 mod library;
@@ -184,6 +186,8 @@ struct Shared {
     network_users: Mutex<HashSet<String>>,
     /// Files other copies of ReVLC handed over, waiting to be opened in turn.
     hand_overs: Mutex<Option<mpsc::Sender<HandOver>>>,
+    /// VLC-style Lua extensions, acting on the window menu actions go to.
+    extensions: extension_host::Extensions,
 }
 
 /// Whether a libVLC option sets an audio output's volume, like
@@ -1980,6 +1984,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // can come after the start of playback, and when depends on timing,
         // so it's looked for until found: otherwise two windows playing the
         // same file could end up with different titles.
+        let mut title_changed = false;
         let wants_title = has(EventKind::Playing)
             || ([EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged, EventKind::TimeChanged]
                 .iter()
@@ -2001,6 +2006,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     core.history().set_title(&uri, &title);
                 }
                 core.emit_playlist();
+                title_changed = true;
             }
         }
         if has(EventKind::SnapshotTaken) && core.user_snapshot.swap(false, Ordering::AcqRel) {
@@ -2015,6 +2021,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         {
             core.emit_tracks();
         }
+
+        extension_host::player_events(&core, &events, title_changed);
 
         // Time and buffering progress arrive many times a second; throttle
         // them, but always send the moment buffering finishes.
@@ -2697,9 +2705,10 @@ fn resume_at(player: Player, ms: i64) -> Res {
 
 /// Async: on Windows, creating a window from a synchronous command (which
 /// runs on the main thread) deadlocks WebView2.
+/// Opens Settings, on `tab` if one is given.
 #[tauri::command]
-async fn open_settings(app: AppHandle) -> Res {
-    show_settings(&app).map_err(|e| e.to_string())
+async fn open_settings(app: AppHandle, tab: Option<String>) -> Res {
+    show_settings(&app, tab.as_deref()).map_err(|e| e.to_string())
 }
 
 /// Rebuilds the menu bar with the current shortcut bindings.
@@ -2771,12 +2780,21 @@ fn app_menu_item(app: AppHandle, id: String) {
     run_app_item(&app, &id);
 }
 
-fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+fn show_settings(app: &AppHandle, tab: Option<&str>) -> tauri::Result<()> {
+    // Only a tab's name: it goes into the page's address.
+    let tab = tab.filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric()));
     if let Some(window) = app.get_webview_window("settings") {
+        if let Some(tab) = tab {
+            let _ = app.emit_to("settings", "settings://tab", tab);
+        }
         window.unminimize()?;
         return window.set_focus();
     }
-    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html?view=settings".into()))
+    let url = match tab {
+        Some(tab) => format!("index.html?view=settings&tab={tab}"),
+        None => "index.html?view=settings".to_string(),
+    };
+    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
         .title("Settings")
         .inner_size(760.0, 640.0)
         .min_inner_size(640.0, 480.0)
@@ -2944,7 +2962,12 @@ fn next_frame(player: Player) -> Res {
 
 #[tauri::command]
 fn set_volume(player: Player, volume: i32) -> Res {
-    let core = player.core()?;
+    set_volume_now(player.core()?, volume);
+    Ok(())
+}
+
+/// Sets the window's volume, in percent, and remembers it for new players.
+fn set_volume_now(core: &Session, volume: i32) {
     let volume = volume.clamp(0, 200);
     {
         let _setting = core.volume_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2957,7 +2980,6 @@ fn set_volume(player: Player, volume: i32) -> Res {
         core.engine.set_muted(false);
     }
     core.emit_state();
-    Ok(())
 }
 
 #[tauri::command]
@@ -4163,9 +4185,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let cache_dir = app.path().app_cache_dir()?;
     let (history_saves, history_rx) = mpsc::channel();
     let app_handle = app.handle().clone();
-    let shared = Arc::new(Shared {
+    let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         engine,
-        ui: Arc::new(app_handle.clone()),
+        extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        ui,
         history: Mutex::new(History::load(data_dir.clone(), cache_dir.clone())),
         settings: Mutex::new(settings.clone()),
         languages,
@@ -4223,6 +4247,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // opened before now.
     let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit };
     let session = open_player(&app_handle, &shared, launch)?;
+    // The extensions that were on, now that there is a window for them.
+    let restoring = shared.clone();
+    thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
     if !cli.ignored.is_empty() {
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
     }
@@ -4380,7 +4407,17 @@ pub fn run() {
                 return;
             }
             match event {
-                WindowEvent::Focused(true) => shared.registry().windows.focus(window.label()),
+                WindowEvent::Focused(true) => {
+                    let mut registry = shared.registry();
+                    let before = registry.windows.target().map(String::from);
+                    registry.windows.focus(window.label());
+                    let moved = registry.windows.target() != before.as_deref();
+                    drop(registry);
+                    // Extensions follow the window menu actions go to.
+                    if moved {
+                        shared.extensions.input_changed();
+                    }
+                }
                 // Already closing (its close button clicked again): that
                 // close stops the player before the window goes.
                 WindowEvent::CloseRequested { api, .. } if !shared.registry().windows.contains(window.label()) => {
@@ -4399,7 +4436,7 @@ pub fn run() {
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "settings" => {
-                if let Err(e) = show_settings(app) {
+                if let Err(e) = show_settings(app, None) {
                     eprintln!("revlc: could not open settings: {e}");
                 }
             }
@@ -4508,6 +4545,16 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            extension_host::extensions_list,
+            extension_host::extension_allow,
+            extension_host::extension_set_active,
+            extension_host::extension_trigger,
+            extension_host::extensions_menus,
+            extension_host::extension_menu_item,
+            extension_host::extension_dialog_event,
+            extension_host::extensions_dialogs,
+            extension_host::extensions_log,
+            extension_host::extensions_open_folder,
         ])
         .build(tauri::generate_context!())
     {
@@ -4528,6 +4575,9 @@ pub fn run() {
                 // Now, rather than on the history thread, which quitting doesn't wait for.
                 let _ = shared.write_history(true);
                 shared.flush_volume();
+                if matches!(event, RunEvent::Exit) {
+                    shared.extensions.shutdown();
+                }
             }
             telemetry::flush_on_exit();
         }
@@ -4708,8 +4758,9 @@ mod tests {
         let mock = Arc::new(engine::mock::MockEngine::default());
         let ui = TestUi::new();
         let (history_saves, _rx) = mpsc::channel();
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|me| Shared {
             engine: mock.clone(),
+            extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &dir),
             ui: ui.clone(),
             history: Mutex::new(History::load(dir.clone(), dir.clone())),
             settings: Mutex::new(Settings { analytics: false, ..Settings::default() }),

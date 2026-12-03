@@ -109,7 +109,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [ ] Per-file settings
 - [x] Media information and codec details
 - [ ] Statistics and log viewer
-- [ ] Lua extensions
+- [x] Lua extensions: VLC 3's extension API, run only once allowed *(see [extensions.md](extensions.md))*
 
 ## Platforms
 - [x] macOS (Apple Silicon), libVLC bundled in the app

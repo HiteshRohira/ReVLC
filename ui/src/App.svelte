@@ -10,6 +10,8 @@
   import PlayerView from "./lib/PlayerView.svelte";
   import CaptureDialog from "./lib/CaptureDialog.svelte";
   import DiscDialog from "./lib/DiscDialog.svelte";
+  import ExtensionDialogs from "./lib/ExtensionDialogs.svelte";
+  import ExtensionsPanel from "./lib/ExtensionsPanel.svelte";
   import JumpDialog from "./lib/JumpDialog.svelte";
   import MediaInfoDialog from "./lib/MediaInfoDialog.svelte";
   import UrlDialog from "./lib/UrlDialog.svelte";
@@ -24,6 +26,7 @@
   import { theme } from "./lib/theme.svelte";
   import { ui } from "./lib/ui.svelte";
   import { updater } from "./lib/updater.svelte";
+  import { extensions } from "./lib/extensions.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
 
   const appWindow = getCurrentWindow();
@@ -274,6 +277,7 @@
     player.init();
     settings.load();
     updater.start();
+    extensions.start();
     wake();
     const unlisteners = [
       getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -357,7 +361,10 @@
   {:else if ui.dialog === "jump"}<JumpDialog />
   {:else if ui.dialog === "disc"}<DiscDialog />
   {:else if ui.dialog === "capture"}<CaptureDialog />
-  {:else if ui.dialog === "info"}<MediaInfoDialog />{/if}
+  {:else if ui.dialog === "info"}<MediaInfoDialog />
+  {:else if ui.dialog === "extensions"}<ExtensionsPanel />{/if}
+
+  <ExtensionDialogs />
 
   {#if ui.helpOpen}
     <div class="backdrop" role="presentation" onpointerdown={() => (ui.helpOpen = false)}>
