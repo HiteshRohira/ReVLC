@@ -312,7 +312,9 @@
         <!-- The frame here isn't made yet. -->
         <div class="making" role="status" aria-label="Making preview"><div class="ring"></div></div>
       {/if}
-      <span class="tnum">{formatTime(hover)}</span>{#if nearBookmark}<span class="ch"> · {nearBookmark.name}</span>{:else if ch && !genericChapter(ch.name)}<span class="ch"> · {ch.name}</span>{/if}
+      <!-- One line: in the framed box each child is its own row. " · " is
+           an expression because Svelte drops a span's leading space. -->
+      <span class="label"><span class="tnum">{formatTime(hover)}</span>{#if nearBookmark}<span class="ch">{" · "}{nearBookmark.name}</span>{:else if ch && !genericChapter(ch.name)}<span class="ch">{" · "}{ch.name}</span>{/if}</span>
     </div>
   {/if}
   <div class="segs">
@@ -516,6 +518,12 @@
     align-items: center;
     gap: 5px;
     padding: 4px 4px 5px;
+  }
+  /* As wide as the frame at most; a long chapter name ends in "…". */
+  .hint.framed .label {
+    max-width: 168px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .hint img {
     display: block;
