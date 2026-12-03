@@ -2637,6 +2637,7 @@ Used by:
 ================================================================================
 Apache License 2.0 (Apache-2.0)
 Used by:
+  cookie_store 0.22.1 (https://github.com/pfernie/cookie_store)
   json-patch 4.2.0 (https://github.com/idubrov/json-patch)
   winapi 0.3.9 (https://github.com/retep998/winapi-rs)
 --------------------------------------------------------------------------------
@@ -5421,6 +5422,8 @@ Used by:
   png 0.17.16 (https://github.com/image-rs/image-png)
   png 0.18.1 (https://github.com/image-rs/image-png)
   polling 3.11.0 (https://github.com/smol-rs/polling)
+  psl-types 2.0.11 (https://github.com/addr-rs/psl-types)
+  publicsuffix 2.3.0 (https://github.com/rushmorem/publicsuffix)
   regex-automata 0.4.18 (https://github.com/rust-lang/regex)
   regex-syntax 0.8.11 (https://github.com/rust-lang/regex)
   regex 1.13.1 (https://github.com/rust-lang/regex)
@@ -7989,6 +7992,7 @@ Used by:
   dirs-sys 0.5.0 (https://github.com/dirs-dev/dirs-sys-rs)
   dirs 7.0.0 (https://codeberg.org/dirs/dirs-rs)
   dispatch2 0.3.1 (https://github.com/madsmtm/objc2)
+  document-features 0.2.12 (https://github.com/slint-ui/document-features)
   dtoa 1.0.11 (https://github.com/dtolnay/dtoa)
   dunce 1.0.5 (https://gitlab.com/kornelski/dunce)
   dyn-clone 1.0.20 (https://github.com/dtolnay/dyn-clone)
@@ -7999,6 +8003,7 @@ Used by:
   image 0.25.10 (https://github.com/image-rs/image)
   itoa 1.0.18 (https://github.com/dtolnay/itoa)
   libc 0.2.190 (https://github.com/rust-lang/libc)
+  litrs 1.0.0 (https://github.com/LukasKalbertodt/litrs)
   lofty 0.25.5 (https://github.com/Serial-ATA/lofty-rs)
   lofty_attr 0.13.0 (https://github.com/Serial-ATA/lofty-rs)
   miniz_oxide 0.8.9 (https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
