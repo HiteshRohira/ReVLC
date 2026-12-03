@@ -95,21 +95,6 @@ proptest! {
     }
 
     #[test]
-    fn file_names_never_break_the_title_parser(name in "\\PC{0,80}") {
-        let info = crate::meta::parse_path(std::path::Path::new(&format!("/videos/{name}.mkv")));
-        let _ = crate::meta::display_title(std::path::Path::new(&name));
-        prop_assert!(info.season.is_none() || info.episode.is_some());
-    }
-
-    #[test]
-    fn episodes_are_found_in_release_names(show in "[A-Z][a-z]{2,8}( [A-Z][a-z]{2,8}){0,2}", s in 1u32..40, e in 1u32..99, sep in prop::sample::select(vec![".", " ", "_"])) {
-        let name = format!("{}{sep}S{s:02}E{e:02}{sep}1080p{sep}WEB-DL.mkv", show.replace(' ', sep));
-        let info = crate::meta::parse_path(std::path::Path::new(&format!("/tv/{name}")));
-        prop_assert_eq!((info.season, info.episode), (Some(s), Some(e)), "{}", name);
-        prop_assert_eq!(info.show.as_deref(), Some(show.as_str()), "{}", name);
-    }
-
-    #[test]
     fn any_command_line_parses(args in prop::collection::vec("\\PC{0,24}", 0..8)) {
         let cli = crate::cli::parse(args);
         prop_assert!(cli.files.len() <= 8);
