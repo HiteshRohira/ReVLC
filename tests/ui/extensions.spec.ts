@@ -8,7 +8,7 @@ const dialog = (widgets: object[], more: object = {}) => ({
   dialog: { id: 1, title: "Now Playing", visible: true, widgets, ...more },
 });
 const widget = (id: number, kind: string, more: object = {}) => ({
-  id, kind, text: "", col: 1, row: id, colSpan: 1, rowSpan: 1, checked: false, values: [], selected: [], animating: false, ...more,
+  id, kind, text: "", col: 1, row: id, colSpan: 1, rowSpan: 1, checked: false, values: [], selected: [], animating: false, rev: 1, ...more,
 });
 const show = (page: Page, d: object) => page.evaluate((d) => window.__mock.emit("extensions://dialog", d), d);
 
@@ -81,7 +81,7 @@ test.describe("Settings, Extensions tab", () => {
   test("confirming allows it, and it can then be turned on", async ({ page }) => {
     await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
     await page.getByRole("button", { name: "Allow Wikipedia Lookup" }).click();
-    expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true }]);
+    expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
     await expect(page.getByRole("switch", { name: "Allow Wikipedia Lookup" })).toHaveAttribute("aria-checked", "true");
     const row = page.locator(".ext", { hasText: "Wikipedia Lookup" });
     await row.getByRole("button", { name: "Turn on" }).click();
@@ -91,7 +91,7 @@ test.describe("Settings, Extensions tab", () => {
 
   test("disallowing needs no confirmation", async ({ page }) => {
     await page.getByRole("switch", { name: "Allow Now Playing" }).click();
-    expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false }]);
+    expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false, hash: null }]);
   });
 });
 
@@ -129,12 +129,16 @@ test.describe("extension dialogs", () => {
     await show(page, dialog([widget(1, "text", { text: "a" }), widget(2, "label", { text: "one" })]));
     const d = page.getByRole("dialog", { name: "Now Playing" });
     await d.getByRole("textbox").fill("typed");
-    await show(page, dialog([widget(1, "text", { text: "a" }), widget(2, "label", { text: "two" })]));
+    await show(page, dialog([widget(1, "text", { text: "a" }), widget(2, "label", { text: "two", rev: 2 })]));
     await expect(d.getByText("two")).toBeVisible();
     await expect(d.getByRole("textbox")).toHaveValue("typed");
-    // A new value from the extension does replace it.
-    await show(page, dialog([widget(1, "text", { text: "reset" }), widget(2, "label", { text: "two" })]));
+    // The extension setting the field does replace it.
+    await show(page, dialog([widget(1, "text", { text: "reset", rev: 3 }), widget(2, "label", { text: "two", rev: 2 })]));
     await expect(d.getByRole("textbox")).toHaveValue("reset");
+    // Even back to a value it had before (a search box emptied after a search).
+    await d.getByRole("textbox").fill("typed again");
+    await show(page, dialog([widget(1, "text", { text: "a", rev: 4 }), widget(2, "label", { text: "two", rev: 2 })]));
+    await expect(d.getByRole("textbox")).toHaveValue("a");
   });
 
   test("two extensions' dialogs keep their own fields, though their widgets share ids", async ({ page }) => {

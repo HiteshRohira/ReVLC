@@ -4,6 +4,7 @@
 //! `d:update()`, `d:show()` or `d:hide()`, as VLC does.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mlua::{Function, Lua, RegistryKey};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,16 @@ pub struct WidgetView {
     pub selected: Vec<i64>,
     /// A spin icon that is turning.
     pub animating: bool,
+    /// Changes each time the script changes the widget, and is never
+    /// reused, even by another extension or after a restart: the UI shows
+    /// the script's value in place of what was typed when this changes.
+    pub rev: u64,
+}
+
+/// A new widget revision: see [`WidgetView::rev`].
+fn revision() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// One dialog, as the UI draws it.
@@ -131,6 +142,7 @@ impl Dialogs {
             values: Vec::new(),
             selected: Vec::new(),
             animating: false,
+            rev: revision(),
         };
         dialog.widgets.push(Widget { view, callback });
         dialog.dirty = true;
@@ -142,6 +154,7 @@ impl Dialogs {
         let dialog = self.dialog(dialog)?;
         let widget = dialog.widgets.iter_mut().find(|w| w.view.id == widget).ok_or_else(|| WIDGET_GONE.to_string())?;
         let result = change(&mut widget.view);
+        widget.view.rev = revision();
         dialog.dirty = true;
         Ok(result)
     }

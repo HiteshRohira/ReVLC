@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{describe, scan, DialogEvent, DialogView, Extension, Host, Level, Modes, NewItem, Playing, Position, Queue, Status};
 
@@ -59,6 +58,9 @@ pub struct Info {
     pub active: bool,
     /// Why it last failed or was stopped.
     pub error: Option<String>,
+    /// The SHA-256 of the file as listed, which allowing it must name, so
+    /// the user allows the version they were shown.
+    pub hash: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,6 +106,9 @@ struct Inner {
     found: BTreeMap<String, super::Descriptor>,
     failed: Vec<(String, String)>,
     running: HashMap<String, Arc<Extension>>,
+    /// Extensions turned off whose thread hadn't ended in time (a long call
+    /// into C, such as a web request): not started again until it has.
+    stopping: HashMap<String, Arc<Extension>>,
     errors: HashMap<String, String>,
     log: VecDeque<LogLine>,
     /// Set while quitting: extensions ending then stay on for next time.
@@ -122,12 +127,6 @@ pub struct Manager {
     /// does, so it can be held while waiting for one.
     changes: Mutex<()>,
     inner: Mutex<Inner>,
-}
-
-/// The SHA-256 of a file, in hex.
-fn hash(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Only a `.lua` file directly in the extensions folder can be named.
@@ -183,9 +182,10 @@ impl Manager {
         inner.failed = found.failed;
     }
 
-    /// Whether the user allowed this version of the extension's file.
+    /// Whether the user allowed this version of the extension's file: the
+    /// bytes read into `descriptor`, which are the ones that run.
     fn is_allowed(inner: &Inner, descriptor: &super::Descriptor) -> bool {
-        inner.saved.allowed.get(&descriptor.name).is_some_and(|allowed| hash(&descriptor.path).as_ref() == Some(allowed))
+        inner.saved.allowed.get(&descriptor.name).is_some_and(|allowed| *allowed == descriptor.hash)
     }
 
     /// Every extension in the folder, read again.
@@ -210,6 +210,7 @@ impl Manager {
                     changed: !allowed && inner.saved.allowed.contains_key(&d.name),
                     active: inner.running.get(&d.name).is_some_and(|e| e.is_alive()),
                     error: inner.errors.get(&d.name).cloned(),
+                    hash: d.hash.clone(),
                 }
             })
             .collect();
@@ -225,15 +226,18 @@ impl Manager {
     }
 
     /// Allows the extension to run, as its file is now, or takes that back
-    /// (turning it off).
-    pub fn allow(&self, name: &str, allowed: bool) -> Result<(), String> {
+    /// (turning it off). Allowing names the file's hash as the user was
+    /// shown it (`Info::hash`): a file that changed since isn't allowed.
+    pub fn allow(&self, name: &str, allowed: bool, hash: Option<&str>) -> Result<(), String> {
         let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let descriptor = if allowed { Some(self.fresh(name)?) } else { None };
         let stopping = {
             let mut inner = self.inner();
-            let stopping = if allowed {
-                let path = self.folder.join(checked_name(name)?);
-                let hash = hash(&path).ok_or_else(|| format!("{name} is no longer in the extensions folder"))?;
-                inner.saved.allowed.insert(name.to_string(), hash);
+            let stopping = if let Some(descriptor) = descriptor {
+                if hash.is_some_and(|h| h != descriptor.hash) {
+                    return Err(format!("{} has changed since it was listed. Look at it again before allowing it.", descriptor.title));
+                }
+                inner.saved.allowed.insert(name.to_string(), descriptor.hash);
                 inner.errors.remove(name);
                 None
             } else {
@@ -245,10 +249,18 @@ impl Manager {
             stopping
         };
         if let Some(extension) = stopping {
-            extension.deactivate_within(DEACTIVATE_WAIT);
+            self.end(name, extension);
         }
         (self.changed)();
         Ok(())
+    }
+
+    /// Ends a running extension. One that doesn't end in time is stopped at
+    /// its next instruction and kept in `stopping` until its thread ends.
+    fn end(&self, name: &str, extension: Arc<Extension>) {
+        if !extension.deactivate_within(DEACTIVATE_WAIT) {
+            self.inner().stopping.insert(name.to_string(), extension);
+        }
     }
 
     /// Turns an allowed extension on or off.
@@ -273,10 +285,24 @@ impl Manager {
                 return Ok(());
             }
         }
+        {
+            let mut inner = self.inner();
+            inner.stopping.retain(|_, e| e.is_alive());
+            if inner.stopping.contains_key(name) {
+                return Err(format!("{} is still stopping. Try again in a moment.", descriptor.title));
+            }
+        }
         // Not under the lock: activate() may call back into the host.
         match Extension::activate(&descriptor, self.relay()) {
             Ok(extension) => {
                 let mut inner = self.inner();
+                // It may have ended itself already (vlc.deactivate() in
+                // activate()), before it could be found here to turn off.
+                if !extension.is_alive() {
+                    inner.saved.active.retain(|n| n != name);
+                    self.save(&inner);
+                    return Ok(());
+                }
                 inner.running.insert(name.to_string(), Arc::new(extension));
                 inner.errors.remove(name);
                 if !inner.saved.active.iter().any(|n| n == name) {
@@ -300,7 +326,7 @@ impl Manager {
             inner.running.remove(name)
         };
         if let Some(extension) = extension {
-            extension.deactivate_within(DEACTIVATE_WAIT);
+            self.end(name, extension);
         }
         Ok(())
     }

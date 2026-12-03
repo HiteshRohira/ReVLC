@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use sha2::{Digest, Sha256};
 
 pub use dialog::{DialogView, WidgetValue};
 pub use manager::{Listing, LogLine, Manager, MenuGroup};
@@ -70,6 +71,11 @@ pub struct Descriptor {
     pub shortdesc: Option<String>,
     pub url: Option<String>,
     pub capabilities: Capabilities,
+    /// The file as it was read, which is what runs: never read again after
+    /// its hash is checked against what the user allowed.
+    pub source: Arc<[u8]>,
+    /// The SHA-256 of `source`, in hex.
+    pub hash: String,
 }
 
 /// The extensions in a folder, and the files that could not be read as one.
@@ -215,6 +221,22 @@ impl Watch {
 /// crafted chunk can corrupt memory), no way to end the whole app, and no
 /// modules.
 const PRELUDE: &str = r#"
+-- Once a script is to stop, the error that stops it can't be caught: a
+-- pcall, xpcall or coroutine that caught it raises it again.
+do
+  local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
+  __revlc_stopping = nil
+  local function check(...)
+    if stopping() then error("the script took too long and was stopped", 0) end
+    return ...
+  end
+  pcall = function(...) return check(pcall_(...)) end
+  xpcall = function(...) return check(xpcall_(...)) end
+  if coroutine then
+    local resume = coroutine.resume
+    coroutine.resume = function(...) return check(resume(...)) end
+  end
+end
 require = function(name)
   error("module '" .. tostring(name) .. "' is not available: ReVLC extensions cannot load modules", 2)
 end
@@ -270,10 +292,14 @@ fn state(libs: StdLib, memory: usize, watch: &Arc<Watch>) -> Result<Lua, String>
     let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
     lua.set_memory_limit(memory).map_err(|e| e.to_string())?;
     let watching = watch.clone();
-    lua.set_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
+    // Global, so that coroutines the script makes are watched too.
+    lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
         if watching.over() { Err(mlua::Error::runtime("the script took too long and was stopped")) } else { Ok(VmState::Continue) }
     })
     .map_err(|e| e.to_string())?;
+    let watching = watch.clone();
+    let stopping = lua.create_function(move |_, ()| Ok(watching.over())).map_err(|e| e.to_string())?;
+    lua.globals().set("__revlc_stopping", stopping).map_err(|e| e.to_string())?;
     lua.load(PRELUDE).set_name("=prelude").exec().map_err(|e| e.to_string())?;
     Ok(lua)
 }
@@ -312,7 +338,8 @@ pub fn describe(path: &Path) -> Result<Descriptor, String> {
 
 fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, String> {
     let watch = Watch::new(limits.scan);
-    let source = source(path)?;
+    let source: Arc<[u8]> = source(path)?.into();
+    let hash = Sha256::digest(&source).iter().map(|b| format!("{b:02x}")).collect();
     let lua = state(StdLib::NONE, limits.memory, &watch)?;
     load(&lua, path, &source)?;
     let table: Value = call(&lua, "descriptor", ())?;
@@ -345,6 +372,8 @@ fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, String> {
         shortdesc: text("shortdesc"),
         url: text("url"),
         capabilities,
+        source,
+        hash,
     })
 }
 
@@ -544,7 +573,6 @@ fn prepared(
     leaving: &Arc<AtomicBool>,
     dialogs: &Rc<RefCell<dialog::Dialogs>>,
 ) -> Result<Lua, String> {
-    let source = source(&descriptor.path)?;
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::IO;
     let lua = state(libs, limits.memory, watch)?;
     let context = api::Context {
@@ -556,7 +584,7 @@ fn prepared(
         dialogs: dialogs.clone(),
     };
     api::install(&lua, &context).map_err(|e| e.to_string())?;
-    load(&lua, &descriptor.path, &source)?;
+    load(&lua, &descriptor.path, &descriptor.source)?;
     Ok(lua)
 }
 

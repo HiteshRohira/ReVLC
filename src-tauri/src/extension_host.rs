@@ -348,10 +348,11 @@ pub async fn extensions_list(player: Player) -> Result<Listing, String> {
     off_shared(player, |shared| shared.extensions.list()).await
 }
 
-/// Allows an extension to run, as its file is now, or takes that back.
+/// Allows an extension to run, as the user was shown it (`hash`, from the
+/// list), or takes that back.
 #[tauri::command]
-pub async fn extension_allow(player: Player, name: String, allowed: bool) -> Res {
-    off_shared(player, move |shared| shared.extensions.allow(&name, allowed)).await?
+pub async fn extension_allow(player: Player, name: String, allowed: bool, hash: Option<String>) -> Res {
+    off_shared(player, move |shared| shared.extensions.allow(&name, allowed, hash.as_deref())).await?
 }
 
 #[tauri::command]

@@ -101,7 +101,7 @@ const folders: Record<string, Json[]> = {
 /** The extensions folder: one with a menu, one run each time, one not allowed. */
 const extension = (name: string, title: string, more: Json = {}): Json => ({
   name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
-  trigger: false, allowed: true, changed: false, active: false, error: null, ...more,
+  trigger: false, allowed: true, changed: false, active: false, error: null, hash: `hash-${name}`, ...more,
 });
 const extensionList: Json[] = [
   extension("now_playing.lua", "Now Playing", { active: true }),

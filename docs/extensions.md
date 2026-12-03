@@ -40,10 +40,17 @@ extensions from people you trust.
 ReVLC adds a few limits VLC doesn't have:
 
 - Nothing runs until you allow it, and a changed file has to be allowed
-  again. (Listing the folder runs each script's `descriptor()` with no
-  libraries, as VLC does, to show its title.)
+  again. Allowing it allows the version listed: if the file changed in the
+  meantime, ReVLC says so and lists it again. What runs is the file as it
+  was read and checked, never read again afterwards. (Listing the folder
+  runs each script's `descriptor()` with no libraries, as VLC does, to
+  show its title.)
 - Each hook has 10 seconds, extended by `vlc.keep_alive()` and by waiting
-  on the network. A script that runs past that is stopped and turned off.
+  on the network. A script that runs past that is stopped and turned off;
+  `pcall` and coroutines can't catch that. A single long call into C (a
+  program started with `os.execute`, say) can't be interrupted: an
+  extension turned off during one ends when the call returns, and can't be
+  turned on again until then.
 - Each extension has 64 MB of Lua memory.
 - Compiled Lua (bytecode) is refused everywhere, since Lua 5.1 doesn't
   check it. `os.exit`, `string.dump`, `debug`, `package` and `require` are
@@ -82,7 +89,7 @@ call, reported under Messages.
 | `vlc.msg` | `dbg`, `info`, `warn`, `err` | |
 | `vlc` | `deactivate`, `keep_alive` | |
 | `vlc.input` | `is_playing`, `item`, `add_subtitle` | `item()` has `uri`, `name`, `duration`, `metas`, `is_preparsed`; `info` and `stats` are empty, `set_meta` does nothing |
-| `vlc.playlist` | `play`, `pause`, `stop`, `next`, `prev`, `status`, `add`, `enqueue`, `clear`, `current`, `goto`, `gotoitem`, `get`, `random`, `loop`, `repeat_` | Item ids are queue positions from 1. `get()` returns the queue as one node; items' `duration` is -1 |
+| `vlc.playlist` | `play`, `pause`, `stop`, `next`, `prev`, `status`, `add`, `enqueue`, `clear`, `current`, `goto`, `gotoitem`, `get`, `random`, `loop`, `repeat_` | Item ids are queue positions from 1. `get()` (or `get("root")`) is the root node, holding the queue as its "Playlist" node (`get("playlist")`, id 0) and an empty "Media Library" (`get("ml")`); items' `duration` is -1 |
 | `vlc.object` | `input`, `playlist`, `libvlc`, `vout`, `aout` | Stand-ins for `vlc.var` |
 | `vlc.var` | `get`, `set`, `inherit` | Input: `time` and `length` (µs), `position`, `rate`, `state`. Playlist: `random`, `loop`, `repeat`. `volume`. Other variables read as nil |
 | `vlc.volume` | `get`, `set`, `up`, `down` | 256 is 100% |

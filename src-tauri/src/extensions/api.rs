@@ -12,7 +12,7 @@ use mlua::{Lua, Table, Value, Variadic};
 
 use super::dialog::{Cell, Dialogs};
 use super::stream::{self, Reader};
-use super::{strings, Host, Level, Limits, Modes, NewItem, Status, Watch};
+use super::{strings, Host, Level, Limits, Modes, NewItem, QueueItem, Status, Watch};
 
 /// What every function of one extension's `vlc` table works with.
 pub(super) struct Context {
@@ -29,6 +29,11 @@ pub(super) struct Context {
 /// VLC's version, as `vlc.misc.version()` gives it: scripts compare it to
 /// decide which API to use, and ReVLC implements VLC 3's.
 const VLC_VERSION: &str = "3.0.21 ReVLC";
+/// The ids of `vlc.playlist.get()`'s nodes. Items' ids are their places in
+/// the queue, from 1, so the nodes' are 0 and below.
+const PLAYLIST_NODE: i64 = 0;
+const ROOT_NODE: i64 = -1;
+const LIBRARY_NODE: i64 = -2;
 
 /// How much `vlc.volume.up()` and `down()` change the volume per step, in
 /// VLC's units (256 is 100%), as VLC's default `volume-step`.
@@ -276,30 +281,52 @@ fn playlist(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     playlist.set("goto", go.clone())?;
     playlist.set("gotoitem", go)?;
     let h = cx.host.clone();
+    // As VLC 3: an item by id (a number, or a string of one), the "playlist"
+    // (or "normal") node, the "ml" ("media library") node, or with nothing
+    // or "root", the root node holding both. The queue is the playlist node;
+    // the media library is empty.
     playlist.set("get", lua.create_function(move |lua, which: Value| {
         let queue = h.queue();
-        match which {
-            Value::Number(_) | Value::Integer(_) => {
-                let id = number(lua, which)?.unwrap_or(0.0);
-                let index = id as usize;
-                match (id >= 1.0).then(|| queue.items.get(index - 1)).flatten() {
-                    Some(item) => Ok(Value::Table(queue_item(lua, index - 1, item)?)),
-                    None => Ok(Value::Nil),
-                }
+        let node = |id: i64, name: &str, items: &[QueueItem]| -> mlua::Result<Table> {
+            let node = lua.create_table()?;
+            node.set("id", id)?;
+            node.set("name", name)?;
+            node.set("flags", lua.create_table()?)?;
+            let children = lua.create_table()?;
+            for (i, item) in items.iter().enumerate() {
+                children.set(i + 1, queue_item(lua, i, item)?)?;
             }
-            _ => {
-                // The queue, as VLC's "playlist" node.
-                let node = lua.create_table()?;
-                node.set("id", 0)?;
-                node.set("name", "Playlist")?;
-                node.set("flags", lua.create_table()?)?;
-                let children = lua.create_table()?;
-                for (i, item) in queue.items.iter().enumerate() {
-                    children.set(i + 1, queue_item(lua, i, item)?)?;
-                }
-                node.set("children", children)?;
-                Ok(Value::Table(node))
+            node.set("children", children)?;
+            Ok(node)
+        };
+        let id = match &which {
+            Value::Number(_) | Value::Integer(_) => number(lua, which.clone())?,
+            Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()),
+            _ => None,
+        };
+        if let Some(id) = id {
+            let index = id as usize;
+            return match (id >= 1.0).then(|| queue.items.get(index - 1)).flatten() {
+                Some(item) => Ok(Value::Table(queue_item(lua, index - 1, item)?)),
+                None => Ok(Value::Nil),
+            };
+        }
+        let what = match &which {
+            Value::String(s) => s.to_str().map(|s| s.to_ascii_lowercase()).unwrap_or_default(),
+            _ => "root".to_string(),
+        };
+        match what.as_str() {
+            "playlist" | "normal" => Ok(Value::Table(node(PLAYLIST_NODE, "Playlist", &queue.items)?)),
+            "ml" | "media library" => Ok(Value::Table(node(LIBRARY_NODE, "Media Library", &[])?)),
+            "root" => {
+                let root = node(ROOT_NODE, "", &[])?;
+                let children: Table = root.get("children")?;
+                children.set(1, node(PLAYLIST_NODE, "Playlist", &queue.items)?)?;
+                children.set(2, node(LIBRARY_NODE, "Media Library", &[])?)?;
+                Ok(Value::Table(root))
             }
+            // A services discovery module's name, in VLC: none here.
+            _ => Ok(Value::Nil),
         }
     })?)?;
     type Mode = fn(&mut Modes) -> &mut bool;

@@ -38,7 +38,7 @@
 
   function allow(x: ExtensionInfo) {
     confirming = null;
-    act(() => extensions.allow(x.name, true));
+    act(() => extensions.allow(x.name, true, x.hash));
   }
 
   const byline = (x: ExtensionInfo) => [x.version && `Version ${x.version}`, x.author].filter(Boolean).join(" · ");

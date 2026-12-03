@@ -334,6 +334,90 @@ fn a_stuck_script_is_stopped_without_its_deactivate() {
 }
 
 #[test]
+fn pcall_and_coroutines_cannot_catch_the_stop() {
+    let dir = folder("pcall");
+    // Not even while listing the folder.
+    let path = script(&dir, "list.lua", "function descriptor() while true do pcall(function() while true do end end) end end");
+    let started = Instant::now();
+    let e = describe_within(&path, quick()).unwrap_err();
+    assert!(e.contains("took too long") && started.elapsed() < Duration::from_secs(5), "{e}");
+
+    let source = "function descriptor() return { title = 'P' } end\n\
+        function activate() vlc.msg.info(tostring(pcall(error, 'still works')), select(2, pcall(error, 'still works', 0))) end\n\
+        function deactivate() end\n\
+        function trigger_menu(id)\n\
+          while true do\n\
+            if id == 1 then pcall(function() while true do end end)\n\
+            elseif id == 2 then xpcall(function() while true do end end, function() return 'caught' end)\n\
+            else coroutine.resume(coroutine.create(function() while true do end end)) end\n\
+          end\n\
+        end";
+    for (id, how) in [(1, "pcall"), (2, "xpcall"), (3, "coroutine")] {
+        let d = describe(&script(&dir, "p.lua", source)).unwrap();
+        let host = Arc::new(Recorder::default());
+        let extension = Extension::activate_within(&d, host.clone(), quick()).unwrap();
+        extension.trigger_menu(id);
+        let waited = Instant::now();
+        while extension.is_alive() && waited.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!extension.is_alive(), "{how}");
+        assert_eq!(host.calls(), ["log Info false", "log Info still works", "log Error The extension took too long and was stopped.", "stopped p.lua"], "{how}");
+    }
+
+    // Turned off while caught in such a loop, with plenty of time left.
+    let d = describe(&script(&dir, "p.lua", source)).unwrap();
+    let limits = Limits { call: Duration::from_secs(60), ..quick() };
+    let extension = Extension::activate_within(&d, Arc::new(Recorder::default()), limits).unwrap();
+    extension.trigger_menu(1);
+    thread::sleep(Duration::from_millis(100));
+    assert!(!extension.deactivate_within(Duration::from_millis(200)));
+    assert!(extension.ended.wait(Duration::from_secs(5)), "the thread should end once cancelled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_runs_is_the_file_as_it_was_read() {
+    let dir = folder("read-once");
+    let path = script(&dir, "r.lua", "function descriptor() return { title = 'R' } end\nfunction activate() vlc.msg.info('one') end\nfunction deactivate() end");
+    let d = describe(&path).unwrap();
+    std::fs::write(&path, "function descriptor() return { title = 'R' } end\nfunction activate() vlc.msg.info('two') end\nfunction deactivate() end").unwrap();
+    let host = Arc::new(Recorder::default());
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(host.calls(), ["log Info one", "stopped r.lua"]);
+    assert_ne!(describe(&path).unwrap().hash, d.hash);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn playlist_get_gives_vlcs_nodes() {
+    let dir = folder("nodes");
+    let source = r#"
+function descriptor() return { title = "N" } end
+function activate()
+  local root = vlc.playlist.get()
+  vlc.msg.info(#root.children, root.children[1].name, #root.children[1].children, root.children[2].name, #root.children[2].children)
+  vlc.msg.info(vlc.playlist.get("root").children[1].name, #vlc.playlist.get("normal", false).children, vlc.playlist.get("ml").name)
+  vlc.msg.info(vlc.playlist.get("2").name, tostring(vlc.playlist.get("podcasts")))
+end
+function deactivate() end
+"#;
+    let d = describe(&script(&dir, "n.lua", source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    *host.queue.lock().unwrap() = Queue {
+        items: vec![QueueItem { uri: "file:///x.mkv".into(), name: "X".into() }, QueueItem { uri: "file:///y.mkv".into(), name: "Y".into() }],
+        current: Some(0),
+        modes: Modes::default(),
+    };
+    Extension::activate(&d, host.clone()).unwrap().deactivate();
+    assert_eq!(
+        host.calls(),
+        ["log Info 2", "log Info Playlist", "log Info 2", "log Info Media Library", "log Info 0", "log Info Playlist", "log Info 2", "log Info Media Library", "log Info Y", "log Info nil", "stopped n.lua"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn keep_alive_gives_a_long_hook_more_time() {
     let dir = folder("keep-alive");
     let source = "function descriptor() return { title = 'K' } end\n\
@@ -712,7 +796,7 @@ fn nothing_runs_until_allowed_and_a_changed_file_must_be_allowed_again() {
     assert!(manager.menus().is_empty());
     assert!(host.calls().is_empty());
 
-    manager.allow("on.lua", true).unwrap();
+    manager.allow("on.lua", true, None).unwrap();
     manager.set_active("on.lua", true).unwrap();
     assert_eq!(host.take(), ["log Info on"]);
     assert!(manager.list().extensions[0].active);
@@ -730,10 +814,10 @@ fn nothing_runs_until_allowed_and_a_changed_file_must_be_allowed_again() {
     manager.set_active("on.lua", false).unwrap();
     assert_eq!(host.take(), ["log Info off", "stopped on.lua"]);
     assert!(manager.set_active("on.lua", true).unwrap_err().contains("permission"));
-    manager.allow("on.lua", true).unwrap();
+    manager.allow("on.lua", true, None).unwrap();
     manager.set_active("on.lua", true).unwrap();
     // Taking the permission back turns it off.
-    manager.allow("on.lua", false).unwrap();
+    manager.allow("on.lua", false, None).unwrap();
     assert_eq!(host.take(), ["log Info on", "log Info off", "stopped on.lua"]);
     assert!(!manager.list().extensions[0].allowed);
     assert!(changes.load(Ordering::Relaxed) > 0);
@@ -746,7 +830,7 @@ fn extensions_that_were_on_start_again_unless_they_ended_themselves() {
     script(&dir.join("extensions"), "a.lua", ON);
     script(&dir.join("extensions"), "b.lua", ON);
     for name in ["a.lua", "b.lua"] {
-        manager.allow(name, true).unwrap();
+        manager.allow(name, true, None).unwrap();
         manager.set_active(name, true).unwrap();
     }
     manager.shutdown();
@@ -769,11 +853,45 @@ fn extensions_that_were_on_start_again_unless_they_ended_themselves() {
 }
 
 #[test]
+fn allowing_names_the_version_the_user_was_shown() {
+    let (manager, _, dir, _) = manager("allow-hash");
+    let path = script(&dir.join("extensions"), "on.lua", ON);
+    let shown = manager.list().extensions[0].hash.clone();
+    std::fs::write(&path, format!("{ON}\n-- swapped")).unwrap();
+    let e = manager.allow("on.lua", true, Some(&shown)).unwrap_err();
+    assert!(e.contains("changed since it was listed"), "{e}");
+    assert!(!manager.list().extensions[0].allowed);
+    let shown = manager.list().extensions[0].hash.clone();
+    manager.allow("on.lua", true, Some(&shown)).unwrap();
+    assert!(manager.list().extensions[0].allowed);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_that_ends_itself_while_starting_is_not_kept_on() {
+    let (manager, _, dir, changes) = manager("ends-at-once");
+    let source = "function descriptor() return { title = 'Once', capabilities = { 'menu' } } end\n\
+        function activate() vlc.deactivate() end\nfunction deactivate() end\nfunction menu() return {} end";
+    script(&dir.join("extensions"), "once.lua", source);
+    manager.allow("once.lua", true, None).unwrap();
+    for _ in 0..20 {
+        manager.set_active("once.lua", true).unwrap();
+        // Off, and saved as off (just after its thread has ended).
+        let saved = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(dir.join("extensions.json")).unwrap()).unwrap() };
+        wait_for(|| !manager.list().extensions[0].active && saved()["active"] == serde_json::json!([]));
+        let reopened = reopen(&dir, &Arc::new(Recorder::default()), &changes);
+        reopened.restore();
+        assert!(!reopened.list().extensions[0].active);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn trigger_only_extensions_run_once_when_chosen() {
     let (manager, host, dir, _) = manager("trigger-manager");
     script(&dir.join("extensions"), "t.lua", "function descriptor() return { title = 'T', capabilities = { 'trigger' } } end\nfunction trigger() vlc.playlist.next() end");
     assert!(manager.trigger("t.lua").unwrap_err().contains("permission"));
-    manager.allow("t.lua", true).unwrap();
+    manager.allow("t.lua", true, None).unwrap();
     let menus = manager.menus();
     assert_eq!((menus[0].trigger, menus[0].active), (true, false));
     assert!(manager.set_active("t.lua", true).unwrap_err().contains("each time"));
@@ -787,7 +905,7 @@ fn names_outside_the_extensions_folder_are_refused() {
     let (manager, _, dir, _) = manager("names");
     std::fs::write(dir.join("outside.lua"), ON).unwrap();
     for name in ["../outside.lua", "sub/x.lua", "x.txt", ""] {
-        assert!(manager.allow(name, true).is_err(), "{name}");
+        assert!(manager.allow(name, true, None).is_err(), "{name}");
         assert!(manager.set_active(name, true).is_err(), "{name}");
         assert!(manager.trigger(name).is_err(), "{name}");
     }

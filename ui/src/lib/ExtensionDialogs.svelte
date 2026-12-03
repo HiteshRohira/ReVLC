@@ -2,12 +2,12 @@
   import { X } from "@lucide/svelte";
   import { extensions, safeHtml, type ShownDialog, type Widget, type WidgetValue } from "./extensions.svelte";
 
-  // What each field holds now, and what the extension last set it to: a
-  // new value from the extension replaces what was typed, the same value
-  // again doesn't. Keyed by extension and widget id, since each extension
-  // numbers its widgets from 1.
+  // What each field holds now, and the revision of the extension's value
+  // it was last set from: when the extension changes the widget (even back
+  // to a value it had), its value replaces what was typed. Keyed by
+  // extension and widget id, since each extension numbers its widgets from 1.
   let fields = $state<Record<string, string | boolean | number[]>>({});
-  let sent: Record<string, string | boolean | number[]> = {};
+  let seen: Record<string, number> = {};
   const at = (d: ShownDialog, w: Widget) => `${d.extension}:${w.id}`;
 
   function serverValue(w: Widget): string | boolean | number[] | undefined {
@@ -23,8 +23,8 @@
         const value = serverValue(w);
         if (value === undefined) continue;
         const k = at(d, w);
-        if (JSON.stringify(sent[k]) !== JSON.stringify(value)) {
-          sent[k] = value;
+        if (seen[k] !== w.rev) {
+          seen[k] = w.rev;
           fields[k] = Array.isArray(value) ? [...value] : value;
         }
       }

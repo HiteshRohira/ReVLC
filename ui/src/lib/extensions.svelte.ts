@@ -18,6 +18,8 @@ export interface ExtensionInfo {
   changed: boolean;
   active: boolean;
   error: string | null;
+  /** The SHA-256 of the file as listed: allowing it names this. */
+  hash: string;
 }
 
 export interface Listing {
@@ -55,6 +57,8 @@ export interface Widget {
   values: [id: number, text: string][];
   selected: number[];
   animating: boolean;
+  /** Changes whenever the extension changes the widget; never reused. */
+  rev: number;
 }
 
 export interface DialogView {
@@ -111,7 +115,8 @@ class Extensions {
   list = () => invoke<Listing>("extensions_list");
   menus = () => invoke<MenuGroup[]>("extensions_menus");
   log = () => invoke<LogLine[]>("extensions_log");
-  allow = (name: string, allowed: boolean) => invoke("extension_allow", { name, allowed });
+  /** Allows the extension as listed (`hash`), or takes that back. */
+  allow = (name: string, allowed: boolean, hash?: string) => invoke("extension_allow", { name, allowed, hash: hash ?? null });
   setActive = (name: string, active: boolean) => invoke("extension_set_active", { name, active });
   trigger = (name: string) => invoke("extension_trigger", { name });
   menuItem = (name: string, id: number) => invoke("extension_menu_item", { name, id });
