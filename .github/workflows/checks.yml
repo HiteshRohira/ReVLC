@@ -1,8 +1,9 @@
-# Type-checks the UI and tests, and lints and tests the Rust side on all
-# supported platforms for code changes. Docs/site-only PRs still report a
-# required green gate without running the full matrix. Also runs on main
-# and in the merge queue. The release workflow calls this, with UI checks
-# and engine tests, before it builds anything.
+# Type-checks the UI and tests, and lints and tests the Rust side on Linux
+# for code changes (macOS and Windows are tested locally and built in
+# release.yml). Docs/site-only PRs still report a required green gate without
+# running the full checks. Also runs on main and in the merge queue. The
+# release workflow calls this, with UI checks and engine tests, before it
+# builds anything.
 name: Checks
 
 on:
@@ -53,11 +54,7 @@ jobs:
   checks:
     needs: scope
     if: needs.scope.outputs.run_app_checks == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, windows-latest, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
       run:
@@ -66,10 +63,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
+          # The hosted runner's Azure mirror can stall; see linux-build.yml.
+          [[ -f /etc/apt/apt-mirrors.txt ]] && echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
+          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 update
+          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 install -y \
+            libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
 
       - uses: actions/setup-node@v4
         with:
@@ -94,7 +95,6 @@ jobs:
         run: npm run check
 
       - name: Type-check the tests
-        if: runner.os == 'Linux'
         run: npx tsc -p tsconfig.tests.json
 
       # The Rust build embeds the built UI and bundles src-tauri/vlc. An
@@ -121,9 +121,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
+          [[ -f /etc/apt/apt-mirrors.txt ]] && echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
+          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 update
+          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 install -y \
+            libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -162,7 +166,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require the full matrix when app checks are in scope
+      - name: Require app checks when in scope
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_APP_CHECKS: ${{ needs.scope.outputs.run_app_checks }}
