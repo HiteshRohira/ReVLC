@@ -9,6 +9,7 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test:site": "node --test site/*.test.js",
+    "test:unit": "node --test tests/unit/*.test.ts",
     "tauri": "tauri",
     "prepare:vlc": "bash scripts/prepare-libvlc.sh",
     "build:app": "bash scripts/build-app.sh",

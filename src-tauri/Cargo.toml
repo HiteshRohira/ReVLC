@@ -25,8 +25,9 @@ dunce = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 lofty = "0.25"
 tauri-plugin-updater = "2"
-# Analytics; the same HTTP and TLS crates the updater uses.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "system-proxy"] }
+# Analytics and seek bar previews of web videos; the same HTTP and TLS
+# crates the updater uses.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "json", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }
 

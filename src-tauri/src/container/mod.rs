@@ -8,14 +8,15 @@
 pub mod audio;
 pub mod mkv;
 pub mod mp4;
+pub mod source;
 
-use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::engine::{Chapter, MediaMeta};
+pub use source::Source;
 
 /// Maximum single video packet size we will read from a container (32 MiB),
 /// guarding against corrupt size fields causing unbounded allocations.
@@ -115,14 +116,18 @@ pub struct IndexedMedia {
 /// Reusable reader that keeps one file handle open while reading keyframe
 /// packets for an active preview session.
 pub struct PacketReader {
-    file: File,
+    file: Source,
     file_len: u64,
 }
 
 impl PacketReader {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    /// Opens a local path or an `http(s)://` URL (see [`Source::open`]).
+    pub fn open(uri: &str) -> Result<Self, String> {
+        Self::from_source(Source::open(uri)?)
+    }
+
+    pub fn from_source(file: Source) -> Result<Self, String> {
+        let file_len = file.len();
         Ok(Self { file, file_len })
     }
 
@@ -184,20 +189,35 @@ pub fn parse_metadata(path: &Path, art_dir: &Path) -> Option<MediaMeta> {
 /// Parses container headers, metadata, chapters, and video keyframe index
 /// tables for MP4/MOV and Matroska/WebM files without spawning a decoder.
 pub fn index_video(path: &Path) -> Result<IndexedMedia, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    index_source(Source::file(path)?, ext_lower(path).as_deref())
+}
+
+/// Like [`index_video`], for a local path or an `http(s)://` URL.
+pub fn index_video_uri(uri: &str) -> Result<IndexedMedia, String> {
+    if !source::is_http(uri) {
+        return index_video(Path::new(uri));
+    }
+    // The extension of the URL's path, without its query or fragment.
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let name = path.rsplit('/').next().unwrap_or("");
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    index_source(Source::open(uri)?, ext.as_deref())
+}
+
+fn index_source(mut source: Source, ext: Option<&str>) -> Result<IndexedMedia, String> {
     let mut header = [0u8; 12];
-    let n = file.read(&mut header).map_err(|e| e.to_string())?;
-    drop(file);
+    let n = source.read(&mut header).map_err(|e| e.to_string())?;
+    source.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     if n >= 4 && header[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-        return mkv::index(path);
+        return mkv::index_source(source);
     }
     if n >= 8 && matches!(&header[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide" | b"skip" | b"pnot") {
-        return mp4::index(path);
+        return mp4::index_source(source);
     }
     // Fallback to extension sniff if magic header was unusual.
-    match ext_lower(path).as_deref() {
-        Some(e) if MP4_EXTS.contains(&e) => mp4::index(path),
-        Some(e) if MKV_EXTS.contains(&e) => mkv::index(path),
+    match ext {
+        Some(e) if MP4_EXTS.contains(&e) => mp4::index_source(source),
+        Some(e) if MKV_EXTS.contains(&e) => mkv::index_source(source),
         _ => Err("unsupported container for pure-Rust indexing".into()),
     }
 }
@@ -314,7 +334,7 @@ mod tests {
             assert_eq!((t.width, t.height), (1920, 1080));
             assert!(!t.extradata.is_empty(), "avcC extradata");
             assert!(!t.keyframes.is_empty(), "keyframes indexed");
-            let mut pr = PacketReader::open(&mp4).unwrap();
+            let mut pr = PacketReader::from_source(Source::file(&mp4).unwrap()).unwrap();
             let pkt = pr.read_keyframe(t, &t.keyframes[0]).unwrap();
             assert!(!pkt.is_empty());
         }
@@ -337,7 +357,7 @@ mod tests {
             assert_eq!(t.codec, VideoCodec::H264);
             assert!(!t.extradata.is_empty(), "CodecPrivate");
             assert!(!t.keyframes.is_empty(), "Cues keyframes");
-            let mut pr = PacketReader::open(&mkv).unwrap();
+            let mut pr = PacketReader::from_source(Source::file(&mkv).unwrap()).unwrap();
             let pkt = pr.read_keyframe(t, &t.keyframes[0]).unwrap();
             assert!(!pkt.is_empty());
             let meta = parse_metadata(&mkv, &art).expect("mkv parse_metadata");

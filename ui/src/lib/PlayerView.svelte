@@ -7,8 +7,10 @@
   import SettingsMenu from "./SettingsMenu.svelte";
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
+  import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
   import { modKey } from "./platform";
+  import { videoClick, videoDoubleClick } from "./videoClick";
 
   // `menusWidth`: room to leave after the back button for the Windows and Linux menus.
   let { hidden, onfullscreen, onadd, menusWidth = 0 }: { hidden: boolean; onfullscreen: () => void; onadd: () => void; menusWidth?: number } = $props();
@@ -16,8 +18,11 @@
   const s = $derived(player.state);
   const VolumeIcon = $derived(s.muted || s.volume === 0 ? VolumeX : s.volume < 50 ? Volume1 : Volume2);
   // Placeholder names like "Chapter 01" add nothing next to the title.
+  // Chapters turned off for the seek bar are off here too.
   const chapterName = $derived(
-    player.chapters.length > 1 && player.chapter && !genericChapter(player.chapter.name) ? player.chapter.name : null,
+    settings.value?.seekbarChapters !== false && player.chapters.length > 1 && player.chapter && !genericChapter(player.chapter.name)
+      ? player.chapter.name
+      : null,
   );
   const subtitlesOn = $derived(player.tracks.subtitleCurrent !== -1 && player.tracks.subtitles.length > 0);
   let menusEl = $state<HTMLDivElement>();
@@ -71,16 +76,17 @@
   <div class="loading" aria-hidden="true"><div class="ring"></div></div>
 {/if}
 
-<!-- Covers the video while the controls show, so it takes clicks on the video too. -->
+<!-- Covers the video while the controls show, so it takes clicks on the video too:
+     a click plays or pauses, a double click goes fullscreen. -->
 <div
   class="player"
   class:hidden
   role="presentation"
-  onclick={(e) => e.target === e.currentTarget && player.closeStrip?.()}
-  ondblclick={(e) => e.target === e.currentTarget && onfullscreen()}
+  onclick={videoClick}
+  ondblclick={(e) => videoDoubleClick(e, onfullscreen)}
 >
   {#if !player.showsVideo}
-    <div class="audio">
+    <div class="audio" data-backdrop>
       {#if !spinner}
         <Music2 size={56} strokeWidth={1.5} />
         <h1>{cleanTitle(player.current?.title ?? "")}</h1>
@@ -154,6 +160,12 @@
   }
   .player.hidden {
     opacity: 0;
+  }
+  /* The hidden controls don't take clicks, but the video still does: a
+     press that wakes the controls and its release then land on the same
+     element, so they make a click (that pauses). */
+  .player.hidden .top,
+  .player.hidden .bottom {
     pointer-events: none;
   }
   .top {

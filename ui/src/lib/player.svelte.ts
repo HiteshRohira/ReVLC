@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listenHere as listen } from "./events";
 import { settings } from "./settings.svelte";
+import { releaseTitle } from "./releaseName";
 
 export type PlayState = "idle" | "opening" | "buffering" | "playing" | "paused" | "stopped" | "ended" | "error";
 export type Repeat = "off" | "all" | "one";
@@ -497,6 +498,10 @@ class Player {
         if (s.ready.has(e.payload.k)) this.scrubVersion++;
         else this.scrub = { ...s, ready: new Set(s.ready).add(e.payload.k) };
       }),
+      listen<{ run: number }>("player://scrub-failed", (e) => {
+        if (this.scrub?.run === e.payload.run) this.scrub = null;
+        else if (this.#scrubPreparing) this.#scrubFailed = e.payload.run;
+      }),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
       listen<string>("library://thumb", () => {
         this.thumbVersion++;
@@ -529,6 +534,8 @@ class Player {
   #scrubEpoch = 0;
   #scrubPreparing = false;
   #scrubPending = new Map<number, number[]>();
+  /** A run that made no previews at all, told while `scrub_prepare` was in flight. */
+  #scrubFailed: number | null = null;
 
   /** Starts making seek bar preview frames for what's playing (none when off or not a local video). */
   async prepareScrub() {
@@ -536,11 +543,12 @@ class Player {
     this.scrub = null;
     this.#scrubPreparing = true;
     this.#scrubPending.clear();
+    this.#scrubFailed = null;
     try {
       const info = await invoke<{ run: number; prefix: string; step: number; ready: number[] } | null>("scrub_prepare");
       if (epoch !== this.#scrubEpoch) return;
       this.#scrubPreparing = false;
-      if (!info) {
+      if (!info || info.run === this.#scrubFailed) {
         this.#scrubPending.clear();
         return;
       }
@@ -929,9 +937,11 @@ export function isSubtitle(path: string) {
 
 const MEDIA_EXT = /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|mpg|mpeg|wmv|flv|ogv|3gp|vob|mp3|m4a|aac|flac|wav|ogg|opus|wma|aiff)$/i;
 
-/** A display title: file names lose their extension. */
+/** A display title: file names lose their extension, and release names
+ *  ("Anora 2024 UHD BluRay 1080p …") their tags. */
 export function cleanTitle(title: string) {
-  return title.replace(MEDIA_EXT, "");
+  const name = title.replace(MEDIA_EXT, "");
+  return releaseTitle(name) ?? name;
 }
 
 /** libVLC calls the "no track" entry "Disable". */

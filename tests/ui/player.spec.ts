@@ -172,6 +172,75 @@ test("Space after clicking a button still pauses", async ({ page }) => {
   expect(await calls(page, "set_muted")).toHaveLength(1);
 });
 
+test("a click on the video pauses; a double click goes fullscreen without pausing", async ({ page }) => {
+  const video = page.locator(".player");
+  await video.click({ position: { x: 640, y: 400 } });
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  await video.dblclick({ position: { x: 640, y: 400 } });
+  await expect.poll(() => calls(page, "plugin:window|set_fullscreen")).toEqual([expect.objectContaining({ value: true })]);
+  // The pause waits to see whether a second click follows; it never comes.
+  await page.waitForTimeout(500);
+  expect(await calls(page, "toggle_pause")).toHaveLength(1);
+});
+
+test("a click on the video pauses after the controls have faded, without moving the mouse first", async ({ page }) => {
+  await page.mouse.move(640, 400);
+  // The controls fade after 2.5 s without the mouse moving.
+  await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+});
+
+test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
+  await page.locator(".player").click({ position: { x: 640, y: 400 } });
+  await expect(page.getByRole("menu", { name: "Settings" })).toHaveCount(0);
+  await page.waitForTimeout(500);
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
+test("the title-bar menus can be hidden while playing", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
+  await page.getByRole("button", { name: "Video", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^Hide Menus While Playing/ }).click();
+  await expect(page.getByRole("button", { name: "Media", exact: true })).toHaveCount(0);
+  expect((await calls(page, "settings_set")).at(-1)).toMatchObject({ settings: { playerMenus: false } });
+  // The title moves up next to the back button.
+  const back = (await page.getByRole("button", { name: "Back to home" }).boundingBox())!;
+  const title = (await page.locator(".top .title").boundingBox())!;
+  expect(title.x - (back.x + back.width)).toBeLessThan(20);
+  // Settings brings them back.
+  await page.evaluate(() => window.__mock.setSettings({ playerMenus: true }));
+  await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
+});
+
+test("chapters turned off leave the title and the seek preview alone too", async ({ page }) => {
+  const title = page.locator(".top .title");
+  const seek = page.getByRole("slider", { name: "Seek" });
+  const box = (await seek.boundingBox())!;
+  // Into the second chapter, "The chase" (5:00 of 9:56).
+  const hoverChase = () => page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2);
+  await expect(title).toContainText("Opening");
+  await hoverChase();
+  await expect(page.locator(".seek .hint")).toContainText("The chase");
+  // The chapter sits on the time's line, not on a row of its own under it.
+  const time = (await page.locator(".seek .hint .tnum").boundingBox())!;
+  const chapter = (await page.locator(".seek .hint .ch").boundingBox())!;
+  expect(Math.abs(chapter.y - time.y)).toBeLessThan(2);
+  expect(chapter.x).toBeGreaterThan(time.x);
+  await expect(page.locator(".seek .hint .label")).toHaveText(/^\d+:\d\d · The chase$/);
+  await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: false }));
+  await expect(title).not.toContainText("Opening");
+  await hoverChase();
+  await expect(page.locator(".seek .hint")).toBeVisible();
+  await expect(page.locator(".seek .hint")).not.toContainText("The chase");
+  await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: true }));
+  await expect(title).toContainText("Opening");
+});
+
 test("a resume offer continues from where it says", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
   await expect(page.getByText("Continue from 2:00?")).toBeVisible();
@@ -292,6 +361,33 @@ test("seek bar hover renders in-memory preview over custom protocol and focuses 
   await expect(preview).toBeVisible();
   await expect(preview).toHaveAttribute("src", /^http:\/\/scrub\.localhost\/7\/149\.jpg\?v=\d+$/);
   await expect.poll(() => preview.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(16);
+  await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
+});
+
+test("a video that makes no previews goes back to showing just the time", async ({ page }) => {
+  await page.evaluate(() => {
+    window.__mock.scrubPrepare = () => ({ run: 8, prefix: "http://scrub.localhost/8/", step: 2000, ready: [] });
+  });
+  await page.evaluate(() =>
+    window.__mock.emit("player://playlist", {
+      items: [{ uri: "https://example.com/film.mkv", title: "film.mkv" }],
+      current: 0,
+      repeat: "off",
+      shuffle: false,
+    }),
+  );
+  await expect.poll(async () => (await calls(page, "scrub_prepare")).length, { timeout: 6000 }).toBeGreaterThanOrEqual(1);
+  await page.mouse.move(100, 100);
+  await page.getByRole("slider", { name: "Seek" }).hover();
+  await expect(page.getByRole("status", { name: "Making preview" })).toBeVisible();
+
+  // The core finds it can't make any (no range requests, say).
+  await page.evaluate(() => window.__mock.emit("player://scrub-failed", { run: 8 }));
+  await page.mouse.move(100, 100);
+  await page.getByRole("slider", { name: "Seek" }).hover();
+  const tip = page.locator(".seek .hint");
+  await expect(tip).toBeVisible();
+  await expect(tip).not.toHaveClass(/framed/);
   await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
 });
 
