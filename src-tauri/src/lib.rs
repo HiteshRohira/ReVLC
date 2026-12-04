@@ -10,6 +10,7 @@ mod keyframes;
 mod library;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod machine;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menu;
 mod meta;
 mod network;
@@ -41,6 +42,8 @@ mod surface_macos;
 mod surface_windows;
 #[cfg(windows)]
 mod system_windows;
+#[cfg(windows)]
+mod webview_windows;
 mod updater;
 mod vlc;
 mod webcache;
@@ -84,6 +87,8 @@ trait UiEvents: Send + Sync {
     /// Sends an event to the window `label` only.
     fn emit_to_json(&self, label: &str, event: &str, payload: serde_json::Value);
     fn exit(&self, code: i32);
+    /// Hints the platform webview to enter or leave low-memory mode (Windows WebView2).
+    fn set_window_memory_low(&self, _label: &str, _low: bool) {}
 }
 
 impl UiEvents for AppHandle {
@@ -97,6 +102,11 @@ impl UiEvents for AppHandle {
 
     fn exit(&self, code: i32) {
         AppHandle::exit(self, code);
+    }
+
+    #[cfg(windows)]
+    fn set_window_memory_low(&self, label: &str, low: bool) {
+        webview_windows::set_label_memory_low(self, label, low);
     }
 }
 
@@ -586,6 +596,10 @@ impl Session {
     /// so it can run before the app quits when this was the last window.
     fn begin_close(&self, why: &'static str) {
         self.closing.store(true, Ordering::Release);
+        #[cfg(any(target_os = "macos", windows))]
+        if self.label == roster::MAIN {
+            signal_direct_first_frame();
+        }
         self.save_progress(false);
         self.quality().close(why);
     }
@@ -983,6 +997,7 @@ impl Session {
         self.subtitles().clear();
         let result = self.engine.open(uri, &item.options, item.trusted);
         if result.is_ok() {
+            self.ui.set_window_memory_low(&self.label, false);
             self.plan_track_restore(uri, true);
         } else {
             *self.track_restore() = None;
@@ -1029,6 +1044,7 @@ impl Session {
         self.engine.stop();
         self.thumbs.wake.notify_all();
         self.emit_state();
+        self.ui.set_window_memory_low(&self.label, true);
     }
 
     /// Adds paths or URLs to the playlist, optionally starting the first
@@ -1879,18 +1895,21 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         {
             core.restore_volume();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if core.label == roster::MAIN
             && matches!(first.kind, EventKind::Vout | EventKind::Error | EventKind::EndReached)
         {
             signal_direct_first_frame();
         }
-        // Let bursts of events (e.g. opening a file) arrive, then handle them together.
-        thread::sleep(Duration::from_millis(20));
+        // Let bursts of events arrive together, except immediate playback/frame
+        // transitions where 20 ms adds directly to perceived start/pause latency.
+        if !matches!(first.kind, EventKind::Vout | EventKind::Playing | EventKind::Paused) {
+            thread::sleep(Duration::from_millis(20));
+        }
         let batch: Vec<EngineEvent> = std::iter::once(first).chain(rx.try_iter()).collect();
         let events: Vec<EventKind> = batch.iter().map(|e| e.kind).collect();
         let has = |ty: EventKind| events.contains(&ty);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if core.label == roster::MAIN
             && (has(EventKind::Vout) || has(EventKind::Error) || has(EventKind::EndReached))
         {
@@ -2864,7 +2883,7 @@ fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, keys);
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -2958,26 +2977,7 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
 /// the other editing keys aren't browser shortcuts and keep working.
 #[cfg(windows)]
 fn quiet_webview(window: &tauri::WebviewWindow) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    };
-    use windows::core::Interface;
-    let _ = window.with_webview(|webview| unsafe {
-        let Ok(settings) = webview.controller().CoreWebView2().and_then(|core| core.Settings()) else { return };
-        if let Ok(s) = settings.cast::<ICoreWebView2Settings3>() {
-            let _ = s.SetAreBrowserAcceleratorKeysEnabled(false);
-        }
-        if let Ok(s) = settings.cast::<ICoreWebView2Settings4>() {
-            let _ = s.SetIsGeneralAutofillEnabled(false);
-            let _ = s.SetIsPasswordAutosaveEnabled(false);
-        }
-        if let Ok(s) = settings.cast::<ICoreWebView2Settings5>() {
-            let _ = s.SetIsPinchZoomEnabled(false);
-        }
-        if let Ok(s) = settings.cast::<ICoreWebView2Settings6>() {
-            let _ = s.SetIsSwipeNavigationEnabled(false);
-        }
-    });
+    webview_windows::quiet(window.as_ref());
 }
 
 /// Fetches installed font families, hopping onto the main thread on macOS/Linux
@@ -4077,7 +4077,15 @@ fn open_player_as(
             let sp_win = perf::Span::start("open_player_create_window");
             let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).cloned().ok_or("main window missing from tauri.conf")?;
             config.label = label.to_string();
-            let window = WebviewWindowBuilder::from_config(app, &config).and_then(|b| b.build()).map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let browser_args = webview_windows::additional_browser_args();
+            let window = WebviewWindowBuilder::from_config(app, &config)
+                .and_then(|b| {
+                    #[cfg(windows)]
+                    let b = b.additional_browser_args(&browser_args);
+                    b.build()
+                })
+                .map_err(|e| e.to_string())?;
             *built = Some(window.clone());
             sp_win.end_with(serde_json::json!({ "label": label }));
             window
@@ -4179,7 +4187,18 @@ fn close_player(app: &AppHandle, shared: &Arc<Shared>, label: &str) -> bool {
                 let label = session.label.clone();
                 let _ = app.run_on_main_thread(move || drop(SURFACES.with(|s| s.borrow_mut().remove(&label))));
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            if !last {
+                let busy: Vec<String> = session
+                    .shared
+                    .sessions()
+                    .into_iter()
+                    .filter(|s| s.is_busy())
+                    .map(|s| s.label.clone())
+                    .collect();
+                webview_windows::trim_idle_windows(&app, &busy);
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             let _ = app;
         });
     }
@@ -4205,6 +4224,8 @@ fn forget_player(shared: &Shared, label: &str) -> (Option<Arc<Session>>, bool) {
 /// so libVLC isn't left drawing into a window that's gone, then closes it.
 fn close_window_gracefully(window: tauri::Window, shared: Arc<Shared>) {
     let session = leave_roster(&shared, window.label());
+    #[cfg(windows)]
+    webview_windows::prepare_close(&window);
     thread::spawn(move || {
         if let Some(session) = session {
             session.stop();
@@ -4312,7 +4333,7 @@ fn hand_over(app: &AppHandle, shared: &Arc<Shared>, files: Vec<String>, options:
             match open_handed_over(&app, &shared, hand_over) {
                 // Shows the window they went to, which may be a new one.
                 Ok(session) => {
-                    if let Some(window) = app.get_webview_window(&session.label) {
+                    if let Some(window) = app.get_window(&session.label) {
                         let _ = window.unminimize();
                         let _ = window.set_focus();
                     }
@@ -4502,15 +4523,15 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
     Some((boot_rx, handle))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 static DIRECT_FIRST_FRAME: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn direct_first_frame_gate() -> &'static (Mutex<bool>, Condvar) {
     DIRECT_FIRST_FRAME.get_or_init(|| (Mutex::new(false), Condvar::new()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn signal_direct_first_frame() {
     let (lock, cv) = direct_first_frame_gate();
     let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4518,6 +4539,35 @@ fn signal_direct_first_frame() {
         *ready = true;
         cv.notify_all();
     }
+}
+
+#[cfg(windows)]
+fn attach_windows_direct_webview(window: tauri::Window, width: f64, height: f64, init_script: String) {
+    let _ = thread::Builder::new().name("attach-webview-main".into()).spawn(move || {
+        let (lock, cv) = direct_first_frame_gate();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*guard {
+            let _ = cv.wait_timeout_while(guard, Duration::from_millis(250), |ready| !*ready);
+        }
+        let sp_child = perf::Span::start("direct_add_webview_child");
+        let browser_args = webview_windows::additional_browser_args();
+        let built = retry_while_busy(Duration::from_secs(10), Duration::from_millis(250), || {
+            let mut wb = tauri::webview::WebviewBuilder::new(roster::MAIN, tauri::WebviewUrl::App("index.html".into()))
+                .auto_resize()
+                .transparent(true)
+                .background_color(tauri::window::Color(0, 0, 0, 0))
+                .additional_browser_args(&browser_args);
+            if !init_script.is_empty() {
+                wb = wb.initialization_script(&init_script);
+            }
+            window.add_child(wb, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(width, height))
+        });
+        sp_child.end();
+        match built {
+            Ok(wv) => webview_windows::quiet(&wv),
+            Err(e) => eprintln!("revlc: could not attach main webview: {e}"),
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -4765,7 +4815,216 @@ fn setup(
     #[cfg(not(target_os = "macos"))]
     let _ = direct_overlay_script;
 
+    // On Windows, load BootData (settings + history) up front (~1 ms) so both
+    // Home and Direct launches get zero-IPC window.__REVLC_BOOT__ hydration,
+    // and avoid running libVLC DLL loading concurrently with window/WebView2
+    // creation (which triggers Windows LdrpLoaderLock contention).
+    #[cfg(windows)]
+    let win_boot = {
+        let resource_dir = app.path().resource_dir().ok();
+        let data_dir = app.path().app_data_dir()?;
+        let cache_dir = app.path().app_cache_dir()?;
+        let sp_boot = perf::Span::start("setup_boot_json");
+        let (settings, settings_damaged) = Settings::load(&data_dir);
+        let history = History::load(data_dir.clone(), cache_dir.clone());
+        let args: Vec<String> = std::env::var("REVLC_VLC_ARGS").unwrap_or_default().split_whitespace().map(String::from).collect();
+        let mut cli = cli::parse(std::env::args().skip(1));
+        if let Ok(cwd) = std::env::current_dir() {
+            cli.resolve_paths(&cwd);
+        }
+        let startup_volume = args.iter().chain(&cli.vlc_args).any(|a| sets_volume(a));
+        let boot = BootData {
+            settings: settings.clone(),
+            defaults: Settings::default(),
+            history: history.list(),
+            has_launch_files: !cli.files.is_empty(),
+        };
+        sp_boot.end();
+        (resource_dir, data_dir, cache_dir, settings, settings_damaged, history, args, cli, startup_volume, boot)
+    };
+
+    #[cfg(windows)]
+    if !win_boot.7.files.is_empty() {
+        let (resource_dir, data_dir, cache_dir, settings, settings_damaged, history, args, cli, startup_volume, boot) = win_boot;
+        let init_script = build_init_script(Some(&boot));
+        // Direct file launch on Windows:
+        // 1. Create bare native window + video HWND first (~35 ms, no LdrpLoaderLock contention).
+        // 2. Load libVLC sequentially (~26 ms with plugins.dat) and start playback immediately.
+        // 3. Attach transparent WebView2 overlay after EventKind::Vout (250 ms fallback).
+        let sp_nwin = perf::Span::start("early_native_window");
+        let config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
+        let mut wb = tauri::Window::builder(app, roster::MAIN)
+            .title(&config.title)
+            .inner_size(config.width, config.height)
+            .decorations(config.decorations)
+            .background_color(tauri::window::Color(0, 0, 0, 255));
+        if let (Some(mw), Some(mh)) = (config.min_width, config.min_height) {
+            wb = wb.min_inner_size(mw, mh);
+        }
+        let win = wb.build()?;
+        sp_nwin.end();
+        let video_hwnd = surface_windows::attach(win.hwnd()?.0)?;
+        perf::mark("surface_attached", None, serde_json::json!({ "label": roster::MAIN, "direct": true }));
+
+        updater::start(app.handle());
+        let languages = preferred_languages();
+        let sp_vlc = perf::Span::start("setup_vlc_load");
+        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        sp_vlc.end();
+        let settings = match &engine {
+            Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
+            Err(_) => settings,
+        };
+        telemetry::start(&data_dir, settings.analytics, engine.as_ref().map_or("unavailable", |v| v.version()));
+        let sp_stores = perf::Span::start("setup_stores_load");
+        let library = Library::load(&data_dir);
+        let meta = MetaCache::load(&cache_dir);
+        let bookmarks = Bookmarks::load(&data_dir);
+        let playlists = Playlists::load(&data_dir);
+        let servers = Servers::load(&data_dir);
+        let radio = Favorites::load(&data_dir);
+        let vol = load_volume(&data_dir);
+        sp_stores.end();
+
+        let engine: Arc<dyn Engine> = match engine {
+            Ok(vlc) => Arc::new(vlc),
+            Err(e) => {
+                telemetry::capture("engine_failed", serde_json::json!({ "stage": e.stage }));
+                eprintln!("revlc: {}", e.message);
+                app.manage(Players(Err(e.message)));
+                signal_direct_first_frame();
+                attach_windows_direct_webview(win, config.width, config.height, init_script);
+                sp_setup.end();
+                return Ok(());
+            }
+        };
+
+        let (history_saves, history_rx) = mpsc::channel();
+        let app_handle = app.handle().clone();
+        let shared = Arc::new(Shared {
+            engine,
+            ui: Arc::new(app_handle.clone()),
+            history: Mutex::new(history),
+            settings: Mutex::new(settings.clone()),
+            languages,
+            fonts: OnceLock::new(),
+            library: Mutex::new(library),
+            thumbs: Thumbnails::default(),
+            meta_scanner: MetaScanner::default(),
+            thumbs_dir: cache_dir.join("thumbs"),
+            embedded_art_dir: cache_dir.join("embedded"),
+            scrub_dir: cache_dir.join("scrub"),
+            scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
+            meta: Mutex::new(meta),
+            bookmarks: Mutex::new(bookmarks),
+            playlists: Mutex::new(playlists),
+            servers: Mutex::new(servers),
+            radio: Mutex::new(radio),
+            library_scan: Mutex::default(),
+            history_saves,
+            history_write: Mutex::default(),
+            settings_change: Mutex::default(),
+            volume: AtomicI32::new(vol),
+            volume_save_queued: AtomicBool::new(false),
+            volume_write_scheduled: AtomicBool::new(false),
+            startup_volume,
+            volume_frozen: AtomicBool::new(false),
+            volume_publish: Mutex::default(),
+            volume_write: Mutex::default(),
+            registry: Mutex::default(),
+            routing: Mutex::default(),
+            network_users: Mutex::default(),
+            hand_overs: Mutex::default(),
+            data_dir,
+        });
+        let scrub_dir = shared.scrub_dir.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            scrub::prune(&scrub_dir);
+        });
+        let thumb_workers = thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 3));
+        for i in 0..thumb_workers {
+            let thumbs = shared.clone();
+            thread::Builder::new().name(format!("thumbnails-{i}")).spawn(move || make_thumbnails(thumbs))?;
+        }
+        let meta_workers = thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
+        for i in 0..meta_workers {
+            let scanner = shared.clone();
+            thread::Builder::new().name(format!("meta-scan-{i}")).spawn(move || scan_metadata_worker(scanner))?;
+        }
+        let saver = shared.clone();
+        thread::Builder::new().name("history".into()).spawn(move || {
+            while history_rx.recv().is_ok() {
+                history_rx.try_iter().for_each(drop);
+                let _ = saver.write_history(true);
+            }
+        })?;
+        app.manage(Players(Ok(shared.clone())));
+
+        let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit };
+        let label = shared.registry().windows.open();
+        let session = {
+            let _changing = shared.settings_change.lock().unwrap_or_else(|e| e.into_inner());
+            let s = shared.settings().clone();
+            let engine = shared.new_player(&s)?;
+            let session = Arc::new(Session::new(shared.clone(), label.clone(), engine, &launch));
+            shared.registry().sessions.insert(label.clone(), session.clone());
+            session
+        };
+        let (tx, rx) = mpsc::channel();
+        session.engine.subscribe(tx);
+        let pump = session.clone();
+        thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
+        session.engine.set_hwnd(video_hwnd);
+        session.ready.store(true, Ordering::Release);
+        let open_res = session.add_with_options(launch.files, true, &launch.media_options);
+        if let Err(e) = &open_res {
+            session.notice("error", e.clone());
+        }
+        if open_res.is_err() || session.playlist().items.is_empty() {
+            signal_direct_first_frame();
+        }
+        attach_windows_direct_webview(win, config.width, config.height, init_script);
+
+        if !cli.ignored.is_empty() {
+            session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
+        }
+        if !shared.engine.rejected_args().is_empty() {
+            session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        }
+        let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
+        if let Some(d) = &settings_damaged {
+            session.notice("error", format!("Your settings couldn't be read, so they're back to the defaults, with usage statistics off.{}", kept(d)));
+        }
+        if let Some(d) = shared.bookmarks().damaged.take() {
+            session.notice("error", format!("Your bookmarks couldn't be read, so they start empty.{}", kept(&d)));
+        }
+        if let Some(d) = shared.library().damaged.take() {
+            session.notice("error", format!("Your library folders couldn't be read, so the library starts empty.{}", kept(&d)));
+        }
+        let early = std::mem::take(&mut *EARLY_OPENS.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Err(e) = session.add(early, true) {
+            session.notice("error", e);
+        }
+        {
+            let mut early = EARLY_HAND_OVERS.lock().unwrap_or_else(|e| e.into_inner());
+            for HandOver { files, options } in early.take().unwrap_or_default() {
+                hand_over(&app_handle, &shared, files, options);
+            }
+        }
+        sp_setup.end();
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    let (boot_data, win_home_preloaded) = {
+        let (_, _, _, settings, settings_damaged, history, args, cli, startup_volume, boot) = win_boot;
+        (Some(boot), Some((settings, settings_damaged, history, args, cli, startup_volume)))
+    };
+    #[cfg(not(windows))]
     let boot_data = boot_rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(50)).ok());
+    #[cfg(windows)]
+    let _ = boot_rx;
     let init_script = build_init_script(boot_data.as_ref());
     if app.get_webview_window("main").is_none() {
         let sp = perf::Span::start("setup_main_window");
@@ -4827,16 +5086,23 @@ fn setup(
         )
     } else {
         let languages = preferred_languages();
-        let sp = perf::Span::start("setup_settings_load");
-        let (settings, settings_damaged) = Settings::load(&data_dir);
-        sp.end();
-        // Extra libVLC options for debugging, e.g. REVLC_VLC_ARGS="--verbose=2".
-        let args: Vec<String> = std::env::var("REVLC_VLC_ARGS").unwrap_or_default().split_whitespace().map(String::from).collect();
-        let mut cli = cli::parse(std::env::args().skip(1));
-        if let Ok(cwd) = std::env::current_dir() {
-            cli.resolve_paths(&cwd);
-        }
-        let startup_volume = args.iter().chain(&cli.vlc_args).any(|a| sets_volume(a));
+        #[cfg(windows)]
+        let (settings, settings_damaged, history, args, cli, startup_volume) = win_home_preloaded.unwrap();
+        #[cfg(not(windows))]
+        let (settings, settings_damaged, history, args, cli, startup_volume) = {
+            let sp = perf::Span::start("setup_settings_load");
+            let (settings, settings_damaged) = Settings::load(&data_dir);
+            sp.end();
+            // Extra libVLC options for debugging, e.g. REVLC_VLC_ARGS="--verbose=2".
+            let args: Vec<String> = std::env::var("REVLC_VLC_ARGS").unwrap_or_default().split_whitespace().map(String::from).collect();
+            let mut cli = cli::parse(std::env::args().skip(1));
+            if let Ok(cwd) = std::env::current_dir() {
+                cli.resolve_paths(&cwd);
+            }
+            let startup_volume = args.iter().chain(&cli.vlc_args).any(|a| sets_volume(a));
+            let history = History::load(data_dir.clone(), cache_dir.clone());
+            (settings, settings_damaged, history, args, cli, startup_volume)
+        };
         let sp_vlc = perf::Span::start("setup_vlc_load");
         let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
@@ -4850,7 +5116,6 @@ fn setup(
         telemetry::start(&data_dir, settings.analytics, engine.as_ref().map_or("unavailable", |v| v.version()));
         sp_tel.end();
         let sp_stores = perf::Span::start("setup_stores_load");
-        let history = History::load(data_dir.clone(), cache_dir.clone());
         let library = Library::load(&data_dir);
         let meta = MetaCache::load(&cache_dir);
         let bookmarks = Bookmarks::load(&data_dir);
@@ -4972,6 +5237,21 @@ fn setup(
             hand_over(&app_handle, &shared, files, options);
         }
     }
+    #[cfg(windows)]
+    {
+        let trim_app = app_handle.clone();
+        let trim_shared = shared.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            let busy: Vec<String> = trim_shared
+                .sessions()
+                .into_iter()
+                .filter(|s| s.is_busy())
+                .map(|s| s.label.clone())
+                .collect();
+            webview_windows::trim_idle_windows(&trim_app, &busy);
+        });
+    }
     sp_setup.end();
     Ok(())
 }
@@ -4983,8 +5263,14 @@ fn setup(
 /// in use"; that failure is waited out.
 fn main_window(app: &tauri::App, init_script: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = app.config().app.windows.iter().find(|w| w.label == "main").ok_or("main window missing from tauri.conf")?.clone();
+    #[cfg(windows)]
+    let browser_args = webview_windows::additional_browser_args();
     retry_while_busy(Duration::from_secs(10), Duration::from_millis(250), || {
         let mut b = WebviewWindowBuilder::from_config(app, &config)?;
+        #[cfg(windows)]
+        {
+            b = b.additional_browser_args(&browser_args);
+        }
         if !init_script.is_empty() {
             b = b.initialization_script(init_script);
         }
@@ -5063,7 +5349,7 @@ pub fn run() {
         cli.resolve_paths(Path::new(&cwd));
         if cli.files.is_empty() {
             // Started again with nothing to open: show the window used last.
-            if let Some(window) = target_label(app).and_then(|label| app.get_webview_window(&label)) {
+            if let Some(window) = target_label(app).and_then(|label| app.get_window(&label)) {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
@@ -5132,8 +5418,22 @@ pub fn run() {
             if !is_player {
                 return;
             }
+            #[cfg(windows)]
+            let active_playback = shared.session(window.label()).is_some_and(|s| s.is_busy());
             match event {
-                WindowEvent::Focused(true) => shared.registry().windows.focus(window.label()),
+                WindowEvent::Focused(true) => {
+                    shared.registry().windows.focus(window.label());
+                    #[cfg(windows)]
+                    webview_windows::on_focused(window, true, active_playback);
+                }
+                #[cfg(windows)]
+                WindowEvent::Focused(false) => {
+                    webview_windows::on_focused(window, false, active_playback);
+                }
+                #[cfg(windows)]
+                WindowEvent::Resized(size) => {
+                    webview_windows::on_resized(window, *size, active_playback);
+                }
                 // Already closing (its close button clicked again): that
                 // close stops the player before the window goes.
                 WindowEvent::CloseRequested { api, .. } if !shared.registry().windows.contains(window.label()) => {

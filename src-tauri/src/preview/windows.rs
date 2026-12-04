@@ -477,7 +477,18 @@ fn visible_size(w: u32, h: u32, visible_w: u32, visible_h: u32) -> (u32, u32) {
 
 impl Drop for NativeDecoder {
     fn drop(&mut self) {
+        // Flush pending samples and detach the DXGI device manager before MFT
+        // shutdown so the GPU driver releases D3D11VA surfaces & sync handles
+        // deterministically prior to MFShutdown().
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if self._d3d_manager.is_some() {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+        }
         shutdown_mft(&self.transform);
+        self._d3d_manager = None;
+        self._d3d_device = None;
     }
 }
 

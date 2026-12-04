@@ -737,6 +737,10 @@ impl VlcEngine {
     /// it from a thread that may wait for libVLC (not the main thread).
     pub fn shutdown(&self) {
         self.stop();
+        #[cfg(windows)]
+        unsafe {
+            (self.api.libvlc_media_player_set_hwnd)(self.mp, std::ptr::null_mut());
+        }
         let sub = self.subscription.load(Ordering::Acquire);
         if !sub.is_null() {
             // SAFETY: freed only in `drop`, after the player (and so the callback) is gone.
@@ -1184,7 +1188,11 @@ impl VlcEngine {
     }
 
     pub fn stop(&self) {
-        unsafe { (self.api.libvlc_media_player_stop)(self.mp) }
+        unsafe {
+            (self.api.libvlc_media_player_stop)(self.mp);
+            // Release the stopped player's reference to the last media object immediately.
+            (self.api.libvlc_media_player_set_media)(self.mp, std::ptr::null_mut());
+        }
         // Events from what was playing no longer count.
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
