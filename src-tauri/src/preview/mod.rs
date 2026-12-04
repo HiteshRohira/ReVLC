@@ -42,7 +42,7 @@ impl NativeDecoder {
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -128,6 +128,41 @@ impl WarmSession {
         }
         Ok((pts_ms, jpeg))
     }
+}
+
+/// Decodes a single keyframe thumbnail at `fraction` (0.0–1.0) of a local video
+/// using the native hardware decoder (`WarmSession`), writing the JPEG atomically
+/// to `out`. Avoids spinning up a heavy libVLC software `vmem` pipeline for
+/// MP4/MOV/MKV/WebM files.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn extract_thumbnail(path: &Path, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let indexed = container::index_video(path)?;
+    let duration_ms = indexed.meta.duration;
+    let mut session = WarmSession::start(indexed, 0, || PacketReader::from_source(container::Source::file(path)?))?;
+    let span_ms = if duration_ms > 0 {
+        duration_ms
+    } else {
+        session.track.keyframes.last().map_or(0, |kf| kf.pts_ms)
+    };
+    let target_ms = (span_ms as f64 * fraction.clamp(0.0, 1.0)).round() as i64;
+    let (_pts, jpeg) = session.decode_nearest(target_ms, width)?;
+    drop(session);
+
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create thumb dir: {e}"))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("jpg.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, &jpeg) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write thumb temp: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename thumb: {e}"));
+    }
+    Ok(())
 }
 
 /// Priority work queue shared between `scrub_focus` (high priority) and the
@@ -326,6 +361,23 @@ mod tests {
             assert_eq!(img2.width(), scrub::WIDTH);
             assert!(session.track().width > 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extract_thumbnail_writes_valid_jpeg_on_macos() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("testmedia");
+        let p = root.join("test-1080p.mp4");
+        if !p.exists() {
+            return;
+        }
+        let out = std::env::temp_dir().join(format!("revlc-extract-thumb-{}.jpg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        extract_thumbnail(&p, &out, 0.3, 480).expect("extract_thumbnail should succeed");
+        let bytes = std::fs::read(&out).expect("thumbnail file written");
+        let img = image::load_from_memory(&bytes).expect("valid JPEG");
+        assert_eq!(img.width(), 480);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

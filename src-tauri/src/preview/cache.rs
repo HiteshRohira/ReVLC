@@ -66,7 +66,9 @@ impl ScrubCache {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.active_run = run;
         inner.map.clear();
+        inner.map.shrink_to_fit();
         inner.order.clear();
+        inner.order.shrink_to_fit();
         inner.total_bytes = 0;
     }
 

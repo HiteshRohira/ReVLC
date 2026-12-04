@@ -110,7 +110,7 @@
     <button class="it" onclick={() => { ui.infoTab = "general"; ui.dialog = "info"; onclose(); }}>
       <Info size={18} /><span class="lab">Media information…</span><em>{key("mediaInfo")}</em>
     </button>
-    <button class="it" onclick={() => { invoke("open_settings"); onclose(); }}>
+    <button class="it" onclick={() => { ui.settingsOpen = true; onclose(); }}>
       <Settings2 size={18} /><span class="lab">More settings…</span><em>{formatBinding("Cmd+,")}</em>
     </button>
   {:else if page === "speed"}

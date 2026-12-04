@@ -1,7 +1,8 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listenHere as listen } from "./events";
-import { settings } from "./settings.svelte";
+import { settings, type Settings } from "./settings.svelte";
 import { releaseTitle } from "./releaseName";
+import { getBootData, perfMark } from "./boot";
 
 export type PlayState = "idle" | "opening" | "buffering" | "playing" | "paused" | "stopped" | "ended" | "error";
 export type Repeat = "off" | "all" | "one";
@@ -343,6 +344,8 @@ interface Snapshot {
   engine: { Ok: string } | { Err: string };
   /** What was sent before the UI was listening. */
   early: { notices: { kind: Notice["kind"]; text: string }[]; resume: ResumeOffer | null };
+  /** Canonical post-startup settings (reconciles boot hydration after audio-device migration). */
+  settings?: Settings | null;
 }
 
 /** An offer to continue `uri` from `ms` (the "Ask" resume setting). */
@@ -429,14 +432,22 @@ class Player {
   chapters = $state<Chapter[]>([]);
   titles = $state<Title[]>([]);
   bookmarks = $state<Bookmark[]>([]);
-  history = $state<HistoryEntry[]>([]);
+  history = $state<HistoryEntry[]>(getBootData()?.history ?? []);
+  /** Set once `init()` has applied the initial backend snapshot. */
+  initialized = $state(false);
   library = $state<Library>({ folders: [], items: [], music: [] });
   /** The playlists the user saved. */
   playlists = $state<SavedPlaylist[]>([]);
   /** Favourite radio stations. */
   stations = $state<Station[]>([]);
-  /** Bumped when a thumbnail file changes, to bust the web view's image cache. */
+  /** Per-URI cache-buster bumped only when a thumbnail file is overwritten in place. */
+  thumbVersions = $state<Record<string, number>>({});
+  /** Bumped on fallback global invalidation; kept for compatibility. */
   thumbVersion = $state(0);
+
+  thumbVersionFor(uri: string) {
+    return this.thumbVersions[uri] ?? this.thumbVersion;
+  }
   /**
    * Seek bar preview frames of what's playing, one every `step` ms: frame `k`
    * is the file `{prefix}{k}.jpg`, once `ready` has it.
@@ -476,6 +487,9 @@ class Player {
   #resumeTimer: ReturnType<typeof setTimeout> | undefined;
 
   async init() {
+    // Register event listeners before requesting `snapshot`, which drains
+    // `early` notices and resume offers on the backend so no event can be
+    // lost between draining `early` and subscribing.
     await Promise.all([
       listen<PlayerState>("player://state", (e) => (this.state = e.payload)),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
@@ -503,8 +517,10 @@ class Player {
         else if (this.#scrubPreparing) this.#scrubFailed = e.payload.run;
       }),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
-      listen<string>("library://thumb", () => {
-        this.thumbVersion++;
+      listen<string>("library://thumb", (e) => {
+        if (e.payload) {
+          this.thumbVersions[e.payload] = (this.thumbVersions[e.payload] ?? 0) + 1;
+        }
         this.#refreshLibrarySoon();
       }),
       listen<{ kind: "info" | "error"; text: string }>("player://notice", (e) =>
@@ -513,11 +529,14 @@ class Player {
       listen<ResumeOffer>("player://resume-prompt", (e) => this.offerResume(e.payload)),
     ]);
     const snap = await invoke<Snapshot>("snapshot");
+    perfMark("ui_snapshot_done", { perfNow: performance.now(), state: snap.state?.state ?? null });
     if ("Err" in snap.engine) {
       this.engineError = snap.engine.Err;
+      this.initialized = true;
       return;
     }
     this.engine = snap.engine.Ok;
+    if (snap.settings) settings.sync(snap.settings);
     if (snap.state) this.state = snap.state;
     if (snap.tracks) this.tracks = snap.tracks;
     if (snap.playlist) this.playlist = snap.playlist;
@@ -528,7 +547,20 @@ class Player {
     this.startFullscreen = snap.startFullscreen;
     for (const n of snap.early.notices) this.notify(n.kind, n.text);
     if (snap.early.resume) this.offerResume(snap.early.resume);
-    await Promise.all([this.loadHistory(), this.loadLibrary()]);
+    this.initialized = true;
+    // Skip library & history scans on direct video launches; returning Home loads them.
+    if (!this.active) {
+      const boot = getBootData();
+      if (boot) {
+        // Boot data already hydrated history for first paint; still fetch
+        // history in the background so missing resume thumbnails get queued.
+        void this.loadHistory();
+        await this.loadLibrary(false);
+      } else {
+        await Promise.all([this.loadLibrary(false), this.loadHistory()]);
+      }
+    }
+    perfMark("ui_init_done", { perfNow: performance.now(), items: this.library.items.length, music: this.library.music.length });
   }
 
   #scrubEpoch = 0;

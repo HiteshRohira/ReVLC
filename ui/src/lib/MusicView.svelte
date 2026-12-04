@@ -7,6 +7,8 @@
   import { ChevronLeft, Disc3, FolderPlus, Music2, Play } from "@lucide/svelte";
   import Page from "./Page.svelte";
   import { player, formatTime, thumbUrl, type Song } from "./player.svelte";
+  import VirtualGrid from "./VirtualGrid.svelte";
+  import VirtualList from "./VirtualList.svelte";
 
   let { onopenfolder }: { onopenfolder: () => void } = $props();
 
@@ -69,7 +71,7 @@
 </script>
 
 {#snippet cover(art: string | null, size: number)}
-  {#if art}<img src={thumbUrl(art, player.thumbVersion)} alt="" />{:else}<Disc3 {size} strokeWidth={1.4} />{/if}
+  {#if art}<img src={thumbUrl(art, player.thumbVersionFor(art))} alt="" loading="lazy" decoding="async" />{:else}<Disc3 {size} strokeWidth={1.4} />{/if}
 {/snippet}
 
 <Page title="Music">
@@ -116,18 +118,18 @@
         <button class="chip" class:on={at.mode === "songs"} role="radio" aria-checked={at.mode === "songs"} onclick={() => (at.mode = "songs")}>Songs</button>
       </div>
       {#if at.mode === "albums"}
-        <div class="grid">
-          {#each albums as album (album.key)}
+        <VirtualGrid items={albums} keyOf={(album) => album.key} minWidth={150} gapY={22} aspectRatio={1}>
+          {#snippet children(album)}
             <div class="tile">
               <button class="art" aria-label="{album.title} by {album.artist}" onclick={() => (at.album = album.key)}>{@render cover(album.art, 40)}</button>
               <div class="n" data-tip={album.title}>{album.title}</div>
               <div class="m">{album.artist}</div>
             </div>
-          {/each}
-        </div>
+          {/snippet}
+        </VirtualGrid>
       {:else}
-        <ol class="rows" aria-label="Songs">
-          {#each songs as song, i (song.uri)}
+        <VirtualList items={songs} keyOf={(song) => song.uri} ariaLabel="Songs">
+          {#snippet children(song, i)}
             <li class="row">
               <button class="main" data-tip={song.uri} onclick={() => playFrom(songs, i)}>
                 <Music2 size={16} />
@@ -136,19 +138,14 @@
                 {#if song.duration}<span class="end tnum">{formatTime(song.duration)}</span>{/if}
               </button>
             </li>
-          {/each}
-        </ol>
+          {/snippet}
+        </VirtualList>
       {/if}
     </div>
   {/if}
 </Page>
 
 <style>
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 22px 16px;
-  }
   .tile {
     min-width: 0;
   }
