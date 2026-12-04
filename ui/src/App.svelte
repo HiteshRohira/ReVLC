@@ -124,8 +124,9 @@
     const start = settings.value?.startFullscreen || player.startFullscreen;
     if (!uri || !player.state.hasVideo || !start || fullscreenedFor === uri) return;
     fullscreenedFor = uri;
-    appWindow.isFullscreen().then((fs) => {
-      if (!fs) appWindow.setFullscreen(true);
+    appWindow.isFullscreen().then(async (fs) => {
+      if (!fs) await appWindow.setFullscreen(true);
+      ui.fullscreen = await appWindow.isFullscreen();
     });
   });
 
@@ -329,6 +330,9 @@
           }),
           appWindow.onResized(async () => (ui.fullscreen = await appWindow.isFullscreen())),
         );
+        appWindow.isFullscreen().then((fs) => {
+          if (!cancelled) ui.fullscreen = fs;
+        });
       }, 60);
     });
     return () => {
