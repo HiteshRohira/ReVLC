@@ -36,7 +36,7 @@
   let menusWidth = $state(0);
   // Hide the controls and cursor while video plays and the mouse is still.
   const controlsHidden = $derived(
-    idle && player.playing && player.state.hasVideo && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
+    idle && player.playing && player.state.hasVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
@@ -288,11 +288,32 @@
     }
   }
 
+  function runMenuAction(id: string) {
+    const action = ACTION_BY_ID.get(id);
+    if (!action) return;
+    // A menu command chosen over Settings closes it first: what the
+    // command opens would otherwise sit hidden under the modal.
+    ui.settingsOpen = false;
+    action.run(host);
+    wake();
+  }
+
   onMount(() => {
-    player.init();
+    const initialized = player.init();
     settings.load(false);
     wake();
     let cancelled = false;
+    // Menu commands chosen before the player is ready (a launch with a file
+    // plays before this page loads) wait in the core until it asks for them.
+    initialized.finally(() => {
+      if (cancelled) return;
+      const listening = listen<string>("menu://action", (e) => runMenuAction(e.payload));
+      unlisteners.push(listening);
+      listening
+        .then(() => invoke<string[]>("menu_ready"))
+        .then((ids) => ids.forEach(runMenuAction))
+        .catch(() => {});
+    });
     let chromeTimer: ReturnType<typeof setTimeout> | undefined;
     const unlisteners: Promise<() => void>[] = [
       listen("ui://open-settings", () => {
@@ -324,10 +345,6 @@
           }),
           // The native video view eats mouse moves, so the app forwards them.
           listen("native://pointer", wake),
-          listen<string>("menu://action", (e) => {
-            ACTION_BY_ID.get(e.payload)?.run(host);
-            wake();
-          }),
           appWindow.onResized(async () => (ui.fullscreen = await appWindow.isFullscreen())),
         );
         appWindow.isFullscreen().then((fs) => {
@@ -347,7 +364,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} onwheel={onWheel} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen}>
   <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -510,6 +527,14 @@
     gap: 8px;
     pointer-events: none;
     z-index: 40;
+  }
+  /* On the home screen the top right has the library's own buttons. */
+  .app.home .notices {
+    top: auto;
+    bottom: 24px;
+    right: 50%;
+    transform: translateX(50%);
+    align-items: center;
   }
   .notice {
     max-width: 420px;

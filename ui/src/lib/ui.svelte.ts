@@ -3,6 +3,8 @@ export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "
 /** UI-only state shared between components. */
 export const ui = $state({
   openMenus: 0,
+  /** The pointer is over the player's control bar, which then stays up. */
+  overControls: false,
   playlistOpen: false,
   /** The open player popover, if any. */
   menu: null as "settings" | "subtitles" | null,

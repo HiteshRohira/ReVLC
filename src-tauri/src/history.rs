@@ -227,6 +227,17 @@ impl History {
         self.dirty = true;
     }
 
+    /// Forgets `uri` if it has never played (no length or time on record):
+    /// a file or stream that failed to open isn't anything to go back to.
+    /// Returns whether it did.
+    pub fn forget_unplayed(&mut self, uri: &str) -> bool {
+        let unplayed = self.entries.iter().any(|e| e.uri == uri && e.length == 0 && e.position == 0 && !e.finished);
+        if unplayed {
+            self.remove(uri);
+        }
+        unplayed
+    }
+
     /// Where to resume `uri`, if it was left part-way through. Never for
     /// something with no known length (live radio or TV): its position is
     /// only how long it played, and there's nothing there to go back to.
@@ -314,6 +325,25 @@ mod tests {
         let old: Vec<Entry> =
             serde_json::from_str(r#"[{"uri":"x","title":"x","position":0,"length":0,"updated":0,"finished":false}]"#).unwrap();
         assert!(old[0].subtitle.is_none() && old[0].subtitle_files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_media_that_never_played_is_forgotten_after_failing() {
+        let dir = std::env::temp_dir().join(format!("revlc-history-unplayed-{}", std::process::id()));
+        let mut h = History::load(dir.clone(), dir.clone());
+        h.touch("/missing.mp4", "missing");
+        h.touch("/film.mp4", "film");
+        h.update("/film.mp4", 30_000, 120_000);
+        // Live radio has no length, only how long it played.
+        h.touch("http://radio.example/stream", "radio");
+        h.update("http://radio.example/stream", 60_000, 0);
+        assert!(h.forget_unplayed("/missing.mp4"));
+        assert!(!h.forget_unplayed("/film.mp4"));
+        assert!(!h.forget_unplayed("http://radio.example/stream"));
+        assert!(!h.forget_unplayed("/never-opened.mp4"));
+        let uris: Vec<_> = h.list().into_iter().map(|e| e.entry.uri).collect();
+        assert_eq!(uris, ["http://radio.example/stream", "/film.mp4"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

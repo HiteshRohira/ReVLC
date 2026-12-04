@@ -522,3 +522,56 @@ test("switching video tracks doesn't flash the audio screen", async ({ page }) =
   await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
   await expect(note).toBeVisible({ timeout: 4000 });
 });
+
+test("a menu command chosen over Settings closes it, so its dialog shows", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "More settings…" }).click();
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+  // The macOS menu bar (⌘T) runs actions while the modal is open.
+  await page.evaluate(() => window.__mock.emit("menu://action", "jumpToTime"));
+  await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
+});
+
+test("the controls stay up while the pointer rests on them, and fade once it leaves", async ({ page }) => {
+  const box = await page.locator(".player .bottom").boundingBox();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+  // Longer than the 2.5 s the controls wait for a still mouse.
+  await page.waitForTimeout(3500);
+  await expect(page.locator(".player.hidden")).toHaveCount(0);
+  await page.mouse.move(640, 200);
+  await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
+});
+
+test("a button's hint doesn't come back over the menu it opened", async ({ page }) => {
+  const gear = page.getByRole("button", { name: "Settings", exact: true });
+  await gear.hover();
+  await expect(page.getByRole("tooltip")).toHaveText("Settings");
+  await gear.click();
+  await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
+  // The pointer moves about on the button (onto its icon and back).
+  const box = (await gear.boundingBox())!;
+  await page.mouse.move(box.x + 2, box.y + 2);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.waitForTimeout(1000);
+  await expect(page.locator(".tip.on")).toHaveCount(0);
+});
+
+test("a menu command chosen before the page was ready still runs", async ({ page }) => {
+  await page.addInitScript(() => ((window as unknown as { __menuWaiting: string[] }).__menuWaiting = ["jumpToTime"]));
+  await open(page, "playing");
+  await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
+});
+
+test("a dialog opened from the keyboard doesn't show its first button's hint", async ({ page }) => {
+  // As the shortcut does: a key, then the dialog (the macOS menu bar runs it).
+  await page.keyboard.press("Shift");
+  await page.evaluate(() => window.__mock.emit("menu://action", "mediaInfo"));
+  await expect(page.getByRole("dialog", { name: /Media information/i })).toBeVisible();
+  await page.waitForTimeout(1000);
+  await expect(page.locator(".tip.on")).toHaveCount(0);
+  // Tabbing still shows them.
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.locator(".tip.on")).toHaveCount(1, { timeout: 2000 });
+});

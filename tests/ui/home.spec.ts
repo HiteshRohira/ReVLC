@@ -76,3 +76,50 @@ test("scrolling past a large virtualized library folder reaches the next folder"
   const afterHeight = await scroll.evaluate((el) => el.scrollHeight);
   expect(afterHeight).toBeLessThanOrEqual(initialHeight + 250);
 });
+
+test("a library grid keeps its place when a resize changes the columns", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible();
+  const scroll = page.locator(".scroll");
+  // The first movie whose title is fully in view.
+  const firstInView = () =>
+    scroll.evaluate((el) => {
+      const top = el.getBoundingClientRect().top;
+      const titles = [...el.querySelectorAll("*")].filter((n) => n.children.length === 0 && /^Movie Clip \d+$/.test(n.textContent ?? ""));
+      return titles.find((n) => n.getBoundingClientRect().top >= top)?.textContent ?? null;
+    });
+  await scroll.evaluate((el) => (el.scrollTop = 1500));
+  await expect.poll(firstInView).not.toBeNull();
+  const before = await firstInView();
+  const n = Number(before!.split(" ").at(-1));
+  const height = await scroll.evaluate((el) => el.scrollHeight);
+  await page.setViewportSize({ width: 760, height: 800 });
+  // Narrower, the grid has fewer columns and so more rows.
+  await expect.poll(() => scroll.evaluate((el) => el.scrollHeight)).toBeGreaterThan(height);
+  const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await frames();
+  await frames();
+  // Within a row of where it was (the row now holds fewer items).
+  expect(Math.abs(Number((await firstInView())?.split(" ").at(-1)) - n)).toBeLessThanOrEqual(4);
+});
+
+test("Open network stream only takes something that can be an address", async ({ page }) => {
+  await open(page, "home");
+  await page.getByRole("button", { name: "Open URL" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Open network stream" });
+  const input = dialog.getByRole("textbox");
+  const play = dialog.getByRole("button", { name: "Play" });
+  for (const bad of ["not a url at all", "hello", "foo:bar"]) {
+    await input.fill(bad);
+    await expect(play, bad).toBeDisabled();
+  }
+  for (const good of ["example.com/video.m3u8", "localhost:8080/live", "udp://@:1234", "rtsp://cam.local/stream"]) {
+    await input.fill(good);
+    await expect(play, good).toBeEnabled();
+  }
+  await input.fill("example.com/a.m3u8");
+  await play.click();
+  expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["https://example.com/a.m3u8"] });
+});
