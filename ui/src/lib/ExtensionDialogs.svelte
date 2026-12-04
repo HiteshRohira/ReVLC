@@ -80,11 +80,12 @@
                 <label><input type="checkbox" checked={!!fields[k]} onchange={(e) => (fields[k] = e.currentTarget.checked)} />{w.text}</label>
               {:else if w.kind === "dropdown"}
                 <select aria-label="Choice" value={String(((fields[k] as number[]) ?? [])[0] ?? "")} onchange={(e) => (fields[k] = [Number(e.currentTarget.value)])}>
-                  {#each w.values as [id, text] (id)}<option value={String(id)}>{text}</option>{/each}
+                  {#each w.values as [id, text], i (i)}<option value={String(id)}>{text}</option>{/each}
                 </select>
               {:else if w.kind === "list"}
                 <div class="list" role="listbox" aria-multiselectable="true">
-                  {#each w.values as [id, text] (id)}
+                  <!-- By position: a script may give rows the same id. -->
+                  {#each w.values as [id, text], i (i)}
                     {@const on = ((fields[k] as number[]) ?? []).includes(id)}
                     <button class="row" class:on role="option" aria-selected={on} onclick={(e) => pick(k, id, e)}>{text}</button>
                   {/each}

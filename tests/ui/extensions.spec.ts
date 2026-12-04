@@ -89,6 +89,22 @@ test.describe("Settings, Extensions tab", () => {
     await expect(row.getByText("On", { exact: true })).toBeVisible();
   });
 
+  test("allowing sends the version the user was shown, though the list reloads meanwhile", async ({ page }) => {
+    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
+    await page.evaluate(() => window.__mock.setExtension("wikipedia_lookup.lua", { hash: "hash-changed" }));
+    await expect.poll(() => calls(page, "extensions_list").then((c) => c.length)).toBeGreaterThan(1);
+    await page.getByRole("button", { name: "Allow Wikipedia Lookup" }).click();
+    expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
+  });
+
+  test("one that is on can be turned off after its file changed", async ({ page }) => {
+    await page.evaluate(() => window.__mock.setExtension("now_playing.lua", { allowed: false, changed: true }));
+    const row = page.locator(".ext", { hasText: "Now Playing" });
+    await expect(row.getByText("Changed since you allowed it")).toBeVisible();
+    await row.getByRole("button", { name: "Turn off" }).click();
+    expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
+  });
+
   test("disallowing needs no confirmation", async ({ page }) => {
     await page.getByRole("switch", { name: "Allow Now Playing" }).click();
     expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false, hash: null }]);
@@ -157,6 +173,16 @@ test.describe("extension dialogs", () => {
     await d.getByRole("button", { name: "Go" }).click();
     const [sent] = (await calls(page, "extension_dialog_event")) as { input: { values: unknown } }[];
     expect(sent.input.values).toEqual([[1, { kind: "selected", value: [1, 3] }]]);
+  });
+
+  test("rows that share an id are all shown", async ({ page }) => {
+    await show(page, dialog([
+      widget(1, "list", { values: [[0, "One"], [0, "Two"]] }),
+      widget(2, "dropdown", { values: [[0, "Red"], [0, "Blue"]], selected: [0] }),
+    ]));
+    const d = page.getByRole("dialog", { name: "Now Playing" });
+    await expect(d.getByRole("option", { name: "Two" })).toBeVisible();
+    await expect(d.getByRole("combobox").locator("option")).toHaveText(["Red", "Blue"]);
   });
 
   test("HTML keeps formatting and loses scripts, links and attributes", async ({ page }) => {

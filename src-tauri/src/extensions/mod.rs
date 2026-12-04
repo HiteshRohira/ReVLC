@@ -221,13 +221,16 @@ impl Watch {
 /// crafted chunk can corrupt memory), no way to end the whole app, and no
 /// modules.
 const PRELUDE: &str = r#"
+-- Everything these wrappers use is kept in locals, so a script that replaces
+-- error, string.sub and the like can't change what they check.
+local error_, type_, tostring_, concat_ = error, type, tostring, table and table.concat
 -- Once a script is to stop, the error that stops it can't be caught: a
 -- pcall, xpcall or coroutine that caught it raises it again.
 do
   local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
   __revlc_stopping = nil
   local function check(...)
-    if stopping() then error("the script took too long and was stopped", 0) end
+    if stopping() then error_("the script took too long and was stopped", 0) end
     return ...
   end
   pcall = function(...) return check(pcall_(...)) end
@@ -238,7 +241,7 @@ do
   end
 end
 require = function(name)
-  error("module '" .. tostring(name) .. "' is not available: ReVLC extensions cannot load modules", 2)
+  error_("module '" .. tostring_(name) .. "' is not available: ReVLC extensions cannot load modules", 2)
 end
 if os then os.exit = nil end
 if not string then
@@ -246,33 +249,36 @@ if not string then
   loadstring, load, loadfile, dofile = nil, nil, nil, nil
   return
 end
-local loadstring_, io_open = loadstring, io and io.open
+local loadstring_, byte_, io_open = loadstring, string.byte, io and io.open
 string.dump = nil
-loadstring = function(chunk, name)
-  if type(chunk) ~= "string" then return nil, "a string is expected" end
-  if chunk:sub(1, 1) == "\27" then return nil, "binary chunks are not allowed" end
+local function text_only(chunk, name)
+  if type_(chunk) ~= "string" then return nil, "a string is expected" end
+  if byte_(chunk, 1) == 27 then return nil, "binary chunks are not allowed" end
   return loadstring_(chunk, name)
 end
-load = function(pieces, name)
-  local parts = {}
-  while true do
-    local piece = pieces()
-    if piece == nil or piece == "" then break end
-    parts[#parts + 1] = piece
-  end
-  return loadstring(table.concat(parts), name)
-end
-loadfile = function(path)
+local function from_file(path)
   if not io_open then return nil, "files are not available here" end
   local file, err = io_open(path, "rb")
   if not file then return nil, err end
   local chunk = file:read("*a")
   file:close()
-  return loadstring(chunk, "@" .. path)
+  return text_only(chunk, "@" .. tostring_(path))
 end
+loadstring = text_only
+load = function(pieces, name)
+  local parts = {}
+  while true do
+    local piece = pieces()
+    if piece == nil or piece == "" then break end
+    if type_(piece) ~= "string" then return nil, "a string is expected" end
+    parts[#parts + 1] = piece
+  end
+  return text_only(concat_(parts), name)
+end
+loadfile = from_file
 dofile = function(path)
-  local chunk, err = loadfile(path)
-  if not chunk then error(err, 2) end
+  local chunk, err = from_file(path)
+  if not chunk then error_(err, 2) end
   return chunk()
 end
 "#;

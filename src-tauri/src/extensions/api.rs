@@ -272,7 +272,7 @@ fn playlist(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     playlist.set("current", lua.create_function(move |_, ()| Ok(h.queue().current.map_or(-1.0, |i| i as f64 + 1.0)))?)?;
     let h = cx.host.clone();
     let go = lua.create_function(move |_, id: f64| {
-        if id < 1.0 {
+        if id.is_nan() || id < 1.0 {
             return Err(err("no such playlist item"));
         }
         h.play_index(id as usize - 1).map_err(err)?;
@@ -304,15 +304,19 @@ fn playlist(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
             Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()),
             _ => None,
         };
-        if let Some(id) = id {
-            let index = id as usize;
-            return match (id >= 1.0).then(|| queue.items.get(index - 1)).flatten() {
-                Some(item) => Ok(Value::Table(queue_item(lua, index - 1, item)?)),
-                None => Ok(Value::Nil),
-            };
-        }
-        let what = match &which {
-            Value::String(s) => s.to_str().map(|s| s.to_ascii_lowercase()).unwrap_or_default(),
+        let what = match (id, &which) {
+            // The nodes' own ids name them too.
+            (Some(id), _) if id == ROOT_NODE as f64 => "root".to_string(),
+            (Some(id), _) if id == PLAYLIST_NODE as f64 => "playlist".to_string(),
+            (Some(id), _) if id == LIBRARY_NODE as f64 => "ml".to_string(),
+            (Some(id), _) => {
+                let index = id as usize;
+                return match (id >= 1.0).then(|| queue.items.get(index - 1)).flatten() {
+                    Some(item) => Ok(Value::Table(queue_item(lua, index - 1, item)?)),
+                    None => Ok(Value::Nil),
+                };
+            }
+            (None, Value::String(s)) => s.to_str().map(|s| s.to_ascii_lowercase()).unwrap_or_default(),
             _ => "root".to_string(),
         };
         match what.as_str() {

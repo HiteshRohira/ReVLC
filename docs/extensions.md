@@ -89,7 +89,7 @@ call, reported under Messages.
 | `vlc.msg` | `dbg`, `info`, `warn`, `err` | |
 | `vlc` | `deactivate`, `keep_alive` | |
 | `vlc.input` | `is_playing`, `item`, `add_subtitle` | `item()` has `uri`, `name`, `duration`, `metas`, `is_preparsed`; `info` and `stats` are empty, `set_meta` does nothing |
-| `vlc.playlist` | `play`, `pause`, `stop`, `next`, `prev`, `status`, `add`, `enqueue`, `clear`, `current`, `goto`, `gotoitem`, `get`, `random`, `loop`, `repeat_` | Item ids are queue positions from 1. `get()` (or `get("root")`) is the root node, holding the queue as its "Playlist" node (`get("playlist")`, id 0) and an empty "Media Library" (`get("ml")`); items' `duration` is -1 |
+| `vlc.playlist` | `play`, `pause`, `stop`, `next`, `prev`, `status`, `add`, `enqueue`, `clear`, `current`, `goto`, `gotoitem`, `get`, `random`, `loop`, `repeat_` | Item ids are queue positions from 1. `get()` (or `get("root")`, id -1) is the root node, holding the queue as its "Playlist" node (`get("playlist")`, id 0) and an empty "Media Library" (`get("ml")`, id -2); a node's id also finds it. Items' `path` is a URL (`file://` for a local file) and their `duration` is -1 |
 | `vlc.object` | `input`, `playlist`, `libvlc`, `vout`, `aout` | Stand-ins for `vlc.var` |
 | `vlc.var` | `get`, `set`, `inherit` | Input: `time` and `length` (µs), `position`, `rate`, `state`. Playlist: `random`, `loop`, `repeat`. `volume`. Other variables read as nil |
 | `vlc.volume` | `get`, `set`, `up`, `down` | 256 is 100% |

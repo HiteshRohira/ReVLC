@@ -6,8 +6,9 @@
   let listing = $state<Listing | null>(null);
   let log = $state<LogLine[]>([]);
   let error = $state<string | null>(null);
-  // The extension waiting for the user to confirm allowing it.
-  let confirming = $state<string | null>(null);
+  // The extension waiting for the user to confirm allowing it, as the user
+  // was shown it: if the file changes meanwhile, that version isn't allowed.
+  let confirming = $state<{ name: string; hash: string } | null>(null);
   let busy = $state(false);
 
   async function load() {
@@ -33,12 +34,12 @@
 
   function toggleAllowed(x: ExtensionInfo) {
     if (x.allowed) act(() => extensions.allow(x.name, false));
-    else confirming = x.name;
+    else confirming = { name: x.name, hash: x.hash };
   }
 
-  function allow(x: ExtensionInfo) {
+  function allow(name: string, hash: string) {
     confirming = null;
-    act(() => extensions.allow(x.name, true, x.hash));
+    act(() => extensions.allow(name, true, hash));
   }
 
   const byline = (x: ExtensionInfo) => [x.version && `Version ${x.version}`, x.author].filter(Boolean).join(" · ");
@@ -80,7 +81,8 @@
             {#if x.description || x.shortdesc}<p class="desc">{x.description || x.shortdesc}</p>{/if}
             <small class="file">{x.name}{x.trigger ? " · runs each time you choose it" : ""}</small>
             {#if x.error}<p class="error">{x.error}</p>{/if}
-            {#if confirming === x.name}
+            {#if confirming?.name === x.name}
+              {@const shown = confirming}
               <div class="confirm" role="alertdialog" aria-label="Allow {x.title}?">
                 <TriangleAlert size={16} />
                 <div>
@@ -90,14 +92,15 @@
                   </p>
                   <div class="buttons">
                     <button class="btn" onclick={() => (confirming = null)}>Cancel</button>
-                    <button class="btn primary" onclick={() => allow(x)}>Allow {x.title}</button>
+                    <button class="btn primary" onclick={() => allow(shown.name, shown.hash)}>Allow {x.title}</button>
                   </div>
                 </div>
               </div>
             {/if}
           </div>
           <div class="ctl">
-            {#if x.allowed && !x.trigger}
+            <!-- One that is on stays possible to turn off, though its file changed. -->
+            {#if (x.allowed || x.active) && !x.trigger}
               <button class="btn" disabled={busy} onclick={() => act(() => extensions.setActive(x.name, !x.active))}>{x.active ? "Turn off" : "Turn on"}</button>
             {/if}
             <button class="switch" class:on={x.allowed} role="switch" aria-checked={x.allowed} aria-label="Allow {x.title}" disabled={busy}

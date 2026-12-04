@@ -233,7 +233,12 @@ impl Host for AppHost {
         self.with(|s| {
             let playlist = s.playlist();
             Queue {
-                items: playlist.items.iter().map(|i| QueueItem { uri: i.uri.clone(), name: i.title.clone() }).collect(),
+                // As VLC: a local file by its file:// URL, as in playing().
+                items: playlist
+                    .items
+                    .iter()
+                    .map(|i| QueueItem { uri: if i.uri.contains("://") { i.uri.clone() } else { file_uri(&i.uri) }, name: i.title.clone() })
+                    .collect(),
                 current: playlist.current,
                 modes: Modes { random: playlist.shuffle, loop_all: playlist.repeat == Repeat::All, repeat_one: playlist.repeat == Repeat::One },
             }

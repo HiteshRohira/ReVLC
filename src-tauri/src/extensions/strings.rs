@@ -55,9 +55,9 @@ pub fn make_uri(path: &str) -> Option<String> {
 
 /// The path of a `file://` URL.
 pub fn make_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
+    let rest = uri.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &uri[7..])?;
     // "file://localhost/x" and "file:///x" both name "/x".
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let rest = rest.strip_prefix("localhost").filter(|r| r.is_empty() || r.starts_with('/')).unwrap_or(rest);
     let path = String::from_utf8_lossy(&decode_uri(rest.as_bytes())).into_owned();
     // "/C:/x" on Windows.
     let windows_drive = path.len() >= 4 && path.as_bytes()[0] == b'/' && path.as_bytes()[2] == b':' && path.as_bytes()[1].is_ascii_alphabetic();
@@ -207,6 +207,9 @@ mod tests {
         assert_eq!(make_path("file:///Movies/A%20film%20%231.mkv").as_deref(), Some("/Movies/A film #1.mkv"));
         assert_eq!(make_path("file:///C:/Films/a%20b.mkv").as_deref(), Some("C:\\Films\\a b.mkv"));
         assert_eq!(make_path("https://x.org/a"), None);
+        assert_eq!(make_path("FILE:///Movies/a.mkv").as_deref(), Some("/Movies/a.mkv"));
+        assert_eq!(make_path("file://localhost/Movies/a.mkv").as_deref(), Some("/Movies/a.mkv"));
+        assert_eq!(make_path("file://localhost.lan/a").as_deref(), Some("localhost.lan/a"));
     }
 
     #[test]

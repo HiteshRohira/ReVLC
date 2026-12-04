@@ -229,9 +229,11 @@ impl Dialogs {
     /// The user closed `dialog`. False if there is no such dialog.
     pub fn closed(&mut self, dialog: u64) -> bool {
         match self.dialogs.get_mut(&dialog) {
-            // The UI has closed it already.
+            // The UI has closed it already; the dialogs a window is sent
+            // when it loads must leave it out too.
             Some(d) => {
                 d.visible = false;
+                d.dirty = true;
                 true
             }
             None => false,

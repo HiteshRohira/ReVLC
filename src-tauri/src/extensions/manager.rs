@@ -287,6 +287,9 @@ impl Manager {
         }
         {
             let mut inner = self.inner();
+            if inner.closing {
+                return Err("ReVLC is quitting".into());
+            }
             inner.stopping.retain(|_, e| e.is_alive());
             if inner.stopping.contains_key(name) {
                 return Err(format!("{} is still stopping. Try again in a moment.", descriptor.title));
@@ -296,6 +299,13 @@ impl Manager {
         match Extension::activate(&descriptor, self.relay()) {
             Ok(extension) => {
                 let mut inner = self.inner();
+                // ReVLC began quitting while it started: shutdown() has
+                // ended the others already. It stays on for next time.
+                if inner.closing {
+                    drop(inner);
+                    extension.deactivate_within(QUIT_WAIT);
+                    return Ok(());
+                }
                 // It may have ended itself already (vlc.deactivate() in
                 // activate()), before it could be found here to turn off.
                 if !extension.is_alive() {
@@ -341,9 +351,10 @@ impl Manager {
             return Err(format!("{} is turned on and off rather than run once", descriptor.title));
         }
         let result = super::trigger(&descriptor, self.relay());
-        if let Err(e) = &result {
-            self.inner().errors.insert(name.to_string(), e.clone());
-        }
+        match &result {
+            Ok(()) => self.inner().errors.remove(name),
+            Err(e) => self.inner().errors.insert(name.to_string(), e.clone()),
+        };
         result
     }
 
@@ -420,9 +431,13 @@ impl Manager {
         let names = self.inner().saved.active.clone();
         for name in names {
             if let Err(e) = self.set_active(&name, true) {
+                let mut inner = self.inner();
+                // Quitting, not failing: it stays on for next time.
+                if inner.closing {
+                    return;
+                }
                 eprintln!("revlc: extension {name} did not start again: {e}");
                 // Not to be tried at every launch from now on.
-                let mut inner = self.inner();
                 inner.saved.active.retain(|n| n != &name);
                 self.save(&inner);
             }
@@ -467,6 +482,7 @@ impl Manager {
             if inner.closing {
                 return;
             }
+            inner.stopping.retain(|_, e| e.is_alive());
             if inner.running.get(name).is_some_and(|e| !e.is_alive()) {
                 inner.running.remove(name);
                 inner.saved.active.retain(|n| n != name);

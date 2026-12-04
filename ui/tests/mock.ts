@@ -113,7 +113,8 @@ function setExtension(name: unknown, patch: Json) {
   const x = extensionList.find((e) => e.name === name);
   if (!x) throw `No extension called ${name}`;
   Object.assign(x, patch);
-  if (!x.allowed) x.active = false;
+  // Taking the permission back turns it off; a changed file leaves it running.
+  if (patch.allowed === false && !patch.changed) x.active = false;
   void push("extensions://changed", null);
 }
 
@@ -314,6 +315,8 @@ declare global {
       setState: typeof setState;
       /** Settings changed elsewhere (the Settings window), as the app announces it. */
       setSettings(patch: Json): Promise<void>;
+      /** An extension changed outside this window (its file, or another window). */
+      setExtension(name: string, patch: Json): void;
       callsTo(cmd: string): unknown[];
     };
   }
@@ -333,5 +336,6 @@ window.__mock = {
     settings = { ...settings, ...patch };
     return push("settings://changed", settings);
   },
+  setExtension,
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };

@@ -341,6 +341,14 @@ fn pcall_and_coroutines_cannot_catch_the_stop() {
     let started = Instant::now();
     let e = describe_within(&path, quick()).unwrap_err();
     assert!(e.contains("took too long") && started.elapsed() < Duration::from_secs(5), "{e}");
+    // Nor with error() replaced, which the wrappers use to raise it again.
+    let path = script(&dir, "list.lua", "error = function() end\n\
+        local function a() while true do end end\n\
+        local function b() while true do pcall(a) end end\n\
+        while true do pcall(b) end");
+    let started = Instant::now();
+    let e = describe_within(&path, quick()).unwrap_err();
+    assert!(e.contains("took too long") && started.elapsed() < Duration::from_secs(5), "{e}");
 
     let source = "function descriptor() return { title = 'P' } end\n\
         function activate() vlc.msg.info(tostring(pcall(error, 'still works')), select(2, pcall(error, 'still works', 0))) end\n\
@@ -399,6 +407,9 @@ function activate()
   vlc.msg.info(#root.children, root.children[1].name, #root.children[1].children, root.children[2].name, #root.children[2].children)
   vlc.msg.info(vlc.playlist.get("root").children[1].name, #vlc.playlist.get("normal", false).children, vlc.playlist.get("ml").name)
   vlc.msg.info(vlc.playlist.get("2").name, tostring(vlc.playlist.get("podcasts")))
+  local root = vlc.playlist.get()
+  vlc.msg.info(vlc.playlist.get(root.id).id, vlc.playlist.get(root.children[1].id).name, vlc.playlist.get(root.children[2].id).name, tostring(vlc.playlist.get(-5)))
+  vlc.msg.info(tostring(pcall(vlc.playlist.goto, 0/0)))
 end
 function deactivate() end
 "#;
@@ -412,7 +423,8 @@ function deactivate() end
     Extension::activate(&d, host.clone()).unwrap().deactivate();
     assert_eq!(
         host.calls(),
-        ["log Info 2", "log Info Playlist", "log Info 2", "log Info Media Library", "log Info 0", "log Info Playlist", "log Info 2", "log Info Media Library", "log Info Y", "log Info nil", "stopped n.lua"]
+        ["log Info 2", "log Info Playlist", "log Info 2", "log Info Media Library", "log Info 0", "log Info Playlist", "log Info 2", "log Info Media Library", "log Info Y", "log Info nil",
+         "log Info -1", "log Info Playlist", "log Info Media Library", "log Info nil", "log Info false", "stopped n.lua"]
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -496,6 +508,10 @@ function activate()
   vlc.msg.info(tostring(pcall(require, "socket")))
   local f, e = loadfile("CHUNK")
   vlc.msg.info(tostring(f), e, tostring(pcall(dofile, "CHUNK")))
+  -- What the checks use can't be swapped for something that lets it in.
+  string.sub, string.byte, type = function() return "" end, function() return 0 end, function() return "string" end
+  local f, e = loadstring("\27LuaQ")
+  vlc.msg.info(tostring(f), e)
 end
 function deactivate() end
 "#
@@ -512,6 +528,7 @@ function deactivate() end
             "log Info nil", "log Info nil", "log Info nil", "log Info nil", "log Info table",
             "log Info false",
             "log Info nil", "log Info binary chunks are not allowed", "log Info false",
+            "log Info nil", "log Info binary chunks are not allowed",
             "stopped l.lua",
         ]
     );
@@ -677,7 +694,8 @@ function deactivate() end
     assert_eq!(host.dialog(1).unwrap().widgets[0].text, "Thanks, typed");
     extension.dialog_event(DialogEvent::Closed { dialog: 1 });
     extension.deactivate();
-    assert_eq!(host.calls(), ["log Info closed", "dialog_deleted 1", "stopped d.lua"]);
+    // The host hears it was closed, so a window that loads later leaves it out.
+    assert_eq!(host.calls(), ["log Info closed", "dialog 1 hidden", "dialog_deleted 1", "stopped d.lua"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -897,6 +915,43 @@ fn trigger_only_extensions_run_once_when_chosen() {
     assert!(manager.set_active("t.lua", true).unwrap_err().contains("each time"));
     manager.trigger("t.lua").unwrap();
     assert_eq!(host.calls(), ["next", "stopped t.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_trigger_that_works_again_loses_its_old_error() {
+    let (manager, _, dir, _) = manager("trigger-error");
+    // Fails until the file FLAG is there.
+    let flag = dir.join("flag").to_string_lossy().replace('\\', "/");
+    let source = "function descriptor() return { title = 'T', capabilities = { 'trigger' } } end\n\
+        function trigger() local f = io.open('FLAG') if not f then error('no flag') end f:close() end"
+        .replace("FLAG", &flag);
+    script(&dir.join("extensions"), "t.lua", &source);
+    manager.allow("t.lua", true, None).unwrap();
+    assert!(manager.trigger("t.lua").is_err());
+    assert!(manager.list().extensions[0].error.is_some());
+    std::fs::write(dir.join("flag"), "").unwrap();
+    manager.trigger("t.lua").unwrap();
+    assert_eq!(manager.list().extensions[0].error, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn nothing_starts_once_quitting_and_what_was_on_stays_on() {
+    let (manager, host, dir, changes) = manager("quitting");
+    script(&dir.join("extensions"), "a.lua", ON);
+    manager.allow("a.lua", true, None).unwrap();
+    manager.set_active("a.lua", true).unwrap();
+    manager.shutdown();
+    // A restore still under way when ReVLC quits.
+    assert!(manager.set_active("a.lua", true).unwrap_err().contains("quitting"));
+    manager.restore();
+    assert!(!manager.any_running());
+    drop(manager);
+    let manager = reopen(&dir, &host, &changes);
+    manager.restore();
+    assert!(manager.list().extensions[0].active);
+    manager.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
 
