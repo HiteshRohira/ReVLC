@@ -365,8 +365,6 @@
     <Home onopen={openFiles} onopenfolder={openFolder} />
   {/if}
 
-  {#if !isMac && !ui.fullscreen}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
-
   {#if resumePrompt !== null && showPlayer}
     <div class="resume" role="alertdialog" aria-label="Continue where you left off">
       <span>Continue from <b class="tnum">{formatTime(resumePrompt)}</b>?</span>
@@ -403,6 +401,8 @@
   {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
   {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
   </div>
+
+  {#if !isMac && !ui.fullscreen}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if ui.settingsOpen}
     <div class="backdrop" role="presentation" tabindex="-1" {@attach focusHelp} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
