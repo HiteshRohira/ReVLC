@@ -59,23 +59,12 @@ ReVLC adds a few limits VLC doesn't have:
 Every extension runs on its own thread, so a slow one can't stall playback
 or the window.
 
-## Example extensions
+## Tests
 
-[examples/extensions](../examples/extensions) has six, each written only
-against VLC 3's API (so they run in VLC too) and each tested in
-`src-tauri/src/extensions/tests.rs`:
-
-| Extension | Shows how to | Kind |
-|---|---|---|
-| [Now Playing](../examples/extensions/now_playing.lua) | Follow what's playing (`input-listener`, `meta-listener`), show a message over the video, an HTML dialog with tags | Menu |
-| [Skip Intro](../examples/extensions/skip_intro.lua) | Seek with `vlc.var`, react to playback (`playing-listener`), a settings dialog with fields and a check box, save settings in `userdatadir()` | Menu |
-| [Speed Presets](../examples/extensions/speed_presets.lua) | A menu built afresh each time, set the speed | Menu |
-| [Queue Tools](../examples/extensions/queue_tools.lua) | Read and play the queue (`vlc.playlist`), add a URL or file, shuffle and repeat, a list widget | Menu |
-| [Note Timestamp](../examples/extensions/note_timestamp.lua) | Run once when chosen (`trigger`), append to a file | Run once |
-| [Wikipedia Lookup](../examples/extensions/wikipedia_lookup.lua) | Fetch from the web (`vlc.stream`), a drop-down, a spinner while waiting | Menu, uses the network |
-
-To try them, copy the files into the extensions folder and follow the
-steps above.
+`src-tauri/src/extensions/fixtures` holds six whole extensions, written only
+against VLC 3's API, that `src-tauri/src/extensions/tests.rs` runs to test the
+API end to end (following playback, seeking, menus, dialogs, saving files and
+web requests). They are test files, not extensions for users.
 
 ## Supported API
 

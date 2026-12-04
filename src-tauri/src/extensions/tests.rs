@@ -967,9 +967,14 @@ fn names_outside_the_extensions_folder_are_refused() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// One of the example extensions in `examples/extensions`.
+/// The whole extensions in `fixtures`, written only against VLC 3's API,
+/// that test the API end to end. They are for the tests, not for users.
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/extensions/fixtures")
+}
+
 fn example(name: &str) -> Descriptor {
-    describe(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/extensions").join(name)).unwrap()
+    describe(&fixtures().join(name)).unwrap()
 }
 
 /// A recorder with an episode playing, 30 minutes long, at its start.
@@ -987,8 +992,8 @@ fn playing_episode(data: &Path) -> Arc<Recorder> {
 }
 
 #[test]
-fn every_example_extension_is_read() {
-    let scan = scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/extensions"));
+fn every_fixture_extension_is_read() {
+    let scan = scan(&fixtures());
     assert!(scan.failed.is_empty(), "{:?}", scan.failed);
     let titles: Vec<&str> = scan.found.iter().map(|d| d.title.as_str()).collect();
     assert_eq!(titles, ["Note Timestamp", "Now Playing", "Queue Tools", "Skip Intro", "Speed Presets", "Wikipedia Lookup"]);
