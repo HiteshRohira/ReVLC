@@ -528,7 +528,7 @@ class App:
             self.shortcut(key)
 
     def settings_window(self):
-        """Opens Settings (its own window) and returns that window's id:
+        """Opens Settings (in-window modal) and returns the window's id:
         Home's Settings button, or the player's gear menu (More settings…)."""
         if self.find("Settings", button=True) and self.find("Home"):
             self.press("Settings")
@@ -536,8 +536,16 @@ class App:
             self.press("Settings")
             items = wait_for(lambda: self.find(contains="More settings"), "More settings… in the gear menu", 5)
             self.click_el(items[0])
-        w = wait_for(lambda: [w for w in self.windows() if w["window_id"] != self.window_id], "the Settings window", 10)
-        return w[0]["window_id"]
+        wait_for(lambda: self.find("Close settings", button=True) or "General" in self.text(self.window_id), "the Settings panel", 10)
+        return self.window_id
+
+    def close_settings(self):
+        """Closes the in-window Settings modal."""
+        if self.find("Close settings", button=True):
+            self.press("Close settings")
+        else:
+            self.key("escape")
+        wait_for(lambda: not self.find("Close settings", button=True), "Settings to close", 5)
 
     def double_click_centre(self):
         b = self.bounds() or self.frame
@@ -1700,6 +1708,7 @@ def subtitles(ctx):
         app.click_switch("Bold", w)
         saved = lambda: json.loads((ctx.data_dir() / "settings.json").read_text(encoding="utf-8")).get("bold")
         wait_for(saved, "Bold to be saved", 5)
+        app.close_settings()
         if not ctx.no_video:
             # What a user sees: the subtitle is still on the picture, in
             # every frame over the next 2 s (the change restarts it).
@@ -2135,8 +2144,8 @@ def shortcuts(ctx):
         wait_for(lambda: app.find("Press keys…", window_id=w), "the shortcut to start recording", 5)
         app.key("y", window_id=w)
         wait_for(lambda: (b := app.button_after("Mute", w)) and (b.get("label") or "").strip().upper() == "Y", "Mute's shortcut to read Y", 5)
-        # Back in the player, Y now mutes.
-        cua("bring_to_front", {"pid": app.pid, "window_id": app.window_id})
+        # Close Settings and return to the player: Y now mutes.
+        app.close_settings()
         app.key("y")
         app.wait("Unmute", button=True, timeout=5)
         app.key("y")
