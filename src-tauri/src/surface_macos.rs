@@ -102,6 +102,9 @@ pub fn finish_overlay(
 
     window.setBackgroundColor(Some(&NSColor::blackColor()));
     window.setOpaque(true);
+    // The window started out with only the video view, which kept the
+    // keyboard: hand it to the page, or shortcuts do nothing until a click.
+    window.makeFirstResponder(Some(webview));
     install_window_hooks(mtm, video, webview, window, on_pointer)
 }
 

@@ -11,9 +11,9 @@
 
     <div class="options" role="radiogroup" aria-label="Accent colour">
       {#each Object.entries(ACCENTS) as [id, a]}
-        <button class="opt" class:on={theme.accent === id} role="radio" aria-checked={theme.accent === id}
+        <button class="opt" class:on={theme.accent === id} role="radio" aria-checked={theme.accent === id} aria-label={a.name}
           style="--c: {a.color}; --on: {a.on}" onclick={() => theme.setAccent(id as AccentId)}>
-          <div class="preview">
+          <div class="preview" aria-hidden="true">
             <div class="bar"><b></b><i></i></div>
             <div class="ctrls"><span class="play"><Transport playing={false} size={14} /></span><span class="pill">Open…</span></div>
           </div>

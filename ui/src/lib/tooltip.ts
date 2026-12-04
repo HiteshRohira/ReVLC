@@ -7,6 +7,8 @@ const DELAY = 600;
 /** Within this long of one hiding, the next shows at once, as native ones do. */
 const WARM = 400;
 const GAP = 6;
+/** Keys that move focus. */
+const MOVE_KEYS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
 
 export function installTooltips() {
   const tip = document.createElement("div");
@@ -41,6 +43,8 @@ export function installTooltips() {
     target = el;
     const go = () => {
       if (target !== el || !el.isConnected || !el.dataset.tip) return;
+      // Not over the menu a button has open.
+      if (el.getAttribute("aria-expanded") === "true") return;
       // A name that is its own hint only needs one when it's cut off.
       if (el.dataset.tip === el.textContent?.trim() && el.scrollWidth <= el.clientWidth) return;
       place(el);
@@ -68,13 +72,22 @@ export function installTooltips() {
   document.addEventListener("pointerout", (e) => {
     if (!e.relatedTarget) hide();
   });
+  // Only focus the keyboard moved shows a hint: not a dialog focusing its
+  // first button as it opens (from a shortcut, which counts as keyboard).
+  let keyMoved = false;
   document.addEventListener("focusin", (e) => {
     const el = (e.target as Element).closest<HTMLElement>("[data-tip]");
-    if (el?.matches(":focus-visible")) show(el);
+    if (keyMoved && el?.matches(":focus-visible")) show(el);
   });
   document.addEventListener("focusout", hide);
-  document.addEventListener("pointerdown", hide, true);
-  document.addEventListener("keydown", hide, true);
+  document.addEventListener("pointerdown", () => {
+    keyMoved = false;
+    hide();
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    keyMoved = MOVE_KEYS.has(e.key);
+    hide();
+  }, true);
   document.addEventListener("scroll", hide, true);
   window.addEventListener("blur", hide);
 }

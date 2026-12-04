@@ -1,5 +1,5 @@
 <script lang="ts" generics="T">
-  import { onMount, type Snippet } from "svelte";
+  import { onMount, tick, type Snippet } from "svelte";
 
   let {
     items,
@@ -62,15 +62,40 @@
     const scrollEl = el.closest(".scroll") as HTMLElement | null;
     let raf = 0;
 
+    // Where the top of the view is in this grid: the item at the start of
+    // that row, and how far down the row.
+    const viewTop = () => (scrollEl ? scrollEl.getBoundingClientRect().top - el.getBoundingClientRect().top : 0);
+
     const measure = () => {
       raf = 0;
       const w = el.clientWidth;
+      // A new width reflows the rows (more or fewer columns, taller or
+      // shorter tiles), which would leave the same pixel offset on other
+      // items. Keep the item at the top of the view there instead.
+      let anchor: { index: number; frac: number } | null = null;
+      if (scrollEl && w > 0 && width > 0 && w !== width) {
+        const top = viewTop();
+        if (top > 0 && top < totalHeight) {
+          const row = Math.floor(top / rowHeight);
+          anchor = { index: row * cols, frac: top / rowHeight - row };
+        }
+      }
       if (w > 0) width = w;
       if (!scrollEl) return;
       const hostRect = el.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
       visibleTop = scrollRect.top - hostRect.top;
       visibleBottom = scrollRect.bottom - hostRect.top;
+      if (anchor) {
+        const { index, frac } = anchor;
+        // Once the grids have laid out at the new width.
+        tick().then(() =>
+          requestAnimationFrame(() => {
+            const want = (Math.floor(index / cols) + frac) * rowHeight;
+            scrollEl.scrollTop += want - viewTop();
+          }),
+        );
+      }
     };
 
     const schedule = () => {
