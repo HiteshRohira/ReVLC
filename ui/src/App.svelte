@@ -344,6 +344,7 @@
 <svelte:document onvisibilitychange={onVisibility} />
 
 <div class="app" class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen}>
+  <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
   {:else if expectingPlayer}
@@ -401,6 +402,7 @@
   {:else if ui.dialog === "disc"}{#await import("./lib/DiscDialog.svelte") then { default: DiscDialog }}<DiscDialog />{/await}
   {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
   {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
+  </div>
 
   {#if ui.settingsOpen}
     <div class="backdrop" role="presentation" tabindex="-1" {@attach focusHelp} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
