@@ -4,8 +4,9 @@
 //! Nothing runs unasked. An extension's code runs only once the user has
 //! allowed it, and only the version of the file they allowed: a file that
 //! changes afterwards has to be allowed again. (Reading the list does run
-//! each script's top level and `descriptor()`, with no libraries, as VLC
-//! does, so that the list can show titles.) An allowed extension runs with
+//! each script's top level and `descriptor()`, so that the list can show
+//! titles, with Lua's string, table and maths functions but no files or
+//! programs.) An allowed extension runs with
 //! the user's rights, as in VLC: it can read and write files and start
 //! programs.
 

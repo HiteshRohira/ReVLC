@@ -244,11 +244,6 @@ require = function(name)
   error_("module '" .. tostring_(name) .. "' is not available: ReVLC extensions cannot load modules", 2)
 end
 if os then os.exit = nil end
-if not string then
-  -- Reading a descriptor: no libraries, so nothing to load code with.
-  loadstring, load, loadfile, dofile = nil, nil, nil, nil
-  return
-end
 local loadstring_, byte_, io_open = loadstring, string.byte, io and io.open
 string.dump = nil
 local function text_only(chunk, name)
@@ -336,8 +331,9 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Reads one extension's descriptor, running the script with no libraries
-/// beyond Lua's basic functions, as VLC does.
+/// Reads one extension's descriptor. VLC runs the script with every library
+/// here; ReVLC gives it Lua's own (strings, tables, maths), which top-level
+/// code often uses, but no files or programs: the user hasn't allowed it yet.
 pub fn describe(path: &Path) -> Result<Descriptor, String> {
     describe_within(path, Limits::default())
 }
@@ -346,7 +342,7 @@ fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, String> {
     let watch = Watch::new(limits.scan);
     let source: Arc<[u8]> = source(path)?.into();
     let hash = Sha256::digest(&source).iter().map(|b| format!("{b:02x}")).collect();
-    let lua = state(StdLib::NONE, limits.memory, &watch)?;
+    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, &watch)?;
     load(&lua, path, &source)?;
     let table: Value = call(&lua, "descriptor", ())?;
     let Value::Table(table) = table else {

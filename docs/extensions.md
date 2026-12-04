@@ -43,8 +43,8 @@ ReVLC adds a few limits VLC doesn't have:
   again. Allowing it allows the version listed: if the file changed in the
   meantime, ReVLC says so and lists it again. What runs is the file as it
   was read and checked, never read again afterwards. (Listing the folder
-  runs each script's `descriptor()` with no libraries, as VLC does, to
-  show its title.)
+  runs each script's top level and `descriptor()` to show its title, with
+  Lua's string, table and maths functions but no files or programs.)
 - Each hook has 10 seconds, extended by `vlc.keep_alive()` and by waiting
   on the network. A script that runs past that is stopped and turned off;
   `pcall` and coroutines can't catch that. A single long call into C (a
