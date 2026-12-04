@@ -92,6 +92,9 @@ impl Quality {
             props.extend(extra);
         }
         let payload = Value::Object(props);
+        if crate::perf::enabled() {
+            crate::perf::mark(&format!("quality_{name}"), None, payload.clone());
+        }
         match &self.sink {
             Some(sink) => sink(name, payload),
             None => telemetry::capture(name, payload),

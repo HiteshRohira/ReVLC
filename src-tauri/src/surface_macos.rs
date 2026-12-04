@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use block2::RcBlock;
@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSCursor, NSEvent, NSEventMask, NSView, NSWindow,
     NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectNSDelayedPerforming, NSObjectProtocol};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectNSDelayedPerforming, NSObjectProtocol, NSString};
 
 /// One window's video view and the AppKit hooks made for it. Dropping it
 /// (on the main thread, once libVLC has stopped drawing into the view)
@@ -48,6 +48,63 @@ impl Drop for Surface {
     }
 }
 
+/// Creates the native video view directly on `window`'s content view before a
+/// `WKWebView` exists, so direct file launches can start libVLC immediately.
+/// Must run on the main thread. Pair with [`finish_overlay`] once the child
+/// `WKWebView` has been added.
+pub fn attach_window(window: *mut c_void) -> Result<Retained<NSView>, String> {
+    let mtm = MainThreadMarker::new().ok_or("attach_window must run on the main thread")?;
+    // SAFETY: Tauri hands us the window's live NSWindow.
+    let window: &NSWindow = unsafe { &*(window as *const NSWindow) };
+    let parent = window.contentView().ok_or("the window has no content view")?;
+
+    let video = NSView::initWithFrame(NSView::alloc(mtm), parent.bounds());
+    video.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    video.setWantsLayer(true);
+    parent.setWantsLayer(true);
+    parent.addSubview(&video);
+
+    window.setBackgroundColor(Some(&NSColor::blackColor()));
+    window.setOpaque(true);
+    Ok(video)
+}
+
+/// Finishes wiring up a child `WKWebView` overlay above a `video` view created
+/// by [`attach_window`]. Must run on the main thread.
+pub fn finish_overlay(
+    video: Retained<NSView>,
+    webview: *mut c_void,
+    window: *mut c_void,
+    on_pointer: impl Fn() + 'static,
+) -> Result<Surface, String> {
+    let mtm = MainThreadMarker::new().ok_or("finish_overlay must run on the main thread")?;
+    // SAFETY: Tauri hands us the window's live WKWebView and NSWindow.
+    let webview: &NSView = unsafe { &*(webview as *const NSView) };
+    let window: &NSWindow = unsafe { &*(window as *const NSWindow) };
+    let parent = unsafe { webview.superview() }.ok_or("the web view has no parent view")?;
+
+    // Wry creates child webviews with fixed-origin autoresizing; lock the
+    // overlay to the full content view bounds so resize & fullscreen work.
+    webview.setFrame(parent.bounds());
+    webview.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    parent.setWantsLayer(true);
+    // Keep the video view strictly underneath the transparent webview without
+    // detaching it if it is already a sibling of the webview.
+    let same_parent = unsafe { video.superview() }.is_some_and(|sv| std::ptr::eq(&*sv, &*parent));
+    if !same_parent {
+        video.removeFromSuperview();
+    }
+    parent.addSubview_positioned_relativeTo(&video, NSWindowOrderingMode::Below, Some(webview));
+
+    window.setBackgroundColor(Some(&NSColor::blackColor()));
+    window.setOpaque(true);
+    install_window_hooks(mtm, video, webview, window, on_pointer)
+}
+
 /// Creates the video view below `webview`. Must run on the main thread.
 /// Keep the [`Surface`] until the window has closed and its player has
 /// stopped, then drop it on the main thread.
@@ -80,6 +137,16 @@ pub fn attach(
     window.setBackgroundColor(Some(&NSColor::blackColor()));
     window.setOpaque(true);
 
+    install_window_hooks(mtm, video, webview, window, on_pointer)
+}
+
+fn install_window_hooks(
+    mtm: MainThreadMarker,
+    video: Retained<NSView>,
+    webview: &NSView,
+    window: &NSWindow,
+    on_pointer: impl Fn() + 'static,
+) -> Result<Surface, String> {
     window.setAcceptsMouseMovedEvents(true);
     // The monitor sees every window's events, and each player window has
     // its own: only this window's count.
@@ -117,4 +184,38 @@ pub fn attach(
 /// Hides the cursor until the mouse moves (used while video plays).
 pub fn hide_cursor() {
     NSCursor::setHiddenUntilMouseMoves(true);
+}
+
+/// Actively tears down a closing window's `WKWebView` so its WebContent XPC
+/// process terminates immediately instead of leaking forever.
+///
+/// Wry's `Drop for InnerWebView` intentionally calls `retain()` on the
+/// `WKWebView` and `WKUserContentController` to work around a historical drop
+/// race, which otherwise leaves every closed secondary window's ~70 MB
+/// `com.apple.WebKit.WebContent` helper process alive until the app quits.
+/// Must run on the main thread right before destroying the window.
+pub fn teardown_webview(webview: *mut c_void) {
+    if webview.is_null() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: called on the main thread inside `with_webview` on a live WKWebView.
+    unsafe {
+        let wk = &*(webview as *const AnyObject);
+        let _: () = msg_send![wk, stopLoading];
+        let config: *mut AnyObject = msg_send![wk, configuration];
+        if !config.is_null() {
+            let ucc: *mut AnyObject = msg_send![config, userContentController];
+            if !ucc.is_null() {
+                let _: () = msg_send![ucc, removeAllUserScripts];
+            }
+        }
+        let can_close: bool = msg_send![wk, respondsToSelector: sel!(_close)];
+        if can_close {
+            let _: () = msg_send![wk, _close];
+        } else {
+            let empty = NSString::new();
+            let null_url: *mut AnyObject = std::ptr::null_mut();
+            let _: *mut AnyObject = msg_send![wk, loadHTMLString: &*empty, baseURL: null_url];
+        }
+    }
 }

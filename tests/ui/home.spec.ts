@@ -60,3 +60,19 @@ test("the Help menu on Windows and Linux has About and the licences", async ({ p
     expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id });
   }
 });
+
+test("scrolling past a large virtualized library folder reaches the next folder", async ({ page }) => {
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible();
+  const scroll = page.locator(".scroll");
+  const initialHeight = await scroll.evaluate((el) => el.scrollHeight);
+  // Scroll all the way to the bottom; the first virtualized grid must stay bounded
+  // rather than expanding infinitely as we scroll past it.
+  await scroll.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect(page.getByText("Archive Clip 1", { exact: true })).toBeVisible();
+  const afterHeight = await scroll.evaluate((el) => el.scrollHeight);
+  expect(afterHeight).toBeLessThanOrEqual(initialHeight + 250);
+});

@@ -566,6 +566,10 @@ pub struct VlcEngine {
     /// freed once the player is released.
     #[cfg(any(target_os = "linux", test))]
     gtk_output: AtomicPtr<GtkOutput>,
+    /// True after [`VlcEngine::stop`] clears the player's media reference,
+    /// because `libvlc_media_player_set_media(mp, NULL)` resets libVLC's
+    /// reported state from `Stopped` back to `NothingSpecial` (`Idle`).
+    stopped: AtomicBool,
 }
 
 // libVLC's media player API is thread-safe.
@@ -586,6 +590,20 @@ struct Subscription {
     tx: Mutex<Option<Sender<EngineEvent>>>,
     buffering: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
+}
+
+/// Sets `VLC_PLUGIN_PATH` and `VLC_DATA_PATH` for `resource_dir` before any
+/// background threads start, so libVLC can load on a worker thread without
+/// mutating the process environment concurrently.
+pub fn prepare_env(resource_dir: Option<&Path>) {
+    let dirs = candidate_dirs(resource_dir);
+    if let Some(dir) = dirs.iter().find(|d| lib_dir(d).join(lib_names().1).exists()) {
+        // SAFETY: called once at startup on the main thread before spawning workers.
+        unsafe {
+            std::env::set_var("VLC_PLUGIN_PATH", dir.join("plugins"));
+            std::env::set_var("VLC_DATA_PATH", dir.join("share"));
+        }
+    }
 }
 
 /// Directories where we look for libVLC: `lib/`, `plugins/` and `share/`,
@@ -653,7 +671,9 @@ impl VlcEngine {
         let config = vlc_config(settings, system_languages);
         crate::webcache::set_vlc_args(extra_args.iter().chain(user_args));
         let engine = Self::load(resource_dir, extra_args, user_args, &config)?;
+        let sp = crate::perf::Span::start("vlc_apply_player_settings");
         engine.apply_player_settings(settings);
+        sp.end();
         Ok(engine)
     }
 
@@ -669,9 +689,11 @@ impl VlcEngine {
 
     /// Creates a media player on the shared libVLC instance.
     pub fn new(instance: Arc<Instance>) -> Result<Self, LoadError> {
+        let sp_mp = crate::perf::Span::start("vlc_media_player_new");
         let api = &instance.api;
         unsafe {
             let mp = (api.libvlc_media_player_new)(instance.inst);
+            sp_mp.end();
             if mp.is_null() {
                 return Err(LoadError::new("player", format!("libVLC couldn't create a media player: {}", errmsg(api))));
             }
@@ -691,6 +713,7 @@ impl VlcEngine {
                 teletext_transparent: AtomicBool::new(true),
                 #[cfg(any(target_os = "linux", test))]
                 gtk_output: AtomicPtr::new(std::ptr::null_mut()),
+                stopped: AtomicBool::new(false),
             })
         }
     }
@@ -719,6 +742,10 @@ impl VlcEngine {
     /// it from a thread that may wait for libVLC (not the main thread).
     pub fn shutdown(&self) {
         self.stop();
+        #[cfg(windows)]
+        unsafe {
+            (self.api.libvlc_media_player_set_hwnd)(self.mp, std::ptr::null_mut());
+        }
         let sub = self.subscription.load(Ordering::Acquire);
         if !sub.is_null() {
             // SAFETY: freed only in `drop`, after the player (and so the callback) is gone.
@@ -762,11 +789,17 @@ impl Instance {
         let location = dir.map_or_else(|| "the system library path".into(), |d| d.display().to_string());
 
         // SAFETY: called once during startup, before libVLC starts its threads.
+        // Skip mutating env if `prepare_env` already set the exact paths on the
+        // main thread (so background preloading never races with AppKit/Tauri).
         // System VLC on Linux knows its distro's plugin and data paths.
         if let Some(dir) = dir {
-            unsafe {
-                std::env::set_var("VLC_PLUGIN_PATH", dir.join("plugins"));
-                std::env::set_var("VLC_DATA_PATH", dir.join("share"));
+            let plugins = dir.join("plugins");
+            let share = dir.join("share");
+            if std::env::var_os("VLC_PLUGIN_PATH").as_deref() != Some(plugins.as_os_str()) {
+                unsafe { std::env::set_var("VLC_PLUGIN_PATH", &plugins); }
+            }
+            if std::env::var_os("VLC_DATA_PATH").as_deref() != Some(share.as_os_str()) {
+                unsafe { std::env::set_var("VLC_DATA_PATH", &share); }
             }
         }
 
@@ -778,6 +811,7 @@ impl Instance {
                 .map_err(|e| LoadError::new("load", format!("Couldn't load {}: {e}", path.display())))?;
             Ok(Box::leak(Box::new(lib)))
         };
+        let sp_dl = crate::perf::Span::start("vlc_dlopen");
         // libvlc.dylib refers to libvlccore through @rpath, so load the core first.
         let core_lib = load(core_name)?;
         let lib = load(lib_name)?;
@@ -794,6 +828,7 @@ impl Instance {
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
             }
         };
+        sp_dl.end();
 
         // The "macosx" output draws subtitles as an overlay. The default
         // layer-based output tries to blend them into hardware-decoded
@@ -801,8 +836,13 @@ impl Instance {
         let vout: &[&str] = if cfg!(target_os = "macos") { &["--vout=macosx"] } else { &[] };
         // See AUDIO_MODULE. Elsewhere libVLC's default output is the one listed.
         let aout: &[&str] = if cfg!(windows) { &["--aout=directsound"] } else { &[] };
+        // When a prebuilt `plugins.dat` cache ships alongside the bundled
+        // plugins, skip scanning hundreds of plugin files on every launch.
+        let has_plugins_cache = dir.is_some_and(|d| d.join("plugins").join("plugins.dat").metadata().is_ok_and(|m| m.len() > 0));
+        let plugins_scan: &[&str] = if has_plugins_cache { &["--no-plugins-scan"] } else { &[] };
         let args: Vec<CString> = ["--no-snapshot-preview"]
             .iter()
+            .chain(plugins_scan)
             .chain(vout)
             .chain(aout)
             .map(|a| a.to_string())
@@ -817,6 +857,7 @@ impl Instance {
             return Err(LoadError::new("version", format!("ReVLC needs libVLC 3, but {location} has libVLC {version}")));
         }
         unsafe {
+            let sp_new = crate::perf::Span::start("vlc_libvlc_new");
             let mut rejected_args = Vec::new();
             let full = argv(&with_user);
             let mut inst = (api.libvlc_new)(full.len() as c_int, full.as_ptr());
@@ -826,15 +867,18 @@ impl Instance {
                 let base = argv(&args);
                 inst = (api.libvlc_new)(base.len() as c_int, base.as_ptr());
             }
+            sp_new.end();
             if inst.is_null() {
                 return Err(LoadError::new(
                     "init",
                     format!("libVLC loaded from {location} but couldn't start: {}", errmsg(&api)),
                 ));
             }
+            let sp_cfg = crate::perf::Span::start("vlc_put_config");
             for (name, value) in config {
                 put_config(&core, inst, name, value);
             }
+            sp_cfg.end();
             // Before the player makes its audio output, which names itself
             // after this: otherwise the volume mixer lists "VLC media player".
             // Streams keep VLC's own HTTP user agent, which some servers expect.
@@ -1067,6 +1111,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
             (self.api.libvlc_media_player_set_media)(self.mp, media);
+            self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             let volume = self.start_volume.load(Ordering::Relaxed);
             if volume >= 0 {
@@ -1149,7 +1194,12 @@ impl VlcEngine {
     }
 
     pub fn stop(&self) {
-        unsafe { (self.api.libvlc_media_player_stop)(self.mp) }
+        self.stopped.store(true, Ordering::Release);
+        unsafe {
+            (self.api.libvlc_media_player_stop)(self.mp);
+            // Release the stopped player's reference to the last media object immediately.
+            (self.api.libvlc_media_player_set_media)(self.mp, std::ptr::null_mut());
+        }
         // Events from what was playing no longer count.
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
@@ -1169,6 +1219,7 @@ impl VlcEngine {
             5 => State::Stopped,
             6 => State::Ended,
             7 => State::Error,
+            _ if self.stopped.load(Ordering::Acquire) => State::Stopped,
             _ => State::Idle,
         }
     }

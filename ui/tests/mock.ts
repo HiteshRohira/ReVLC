@@ -70,15 +70,55 @@ const song = (file: string, name: string, track: number | null, album: string | 
   uri: `/media/Music/${file}`, name, root: "/media", folder: "Music/Mezzanine", modified: 1_790_000_000, artist, album, albumArtist: artist,
   genre: null, track, disc: null, year: album ? 1998 : null, duration, art: null,
 });
-const library = {
-  folders: ["/media"],
-  items: [] as Json[],
-  music: [
-    song("02 Risingson.flac", "Risingson", 2, "Mezzanine", "Massive Attack", 298_000),
-    song("01 Angel.flac", "Angel", 1, "Mezzanine", "Massive Attack", 379_000),
-    song("Loose/Field recording.wav", "Field recording", null, null, null, 61_000),
-  ],
-};
+const library =
+  scenario === "large-library"
+    ? {
+        folders: ["/Movies", "/Archive"],
+        items: [
+          ...Array.from({ length: 40 }, (_, i) => ({
+            uri: `/Movies/Clip ${i + 1}.mp4`,
+            title: `Clip ${i + 1}.mp4`,
+            root: "/Movies",
+            folder: "",
+            modified: 1_790_000_000 - i,
+            thumb: null,
+            name: `Movie Clip ${i + 1}`,
+            year: 2024,
+            show: null,
+            season: null,
+            episode: null,
+            duration: 600_000,
+            art: null,
+            groupArt: null,
+          })),
+          ...Array.from({ length: 4 }, (_, i) => ({
+            uri: `/Archive/Archive ${i + 1}.mp4`,
+            title: `Archive ${i + 1}.mp4`,
+            root: "/Archive",
+            folder: "",
+            modified: 1_780_000_000 - i,
+            thumb: null,
+            name: `Archive Clip ${i + 1}`,
+            year: 2023,
+            show: null,
+            season: null,
+            episode: null,
+            duration: 300_000,
+            art: null,
+            groupArt: null,
+          })),
+        ] as Json[],
+        music: [] as Json[],
+      }
+    : {
+        folders: ["/media"],
+        items: [] as Json[],
+        music: [
+          song("02 Risingson.flac", "Risingson", 2, "Mezzanine", "Massive Attack", 298_000),
+          song("01 Angel.flac", "Angel", 1, "Mezzanine", "Massive Attack", 379_000),
+          song("Loose/Field recording.wav", "Field recording", null, null, null, 61_000),
+        ],
+      };
 let playlists: Json[] = [
   { id: "p1", name: "Road trip", updated: 1_790_000_000, items: [{ uri: VIDEO, title: "Big Buck Bunny.mp4" }, { uri: SECOND, title: "Sintel.mkv" }] },
 ];
@@ -242,7 +282,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
-  "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "play_index",
+  "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",

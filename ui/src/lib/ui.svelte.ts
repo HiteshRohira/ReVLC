@@ -12,6 +12,7 @@ export const ui = $state({
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
   helpOpen: false,
+  settingsOpen: false,
   fullscreen: false,
   /** The sidebar section on show. Kept here so it's still there after playback. */
   homeView: "home" as HomeView,

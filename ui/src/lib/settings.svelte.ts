@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getBootData } from "./boot";
 
 export type Resume = "ask" | "always" | "never";
 
@@ -72,28 +73,56 @@ interface Info {
   fonts: string[];
 }
 
+const boot = getBootData();
+
 class SettingsStore {
-  info = $state<Info | null>(null);
+  info = $state<Info | null>(
+    boot
+      ? {
+          settings: boot.settings,
+          defaults: boot.defaults,
+          systemLanguages: [],
+          audioDevices: [],
+          fonts: [],
+        }
+      : null,
+  );
   /** Why the last change couldn't be saved, if it couldn't. */
   error = $state<string | null>(null);
   /** Why the settings couldn't be read (e.g. the engine didn't start). */
   loadError = $state<string | null>(null);
   #timer: ReturnType<typeof setTimeout> | undefined;
   #saving: Promise<unknown> = Promise.resolve();
+  #listening = false;
 
   get value() {
     return this.info?.settings ?? null;
   }
 
-  async load() {
-    await listen<Settings>("settings://changed", (e) => {
-      if (this.info) this.info.settings = e.payload;
-    });
+  /** Reconciles hydrated boot settings with canonical post-startup settings (e.g. migrated audioDevice). */
+  sync(remote: Settings) {
+    if (this.info) this.info.settings = remote;
+  }
+
+  async load(full = true) {
+    if (!this.#listening) {
+      this.#listening = true;
+      listen<Settings>("settings://changed", (e) => {
+        if (this.info) this.info.settings = e.payload;
+      });
+    }
+    // When full details aren't needed (main window) and boot data already hydrated
+    // settings synchronously, skip the redundant startup IPC round-trip.
+    if (!full && this.info) {
+      this.loadError = null;
+      return;
+    }
     try {
-      this.info = await invoke<Info>("settings_get");
+      this.info = await invoke<Info>("settings_get", full ? {} : { full: false });
       this.loadError = null;
     } catch (e) {
-      this.info = null;
+      // Preserve any already-loaded settings for the main app if a full
+      // Settings modal refresh fails.
       this.loadError = String(e);
     }
   }
