@@ -25,6 +25,7 @@
 
   let hostEl = $state<HTMLElement>();
   let width = $state(0);
+  // Signed offsets of the scroll viewport relative to this grid's top edge.
   let visibleTop = $state(0);
   let visibleBottom = $state(1200);
 
@@ -36,12 +37,24 @@
     return tileW / aspectRatio + captionHeight + gapY;
   });
   const totalRows = $derived(Math.ceil(items.length / cols));
-  const startRow = $derived(virtual ? Math.max(0, Math.floor(visibleTop / rowHeight) - 2) : 0);
-  const endRow = $derived(virtual ? Math.min(totalRows, Math.ceil(Math.max(rowHeight * 4, visibleBottom) / rowHeight) + 3) : totalRows);
-  const startIndex = $derived(startRow * cols);
-  const slice = $derived(virtual ? items.slice(startIndex, endRow * cols) : items);
-  const padTop = $derived(virtual ? startRow * rowHeight : 0);
-  const padBottom = $derived(virtual ? Math.max(0, (totalRows - endRow) * rowHeight) : 0);
+  const totalHeight = $derived(totalRows * rowHeight);
+  const range = $derived.by(() => {
+    if (!virtual) return { startRow: 0, endRow: totalRows };
+    const overscanPx = rowHeight * 3;
+    // Grid is completely outside the viewport (scrolled far above or below):
+    // render no tiles while holding the exact grid height so scroll position
+    // and content below remain completely stable.
+    if (visibleBottom < -overscanPx || visibleTop > totalHeight + overscanPx) {
+      return { startRow: 0, endRow: 0 };
+    }
+    const startRow = Math.min(totalRows, Math.max(0, Math.floor(visibleTop / rowHeight) - 2));
+    const endRow = Math.min(totalRows, Math.max(startRow, Math.ceil(Math.max(0, visibleBottom) / rowHeight) + 3));
+    return { startRow, endRow };
+  });
+  const startIndex = $derived(range.startRow * cols);
+  const slice = $derived(virtual ? items.slice(startIndex, range.endRow * cols) : items);
+  const padTop = $derived(virtual ? range.startRow * rowHeight : 0);
+  const padBottom = $derived(virtual ? Math.max(0, (totalRows - range.endRow) * rowHeight) : 0);
 
   onMount(() => {
     const el = hostEl;
@@ -56,8 +69,8 @@
       if (!scrollEl) return;
       const hostRect = el.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
-      visibleTop = Math.max(0, scrollRect.top - hostRect.top);
-      visibleBottom = Math.max(0, scrollRect.bottom - hostRect.top);
+      visibleTop = scrollRect.top - hostRect.top;
+      visibleBottom = scrollRect.bottom - hostRect.top;
     };
 
     const schedule = () => {

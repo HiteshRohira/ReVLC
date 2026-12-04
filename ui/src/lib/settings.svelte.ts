@@ -99,6 +99,11 @@ class SettingsStore {
     return this.info?.settings ?? null;
   }
 
+  /** Reconciles hydrated boot settings with canonical post-startup settings (e.g. migrated audioDevice). */
+  sync(remote: Settings) {
+    if (this.info) this.info.settings = remote;
+  }
+
   async load(full = true) {
     if (!this.#listening) {
       this.#listening = true;
@@ -116,7 +121,8 @@ class SettingsStore {
       this.info = await invoke<Info>("settings_get", full ? {} : { full: false });
       this.loadError = null;
     } catch (e) {
-      this.info = null;
+      // Preserve any already-loaded settings for the main app if a full
+      // Settings modal refresh fails.
       this.loadError = String(e);
     }
   }

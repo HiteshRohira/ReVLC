@@ -566,6 +566,10 @@ pub struct VlcEngine {
     /// freed once the player is released.
     #[cfg(any(target_os = "linux", test))]
     gtk_output: AtomicPtr<GtkOutput>,
+    /// True after [`VlcEngine::stop`] clears the player's media reference,
+    /// because `libvlc_media_player_set_media(mp, NULL)` resets libVLC's
+    /// reported state from `Stopped` back to `NothingSpecial` (`Idle`).
+    stopped: AtomicBool,
 }
 
 // libVLC's media player API is thread-safe.
@@ -588,14 +592,6 @@ struct Subscription {
     generation: Arc<AtomicU64>,
 }
 
-/// Directories where we look for libVLC: `lib/`, `plugins/` and `share/`,
-/// or on Windows VLC's own layout (the DLLs, `plugins/` and `lua/` together).
-///
-/// On Windows the resource directory can come as an extended-length
-/// `\\?\C:\...` path. libVLC finds its plugins from the path libvlccore.dll
-/// was loaded from, and Windows 10's msvcrt can't stat files under that
-/// prefix, so libvlc_new finds no modules and fails. Paths are loaded in
-/// their ordinary form.
 /// Sets `VLC_PLUGIN_PATH` and `VLC_DATA_PATH` for `resource_dir` before any
 /// background threads start, so libVLC can load on a worker thread without
 /// mutating the process environment concurrently.
@@ -610,6 +606,14 @@ pub fn prepare_env(resource_dir: Option<&Path>) {
     }
 }
 
+/// Directories where we look for libVLC: `lib/`, `plugins/` and `share/`,
+/// or on Windows VLC's own layout (the DLLs, `plugins/` and `lua/` together).
+///
+/// On Windows the resource directory can come as an extended-length
+/// `\\?\C:\...` path. libVLC finds its plugins from the path libvlccore.dll
+/// was loaded from, and Windows 10's msvcrt can't stat files under that
+/// prefix, so libvlc_new finds no modules and fails. Paths are loaded in
+/// their ordinary form.
 fn candidate_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("REVLC_VLC_DIR") {
@@ -709,6 +713,7 @@ impl VlcEngine {
                 teletext_transparent: AtomicBool::new(true),
                 #[cfg(any(target_os = "linux", test))]
                 gtk_output: AtomicPtr::new(std::ptr::null_mut()),
+                stopped: AtomicBool::new(false),
             })
         }
     }
@@ -1106,6 +1111,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
             (self.api.libvlc_media_player_set_media)(self.mp, media);
+            self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             let volume = self.start_volume.load(Ordering::Relaxed);
             if volume >= 0 {
@@ -1188,6 +1194,7 @@ impl VlcEngine {
     }
 
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         unsafe {
             (self.api.libvlc_media_player_stop)(self.mp);
             // Release the stopped player's reference to the last media object immediately.
@@ -1212,6 +1219,7 @@ impl VlcEngine {
             5 => State::Stopped,
             6 => State::Ended,
             7 => State::Error,
+            _ if self.stopped.load(Ordering::Acquire) => State::Stopped,
             _ => State::Idle,
         }
     }

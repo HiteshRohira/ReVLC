@@ -35,7 +35,7 @@ export default defineConfig({
             id.includes("/ui/src/lib/Home.svelte") ||
             id.includes("/ui/src/lib/UpdateButton.svelte")
           ) {
-            return "index";
+            return "core";
           }
         },
       },

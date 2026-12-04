@@ -18,15 +18,25 @@
   } = $props();
 
   let listEl = $state<HTMLElement>();
+  // Signed offsets of the scroll viewport relative to this list's top edge.
   let visibleTop = $state(0);
   let visibleBottom = $state(1000);
 
   const virtual = $derived(items.length > threshold);
-  const start = $derived(virtual ? Math.max(0, Math.floor(visibleTop / rowHeight) - 8) : 0);
-  const end = $derived(virtual ? Math.min(items.length, Math.ceil(Math.max(rowHeight * 20, visibleBottom) / rowHeight) + 10) : items.length);
-  const slice = $derived(virtual ? items.slice(start, end) : items);
-  const padTop = $derived(virtual ? start * rowHeight : 0);
-  const padBottom = $derived(virtual ? Math.max(0, (items.length - end) * rowHeight) : 0);
+  const totalHeight = $derived(items.length * rowHeight);
+  const range = $derived.by(() => {
+    if (!virtual) return { start: 0, end: items.length };
+    const overscanPx = rowHeight * 10;
+    if (visibleBottom < -overscanPx || visibleTop > totalHeight + overscanPx) {
+      return { start: 0, end: 0 };
+    }
+    const start = Math.min(items.length, Math.max(0, Math.floor(visibleTop / rowHeight) - 8));
+    const end = Math.min(items.length, Math.max(start, Math.ceil(Math.max(0, visibleBottom) / rowHeight) + 10));
+    return { start, end };
+  });
+  const slice = $derived(virtual ? items.slice(range.start, range.end) : items);
+  const padTop = $derived(virtual ? range.start * rowHeight : 0);
+  const padBottom = $derived(virtual ? Math.max(0, (items.length - range.end) * rowHeight) : 0);
 
   onMount(() => {
     const el = listEl;
@@ -39,8 +49,8 @@
       if (!scrollEl) return;
       const hostRect = el.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
-      visibleTop = Math.max(0, scrollRect.top - hostRect.top);
-      visibleBottom = Math.max(0, scrollRect.bottom - hostRect.top);
+      visibleTop = scrollRect.top - hostRect.top;
+      visibleBottom = scrollRect.bottom - hostRect.top;
     };
 
     const schedule = () => {
@@ -70,6 +80,6 @@
   style:padding-bottom={padBottom ? `${padBottom}px` : undefined}
 >
   {#each slice as item, i (keyOf(item))}
-    {@render children(item, start + i)}
+    {@render children(item, range.start + i)}
   {/each}
 </ol>
