@@ -6,15 +6,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import Home from "./lib/Home.svelte";
-  import Onboarding from "./lib/Onboarding.svelte";
-  import PlayerView from "./lib/PlayerView.svelte";
-  import CaptureDialog from "./lib/CaptureDialog.svelte";
-  import DiscDialog from "./lib/DiscDialog.svelte";
-  import JumpDialog from "./lib/JumpDialog.svelte";
-  import MediaInfoDialog from "./lib/MediaInfoDialog.svelte";
-  import UrlDialog from "./lib/UrlDialog.svelte";
-  import TitleBar from "./lib/TitleBar.svelte";
-  import WindowControls from "./lib/WindowControls.svelte";
+  import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, effectiveBindings, eventBinding, formatBinding, syncMenu, type Host } from "./lib/actions";
@@ -34,13 +26,17 @@
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
   const showPlayer = $derived(theme.onboarded && player.active);
+  // On direct file launches (CLI/Finder), avoid flashing Home for a frame before
+  // `snapshot` confirms active playback, and start loading PlayerView immediately.
+  const expectingPlayer = $derived(!player.initialized && Boolean(getBootData()?.hasLaunchFiles));
+  const playerViewPromise = getBootData()?.hasLaunchFiles ? import("./lib/PlayerView.svelte") : null;
   // Windows and Linux keep their menus while playing (not in fullscreen),
   // in the player's top row, unless turned off; the title starts after them.
   const playerMenus = $derived(!isMac && !ui.fullscreen && settings.value?.playerMenus !== false);
   let menusWidth = $state(0);
   // Hide the controls and cursor while video plays and the mouse is still.
   const controlsHidden = $derived(
-    idle && player.playing && player.state.hasVideo && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen,
+    idle && player.playing && player.state.hasVideo && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
@@ -49,16 +45,17 @@
 
   // Tauri runs each setTitle on its own task, so two quick calls can reach
   // the window in either order. One at a time, and the newest wins.
-  let wantedTitle = "";
+  let wantedTitle = "ReVLC";
+  let appliedTitle = "ReVLC";
   let sendingTitle = false;
   async function showTitle(title: string) {
     wantedTitle = title;
-    if (sendingTitle) return;
+    if (sendingTitle || appliedTitle === wantedTitle) return;
     sendingTitle = true;
-    let sent: string | undefined;
-    while (sent !== wantedTitle) {
-      sent = wantedTitle;
-      await appWindow.setTitle(sent).catch(() => {});
+    while (appliedTitle !== wantedTitle) {
+      const next = wantedTitle;
+      appliedTitle = next;
+      await appWindow.setTitle(next).catch(() => {});
     }
     sendingTitle = false;
   }
@@ -75,25 +72,38 @@
   });
 
   // Back on the home screen: refresh "continue watching" and close player panels.
+  let wasShowingPlayer = false;
   $effect(() => {
-    if (!showPlayer) {
+    if (showPlayer) {
+      wasShowingPlayer = true;
+      return;
+    }
+    if (!player.initialized) return;
+    ui.menu = null;
+    if (wasShowingPlayer) {
+      wasShowingPlayer = false;
       player.loadHistory();
       // The list on screen stays while this runs; it rescans if the last scan is old.
       player.loadLibrary(false);
-      ui.menu = null;
     }
   });
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
   const host: Host = { openFiles: () => openFiles(), openFolder: () => openFolder(), toggleFullscreen: () => toggleFullscreen() };
 
-  // Keep the menu bar's shortcuts in step with the user's bindings.
+  // Defer menu bar sync and non-critical window setup until after first paint.
+  let readyForChrome = $state(false);
   $effect(() => {
-    if (settings.value) syncMenu(bindings);
+    if (readyForChrome && settings.value) syncMenu(bindings);
   });
 
+  let appliedAlwaysOnTop = false;
   $effect(() => {
-    if (settings.value) appWindow.setAlwaysOnTop(settings.value.alwaysOnTop);
+    if (!settings.value) return;
+    const next = settings.value.alwaysOnTop;
+    if (next === appliedAlwaysOnTop) return;
+    appliedAlwaysOnTop = next;
+    appWindow.setAlwaysOnTop(next);
   });
 
   // Changing deinterlacing in Settings applies it to the player (unless it's
@@ -194,6 +204,13 @@
 
   function onKeyDown(e: KeyboardEvent) {
     if (!theme.onboarded || ui.dialog) return;
+    if (ui.settingsOpen) {
+      if (e.key === "Escape") {
+        ui.settingsOpen = false;
+        e.preventDefault();
+      }
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, select, textarea")) return;
     // Space and Return press the button the keyboard is on (a favourite's
@@ -223,7 +240,7 @@
       if (action) {
         // Holding a key repeats it: fine for seeking, not for play/pause.
         if (!e.repeat || REPEATABLE.has(action.id)) action.run(host);
-      } else if (binding === "Cmd+,") invoke("open_settings");
+      } else if (binding === "Cmd+,") ui.settingsOpen = true;
       else return;
     }
     e.preventDefault();
@@ -272,41 +289,65 @@
 
   onMount(() => {
     player.init();
-    settings.load();
-    updater.start();
+    settings.load(false);
     wake();
-    const unlisteners = [
-      getCurrentWebview().onDragDropEvent(({ payload }) => {
-        if (payload.type === "enter" || payload.type === "over") dropping = true;
-        else if (payload.type === "leave") dropping = false;
-        else if (payload.type === "drop") {
-          dropping = false;
-          if (!theme.onboarded) theme.finishOnboarding();
-          // Together, so subtitles go with the video dropped along with them.
-          const media = payload.paths.some((p) => !isSubtitle(p));
-          player.open(payload.paths).then(() => {
-            if (media) player.loadLibrary();
-          });
-        }
-      }),
-      // The native video view eats mouse moves, so the app forwards them.
-      listen("native://pointer", wake),
-      listen<string>("menu://action", (e) => {
-        ACTION_BY_ID.get(e.payload)?.run(host);
+    let cancelled = false;
+    let chromeTimer: ReturnType<typeof setTimeout> | undefined;
+    const unlisteners: Promise<() => void>[] = [
+      listen("ui://open-settings", () => {
+        ui.settingsOpen = true;
         wake();
       }),
-      appWindow.onResized(async () => (ui.fullscreen = await appWindow.isFullscreen())),
     ];
-    return () => unlisteners.forEach((p) => p.then((off) => off()));
+    // Run non-essential listeners and background checks after the first paint
+    // so they don't compete with initial frame rendering or startup IPCs.
+    const raf = requestAnimationFrame(() => {
+      if (cancelled) return;
+      chromeTimer = setTimeout(() => {
+        if (cancelled) return;
+        readyForChrome = true;
+        updater.start();
+        unlisteners.push(
+          getCurrentWebview().onDragDropEvent(({ payload }) => {
+            if (payload.type === "enter" || payload.type === "over") dropping = true;
+            else if (payload.type === "leave") dropping = false;
+            else if (payload.type === "drop") {
+              dropping = false;
+              if (!theme.onboarded) theme.finishOnboarding();
+              // Together, so subtitles go with the video dropped along with them.
+              const media = payload.paths.some((p) => !isSubtitle(p));
+              player.open(payload.paths).then(() => {
+                if (media) player.loadLibrary();
+              });
+            }
+          }),
+          // The native video view eats mouse moves, so the app forwards them.
+          listen("native://pointer", wake),
+          listen<string>("menu://action", (e) => {
+            ACTION_BY_ID.get(e.payload)?.run(host);
+            wake();
+          }),
+          appWindow.onResized(async () => (ui.fullscreen = await appWindow.isFullscreen())),
+        );
+      }, 60);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      clearTimeout(chromeTimer);
+      unlisteners.forEach((p) => p.then((off) => off()));
+    };
   });
 </script>
 
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} onwheel={onWheel} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:video={showPlayer && player.showsVideo} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen}>
+<div class="app" class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen}>
   {#if !theme.onboarded}
-    <Onboarding />
+    {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
+  {:else if expectingPlayer}
+    <div class="stage" role="presentation"></div>
   {:else if showPlayer}
     <div
       class="stage"
@@ -314,14 +355,16 @@
       onclick={videoClick}
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
     ></div>
-    <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} menusWidth={playerMenus ? menusWidth : 0} />
-    {#if playerMenus}<TitleBar {host} overlay hidden={controlsHidden} bind:width={menusWidth} />{/if}
+    {#await playerViewPromise ?? import("./lib/PlayerView.svelte") then { default: PlayerView }}
+      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} menusWidth={playerMenus ? menusWidth : 0} />
+    {/await}
+    {#if playerMenus}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} overlay hidden={controlsHidden} bind:width={menusWidth} />{/await}{/if}
   {:else}
-    {#if !isMac}<TitleBar {host} />{/if}
+    {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
     <Home onopen={openFiles} onopenfolder={openFolder} />
   {/if}
 
-  {#if !isMac && !ui.fullscreen}<WindowControls hidden={controlsHidden} />{/if}
+  {#if !isMac && !ui.fullscreen}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if resumePrompt !== null && showPlayer}
     <div class="resume" role="alertdialog" aria-label="Continue where you left off">
@@ -353,11 +396,19 @@
     <button class="sleep tnum" data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 
-  {#if ui.dialog === "url"}<UrlDialog />
-  {:else if ui.dialog === "jump"}<JumpDialog />
-  {:else if ui.dialog === "disc"}<DiscDialog />
-  {:else if ui.dialog === "capture"}<CaptureDialog />
-  {:else if ui.dialog === "info"}<MediaInfoDialog />{/if}
+  {#if ui.dialog === "url"}{#await import("./lib/UrlDialog.svelte") then { default: UrlDialog }}<UrlDialog />{/await}
+  {:else if ui.dialog === "jump"}{#await import("./lib/JumpDialog.svelte") then { default: JumpDialog }}<JumpDialog />{/await}
+  {:else if ui.dialog === "disc"}{#await import("./lib/DiscDialog.svelte") then { default: DiscDialog }}<DiscDialog />{/await}
+  {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
+  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
+
+  {#if ui.settingsOpen}
+    <div class="backdrop" role="presentation" onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
+      {#await import("./lib/SettingsApp.svelte") then { default: SettingsApp }}
+        <SettingsApp modal onclose={() => (ui.settingsOpen = false)} />
+      {/await}
+    </div>
+  {/if}
 
   {#if ui.helpOpen}
     <div class="backdrop" role="presentation" onpointerdown={() => (ui.helpOpen = false)}>

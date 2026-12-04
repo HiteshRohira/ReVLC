@@ -47,7 +47,7 @@
     show(null);
     const action = ACTION_BY_ID.get(id);
     if (action) action.run(host);
-    else if (id === "settings") invoke("open_settings");
+    else if (id === "settings") ui.settingsOpen = true;
     // Hidden, the home screen still has them, to show them again.
     else if (id === "playerMenus") settings.set({ playerMenus: settings.value?.playerMenus === false });
     else invoke("app_menu_item", { id });

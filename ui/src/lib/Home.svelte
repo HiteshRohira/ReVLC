@@ -1,13 +1,9 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
   import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Radio, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry, type LibraryItem } from "./player.svelte";
   import { ui } from "./ui.svelte";
-  import MusicView from "./MusicView.svelte";
-  import NetworkView from "./NetworkView.svelte";
-  import PlaylistsView from "./PlaylistsView.svelte";
-  import RadioView from "./RadioView.svelte";
   import UpdateButton from "./UpdateButton.svelte";
+  import VirtualGrid from "./VirtualGrid.svelte";
 
   let { onopen, onopenfolder }: { onopen: () => void; onopenfolder: () => void } = $props();
 
@@ -80,8 +76,8 @@
 </script>
 
 {#snippet thumb(src: string | null, length: number, progress: number | null, onclick: () => void, title: string)}
-  <button class="th" style={src ? `background-image:url("${src}")` : ""} {title} {onclick}>
-    {#if !src}<Clapperboard size={28} strokeWidth={1.5} />{/if}
+  <button class="th" {title} {onclick}>
+    {#if src}<img class="th-img" {src} alt="" loading="lazy" decoding="async" draggable="false" />{:else}<Clapperboard size={28} strokeWidth={1.5} />{/if}
     <span class="hover"><Play size={26} fill="currentColor" /></span>
     {#if length > 0}<span class="dur tnum">{formatTime(length)}</span>{/if}
     {#if progress !== null}<span class="pg"><b style="width: {progress * 100}%"></b></span>{/if}
@@ -90,7 +86,7 @@
 
 {#snippet historyTile(e: HistoryEntry, withProgress: boolean)}
   <div class="tile">
-    {@render thumb(thumbUrl(e.thumb, player.thumbVersion), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), e.uri)}
+    {@render thumb(thumbUrl(e.thumb, player.thumbVersionFor(e.uri)), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), e.uri)}
     <button class="forget" data-tip="Remove from history" aria-label="Remove {cleanTitle(e.title)} from history" onclick={() => player.forget(e.uri)}><X size={14} /></button>
     <!-- The tip has the whole name, quality and all. -->
     <div class="n" data-tip={e.title}>{cleanTitle(e.title)}</div>
@@ -100,7 +96,7 @@
 
 {#snippet libraryTile(item: LibraryItem, name: string, sub: string)}
   <div class="tile">
-    {@render thumb(thumbUrl(item.thumb ?? item.art, player.thumbVersion), item.duration, null, () => playFromFolder(item), item.uri)}
+    {@render thumb(thumbUrl(item.thumb ?? item.art, player.thumbVersionFor(item.uri)), item.duration, null, () => playFromFolder(item), item.uri)}
     <div class="n" data-tip={name}>{name}</div>
     <div class="m">{sub}</div>
   </div>
@@ -147,7 +143,7 @@
       <button class="nv" onclick={() => (ui.dialog = "capture")}><Webcam size={17} />Capture device…</button>
     </nav>
     <div class="appearance">
-      <button class="nv" onclick={() => invoke("open_settings")}><Settings size={17} />Settings</button>
+      <button class="nv" onclick={() => (ui.settingsOpen = true)}><Settings size={17} />Settings</button>
       <UpdateButton />
     </div>
   </aside>
@@ -200,7 +196,7 @@
           {#each rootGroups as g (g.key)}
             {#if g.art}
               <div class="ghead">
-                <img class="poster" src={thumbUrl(g.art, player.thumbVersion)} alt="" />
+                <img class="poster" src={thumbUrl(g.art, player.thumbVersionFor(g.art))} alt="" loading="lazy" decoding="async" />
                 <div><h3>{g.title || base(g.root)}</h3>{#if g.detail}<p>{g.detail}</p>{/if}</div>
               </div>
             {:else if g.title}
@@ -208,9 +204,11 @@
             {/if}
             {#each g.sections as sec (sec.label)}
               {#if sec.label && g.sections.length > 1}<h4>{sec.label}</h4>{/if}
-              <div class="grid">
-                {#each sec.items as item (item.uri)}{@render libraryTile(item, tileName(item, true), item.show ? "" : item.year ? String(item.year) : "")}{/each}
-              </div>
+              <VirtualGrid items={sec.items} keyOf={(item) => item.uri}>
+                {#snippet children(item)}
+                  {@render libraryTile(item, tileName(item, true), item.show ? "" : item.year ? String(item.year) : "")}
+                {/snippet}
+              </VirtualGrid>
             {/each}
           {:else}
             <p class="empty">No videos found in this folder.</p>
@@ -218,10 +216,10 @@
         {/each}
       </div>
     {/if}
-    {:else if view === "music"}<MusicView {onopenfolder} />
-    {:else if view === "playlists"}<PlaylistsView />
-    {:else if view === "network"}<NetworkView />
-    {:else}<RadioView />
+    {:else if view === "music"}{#await import("./MusicView.svelte") then { default: MusicView }}<MusicView {onopenfolder} />{/await}
+    {:else if view === "playlists"}{#await import("./PlaylistsView.svelte") then { default: PlaylistsView }}<PlaylistsView />{/await}
+    {:else if view === "network"}{#await import("./NetworkView.svelte") then { default: NetworkView }}<NetworkView />{/await}
+    {:else}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
     {/if}
   </main>
 </div>
@@ -446,14 +444,23 @@
   }
   .th {
     position: relative;
+    isolation: isolate;
     display: grid;
     place-items: center;
     width: 100%;
     aspect-ratio: 16 / 9;
     border-radius: 10px;
-    background: #1f1f23 center / cover;
+    background: #1f1f23;
     color: var(--faint);
     overflow: hidden;
+  }
+  .th-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
   }
   .hover {
     position: absolute;

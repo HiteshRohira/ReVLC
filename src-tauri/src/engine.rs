@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -385,6 +386,528 @@ pub trait Engine: Send + Sync {
     fn discovered(&self) -> Vec<Found>;
 }
 
+struct LazyPending {
+    settings: Settings,
+    tx: Option<Sender<EngineEvent>>,
+    #[cfg(target_os = "macos")]
+    nsview: Option<usize>,
+    #[cfg(windows)]
+    hwnd: Option<usize>,
+    #[cfg(target_os = "linux")]
+    gtk_surface: Option<Arc<Mutex<Option<PresentedFrame>>>>,
+    start_volume: i32,
+    volume: i32,
+    muted: bool,
+    rate: f32,
+    stereo: Option<StereoMode>,
+    shut_down: bool,
+}
+
+/// Defers creating a window's underlying libVLC player until media is actually
+/// opened, so idle Home windows and newly opened empty windows do not allocate
+/// a playback instance, audio output setup, or extra OS handles.
+pub struct LazyEngine {
+    shared: Arc<dyn Engine>,
+    live: OnceLock<Arc<dyn Engine>>,
+    pending: Mutex<LazyPending>,
+}
+
+impl LazyEngine {
+    pub fn new(shared: Arc<dyn Engine>, settings: Settings) -> Self {
+        Self {
+            shared,
+            live: OnceLock::new(),
+            pending: Mutex::new(LazyPending {
+                settings,
+                tx: None,
+                #[cfg(target_os = "macos")]
+                nsview: None,
+                #[cfg(windows)]
+                hwnd: None,
+                #[cfg(target_os = "linux")]
+                gtk_surface: None,
+                start_volume: -1,
+                volume: -1,
+                muted: false,
+                rate: 1.0,
+                stereo: None,
+                shut_down: false,
+            }),
+        }
+    }
+
+    fn materialize(&self) -> Result<Arc<dyn Engine>, String> {
+        if let Some(live) = self.live.get() {
+            return Ok(Arc::clone(live));
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = self.live.get() {
+            return Ok(Arc::clone(live));
+        }
+        if pending.shut_down {
+            return Err("this window is closing".into());
+        }
+        let sp = crate::perf::Span::start("lazy_engine_materialize");
+        let player = self.shared.new_player(&pending.settings).map_err(|e| e.message)?;
+        #[cfg(target_os = "macos")]
+        if let Some(view) = pending.nsview {
+            player.set_nsview(view as *mut c_void);
+        }
+        #[cfg(windows)]
+        if let Some(hwnd) = pending.hwnd {
+            player.set_hwnd(hwnd as *mut c_void);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(frames) = pending.gtk_surface.clone() {
+            player.set_gtk_surface(frames);
+        }
+        if let Some(tx) = pending.tx.take() {
+            player.subscribe(tx);
+        }
+        if pending.start_volume >= 0 {
+            player.set_start_volume(pending.start_volume);
+        }
+        if pending.volume >= 0 {
+            player.set_volume(pending.volume);
+        }
+        if pending.muted {
+            player.set_muted(true);
+        }
+        if (pending.rate - 1.0).abs() > f32::EPSILON {
+            player.set_rate(pending.rate);
+        }
+        if let Some(mode) = pending.stereo {
+            player.set_stereo_mode(mode);
+        }
+        let _ = self.live.set(Arc::clone(&player));
+        sp.end();
+        Ok(player)
+    }
+}
+
+impl Engine for LazyEngine {
+    fn name_and_version(&self) -> String {
+        self.shared.name_and_version()
+    }
+    fn version(&self) -> &str {
+        self.shared.version()
+    }
+    fn rejected_args(&self) -> &[String] {
+        self.shared.rejected_args()
+    }
+    fn generation(&self) -> u64 {
+        self.live.get().map_or(0, |e| e.generation())
+    }
+    fn subscribe(&self, tx: Sender<EngineEvent>) {
+        if let Some(e) = self.live.get() {
+            e.subscribe(tx);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.subscribe(tx);
+        } else if !pending.shut_down {
+            pending.tx = Some(tx);
+        }
+    }
+    fn shutdown(&self) {
+        let live = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.shut_down = true;
+            pending.tx = None;
+            #[cfg(target_os = "macos")]
+            {
+                pending.nsview = None;
+            }
+            #[cfg(windows)]
+            {
+                pending.hwnd = None;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                pending.gtk_surface = None;
+            }
+            self.live.get().cloned()
+        };
+        if let Some(e) = live {
+            e.shutdown();
+        }
+    }
+    fn new_player(&self, settings: &Settings) -> Result<Arc<dyn Engine>, LoadError> {
+        self.shared.new_player(settings)
+    }
+    #[cfg(target_os = "macos")]
+    fn set_nsview(&self, view: *mut c_void) {
+        if let Some(e) = self.live.get() {
+            e.set_nsview(view);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_nsview(view);
+        } else if !pending.shut_down {
+            pending.nsview = Some(view as usize);
+        }
+    }
+    #[cfg(windows)]
+    fn set_hwnd(&self, hwnd: *mut c_void) {
+        if let Some(e) = self.live.get() {
+            e.set_hwnd(hwnd);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_hwnd(hwnd);
+        } else if !pending.shut_down {
+            pending.hwnd = Some(hwnd as usize);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn set_gtk_surface(&self, frames: Arc<Mutex<Option<PresentedFrame>>>) {
+        if let Some(e) = self.live.get() {
+            e.set_gtk_surface(frames);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_gtk_surface(frames);
+        } else if !pending.shut_down {
+            pending.gtk_surface = Some(frames);
+        }
+    }
+    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
+        self.materialize()?.open(uri, options, trusted)
+    }
+    fn stop(&self) {
+        if let Some(e) = self.live.get() {
+            e.stop();
+        }
+    }
+    fn set_pause(&self, pause: bool) {
+        if let Some(e) = self.live.get() {
+            e.set_pause(pause);
+        }
+    }
+    fn state(&self) -> State {
+        self.live.get().map_or(State::Idle, |e| e.state())
+    }
+    fn time(&self) -> i64 {
+        self.live.get().map_or(0, |e| e.time())
+    }
+    fn set_time(&self, ms: i64) {
+        if let Some(e) = self.live.get() {
+            e.set_time(ms);
+        }
+    }
+    fn length(&self) -> i64 {
+        self.live.get().map_or(0, |e| e.length())
+    }
+    fn seekable(&self) -> bool {
+        self.live.get().is_some_and(|e| e.seekable())
+    }
+    fn has_video(&self) -> bool {
+        self.live.get().is_some_and(|e| e.has_video())
+    }
+    fn buffering(&self) -> f32 {
+        self.live.get().map_or(100.0, |e| e.buffering())
+    }
+    fn rate(&self) -> f32 {
+        if let Some(e) = self.live.get() {
+            return e.rate();
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).rate
+    }
+    fn set_rate(&self, rate: f32) {
+        if let Some(e) = self.live.get() {
+            e.set_rate(rate);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_rate(rate);
+        } else {
+            pending.rate = rate;
+        }
+    }
+    fn next_frame(&self) {
+        if let Some(e) = self.live.get() {
+            e.next_frame();
+        }
+    }
+    fn volume(&self) -> i32 {
+        if let Some(e) = self.live.get() {
+            return e.volume();
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).volume
+    }
+    fn set_volume(&self, volume: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_volume(volume);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_volume(volume);
+        } else {
+            pending.volume = volume;
+        }
+    }
+    fn set_start_volume(&self, volume: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_start_volume(volume);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_start_volume(volume);
+        } else {
+            pending.start_volume = volume;
+        }
+    }
+    fn muted(&self) -> bool {
+        if let Some(e) = self.live.get() {
+            return e.muted();
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).muted
+    }
+    fn set_muted(&self, muted: bool) {
+        if let Some(e) = self.live.get() {
+            e.set_muted(muted);
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            e.set_muted(muted);
+        } else {
+            pending.muted = muted;
+        }
+    }
+    fn expand_subitems(&self) -> SubitemExpansion {
+        self.live.get().map_or(SubitemExpansion::None, |e| e.expand_subitems())
+    }
+    fn tracks(&self) -> Tracks {
+        self.live.get().map_or_else(Tracks::default, |e| e.tracks())
+    }
+    fn set_audio_track(&self, id: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_audio_track(id);
+        }
+    }
+    fn video_tracks(&self) -> Vec<Track> {
+        self.live.get().map_or_else(Vec::new, |e| e.video_tracks())
+    }
+    fn video_track(&self) -> i32 {
+        self.live.get().map_or(-1, |e| e.video_track())
+    }
+    fn set_video_track(&self, id: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_video_track(id);
+        }
+    }
+    fn subtitle_track(&self) -> i32 {
+        self.live.get().map_or(-1, |e| e.subtitle_track())
+    }
+    fn set_subtitle_track(&self, id: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_subtitle_track(id);
+        }
+    }
+    fn add_subtitle(&self, uri: &str, select: bool) -> Result<(), String> {
+        match self.live.get() {
+            Some(e) => e.add_subtitle(uri, select),
+            None => Err("nothing is playing".into()),
+        }
+    }
+    fn audio_delay(&self) -> i64 {
+        self.live.get().map_or(0, |e| e.audio_delay())
+    }
+    fn set_audio_delay(&self, ms: i64) {
+        if let Some(e) = self.live.get() {
+            e.set_audio_delay(ms);
+        }
+    }
+    fn subtitle_delay(&self) -> i64 {
+        self.live.get().map_or(0, |e| e.subtitle_delay())
+    }
+    fn set_subtitle_delay(&self, ms: i64) {
+        if let Some(e) = self.live.get() {
+            e.set_subtitle_delay(ms);
+        }
+    }
+    fn chapters(&self) -> Vec<Chapter> {
+        self.live.get().map_or_else(Vec::new, |e| e.chapters())
+    }
+    fn titles(&self) -> Vec<Title> {
+        self.live.get().map_or_else(Vec::new, |e| e.titles())
+    }
+    fn title(&self) -> i32 {
+        self.live.get().map_or(-1, |e| e.title())
+    }
+    fn set_title(&self, index: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_title(index);
+        }
+    }
+    fn chapter(&self) -> i32 {
+        self.live.get().map_or(-1, |e| e.chapter())
+    }
+    fn set_chapter(&self, index: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_chapter(index);
+        }
+    }
+    fn navigate(&self, action: Navigate) {
+        if let Some(e) = self.live.get() {
+            e.navigate(action);
+        }
+    }
+    fn set_teletext(&self, page: i32) {
+        if let Some(e) = self.live.get() {
+            e.set_teletext(page);
+        }
+    }
+    fn set_teletext_transparent(&self, transparent: bool) {
+        if let Some(e) = self.live.get() {
+            e.set_teletext_transparent(transparent);
+        }
+    }
+    fn apply_settings(&self, settings: &Settings, previous: Option<&Settings>, system_languages: &[String]) -> bool {
+        if let Some(e) = self.live.get() {
+            return e.apply_settings(settings, previous, system_languages);
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            return e.apply_settings(settings, previous, system_languages);
+        }
+        pending.settings = settings.clone();
+        false
+    }
+    fn audio_devices(&self) -> Vec<(String, String)> {
+        self.shared.audio_devices()
+    }
+    fn set_aspect_ratio(&self, ratio: Option<&str>) {
+        if let Some(e) = self.live.get() {
+            e.set_aspect_ratio(ratio);
+        }
+    }
+    fn set_crop(&self, geometry: Option<&str>) {
+        if let Some(e) = self.live.get() {
+            e.set_crop(geometry);
+        }
+    }
+    fn set_deinterlace(&self, mode: Option<&str>) {
+        if let Some(e) = self.live.get() {
+            e.set_deinterlace(mode);
+        }
+    }
+    fn snapshot(&self, path: &Path, width: u32) -> Result<(), String> {
+        match self.live.get() {
+            Some(e) => e.snapshot(path, width),
+            None => Err("nothing is playing".into()),
+        }
+    }
+    fn set_stereo_mode(&self, mode: StereoMode) -> bool {
+        if let Some(e) = self.live.get() {
+            return e.set_stereo_mode(mode);
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = self.live.get() {
+            drop(pending);
+            return e.set_stereo_mode(mode);
+        }
+        pending.stereo = Some(mode);
+        true
+    }
+    fn on_playing(&self, settings: &Settings, effects: &Effects) {
+        if let Some(e) = self.live.get() {
+            e.on_playing(settings, effects);
+        }
+    }
+    fn equalizer_info(&self) -> EqualizerInfo {
+        self.shared.equalizer_info()
+    }
+    fn equalizer_preset(&self, index: u32) -> Option<(f32, Vec<f32>)> {
+        self.shared.equalizer_preset(index)
+    }
+    fn apply_equalizer(&self, effects: &Effects) {
+        if let Some(e) = self.live.get() {
+            e.apply_equalizer(effects);
+        }
+    }
+    fn apply_adjust(&self, effects: &Effects) {
+        if let Some(e) = self.live.get() {
+            e.apply_adjust(effects);
+        }
+    }
+    fn apply_video_filters(&self, effects: &Effects) {
+        if let Some(e) = self.live.get() {
+            e.apply_video_filters(effects);
+        }
+    }
+    fn apply_audio_filters(&self, effects: &Effects, previous: &Effects) {
+        if let Some(e) = self.live.get() {
+            e.apply_audio_filters(effects, previous);
+        }
+    }
+    fn apply_logo(&self, logo: &Logo) {
+        if let Some(e) = self.live.get() {
+            e.apply_logo(logo);
+        }
+    }
+    fn apply_marquee(&self, marquee: &Marquee) {
+        if let Some(e) = self.live.get() {
+            e.apply_marquee(marquee);
+        }
+    }
+    fn set_zoom(&self, factor: f32) {
+        if let Some(e) = self.live.get() {
+            e.set_zoom(factor);
+        }
+    }
+    fn stream_info(&self) -> StreamInfo {
+        self.live.get().map_or_else(StreamInfo::default, |e| e.stream_info())
+    }
+    fn media_title(&self) -> Option<String> {
+        self.live.get().and_then(|e| e.media_title())
+    }
+    fn media_info(&self) -> Option<MediaInfo> {
+        self.live.get().and_then(|e| e.media_info())
+    }
+    fn stats(&self) -> Option<Stats> {
+        self.live.get().and_then(|e| e.stats())
+    }
+    fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
+        self.shared.parse(path, timeout_ms)
+    }
+    fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
+        self.shared.thumbnail(path, out, fraction, width)
+    }
+    fn thumbnail_at(&self, path: &str, out: &Path, start: i64, width: u32, precise: bool) -> Result<(), String> {
+        self.shared.thumbnail_at(path, out, start, width, precise)
+    }
+    fn browse(&self, url: &str, timeout_ms: i32) -> Result<Vec<BrowseEntry>, String> {
+        self.shared.browse(url, timeout_ms)
+    }
+    fn discovery_start(&self) {
+        self.shared.discovery_start();
+    }
+    fn discovery_stop(&self) {
+        self.shared.discovery_stop();
+    }
+    fn discovered(&self) -> Vec<Found> {
+        self.shared.discovered()
+    }
+}
+
 #[cfg(test)]
 pub mod mock {
     use super::*;
@@ -710,5 +1233,55 @@ pub mod mock {
         fn discovered(&self) -> Vec<Found> {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn lazy_engine_defers_player_until_open_and_forwards_pending_state() {
+        let shared = Arc::new(MockEngine::default());
+        let lazy = LazyEngine::new(shared.clone(), Settings::default());
+        assert_eq!(shared.players.lock().unwrap().len(), 0);
+        assert_eq!(lazy.state(), State::Idle);
+        assert_eq!(lazy.time(), 0);
+        assert_eq!(lazy.length(), 0);
+        assert!(!lazy.has_video());
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        lazy.subscribe(tx);
+        lazy.set_start_volume(72);
+        lazy.set_volume(72);
+        lazy.set_muted(true);
+        lazy.set_rate(1.5);
+        lazy.apply_settings(&Settings { resume: crate::settings::Resume::Never, ..Settings::default() }, None, &[]);
+        // None of those should materialize a libVLC player.
+        assert_eq!(shared.players.lock().unwrap().len(), 0);
+        assert_eq!(lazy.volume(), 72);
+        assert!(lazy.muted());
+        assert_eq!(lazy.rate(), 1.5);
+
+        lazy.open("/movies/sample.mp4", &[], true).unwrap();
+        let players = shared.players.lock().unwrap();
+        assert_eq!(players.len(), 1);
+        let p = &players[0];
+        assert_eq!(p.start_volume.load(Ordering::Acquire), 72);
+        assert_eq!(p.volume.load(Ordering::Acquire), 72);
+        assert!(p.muted.load(Ordering::Acquire));
+        assert_eq!(*p.rate.lock().unwrap(), 1.5);
+        assert!(p.tx.lock().unwrap().is_some());
+        assert_eq!(p.opened_uris.lock().unwrap().as_slice(), &["/movies/sample.mp4"]);
+    }
+
+    #[test]
+    fn lazy_engine_shutdown_before_open_never_creates_player() {
+        let shared = Arc::new(MockEngine::default());
+        let lazy = LazyEngine::new(shared.clone(), Settings::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        lazy.subscribe(tx);
+        lazy.shutdown();
+        assert_eq!(shared.players.lock().unwrap().len(), 0);
+        // Channel closed so pump_events exits cleanly.
+        assert!(rx.recv().is_err());
+        // Opening after shutdown is rejected without creating a player.
+        assert!(lazy.open("/movies/sample.mp4", &[], true).is_err());
+        assert_eq!(shared.players.lock().unwrap().len(), 0);
     }
 }

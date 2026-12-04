@@ -3,7 +3,7 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { Captions, Cpu, Keyboard, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2 } from "@lucide/svelte";
+  import { Captions, Cpu, Keyboard, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
   import { ACTIONS, FIXED_SHORTCUTS, effectiveBindings, eventBinding, formatBinding } from "./actions";
   import { settings, type Settings } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
@@ -12,6 +12,8 @@
   import WindowControls from "./WindowControls.svelte";
   import { isMac, isWindows } from "./platform";
   import { updater } from "./updater.svelte";
+
+  let { modal = false, onclose }: { modal?: boolean; onclose?: () => void } = $props();
 
   // VLC's default snapshot folder.
   const SNAPSHOT_DEFAULT = isMac ? "Desktop" : "Pictures";
@@ -125,8 +127,8 @@
   }
 
   onMount(() => {
-    settings.load();
-    updater.start();
+    settings.load(true);
+    if (!modal) updater.start();
   });
 </script>
 
@@ -164,16 +166,19 @@
     onchange={(e) => settings.set({ [key]: e.currentTarget.value.trim() } as Partial<Settings>)} />
 {/snippet}
 
-<div class="settings">
-  {#if !isMac}<WindowControls />{/if}
-  <header data-tauri-drag-region>
-    <nav data-tauri-drag-region>
+<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined}>
+  {#if !isMac && !modal}<WindowControls />{/if}
+  <header data-tauri-drag-region={modal ? undefined : ""}>
+    <nav data-tauri-drag-region={modal ? undefined : ""}>
       {#each TABS as t}
         <button class="tab" class:on={tab === t.id} onclick={() => { tab = t.id; recording = null; conflict = null; }}>
           <t.icon size={22} strokeWidth={1.6} /><span>{t.label}</span>
         </button>
       {/each}
     </nav>
+    {#if modal && onclose}
+      <button class="close-btn" aria-label="Close settings" data-tip="Close" onclick={onclose}><X size={17} /></button>
+    {/if}
   </header>
 
   <main bind:this={mainEl}>
@@ -385,11 +390,40 @@
     flex-direction: column;
     background: var(--bg);
   }
+  .settings.modal {
+    position: relative;
+    inset: auto;
+    width: min(760px, calc(100vw - 48px));
+    height: min(640px, calc(100vh - 48px));
+    border-radius: 16px;
+    border: 1px solid var(--border);
+    box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
+    overflow: hidden;
+  }
   header {
+    position: relative;
     flex-shrink: 0;
     padding: 30px 16px 8px;
     border-bottom: 1px solid var(--border);
     background: var(--sidebar);
+  }
+  .settings.modal header {
+    padding: 12px 44px 8px;
+  }
+  .close-btn {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    color: var(--muted);
+  }
+  .close-btn:hover {
+    background: var(--hover);
+    color: var(--text);
   }
   nav {
     display: flex;

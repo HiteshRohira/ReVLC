@@ -1,10 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
-  import EffectsPanel from "./EffectsPanel.svelte";
-  import QueuePanel from "./QueuePanel.svelte";
   import SeekBar from "./SeekBar.svelte";
-  import SettingsMenu from "./SettingsMenu.svelte";
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
@@ -135,7 +132,7 @@
             <Settings size={20} />
           </button>
           {#if ui.menu}
-            {#key ui.menu}<div class="pop"><SettingsMenu kind={ui.menu} onclose={() => (ui.menu = null)} /></div>{/key}
+            {#key ui.menu}{#await import("./SettingsMenu.svelte") then { default: SettingsMenu }}<div class="pop"><SettingsMenu kind={ui.menu} onclose={() => (ui.menu = null)} /></div>{/await}{/key}
           {/if}
         </div>
         <button class="icon" class:active={ui.playlistOpen} data-tip="Up next ({modKey}L)" aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
@@ -149,8 +146,8 @@
   </div>
 </div>
 
-{#if ui.playlistOpen}<QueuePanel {onadd} />{/if}
-{#if ui.effectsOpen}<EffectsPanel />{/if}
+{#if ui.playlistOpen}{#await import("./QueuePanel.svelte") then { default: QueuePanel }}<QueuePanel {onadd} />{/await}{/if}
+{#if ui.effectsOpen}{#await import("./EffectsPanel.svelte") then { default: EffectsPanel }}<EffectsPanel />{/await}{/if}
 
 <style>
   .player {

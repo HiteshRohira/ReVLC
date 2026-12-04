@@ -12,7 +12,7 @@
 //! Development builds print them instead of sending them, unless
 //! REVLC_ANALYTICS_SEND=1.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
@@ -76,6 +76,7 @@ struct Saved {
 }
 
 static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
+static DEFERRED_CONFIG: OnceLock<(PathBuf, String)> = OnceLock::new();
 
 /// The id `start` keeps, as it reads it (for the data-compatibility tests).
 #[cfg(test)]
@@ -85,7 +86,20 @@ pub(crate) fn saved_id(data_dir: &Path) -> String {
 }
 
 /// Starts analytics, sending the launch (and first-install or update) event.
+/// When `enabled` is false, defers disk I/O and background thread startup
+/// until [`set_enabled(true)`] is called.
 pub fn start(data_dir: &Path, enabled: bool, engine: &str) {
+    let _ = DEFERRED_CONFIG.set((data_dir.to_path_buf(), engine.to_string()));
+    if !enabled {
+        return;
+    }
+    init_now(data_dir, engine, true);
+}
+
+fn init_now(data_dir: &Path, engine: &str, send_launch: bool) {
+    if TELEMETRY.get().is_some() {
+        return;
+    }
     let file = data_dir.join("analytics.json");
     let mut saved: Saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let installed = saved.id.is_empty();
@@ -99,7 +113,7 @@ pub fn start(data_dir: &Path, enabled: bool, engine: &str) {
     }
     let sends = !KEY.is_empty() && (!cfg!(debug_assertions) || std::env::var_os("REVLC_ANALYTICS_SEND").is_some());
     let telemetry = Telemetry {
-        enabled: AtomicBool::new(enabled),
+        enabled: AtomicBool::new(true),
         sends,
         id: saved.id,
         common: common_properties(engine),
@@ -109,17 +123,25 @@ pub fn start(data_dir: &Path, enabled: bool, engine: &str) {
     if TELEMETRY.set(telemetry).is_err() {
         return;
     }
-    if installed {
-        capture("app_installed", json!({}));
-    } else if !previous.is_empty() && previous != version {
-        capture("app_updated", json!({ "from_version": previous }));
+    if send_launch {
+        if installed {
+            capture("app_installed", json!({}));
+        } else if !previous.is_empty() && previous != version {
+            capture("app_updated", json!({ "from_version": previous }));
+        }
+        capture("app_launched", json!({}));
     }
-    capture("app_launched", json!({}));
     let _ = thread::Builder::new().name("analytics".into()).spawn(send_loop);
 }
 
 /// Turns analytics on or off (the Settings toggle). Off drops what's queued.
 pub fn set_enabled(enabled: bool) {
+    if enabled && TELEMETRY.get().is_none() {
+        if let Some((data_dir, engine)) = DEFERRED_CONFIG.get() {
+            init_now(data_dir, engine, false);
+        }
+        return;
+    }
     let Some(t) = TELEMETRY.get() else { return };
     if t.enabled.swap(enabled, Ordering::AcqRel) && !enabled {
         t.state.lock().unwrap_or_else(|e| e.into_inner()).events.clear();
