@@ -16,6 +16,9 @@
 //!   isolation) so closing a secondary window kills its renderer process and
 //!   immediately drops its GPU command-buffer channel in `wv2_gpu`.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use tauri::{AppHandle, Manager};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3,
@@ -142,19 +145,40 @@ pub fn set_visible_and_memory(webview: &tauri::Webview, visible: bool, low_memor
 /// primary webview by label. Pulses `NORMAL → LOW` when entering `LOW` (e.g.
 /// when stopping playback and returning to Home) so GPU/V8 caches flush promptly.
 pub fn set_label_memory_low(app: &AppHandle, label: &str, low: bool) {
+    mem_states().lock().unwrap_or_else(|e| e.into_inner()).remove(label);
     if let Some(wv) = app.get_webview(label) {
         set_memory_low(&wv, low, low);
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowMemState {
+    minimized: bool,
+    low_memory: bool,
+}
+
+fn mem_states() -> &'static Mutex<HashMap<String, WindowMemState>> {
+    static STATES: OnceLock<Mutex<HashMap<String, WindowMemState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Responds to window resize (including Windows `SIZE_MINIMIZED` → `0×0` and
 /// restore) by toggling controller visibility, memory target level, and
 /// `TrySuspend` (idle minimized windows only — playing windows stay unsuspended).
+/// Deduplicated per window so continuous drag-resizing never spams COM calls.
 pub fn on_resized(window: &tauri::Window, size: tauri::PhysicalSize<u32>, active_playback: bool) {
+    let minimized = (size.width == 0 && size.height == 0) || window.is_minimized().unwrap_or(false);
+    let next = WindowMemState { minimized, low_memory: minimized || !active_playback };
+    {
+        let mut map = mem_states().lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(window.label()) == Some(&next) {
+            return;
+        }
+        map.insert(window.label().to_string(), next);
+    }
     let Some(wv) = window.app_handle().get_webview(window.label()) else {
         return;
     };
-    let minimized = (size.width == 0 && size.height == 0) || window.is_minimized().unwrap_or(false);
     if minimized {
         set_visible_and_memory(&wv, false, true, !active_playback);
     } else {
@@ -163,16 +187,26 @@ pub fn on_resized(window: &tauri::Window, size: tauri::PhysicalSize<u32>, active
     }
 }
 
-/// Responds to focus changes: active playing focused windows run in `NORMAL`;
-/// unfocused or idle Home windows stay in `LOW` to keep renderer + GPU caches lean.
-pub fn on_focused(window: &tauri::Window, focused: bool, active_playback: bool) {
+/// Responds to focus changes: active playing windows stay in `NORMAL` even when
+/// unfocused (e.g. watching on a second monitor); idle Home windows stay in
+/// `LOW` to keep renderer + GPU caches lean.
+pub fn on_focused(window: &tauri::Window, _focused: bool, active_playback: bool) {
+    let minimized = window.is_minimized().unwrap_or(false);
+    let next = WindowMemState { minimized, low_memory: minimized || !active_playback };
+    {
+        let mut map = mem_states().lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(window.label()) == Some(&next) {
+            return;
+        }
+        map.insert(window.label().to_string(), next);
+    }
     let Some(wv) = window.app_handle().get_webview(window.label()) else {
         return;
     };
-    if window.is_minimized().unwrap_or(false) {
+    if minimized {
         set_visible_and_memory(&wv, false, true, !active_playback);
     } else {
-        set_memory_low(&wv, !(focused && active_playback), false);
+        set_memory_low(&wv, !active_playback, false);
     }
 }
 
@@ -180,6 +214,7 @@ pub fn on_focused(window: &tauri::Window, focused: bool, active_playback: bool) 
 /// marks its WebView2 controller invisible, and drops it to `LOW` memory target
 /// before `window.destroy()` tears down the controller and renderer process.
 pub fn prepare_close(window: &tauri::Window) {
+    mem_states().lock().unwrap_or_else(|e| e.into_inner()).remove(window.label());
     let _ = window.hide();
     if let Some(wv) = window.app_handle().get_webview(window.label()) {
         set_visible_and_memory(&wv, false, true, false);

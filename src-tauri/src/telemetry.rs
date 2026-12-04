@@ -77,6 +77,7 @@ struct Saved {
 
 static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
 static DEFERRED_CONFIG: OnceLock<(PathBuf, String)> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// The id `start` keeps, as it reads it (for the data-compatibility tests).
 #[cfg(test)]
@@ -97,6 +98,7 @@ pub fn start(data_dir: &Path, enabled: bool, engine: &str) {
 }
 
 fn init_now(data_dir: &Path, engine: &str, send_launch: bool) {
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if TELEMETRY.get().is_some() {
         return;
     }

@@ -255,6 +255,10 @@ struct Session {
     /// Set while an open routed here hasn't started playing yet, so another
     /// open doesn't take this window for an idle one meanwhile.
     claimed: AtomicBool,
+    /// Lock-free flag tracking whether playback is active (opening, buffering,
+    /// playing, or paused) so window focus/resize handlers never lock mutexes
+    /// or call into libVLC on the OS UI thread.
+    active_playback: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
     /// Distinguishes the user's snapshots from thumbnail captures.
@@ -424,6 +428,9 @@ struct Thumbnails {
     wake: Condvar,
     /// Jobs already attempted this session, so failures aren't retried forever.
     tried: Mutex<HashSet<String>>,
+    /// Output paths currently being rendered by a worker, so two workers never
+    /// race on the same destination file.
+    in_flight: Mutex<HashSet<String>>,
     /// Throttles `library://thumb` notifications for newly created library thumbnails.
     last_emit: Mutex<Option<Instant>>,
     pending_emit: AtomicBool,
@@ -440,6 +447,9 @@ struct ThumbJob {
     /// True when overwriting an existing thumbnail path in place (resume
     /// thumbnails or modified library files), so the UI busts only that URI.
     replaced: bool,
+    /// True only for resume-point thumbnails queued during playback/stop, so
+    /// the pending-resume cap never drops modified library video thumbnails.
+    is_resume: bool,
 }
 
 enum JobKind {
@@ -560,6 +570,8 @@ struct Snapshot {
     start_fullscreen: bool,
     engine: Result<String, String>,
     early: Early,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
 }
 
 impl Session {
@@ -596,6 +608,7 @@ impl Session {
     /// so it can run before the app quits when this was the last window.
     fn begin_close(&self, why: &'static str) {
         self.closing.store(true, Ordering::Release);
+        self.active_playback.store(false, Ordering::Release);
         #[cfg(any(target_os = "macos", windows))]
         if self.label == roster::MAIN {
             signal_direct_first_frame();
@@ -608,6 +621,7 @@ impl Session {
     /// and its event thread. Waits for libVLC, so not on the main thread.
     fn shutdown(self: &Arc<Self>) {
         self.closing.store(true, Ordering::Release);
+        self.active_playback.store(false, Ordering::Release);
         self.set_sleep_timer(None, false);
         let _transition = self.transition();
         self.scrub_cancel();
@@ -778,7 +792,10 @@ impl Session {
         if length > 0 && self.engine.has_video() {
             let out = self.history().thumb_path(uri);
             let kind = JobKind::Frame(time as f64 / length as f64);
-            self.queue_thumbnails(vec![ThumbJob { uri: uri.to_string(), out, kind, replaced: true }], false);
+            self.queue_thumbnails(
+                vec![ThumbJob { uri: uri.to_string(), out, kind, replaced: true, is_resume: true }],
+                false,
+            );
         }
     }
 
@@ -997,9 +1014,11 @@ impl Session {
         self.subtitles().clear();
         let result = self.engine.open(uri, &item.options, item.trusted);
         if result.is_ok() {
+            self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
             self.plan_track_restore(uri, true);
         } else {
+            self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
         }
         let resume_ms = match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -1041,6 +1060,7 @@ impl Session {
         self.scrub_cancel();
         self.save_progress(true);
         self.quality().close("stopped");
+        self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
         self.thumbs.wake.notify_all();
         self.emit_state();
@@ -1242,9 +1262,11 @@ impl Shared {
         }
     }
 
-    /// Whether any window is playing, so thumbnail decoding can wait.
+    /// Whether any window is playing or starting playback, so thumbnail decoding can wait.
     fn any_playing(&self) -> bool {
-        self.sessions().iter().any(|s| s.engine.state() == State::Playing)
+        self.sessions()
+            .iter()
+            .any(|s| matches!(s.engine.state(), State::Opening | State::Buffering | State::Playing))
     }
 
     fn history(&self) -> MutexGuard<'_, History> {
@@ -1404,7 +1426,13 @@ impl Shared {
                 if made > 0 {
                     retry_thumbs.push(thumb.to_string_lossy().into_owned());
                 }
-                jobs.push(ThumbJob { uri: item.uri.clone(), out: thumb, kind: JobKind::Frame(0.3), replaced: made > 0 });
+                jobs.push(ThumbJob {
+                    uri: item.uri.clone(),
+                    out: thumb,
+                    kind: JobKind::Frame(0.3),
+                    replaced: made > 0,
+                    is_resume: false,
+                });
             }
         }
         retry_meta.extend(self.add_metadata(&mut items, &mut jobs, &mut meta_jobs));
@@ -1489,7 +1517,13 @@ impl Shared {
                 if out.exists() {
                     return Some(out.to_string_lossy().into_owned());
                 }
-                jobs.push(ThumbJob { uri: src.to_string_lossy().into_owned(), out, kind: JobKind::Art(src), replaced: false });
+                jobs.push(ThumbJob {
+                    uri: src.to_string_lossy().into_owned(),
+                    out,
+                    kind: JobKind::Art(src),
+                    replaced: false,
+                    is_resume: false,
+                });
                 None
             });
         }
@@ -1514,7 +1548,13 @@ impl Shared {
         if let Ok(entries) = std::fs::read_dir(&self.thumbs_dir) {
             for path in entries.flatten().map(|e| e.path()) {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if (name.starts_with("lib-") || name.starts_with("art-")) && !keep.contains(&path) {
+                let stale_tmp = name.contains(".tmp.")
+                    && path
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .is_none_or(|t| t.elapsed().is_ok_and(|d| d > Duration::from_secs(60)));
+                if ((name.starts_with("lib-") || name.starts_with("art-")) && !keep.contains(&path)) || stale_tmp {
                     let _ = std::fs::remove_file(&path);
                     forget_thumbs.insert(path.to_string_lossy().into_owned());
                 }
@@ -1556,7 +1596,13 @@ impl Shared {
             if out.exists() {
                 return Some(out.to_string_lossy().into_owned());
             }
-            jobs.push(ThumbJob { uri: src.to_string_lossy().into_owned(), out, kind: JobKind::Art(src), replaced: false });
+            jobs.push(ThumbJob {
+                uri: src.to_string_lossy().into_owned(),
+                out,
+                kind: JobKind::Art(src),
+                replaced: false,
+                is_resume: false,
+            });
             None
         };
         for item in items {
@@ -1618,7 +1664,7 @@ impl Shared {
         if !once {
             let mut resume_seen = 0usize;
             queue.retain(|j| {
-                if !j.replaced || !matches!(j.kind, JobKind::Frame(_)) {
+                if !j.is_resume {
                     return true;
                 }
                 resume_seen += 1;
@@ -1791,17 +1837,36 @@ fn metadata_with_fallback(rust: Option<engine::MediaMeta>, vlc: impl FnOnce() ->
 /// and falls back to serialized libVLC `vmem` only for unsupported formats.
 fn make_thumbnails(core: Arc<Shared>) {
     const EMIT_INTERVAL: Duration = Duration::from_millis(1500);
+    struct InFlightGuard {
+        core: Arc<Shared>,
+        key: String,
+    }
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            let _queue = self.core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.core.thumbs.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            self.core.thumbs.wake.notify_all();
+        }
+    }
     #[cfg(target_os = "linux")]
     keyframes::lower_priority(unsafe { libc::syscall(libc::SYS_gettid) } as u32);
     loop {
-        let job = {
+        let (job, _in_flight_guard) = {
             let mut queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let playing = core.any_playing();
-                let next = queue.iter().position(|j| !playing || !matches!(j.kind, JobKind::Frame(_)));
+                let mut in_flight = core.thumbs.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                let next = queue.iter().position(|j| {
+                    (!playing || !matches!(j.kind, JobKind::Frame(_))) && !in_flight.contains(&j.key())
+                });
                 if let Some(job) = next.and_then(|i| queue.remove(i)) {
-                    break job;
+                    let key = job.key();
+                    in_flight.insert(key.clone());
+                    drop(in_flight);
+                    let guard = InFlightGuard { core: Arc::clone(&core), key };
+                    break (job, guard);
                 }
+                drop(in_flight);
                 // Flush any coalesced library thumbnail notification once idle.
                 if core.thumbs.pending_emit.swap(false, Ordering::AcqRel) {
                     *core.thumbs.last_emit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -1810,7 +1875,7 @@ fn make_thumbnails(core: Arc<Shared>) {
                 queue = if queue.is_empty() {
                     core.thumbs.wake.wait(queue).unwrap_or_else(|e| e.into_inner())
                 } else {
-                    // Only frames left, and video playing: check again shortly.
+                    // Only frames left while video plays, or duplicate target already in flight.
                     core.thumbs.wake.wait_timeout(queue, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0
                 };
             }
@@ -1821,10 +1886,20 @@ fn make_thumbnails(core: Arc<Shared>) {
         }
         core.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).insert(job.key());
         let result = match job.kind {
-            JobKind::Frame(at) => preview::extract_thumbnail(Path::new(&job.uri), &job.out, at, 480).or_else(|_| {
-                let _guard = core.thumbs.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
-                core.engine.thumbnail(&job.uri, &job.out, at, 480)
-            }),
+            JobKind::Frame(at) => {
+                #[cfg(any(target_os = "macos", windows))]
+                {
+                    preview::extract_thumbnail(Path::new(&job.uri), &job.out, at, 480).or_else(|_| {
+                        let _guard = core.thumbs.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        core.engine.thumbnail(&job.uri, &job.out, at, 480)
+                    })
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    let _guard = core.thumbs.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    core.engine.thumbnail(&job.uri, &job.out, at, 480)
+                }
+            }
             JobKind::Art(src) => meta::resize_art(&src, &job.out, 360),
         };
         match result {
@@ -1896,9 +1971,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             core.restore_volume();
         }
         #[cfg(any(target_os = "macos", windows))]
-        if core.label == roster::MAIN
-            && matches!(first.kind, EventKind::Vout | EventKind::Error | EventKind::EndReached)
-        {
+        let signaled_first = core.label == roster::MAIN
+            && matches!(first.kind, EventKind::Vout | EventKind::Error | EventKind::EndReached);
+        #[cfg(any(target_os = "macos", windows))]
+        if signaled_first {
             signal_direct_first_frame();
         }
         // Let bursts of events arrive together, except immediate playback/frame
@@ -1910,7 +1986,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let events: Vec<EventKind> = batch.iter().map(|e| e.kind).collect();
         let has = |ty: EventKind| events.contains(&ty);
         #[cfg(any(target_os = "macos", windows))]
-        if core.label == roster::MAIN
+        if !signaled_first
+            && core.label == roster::MAIN
             && (has(EventKind::Vout) || has(EventKind::Error) || has(EventKind::EndReached))
         {
             signal_direct_first_frame();
@@ -1995,17 +2072,25 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     core.ui.exit(0);
                 }
                 if sleep_now {
+                    core.active_playback.store(false, Ordering::Release);
                     core.scrub_cancel();
                     core.thumbs.wake.notify_all();
+                    core.ui.set_window_memory_low(&core.label, true);
                     core.notice("info", "Sleep timer: stopped after this item");
                 } else if !stop_after_each && let Some(index) = next {
                     match core.play_index_locked(index) {
                         Ok(()) => chained = Some(core.engine.generation()),
-                        Err(e) => core.notice("error", e),
+                        Err(e) => {
+                            core.active_playback.store(false, Ordering::Release);
+                            core.ui.set_window_memory_low(&core.label, true);
+                            core.notice("error", e);
+                        }
                     }
                 } else {
+                    core.active_playback.store(false, Ordering::Release);
                     core.scrub_cancel();
                     core.thumbs.wake.notify_all();
+                    core.ui.set_window_memory_low(&core.label, true);
                 }
             }
             SubitemExpansion::None => {}
@@ -2028,6 +2113,11 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
         }
         drop(transition);
+        if (has(EventKind::Opening) || has(EventKind::Buffering) || has(EventKind::Playing) || has(EventKind::Paused))
+            && matches!(core.engine.state(), State::Opening | State::Buffering | State::Playing | State::Paused)
+        {
+            core.active_playback.store(true, Ordering::Release);
+        }
         if has(EventKind::Playing) {
             let settings = core.settings().clone();
             let effects = core.effects().clone();
@@ -2192,6 +2282,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             start_fullscreen: false,
             engine: Err(e),
             early: Early::default(),
+            settings: None,
         });
     }
     // Discs can take a while to list their titles and chapters.
@@ -2207,6 +2298,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
         start_fullscreen: core.start_fullscreen,
         engine: Ok(core.engine.name_and_version()),
         early: core.early().take().unwrap_or_default(),
+        settings: Some(core.settings().clone()),
     })
     .await
 }
@@ -2807,6 +2899,7 @@ fn history_entries(core: &Shared) -> Vec<UiEntry> {
             out: core.history().thumb_path(&e.entry.uri),
             kind: JobKind::Frame(if e.entry.position > 0 { e.entry.position as f64 / e.entry.length as f64 } else { 0.3 }),
             replaced: false,
+            is_resume: false,
         })
         .collect();
     core.queue_thumbnails(missing, true);
@@ -2887,15 +2980,14 @@ fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
     }
     #[cfg(target_os = "macos")]
     {
+        if MENU_INSTALLED.load(Ordering::Acquire)
+            && LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(&keys)
         {
-            let mut last = LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref() == Some(&keys) && MENU_INSTALLED.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            *last = Some(keys.clone());
+            return Ok(());
         }
         let menu = menu::build(&app, &keys).map_err(|e| e.to_string())?;
         app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())?;
+        *LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
         MENU_INSTALLED.store(true, Ordering::Release);
         Ok(())
     }
@@ -3976,6 +4068,7 @@ impl Session {
             pending: Mutex::default(),
             closing: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
+            active_playback: AtomicBool::new(false),
             resume: Mutex::default(),
             user_snapshot: AtomicBool::new(false),
             scrub_lock: Mutex::default(),
@@ -4380,6 +4473,14 @@ struct BootData {
     has_launch_files: bool,
 }
 
+/// Background startup preload either still running or already joined (e.g. when
+/// the macOS direct fast-path fell back to normal `setup()`).
+enum PreloadState {
+    Pending(thread::JoinHandle<Preloaded>),
+    #[cfg(target_os = "macos")]
+    Ready(Box<Preloaded>),
+}
+
 /// Everything loaded on a background thread at process entry, overlapping with
 /// AppKit/Tauri initialization on the main thread.
 struct Preloaded {
@@ -4552,6 +4653,16 @@ fn attach_windows_direct_webview(window: tauri::Window, width: f64, height: f64,
         let sp_child = perf::Span::start("direct_add_webview_child");
         let browser_args = webview_windows::additional_browser_args();
         let built = retry_while_busy(Duration::from_secs(10), Duration::from_millis(250), || {
+            let (w, h) = window
+                .inner_size()
+                .ok()
+                .zip(window.scale_factor().ok())
+                .map(|(phys, scale)| {
+                    let logical: tauri::LogicalSize<f64> = phys.to_logical(scale);
+                    (logical.width, logical.height)
+                })
+                .filter(|&(w, h)| w > 0.0 && h > 0.0)
+                .unwrap_or((width, height));
             let mut wb = tauri::webview::WebviewBuilder::new(roster::MAIN, tauri::WebviewUrl::App("index.html".into()))
                 .auto_resize()
                 .transparent(true)
@@ -4560,7 +4671,7 @@ fn attach_windows_direct_webview(window: tauri::Window, width: f64, height: f64,
             if !init_script.is_empty() {
                 wb = wb.initialization_script(&init_script);
             }
-            window.add_child(wb, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(width, height))
+            window.add_child(wb, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(w, h))
         });
         sp_child.end();
         match built {
@@ -4608,29 +4719,37 @@ fn schedule_macos_menu_fallback(app_handle: AppHandle) {
 #[cfg(target_os = "macos")]
 fn start_macos_direct_playback(
     app: &tauri::App,
-    preload: Option<thread::JoinHandle<Preloaded>>,
+    preload_slot: &Mutex<Option<PreloadState>>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    let resource_dir = app.path().resource_dir().ok();
+    let data_dir = app.path().app_data_dir()?;
+    let cache_dir = app.path().app_cache_dir()?;
+    let sp_join = perf::Span::start("direct_preload_join");
+    let joined = match preload_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(PreloadState::Pending(h)) => h.join().ok(),
+        Some(PreloadState::Ready(p)) => Some(*p),
+        None => None,
+    };
+    let preloaded = joined.filter(|p| p.data_dir == data_dir && p.cache_dir == cache_dir && p.resource_dir == resource_dir);
+    sp_join.end_with(serde_json::json!({ "hit": preloaded.is_some() }));
+
+    let Some(p) = preloaded else {
+        return Ok(false);
+    };
+    if p.engine.is_err() || p.first_player.is_none() {
+        // Preserve the already-joined Preloaded so setup() doesn't double-load
+        // libVLC or lose damaged-file notices.
+        *preload_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreloadState::Ready(Box::new(p)));
+        return Ok(false);
+    }
+
     let sp_win = perf::Span::start("early_native_window");
     let config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
     let window = tauri::WindowBuilder::from_config(app, &config)?.build()?;
     sp_win.end();
 
-    let resource_dir = app.path().resource_dir().ok();
-    let data_dir = app.path().app_data_dir()?;
-    let cache_dir = app.path().app_cache_dir()?;
-    let sp_join = perf::Span::start("direct_preload_join");
-    let preloaded = preload
-        .and_then(|h| h.join().ok())
-        .filter(|p| p.data_dir == data_dir && p.cache_dir == cache_dir && p.resource_dir == resource_dir);
-    sp_join.end_with(serde_json::json!({ "hit": preloaded.is_some() }));
-
-    let Some(p) = preloaded else {
-        let _ = window.destroy();
-        return Ok(false);
-    };
     let (Ok(vlc), Some(first_player)) = (p.engine, p.first_player) else {
-        let _ = window.destroy();
-        return Ok(false);
+        unreachable!("validated above");
     };
 
     let ns_window = window.ns_window()?;
@@ -4737,6 +4856,9 @@ fn start_macos_direct_playback(
     thread::spawn(move || {
         perf::mark("direct_mark_ready", None, serde_json::Value::Null);
         ready_session.mark_ready();
+        if !ready_session.active_playback.load(Ordering::Acquire) {
+            signal_direct_first_frame();
+        }
     });
     Ok(true)
 }
@@ -4744,7 +4866,7 @@ fn start_macos_direct_playback(
 fn setup(
     app: &mut tauri::App,
     boot_rx: Option<mpsc::Receiver<BootData>>,
-    preload: Option<thread::JoinHandle<Preloaded>>,
+    preload: Option<PreloadState>,
     direct_overlay_script: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     perf::mark("setup_enter", None, serde_json::Value::Null);
@@ -4764,6 +4886,7 @@ fn setup(
             if let Some(window) = app.get_window(roster::MAIN) {
                 let config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
                 let session = shared.session(roster::MAIN);
+                let app_handle = app.handle().clone();
                 // `window.add_child` dispatches onto the main thread via channel,
                 // so invoke it from a worker thread to avoid deadlocking `setup`.
                 // Wait briefly for libVLC's video output (`EventKind::Vout`) to
@@ -4775,39 +4898,80 @@ fn setup(
                     if !*guard {
                         let _ = cv.wait_timeout_while(guard, Duration::from_millis(250), |ready| !*ready);
                     }
+                    if session.as_ref().is_none_or(|s| s.is_closing()) {
+                        let _ = app_handle.run_on_main_thread(|| {
+                            EARLY_VIDEO.with(|slot| drop(slot.borrow_mut().take()));
+                        });
+                        return;
+                    }
                     let sp_child = perf::Span::start("direct_add_webview_child");
                     let mut wb = tauri::webview::WebviewBuilder::from_config(&config);
                     if !init_script.is_empty() {
                         wb = wb.initialization_script(&init_script);
                     }
+                    let (w, h) = window
+                        .inner_size()
+                        .ok()
+                        .zip(window.scale_factor().ok())
+                        .map(|(phys, scale)| {
+                            let logical: tauri::LogicalSize<f64> = phys.to_logical(scale);
+                            (logical.width, logical.height)
+                        })
+                        .filter(|&(w, h)| w > 0.0 && h > 0.0)
+                        .unwrap_or((config.width, config.height));
                     let res = window.add_child(
                         wb,
                         tauri::LogicalPosition::new(0.0, 0.0),
-                        tauri::LogicalSize::new(config.width, config.height),
+                        tauri::LogicalSize::new(w, h),
                     );
                     sp_child.end();
-                    if let (Ok(webview), Some(session)) = (res, session) {
-                        let _ = webview.with_webview(move |wv| {
-                            let (ui, label) = (session.ui.clone(), session.label.clone());
-                            let last = std::cell::Cell::new(Instant::now() - Duration::from_secs(1));
-                            let on_pointer = move || {
-                                if last.get().elapsed() >= Duration::from_millis(150) {
-                                    last.set(Instant::now());
-                                    ui.emit_to_json(&label, "native://pointer", serde_json::Value::Null);
+                    match (res, session) {
+                        (Ok(webview), Some(session)) => {
+                            let app_cleanup = app_handle.clone();
+                            let with_res = webview.with_webview(move |wv| {
+                                let Some(video) = EARLY_VIDEO.with(|slot| slot.borrow_mut().take()) else {
+                                    return;
+                                };
+                                if session.is_closing() {
+                                    drop(video);
+                                    return;
                                 }
-                            };
-                            if let Some(video) = EARLY_VIDEO.with(|slot| slot.borrow_mut().take()) {
+                                let (ui, label) = (session.ui.clone(), session.label.clone());
+                                let last = std::cell::Cell::new(Instant::now() - Duration::from_secs(1));
+                                let on_pointer = move || {
+                                    if last.get().elapsed() >= Duration::from_millis(150) {
+                                        last.set(Instant::now());
+                                        ui.emit_to_json(&label, "native://pointer", serde_json::Value::Null);
+                                    }
+                                };
                                 match surface_macos::finish_overlay(video, wv.inner(), wv.ns_window(), on_pointer) {
                                     Ok(surface) => {
                                         SURFACES.with(|s| s.borrow_mut().insert(session.label.clone(), surface));
                                     }
                                     Err(e) => eprintln!("revlc: could not finish video overlay: {e}"),
                                 }
+                            });
+                            if with_res.is_err() {
+                                let _ = app_cleanup.run_on_main_thread(|| {
+                                    EARLY_VIDEO.with(|slot| drop(slot.borrow_mut().take()));
+                                });
                             }
-                        });
+                        }
+                        (res, _) => {
+                            if let Err(e) = res {
+                                eprintln!("revlc: could not attach main webview: {e}");
+                            }
+                            let _ = app_handle.run_on_main_thread(|| {
+                                EARLY_VIDEO.with(|slot| drop(slot.borrow_mut().take()));
+                            });
+                        }
                     }
                 });
+            } else {
+                EARLY_VIDEO.with(|slot| drop(slot.borrow_mut().take()));
             }
+        } else {
+            EARLY_VIDEO.with(|slot| drop(slot.borrow_mut().take()));
         }
         sp_setup.end();
         return Ok(());
@@ -4845,8 +5009,7 @@ fn setup(
 
     #[cfg(windows)]
     if !win_boot.7.files.is_empty() {
-        let (resource_dir, data_dir, cache_dir, settings, settings_damaged, history, args, cli, startup_volume, boot) = win_boot;
-        let init_script = build_init_script(Some(&boot));
+        let (resource_dir, data_dir, cache_dir, settings, settings_damaged, history, args, cli, startup_volume, mut boot) = win_boot;
         // Direct file launch on Windows:
         // 1. Create bare native window + video HWND first (~35 ms, no LdrpLoaderLock contention).
         // 2. Load libVLC sequentially (~26 ms with plugins.dat) and start playback immediately.
@@ -4875,6 +5038,8 @@ fn setup(
             Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
             Err(_) => settings,
         };
+        boot.settings = settings.clone();
+        let init_script = build_init_script(Some(&boot));
         telemetry::start(&data_dir, settings.analytics, engine.as_ref().map_or("unavailable", |v| v.version()));
         let sp_stores = perf::Span::start("setup_stores_load");
         let library = Library::load(&data_dir);
@@ -4976,14 +5141,17 @@ fn setup(
         let pump = session.clone();
         thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
         session.engine.set_hwnd(video_hwnd);
-        session.ready.store(true, Ordering::Release);
-        let open_res = session.add_with_options(launch.files, true, &launch.media_options);
-        if let Err(e) = &open_res {
-            session.notice("error", e.clone());
+        if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
+            session.notice("error", e);
         }
-        if open_res.is_err() || session.playlist().items.is_empty() {
-            signal_direct_first_frame();
-        }
+        let ready_session = session.clone();
+        thread::spawn(move || {
+            perf::mark("direct_mark_ready", None, serde_json::Value::Null);
+            ready_session.mark_ready();
+            if !ready_session.active_playback.load(Ordering::Acquire) {
+                signal_direct_first_frame();
+            }
+        });
         attach_windows_direct_webview(win, config.width, config.height, init_script);
 
         if !cli.ignored.is_empty() {
@@ -5046,7 +5214,11 @@ fn setup(
 
     let sp_join = perf::Span::start("setup_preload_join");
     let preloaded = preload
-        .and_then(|h| h.join().ok())
+        .and_then(|state| match state {
+            PreloadState::Pending(h) => h.join().ok(),
+            #[cfg(target_os = "macos")]
+            PreloadState::Ready(p) => Some(*p),
+        })
         .filter(|p| p.data_dir == data_dir && p.cache_dir == cache_dir && p.resource_dir == resource_dir);
     sp_join.end_with(serde_json::json!({ "hit": preloaded.is_some() }));
 
@@ -5330,7 +5502,7 @@ pub fn run() {
         Some((rx, h)) => (Some(rx), Some(h)),
         None => (None, None),
     };
-    let preload_shared: Arc<Mutex<Option<thread::JoinHandle<Preloaded>>>> = Arc::new(Mutex::new(preload_handle));
+    let preload_shared: Arc<Mutex<Option<PreloadState>>> = Arc::new(Mutex::new(preload_handle.map(PreloadState::Pending)));
     let preload_for_setup = Arc::clone(&preload_shared);
     let direct_overlay_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let direct_overlay_for_setup = Arc::clone(&direct_overlay_shared);
@@ -5411,15 +5583,20 @@ pub fn run() {
             };
             // Settings isn't a player window. One that's closing has left the
             // roster but still has its session until it's gone.
-            let is_player = {
+            let (is_player, active_playback) = {
                 let registry = shared.registry();
-                registry.windows.contains(window.label()) || registry.sessions.contains_key(window.label())
+                let is_player = registry.windows.contains(window.label()) || registry.sessions.contains_key(window.label());
+                let active = registry
+                    .sessions
+                    .get(window.label())
+                    .is_some_and(|s| s.active_playback.load(Ordering::Acquire));
+                (is_player, active)
             };
+            #[cfg(not(windows))]
+            let _ = active_playback;
             if !is_player {
                 return;
             }
-            #[cfg(windows)]
-            let active_playback = shared.session(window.label()).is_some_and(|s| s.is_busy());
             match event {
                 WindowEvent::Focused(true) => {
                     shared.registry().windows.focus(window.label());
@@ -5577,8 +5754,7 @@ pub fn run() {
         let init_script = build_init_script(boot_data.as_ref());
         let has_launch_files = boot_data.as_ref().is_some_and(|b| b.has_launch_files);
         if has_launch_files {
-            let preload = preload_shared.lock().unwrap_or_else(|e| e.into_inner()).take();
-            match start_macos_direct_playback(&app, preload) {
+            match start_macos_direct_playback(&app, &preload_shared) {
                 Ok(true) => {
                     *direct_overlay_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(init_script);
                 }
@@ -6659,6 +6835,75 @@ mod tests {
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopped_window_is_not_busy_and_clears_active_playback() {
+        let (core, mock, _ui, dir) = test_core("stopped-not-busy");
+        let uri = dir.join("movie.mp4").to_string_lossy().into_owned();
+        core.add(vec![uri], true).unwrap();
+        assert!(core.active_playback.load(Ordering::Acquire));
+        assert!(core.is_busy());
+
+        core.stop();
+        assert_eq!(mock.state(), State::Stopped);
+        assert!(!core.active_playback.load(Ordering::Acquire));
+        assert!(!core.is_busy(), "a stopped window must be reusable even with a playlist item");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_playing_includes_opening_and_buffering() {
+        let (core, mock, _ui, dir) = test_core("any-playing-states");
+        *mock.state.lock().unwrap() = State::Idle;
+        assert!(!core.any_playing());
+        *mock.state.lock().unwrap() = State::Opening;
+        assert!(core.any_playing());
+        *mock.state.lock().unwrap() = State::Buffering;
+        assert!(core.any_playing());
+        *mock.state.lock().unwrap() = State::Playing;
+        assert!(core.any_playing());
+        *mock.state.lock().unwrap() = State::Paused;
+        assert!(!core.any_playing());
+        *mock.state.lock().unwrap() = State::Stopped;
+        assert!(!core.any_playing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_thumbnail_cap_keeps_modified_library_video_jobs() {
+        let (shared, _mock, _ui, dir) = test_shared("resume-cap-keeps-lib");
+        let lib_jobs: Vec<ThumbJob> = (0..5)
+            .map(|i| ThumbJob {
+                uri: format!("/lib/video-{i}.mp4"),
+                out: dir.join(format!("lib-{i}.jpg")),
+                kind: JobKind::Frame(0.3),
+                replaced: true,
+                is_resume: false,
+            })
+            .collect();
+        shared.queue_thumbnails(lib_jobs, true);
+
+        for i in 0..20 {
+            shared.queue_thumbnails(
+                vec![ThumbJob {
+                    uri: format!("/watch/resume-{i}.mp4"),
+                    out: dir.join(format!("resume-{i}.jpg")),
+                    kind: JobKind::Frame(0.5),
+                    replaced: true,
+                    is_resume: true,
+                }],
+                false,
+            );
+        }
+
+        let queue = shared.thumbs.queue.lock().unwrap();
+        let lib_count = queue.iter().filter(|j| !j.is_resume).count();
+        let resume_count = queue.iter().filter(|j| j.is_resume).count();
+        assert_eq!(lib_count, 5, "modified library thumbnails must not be dropped by resume cap");
+        assert_eq!(resume_count, 12, "resume thumbnails are capped at MAX_PENDING_RESUME");
+        drop(queue);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

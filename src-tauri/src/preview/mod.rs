@@ -134,6 +134,7 @@ impl WarmSession {
 /// using the native hardware decoder (`WarmSession`), writing the JPEG atomically
 /// to `out`. Avoids spinning up a heavy libVLC software `vmem` pipeline for
 /// MP4/MOV/MKV/WebM files.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn extract_thumbnail(path: &Path, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let indexed = container::index_video(path)?;

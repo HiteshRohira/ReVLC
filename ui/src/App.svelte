@@ -203,7 +203,6 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    if (!theme.onboarded || ui.dialog) return;
     if (ui.settingsOpen) {
       if (e.key === "Escape") {
         ui.settingsOpen = false;
@@ -211,6 +210,7 @@
       }
       return;
     }
+    if (!theme.onboarded || ui.dialog) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, select, textarea")) return;
     // Space and Return press the button the keyboard is on (a favourite's
@@ -403,7 +403,7 @@
   {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
 
   {#if ui.settingsOpen}
-    <div class="backdrop" role="presentation" onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
+    <div class="backdrop" role="presentation" tabindex="-1" {@attach focusHelp} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
       {#await import("./lib/SettingsApp.svelte") then { default: SettingsApp }}
         <SettingsApp modal onclose={() => (ui.settingsOpen = false)} />
       {/await}
