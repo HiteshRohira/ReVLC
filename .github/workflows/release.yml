@@ -23,44 +23,57 @@ on:
 
 permissions:
   contents: write
-  checks: read
+  actions: read
 
 jobs:
-  # The required checks on this commit, from its push to main. A failure,
-  # or none at all, stops the release before anything is published.
+  # The commit's runs of the three test workflows from its push to main:
+  # each must finish, and its gate job ("Checks passed", "UI checks passed",
+  # "Engine tests passed") pass. A failure, or no push run at all, stops the
+  # release before anything is published. (Not the commit's check runs: a
+  # gate job's check run only appears once the jobs it waits for finish,
+  # and a pull request or merge-queue run of the same commit has its own.)
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 70
     steps:
-      - name: Wait for this commit's checks to pass
+      - name: Wait for this commit's checks to pass on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Release from main (this is $GITHUB_REF)." >&2; exit 1; }
-          required=("Checks passed" "UI checks passed" "Engine tests passed")
-          for attempt in $(seq 1 135); do
-            runs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" --jq '.check_runs')"
+          workflows=("Checks" "UI checks" "Engine tests")
+          gates=("Checks passed" "UI checks passed" "Engine tests passed")
+          for attempt in $(seq 1 195); do
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&branch=main&per_page=100" --jq '.workflow_runs')"
             pending=()
-            for name in "${required[@]}"; do
-              # The newest run of each, so a re-run that passed counts.
-              run="$(jq -c --arg n "$name" '[.[] | select(.name == $n)] | sort_by(.started_at) | last // empty' <<<"$runs")"
+            for i in "${!workflows[@]}"; do
+              workflow="${workflows[$i]}" gate="${gates[$i]}"
+              # The newest run (a re-run keeps its id and updates its status).
+              run="$(jq -c --arg n "$workflow" '[.[] | select(.name == $n)] | sort_by(.created_at) | last // empty' <<<"$runs")"
               if [[ -z "$run" ]]; then
-                pending+=("$name (not started)")
-              elif [[ "$(jq -r .status <<<"$run")" != completed ]]; then
-                pending+=("$name")
-              elif [[ "$(jq -r .conclusion <<<"$run")" != success ]]; then
-                echo "\"$name\" $(jq -r .conclusion <<<"$run") on $GITHUB_SHA: $(jq -r .html_url <<<"$run")" >&2
+                pending+=("$workflow (no push run)")
+                continue
+              fi
+              id="$(jq -r .id <<<"$run")"
+              if [[ "$(jq -r .status <<<"$run")" != completed ]]; then
+                pending+=("$workflow")
+                continue
+              fi
+              job="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq "[.jobs[] | select(.name == \"$gate\")] | last | .conclusion // \"missing\"")"
+              if [[ "$(jq -r .conclusion <<<"$run")" != success || "$job" != success ]]; then
+                echo "$workflow on $GITHUB_SHA: run $(jq -r .conclusion <<<"$run"), \"$gate\" $job: $(jq -r .html_url <<<"$run")" >&2
                 exit 1
               fi
             done
             if (( ${#pending[@]} == 0 )); then
-              echo "All passed on $GITHUB_SHA: ${required[*]}"
+              echo "All passed on $GITHUB_SHA: ${gates[*]}"
               exit 0
             fi
-            # Checks that haven't even started after 5 minutes never will.
-            if (( attempt == 15 )) && [[ "${pending[*]}" == *"not started"* ]]; then
-              echo "No results on $GITHUB_SHA for: ${pending[*]}. Push it to main first." >&2
+            # Push runs start within seconds; none after 5 minutes means none.
+            if (( attempt == 15 )) && [[ "${pending[*]}" == *"no push run"* ]]; then
+              echo "No push run on main for $GITHUB_SHA: ${pending[*]}. Push it to main first." >&2
               exit 1
             fi
             echo "Waiting for: ${pending[*]}"
@@ -92,6 +105,8 @@ jobs:
           fi
 
   build:
+    # Holds the updater key: main only, like the release itself.
+    if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -136,11 +151,14 @@ jobs:
           name: release-${{ matrix.os }}
           path: release/
           if-no-files-found: error
+          # Only `upload` needs them; the release keeps the copies.
+          retention-days: 1
 
       - uses: actions/upload-artifact@v4
         with:
           name: manifest-${{ matrix.os }}
           path: site/latest.json
+          retention-days: 1
 
   upload:
     needs: [draft, build]

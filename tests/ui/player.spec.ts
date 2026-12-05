@@ -141,6 +141,17 @@ test("Space after clicking a button still pauses", async ({ page }) => {
   expect(await calls(page, "set_muted")).toHaveLength(1);
 });
 
+test("arrow keys in a dialog stay in it, not the player", async ({ page }) => {
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+  await expect(help).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowUp");
+  expect(await calls(page, "set_volume"), "the arrow keys went to the player").toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(help).toHaveCount(0);
+});
+
 test("a click on the video pauses; a double click goes fullscreen without pausing", async ({ page }) => {
   const video = page.locator(".player");
   await video.click({ position: { x: 640, y: 400 } });
