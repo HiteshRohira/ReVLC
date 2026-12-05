@@ -435,7 +435,7 @@ class Player {
   history = $state<HistoryEntry[]>(getBootData()?.history ?? []);
   /** Set once `init()` has applied the initial backend snapshot. */
   initialized = $state(false);
-  library = $state<Library>({ folders: [], items: [], music: [] });
+  library = $state<Library>(getBootData()?.library ?? { folders: [], items: [], music: [] });
   /** The playlists the user saved. */
   playlists = $state<SavedPlaylist[]>([]);
   /** Favourite radio stations. */

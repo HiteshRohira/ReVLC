@@ -4,7 +4,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 export async function open(
   page: Page,
   scenario: "home" | "playing" | "engine-error" | "settings-error" | "large-library",
-  opts: { settings?: boolean; onboarded?: boolean } = {},
+  opts: { settings?: boolean; onboarded?: boolean; boot?: boolean } = {},
 ) {
   const onboarded = opts.onboarded ?? true;
   await page.addInitScript((done) => {
@@ -12,7 +12,8 @@ export async function open(
     else localStorage.removeItem("revlc.onboarded");
   }, onboarded);
   const view = opts.settings ? "&view=settings" : "";
-  await page.goto(`/tests/harness.html?scenario=${scenario}${view}`);
+  const boot = opts.boot ? "&boot=1" : "";
+  await page.goto(`/tests/harness.html?scenario=${scenario}${view}${boot}`);
 }
 
 export const calls = (page: Page, cmd: string) => page.evaluate((c) => window.__mock.callsTo(c), cmd);

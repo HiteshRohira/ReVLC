@@ -7,6 +7,19 @@ test("Home lists what to continue watching", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Remove Big Buck Bunny from history" })).toBeVisible();
 });
 
+test("Home shows the library from the last launch, so the scan landing moves nothing", async ({ page }) => {
+  await open(page, "large-library", { boot: true });
+  const added = page.getByRole("heading", { name: "Recently added" });
+  const foot = page.getByText("Drop files or folders anywhere to play them.");
+  // The scan takes 1.5 s: this is before it lands.
+  await expect(added).toBeVisible({ timeout: 1000 });
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible();
+  const before = await foot.boundingBox();
+  await expect.poll(() => page.evaluate(() => window.__mock.maxInFlight.library_list ?? 0)).toBe(1);
+  await page.waitForTimeout(1700);
+  expect(await foot.boundingBox()).toEqual(before);
+});
+
 test("removing a history entry asks the backend", async ({ page }) => {
   await open(page, "home");
   await page.getByRole("button", { name: "Remove Big Buck Bunny from history" }).click();
