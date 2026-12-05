@@ -1,0 +1,59 @@
+# Installs Ubuntu packages, from a cache of the package lists and .debs when
+# one matches this runner image and package list (no `apt-get update`, no
+# downloads). Only main saves the cache, so pull requests can't evict it.
+# If installing from the cache fails, it installs the usual way.
+name: Linux packages
+description: apt-get install with the lists and .debs cached
+inputs:
+  packages:
+    description: Space-separated package names
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      # ImageOS and ImageVersion name the runner image: a new image gets a
+      # new cache, so cached lists never disagree with installed packages.
+      run: echo "key=apt-$ImageOS-$ImageVersion-$(tr -s ' \n' '\n\n' <<<"$PACKAGES" | sort -u | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/apt-cache
+        key: ${{ steps.key.outputs.key }}
+    - shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: a
+        PACKAGES: ${{ inputs.packages }}
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        # The hosted runner's Azure mirror can stall for minutes per file.
+        [[ -f /etc/apt/apt-mirrors.txt ]] && echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+        [[ -f /etc/apt/apt-mirrors-security.txt ]] && echo 'https://security.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors-security.txt >/dev/null
+        # Rebuilding the man page index after every install takes seconds.
+        sudo rm -f /var/lib/man-db/auto-update
+        archives="$HOME/apt-cache/archives"
+        mkdir -p "$archives/partial" "$HOME/apt-cache/lists"
+        apt=(sudo --preserve-env=DEBIAN_FRONTEND,NEEDRESTART_MODE apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2
+             -o Dir::Cache::Archives="$archives" -o DPkg::Options::=--force-unsafe-io)
+        # shellcheck disable=SC2086
+        if [[ "$HIT" == "true" ]] && sudo cp -a "$HOME/apt-cache/lists/." /var/lib/apt/lists/ \
+            && "${apt[@]}" install -y --no-download $PACKAGES; then
+          echo "Installed from the cache"
+          exit 0
+        fi
+        "${apt[@]}" update
+        # shellcheck disable=SC2086
+        "${apt[@]}" install -y $PACKAGES
+        sudo rsync -a --exclude lock --exclude partial /var/lib/apt/lists/ "$HOME/apt-cache/lists/"
+        sudo chown -R "$(id -u):$(id -g)" "$HOME/apt-cache"
+    - if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      continue-on-error: true  # another job with the same packages saved it first
+      with:
+        path: ~/apt-cache
+        key: ${{ steps.key.outputs.key }}

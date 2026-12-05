@@ -7,15 +7,16 @@ when the layer below can't see the problem.
 
 | Layer | Proves | Where it runs |
 |---|---|---|
-| Checks: `npm run check`, `cargo clippy`, `cargo nextest` | Types, lints, Rust logic (parsing, settings, history, paths), with property tests (`prop_tests.rs`) and data saved by every release (`data_compat_tests.rs`) | CI on macOS, Windows, Linux, every PR |
+| Checks: `npm run check`, `cargo clippy`, `cargo nextest` | Types, lints, Rust logic (parsing, settings, history, paths), with property tests (`prop_tests.rs`) and data saved by every release (`data_compat_tests.rs`) | CI on Linux, every PR |
 | Browser UI tests (`tests/ui`, Playwright) | The Svelte UI with the backend mocked (`ui/tests/mock.ts`): screens, shortcuts, focus, menus, error states, axe accessibility, screenshots | CI on Linux (WebKit as macOS, Chromium as Windows), a real Mac and Windows; screenshots in a pinned Linux container |
-| Engine tests (`vlc_it.rs`, `keyframes_it.rs`) | ReVLC's engine code on the libVLC and FFmpeg it ships, checked by the frames and audio they produce, across common codecs and sizes | CI on macOS, Windows, Linux |
-| Cua suite (`scripts/qa/ci/cua_suite.py`) | The built app through its real window: launch, OS file opening, relaunch, real playback, pixels, app data, stalled streams | CI on Linux; on demand on the Mac, the PC and clean installs |
+| Engine tests (`vlc_it.rs`, `keyframes_it.rs`) | ReVLC's engine code on the libVLC and FFmpeg it ships, checked by the frames and audio they produce, across common codecs and sizes | CI on Linux; locally on macOS and Windows |
+| Cua suite (`scripts/qa/ci/cua_suite.py`) | The built app through its real window: launch, OS file opening, relaunch, real playback, pixels, app data, stalled streams, several windows | CI on Linux (two shards side by side); on demand on the Mac, the PC and clean installs, and first in every audit (`--quick`) |
 | Hands-on audit (`docs/audit-playbook.md`) | Whatever the layers above can't reach | Before releases |
 
-Releases wait for the checks, the browser tests, the engine tests and the
-Linux Cua run (`release.yml`). Coverage (every PR) and mutation testing
-(weekly) are reports only.
+Releases ship only from a main commit whose checks, browser tests, engine
+tests and Linux Cua run passed (`release.yml` confirms them rather than
+running them again, and builds meanwhile). Coverage (pushes to main) is a
+report only.
 
 ## What goes where
 
@@ -34,12 +35,31 @@ Linux Cua run (`release.yml`). Coverage (every PR) and mutation testing
   appearance, real updates, hardware decoding, display scaling, audio devices,
   and Gatekeeper/SmartScreen prompts.
 
-Every bug an audit finds gets an automated check at the lowest layer that
-can see it, before or with its fix.
+## What earns a test
+
+The pipeline's job is to keep a new feature or fix from breaking what people
+use every day, fast enough that nobody waits on it. So a test has to earn its
+place:
+
+- **Core flows** (open and play, pause, seek, volume, fullscreen, keys,
+  subtitles, resume, history, settings, several windows, bad input) are
+  covered end to end, once, at the layer that can see them.
+- **A bug class that has come back** (focus and first-key-press after launch
+  or fullscreen, startup races, failed files in history, window placement)
+  gets a check, because it will come back again.
+- **A one-off** (a pixel offset, a tooltip over a menu, one setting's corner
+  case) is fixed without a new test, unless a unit test of a few
+  milliseconds can pin it. Don't add a browser or Cua test for it.
+- No two layers check the same thing: if an engine test proves a filter
+  reaches the picture, the Cua suite only checks that the panel reaches the
+  engine once.
+- When an audit finds a bug, ask which of these it is before writing its
+  test. Delete tests that stop earning their place.
 
 ## Where Cua runs
 
-- **CI (Linux, Xvfb):** every PR. Hosted Macs can't create libVLC's video view,
+- **CI (Linux, Xvfb):** every PR, in two shards (`--shard 1/2`, `2/2`) of
+  about equal length; `SECONDS` in the suite sets the split. Hosted Macs can't create libVLC's video view,
   and WebView2 hides the page from UI Automation without a screen reader, so
   macOS and Windows run on devices instead. No Cua on hosted Mac or Windows
   machines.

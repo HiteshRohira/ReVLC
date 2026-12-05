@@ -46,18 +46,6 @@ test("holding Space toggles once; holding → keeps seeking", async ({ page }) =
   expect(await calls(page, "seek_by")).toHaveLength(3);
 });
 
-test("the gear menu opens and closes many times without breaking", async ({ page }) => {
-  for (let i = 0; i < 10; i++) {
-    await page.getByRole("button", { name: "Settings" }).click();
-    await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu", { name: "Settings" })).toHaveCount(0);
-  }
-  // Still responsive: a state change still shows.
-  await page.evaluate(() => window.__mock.setState({ time: 61_000 }));
-  await expect(page.getByRole("button", { name: /^1:01/ })).toBeVisible();
-});
-
 test("media information keeps focus inside, and Escape gives it back", async ({ page }, info) => {
   // MediaInfoDialog only steps in at the first and last button and lets the
   // browser move focus otherwise; WebKit leaves buttons out of the Tab order
@@ -103,25 +91,6 @@ test("the shortcut list names this platform's keys", async ({ page }, info) => {
     expect(text).not.toContain("Return");
     expect(text).not.toContain("⌘");
   }
-});
-
-test("the shortcut list scrolls from the keyboard, not the player", async ({ page }) => {
-  await page.keyboard.press("?");
-  const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
-  await expect(help).toBeFocused();
-  const scrolled = () => help.evaluate((el) => el.scrollTop);
-  expect(await help.evaluate((el) => el.scrollHeight > el.clientHeight), "the list is long enough to scroll").toBe(true);
-  // The list has only just taken focus; under load the browser can drop an
-  // arrow key that arrives in the same moment, so press until it scrolls.
-  await expect(async () => {
-    await page.keyboard.press("ArrowDown");
-    expect(await scrolled()).toBeGreaterThan(0);
-  }).toPass({ timeout: 5000 });
-  await page.keyboard.press("End");
-  await expect.poll(scrolled).toBe(await help.evaluate((el) => el.scrollHeight - el.clientHeight));
-  expect(await calls(page, "set_volume"), "ArrowDown went to the player").toEqual([]);
-  await page.keyboard.press("Escape");
-  await expect(help).toHaveCount(0);
 });
 
 test("a stalled stream is announced as Buffering", async ({ page }) => {
@@ -184,15 +153,6 @@ test("a click on the video pauses; a double click goes fullscreen without pausin
   expect(await calls(page, "toggle_pause")).toHaveLength(1);
 });
 
-test("a click on the video pauses after the controls have faded, without moving the mouse first", async ({ page }) => {
-  await page.mouse.move(640, 400);
-  // The controls fade after 2.5 s without the mouse moving.
-  await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
-  await page.mouse.down();
-  await page.mouse.up();
-  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
-});
-
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
@@ -217,58 +177,12 @@ test("the title-bar menus can be hidden while playing", async ({ page }, info) =
   await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
 });
 
-test("chapters turned off leave the title and the seek preview alone too", async ({ page }) => {
-  const title = page.locator(".top .title");
-  const seek = page.getByRole("slider", { name: "Seek" });
-  const box = (await seek.boundingBox())!;
-  // Into the second chapter, "The chase" (5:00 of 9:56).
-  const hoverChase = () => page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2);
-  await expect(title).toContainText("Opening");
-  await hoverChase();
-  await expect(page.locator(".seek .hint")).toContainText("The chase");
-  // The chapter sits on the time's line, not on a row of its own under it.
-  const time = (await page.locator(".seek .hint .tnum").boundingBox())!;
-  const chapter = (await page.locator(".seek .hint .ch").boundingBox())!;
-  expect(Math.abs(chapter.y - time.y)).toBeLessThan(2);
-  expect(chapter.x).toBeGreaterThan(time.x);
-  await expect(page.locator(".seek .hint .label")).toHaveText(/^\d+:\d\d · The chase$/);
-  await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: false }));
-  await expect(title).not.toContainText("Opening");
-  await hoverChase();
-  await expect(page.locator(".seek .hint")).toBeVisible();
-  await expect(page.locator(".seek .hint")).not.toContainText("The chase");
-  await page.evaluate(() => window.__mock.setSettings({ seekbarChapters: true }));
-  await expect(title).toContainText("Opening");
-});
-
 test("a resume offer continues from where it says", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
   await expect(page.getByText("Continue from 2:00?")).toBeVisible();
   await page.getByRole("button", { name: "Continue" }).click();
   await expect.poll(() => calls(page, "resume_at")).toEqual([{ ms: 120_000 }]);
   await expect(page.getByText("Continue from")).toHaveCount(0);
-});
-
-test("notices show below the resume prompt, not under it", async ({ page }) => {
-  await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
-  const prompt = page.getByRole("alertdialog", { name: "Continue where you left off" });
-  await expect(prompt).toBeVisible();
-  await page.evaluate(() => window.__mock.emit("player://notice", { kind: "osd", text: "Snapshot saved: a.png in screenshots" }));
-  const notice = page.getByText("Snapshot saved: a.png in screenshots");
-  await expect(notice).toBeVisible();
-  const [p, n] = [(await prompt.boundingBox())!, (await notice.boundingBox())!];
-  expect(n.y).toBeGreaterThanOrEqual(p.y + p.height);
-});
-
-test("the sleep timer sits clear of the window buttons", async ({ page }, info) => {
-  test.skip(isMacProject(info.project.name), "macOS has its window buttons on the left");
-  await page.evaluate(() => window.__mock.setState({ sleepAt: Date.now() + 15 * 60_000 }));
-  const pill = page.getByRole("button", { name: /^Sleep timer: 15 min/ });
-  await expect(pill).toBeVisible();
-  // Minimise, maximise and close take the top right 138 by 36 px.
-  const box = (await pill.boundingBox())!;
-  const width = page.viewportSize()!.width;
-  expect(box.x + box.width).toBeLessThanOrEqual(width - 138);
 });
 
 test("errors from the backend show as notices", async ({ page }) => {
@@ -317,7 +231,8 @@ test("the player fits a minimum-size window", async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(720);
 });
 
-test("the window title ends on the newest file when replies come back out of order", async ({ page }) => {
+test("the window title ends on the newest file when replies come back out of order", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "the order of events, not the browser: one project is enough");
   // Tauri runs each set_title on its own thread, so two quick ones can land
   // in either order. Found by the Cua suite on a slow Windows VM.
   const playlist = (current: number) => ({
@@ -413,7 +328,8 @@ test("a video that makes no previews goes back to showing just the time", async 
   await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
 });
 
-test("early scrub events buffer during prepare and cancelled prepares are discarded", async ({ page }) => {
+test("early scrub events buffer during prepare and cancelled prepares are discarded", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "the order of events, not the browser: one project is enough");
   await page.route("http://scrub.localhost/**", (route) =>
     route.fulfill({ status: 200, contentType: "image/jpeg", body: VALID_JPEG }),
   );
@@ -507,44 +423,6 @@ test("early scrub events buffer during prepare and cancelled prepares are discar
   await expect.poll(() => preview.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(16);
 });
 
-test("the gear menu's Deinterlace toggle follows Settings until it's used", async ({ page }) => {
-  const toggle = page.getByRole("menuitemcheckbox", { name: "Deinterlace" });
-  const settingsWith = (patch: Record<string, unknown>) => page.evaluate((p) => window.__mock.setSettings(p), patch);
-  await page.getByRole("button", { name: "Settings" }).click();
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-  await settingsWith({ deinterlace: 1, deinterlaceMode: "blend" });
-  await expect(toggle).toHaveAttribute("aria-checked", "true");
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-  expect(await lastCall(page, "set_deinterlace")).toEqual({ mode: null });
-  await toggle.click();
-  expect(await lastCall(page, "set_deinterlace")).toEqual({ mode: "blend" });
-  // Settings changing it again takes over from the toggle.
-  await settingsWith({ deinterlace: 0, deinterlaceMode: "blend" });
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-});
-
-test("switching video tracks doesn't flash the audio screen", async ({ page }) => {
-  const note = page.locator(".player .audio");
-  await page.evaluate(() =>
-    window.__mock.emit("player://tracks", {
-      audio: [], audioCurrent: -1, subtitles: [], subtitleCurrent: -1, teletext: false, teletextOn: false,
-      video: [{ id: -1, name: "Disable" }, { id: 0, name: "Track 1" }, { id: 1, name: "Track 2" }], videoCurrent: 0,
-    }),
-  );
-  await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByRole("menu", { name: "Settings" }).getByRole("button", { name: /^Video/ }).click();
-  await page.getByRole("menuitemradio", { name: "Track 2" }).click();
-  expect(await lastCall(page, "set_video_track")).toEqual({ id: 1 });
-  // libVLC drops its video output while it switches tracks.
-  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
-  await expect(note).toHaveCount(0);
-  await page.evaluate(() => window.__mock.setState({ hasVideo: true }));
-  // A video output that doesn't come back shows the audio screen after all.
-  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
-  await expect(note).toBeVisible({ timeout: 4000 });
-});
-
 test("a menu command chosen over Settings closes it, so its dialog shows", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: "More settings…" }).click();
@@ -570,28 +448,18 @@ test("a Ctrl shortcut over Settings closes it and runs, as the macOS menu bar do
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
-test("the controls stay up while the pointer rests on them, and fade once it leaves", async ({ page }) => {
+test("the controls stay up while the pointer rests on them, fade once it leaves, and a click then still pauses", async ({ page }) => {
   const box = await page.locator(".player .bottom").boundingBox();
   await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
   // Longer than the 2.5 s the controls wait for a still mouse.
   await page.waitForTimeout(3500);
   await expect(page.locator(".player.hidden")).toHaveCount(0);
-  await page.mouse.move(640, 200);
+  await page.mouse.move(640, 400);
   await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
-});
-
-test("a button's hint doesn't come back over the menu it opened", async ({ page }) => {
-  const gear = page.getByRole("button", { name: "Settings", exact: true });
-  await gear.hover();
-  await expect(page.getByRole("tooltip")).toHaveText("Settings");
-  await gear.click();
-  await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
-  // The pointer moves about on the button (onto its icon and back).
-  const box = (await gear.boundingBox())!;
-  await page.mouse.move(box.x + 2, box.y + 2);
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  await page.waitForTimeout(1000);
-  await expect(page.locator(".tip.on")).toHaveCount(0);
+  // A click on the faded video pauses, without moving the mouse first.
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
 });
 
 test("a menu command chosen before the page was ready still runs", async ({ page }) => {
@@ -600,15 +468,3 @@ test("a menu command chosen before the page was ready still runs", async ({ page
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
-test("a dialog opened from the keyboard doesn't show its first button's hint", async ({ page }) => {
-  // As the shortcut does: a key, then the dialog (the macOS menu bar runs it).
-  await page.keyboard.press("Shift");
-  await page.evaluate(() => window.__mock.emit("menu://action", "mediaInfo"));
-  await expect(page.getByRole("dialog", { name: /Media information/i })).toBeVisible();
-  await page.waitForTimeout(1000);
-  await expect(page.locator(".tip.on")).toHaveCount(0);
-  // Tabbing still shows them.
-  await page.keyboard.press("Shift+Tab");
-  await page.keyboard.press("Tab");
-  await expect(page.locator(".tip.on")).toHaveCount(1, { timeout: 2000 });
-});

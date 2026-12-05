@@ -180,9 +180,11 @@ Releases are built on GitHub Actions, for free on this public repo:
    `scripts/third-party-licenses.sh` (needs `cargo install cargo-about --locked --features cli`)
    to update the notices in `licenses/`. Commit and push.
 2. Run the **Release** workflow (Actions → Release → Run workflow, or
-   `gh workflow run release.yml -f notes="What changed"`). It makes a draft
-   pre-release, builds macOS and Windows, attaches their files, and merges
-   both into the update manifest. It won't rebuild a published release.
+   `gh workflow run release.yml -f notes="What changed"`) on main. It builds
+   macOS and Windows straight away and, once it has confirmed that commit's
+   checks, UI checks and engine tests passed on main (it doesn't run them
+   again), makes a draft pre-release, attaches the files, and merges both
+   into the update manifest. It won't rebuild a published release.
 3. Download the run's `latest-json` artifact into `site/`
    (`gh run download <run id> -n latest-json -D site`) and commit it.
 4. For Linux, run **Linux build** on the same commit, confirm its installed-package

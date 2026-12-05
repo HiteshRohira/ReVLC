@@ -1,10 +1,13 @@
-# Builds a release on GitHub's runners, for the version in package.json:
-# runs the checks, UI checks and engine tests (checks.yml, ui-checks.yml,
-# engine-tests.yml) and stops if any fails, makes a draft pre-release (if there isn't one), builds macOS (Apple
-# Silicon) and Windows side by side, attaches their files, and writes the
-# update manifest with both platforms. The manifest is kept as the run's
-# "latest-json" artifact: download it into site/, commit it, publish the
-# release, then deploy the site.
+# Builds a release on GitHub's runners, for the version in package.json.
+# Run it on a main commit whose checks, UI checks and engine tests passed
+# (checks.yml, ui-checks.yml, engine-tests.yml run on every push to main);
+# they aren't run again. macOS (Apple Silicon) and Windows start building
+# straight away while `verify` confirms those results (waiting for them if
+# they're still running). Nothing reaches the release unless they passed:
+# the draft pre-release is made, and the files attached, only after
+# `verify`. Then it writes the update manifest with both platforms, kept as
+# the run's "latest-json" artifact: download it into site/, commit it,
+# publish the release, then deploy the site.
 #
 # Needs the updater key in the TAURI_SIGNING_PRIVATE_KEY secret, without
 # the trailing newline (the key must not have one):
@@ -20,19 +23,54 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 jobs:
-  checks:
-    uses: ./.github/workflows/checks.yml
-
-  ui-checks:
-    uses: ./.github/workflows/ui-checks.yml
-
-  engine-tests:
-    uses: ./.github/workflows/engine-tests.yml
+  # The required checks on this commit, from its push to main. A failure,
+  # or none at all, stops the release before anything is published.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Wait for this commit's checks to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Release from main (this is $GITHUB_REF)." >&2; exit 1; }
+          required=("Checks passed" "UI checks passed" "Engine tests passed")
+          for attempt in $(seq 1 135); do
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" --jq '.check_runs')"
+            pending=()
+            for name in "${required[@]}"; do
+              # The newest run of each, so a re-run that passed counts.
+              run="$(jq -c --arg n "$name" '[.[] | select(.name == $n)] | sort_by(.started_at) | last // empty' <<<"$runs")"
+              if [[ -z "$run" ]]; then
+                pending+=("$name (not started)")
+              elif [[ "$(jq -r .status <<<"$run")" != completed ]]; then
+                pending+=("$name")
+              elif [[ "$(jq -r .conclusion <<<"$run")" != success ]]; then
+                echo "\"$name\" $(jq -r .conclusion <<<"$run") on $GITHUB_SHA: $(jq -r .html_url <<<"$run")" >&2
+                exit 1
+              fi
+            done
+            if (( ${#pending[@]} == 0 )); then
+              echo "All passed on $GITHUB_SHA: ${required[*]}"
+              exit 0
+            fi
+            # Checks that haven't even started after 5 minutes never will.
+            if (( attempt == 15 )) && [[ "${pending[*]}" == *"not started"* ]]; then
+              echo "No results on $GITHUB_SHA for: ${pending[*]}. Push it to main first." >&2
+              exit 1
+            fi
+            echo "Waiting for: ${pending[*]}"
+            sleep 20
+          done
+          echo "Timed out waiting for: ${pending[*]}" >&2
+          exit 1
 
   draft:
-    needs: [checks, ui-checks, engine-tests]
+    needs: verify
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -54,7 +92,6 @@ jobs:
           fi
 
   build:
-    needs: draft
     strategy:
       fail-fast: false
       matrix:
@@ -93,18 +130,35 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: bash scripts/release-files.sh "$NOTES"
 
-      - name: Upload to the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.draft.outputs.tag }}" release/* --clobber
+      # Attached to the release by `upload`, once the checks are confirmed.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: release/
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
           name: manifest-${{ matrix.os }}
           path: site/latest.json
 
-  manifest:
+  upload:
     needs: [draft, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Upload to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: gh release upload "$TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  manifest:
+    needs: upload
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

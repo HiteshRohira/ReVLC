@@ -111,6 +111,12 @@ the run started.
   nothing has changed.
 - Expect the Windows thread to take longer. Last time Mac took about 54 min and
   Windows about 88 min.
+- **A run that fails is resumed, not left.** In the 0.2.16 audit, runs on
+  both machines and the orchestrator failed in the same minute three times
+  (a provider limit, not the app) and sat idle for 3–4 h each time: 11.5 h of
+  a 14 h 47 min audit. When a wait returns a failed run, send the thread
+  "continue from where you stopped" right away; if it fails again at once,
+  switch the thread to another provider/model and continue.
 
 ## 2. Ground rules (put these in every prompt)
 
@@ -286,8 +292,15 @@ recordings.
 ## What changed on this branch (test each one)
 {CHANGE_LIST}
 
+## Start with the device Cua suite
+Before anything by hand, run the Cua suite on this machine as the
+regression baseline: `scripts/qa/device/run-mac.sh --app <the built ReVLC.app> --quick` /
+`scripts/qa/device/run-windows.ps1 -Quick` (see docs/testing.md). Report its
+failures as findings. Don't re-test by hand what it passed.
+
 ## Also do a general QA pass
-Every screen and control: home, library, player controls, seek bar, volume,
+Spend the hands-on time on the change list above and what the suite can't
+judge. Every screen and control: home, library, player controls, seek bar, volume,
 queue, subtitles & audio tracks, speed, fullscreen, settings (all tabs),
 bookmarks, history/continue watching, about/update UI, menus and keyboard
 shortcuts, window resize (minimum and huge), dark/light, empty and error states
