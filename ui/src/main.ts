@@ -3,7 +3,7 @@ import App from "./App.svelte";
 import "./app.css";
 import { isMac } from "./lib/platform";
 import { installTooltips } from "./lib/tooltip";
-import { perfEnabled, perfMark } from "./lib/boot";
+import { getBootData, perfEnabled, perfMark } from "./lib/boot";
 
 perfMark("ui_script_start", { perfNow: performance.now() });
 
@@ -28,6 +28,7 @@ function recordMounted(viewName: string) {
   requestAnimationFrame(() => {
     const detail: Record<string, unknown> = { view: viewName, perfNow: performance.now() };
     if (perfEnabled()) {
+      detail.bootLibraryItems = getBootData()?.library?.items.length ?? null;
       const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
       if (nav) {
         detail.nav = {
