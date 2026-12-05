@@ -492,9 +492,14 @@ class App:
         f = parent["frame"]
         return self.pixel_click(f["x"] + f["w"] - 19, f["y"] + f["h"] / 2, window_id)
 
-    def key(self, key, mods=(), window_id=None):
+    def key(self, key, mods=(), window_id=None, foreground=False):
+        """A key press, posted to the window in the background where the
+        platform allows it. `foreground` sends it as real typed input, to
+        wherever focus is, for checks of where keys land."""
         args = {"pid": self.pid, "window_id": window_id or self.window_id}
         tool, args = ("hotkey", {**args, "keys": [*mods, key]}) if mods else ("press_key", {**args, "key": key})
+        if foreground:
+            return cua(tool, {**args, "delivery_mode": "foreground"})
         try:
             return cua(tool, args)
         except RuntimeError as e:
@@ -1062,8 +1067,9 @@ def playback(ctx):
     def space_first():
         # The first input since launch, with nothing clicked: a file opened
         # from Finder, Explorer or a terminal must take keys straight away
-        # (0.2.16 audit M7; Oct audit B4 lost them after fullscreen).
-        app.key("space")
+        # (0.2.16 audit M7; Oct audit B4 lost them after fullscreen). Typed
+        # for real: a key posted to the window would skip the focus question.
+        app.key("space", foreground=True)
         app.wait("Play", button=True, timeout=5)
         if ctx.no_video:
             return "button flipped to Play"
@@ -1277,8 +1283,9 @@ def fullscreen(ctx):
         ctx.check("Escape leaves fullscreen", lambda: (app.key("escape"), app.wait("Fullscreen", button=True, timeout=10)) and "back to a window", app=app)
         settle(app.bounds, "the window to finish leaving fullscreen", 10)
         # Oct audit B4: keys went nowhere after leaving fullscreen.
-        ctx.check("keys still work after leaving it", lambda: (app.key("space"), app.wait("Play", button=True, timeout=5),
-                                                               app.key("space"), app.wait("Pause", button=True, timeout=5)) and "Space paused and resumed", app=app)
+        ctx.check("keys still work after leaving it", lambda: (app.key("space", foreground=True), app.wait("Play", button=True, timeout=5),
+                                                               app.key("space", foreground=True), app.wait("Pause", button=True, timeout=5))
+                  and "Space paused and resumed", app=app)
 
     def double_click():
         if ctx.no_video:
