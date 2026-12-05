@@ -3087,7 +3087,14 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
                 "ReVLC {}\n\nA media player built on libVLC.\nThe licences of ReVLC and the software it includes are under Help → Third-Party Licences.",
                 app.package_info().version
             );
-            app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info).show(|_| {});
+            let mut dialog = app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info);
+            // Owned by the window in front, so it stays above it instead of
+            // getting lost behind it.
+            let windows = app.webview_windows();
+            if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN)) {
+                dialog = dialog.parent(window);
+            }
+            dialog.show(|_| {});
         }
         "licenses" => {
             if let Ok(dir) = app.path().resource_dir() {

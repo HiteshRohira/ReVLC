@@ -413,7 +413,7 @@
   {/if}
 
   {#if sleepLeft && showPlayer && !controlsHidden}
-    <button class="sleep tnum" data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
+    <button class="sleep tnum" class:captions={!isMac && !ui.fullscreen} data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 
   {#if ui.dialog === "url"}{#await import("./lib/UrlDialog.svelte") then { default: UrlDialog }}<UrlDialog />{/await}
@@ -516,6 +516,11 @@
   }
   .sleep:hover {
     color: var(--text);
+  }
+  /* Left of the window buttons (138 px wide) in Windows and Linux title bars. */
+  .sleep.captions {
+    top: 7px;
+    right: 152px;
   }
   .notices {
     position: absolute;

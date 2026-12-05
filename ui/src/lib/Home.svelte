@@ -77,7 +77,7 @@
 
 {#snippet thumb(src: string | null, length: number, progress: number | null, onclick: () => void, title: string, name: string)}
   <!-- Named for the video: otherwise a screen reader hears only the duration. -->
-  <button class="th" {title} aria-label={length > 0 ? `Play ${name}, ${formatTime(length)}` : `Play ${name}`} {onclick}>
+  <button class="th" data-tip={title} aria-label={length > 0 ? `Play ${name}, ${formatTime(length)}` : `Play ${name}`} {onclick}>
     {#if src}<img class="th-img" {src} alt="" loading="lazy" decoding="async" draggable="false" />{:else}<Clapperboard size={28} strokeWidth={1.5} />{/if}
     <span class="hover"><Play size={26} fill="currentColor" /></span>
     {#if length > 0}<span class="dur tnum">{formatTime(length)}</span>{/if}
@@ -433,6 +433,8 @@
   }
   .empty {
     color: var(--muted);
+    /* The same gap below as a folder's grid of videos. */
+    margin-bottom: 30px;
   }
   .grid {
     display: grid;
