@@ -364,7 +364,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} onwheel={onWheel} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
   <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -527,6 +527,10 @@
     gap: 8px;
     pointer-events: none;
     z-index: 40;
+  }
+  /* Below the resume or update prompt, which use the same strip. */
+  .app.prompting .notices {
+    top: 124px;
   }
   /* On the home screen the top right has the library's own buttons. */
   .app.home .notices {

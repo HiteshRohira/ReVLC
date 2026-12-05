@@ -212,8 +212,13 @@ impl History {
         }
     }
 
-    pub fn finish(&mut self, uri: &str) {
+    /// Marks `uri` as watched to its end, and records its `length` when
+    /// known: a short clip can end before any progress update carried it.
+    pub fn finish(&mut self, uri: &str, length: i64) {
         if let Some(e) = self.find(uri) {
+            if length > 0 {
+                e.length = length;
+            }
             e.position = 0;
             e.finished = true;
             e.updated = now();
@@ -378,7 +383,7 @@ mod tests {
         h.update("a", 595_000, 600_000);
         assert_eq!(h.resume_point("a"), None);
         h.update("a", 120_000, 600_000);
-        h.finish("a");
+        h.finish("a", 0);
         assert_eq!(h.resume_point("a"), None);
     }
 

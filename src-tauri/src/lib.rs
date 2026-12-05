@@ -2079,10 +2079,11 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 let did_play = played == Some(generation);
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
+                    let length = core.engine.length();
                     if let Some(uri) = core.current_uri()
-                        && history::reached_the_end(reached, core.engine.length())
+                        && history::reached_the_end(reached, length)
                     {
-                        core.history().finish(&uri);
+                        core.history().finish(&uri, length);
                         core.save_history();
                     }
                 } else {
@@ -4253,8 +4254,10 @@ fn open_player_as(
             let sp_win = perf::Span::start("open_player_create_window");
             let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).cloned().ok_or("main window missing from tauri.conf")?;
             config.label = label.to_string();
-            if let Some((x, y)) = cascade_position(app, config.width, config.height) {
+            let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
+            if let Some(((x, y), (w, h))) = cascade_position(app, (config.width, config.height), min) {
                 (config.x, config.y, config.center) = (Some(x), Some(y), false);
+                (config.width, config.height) = (w, h);
             }
             #[cfg(windows)]
             let browser_args = webview_windows::additional_browser_args();
@@ -4282,20 +4285,31 @@ fn open_player_as(
 }
 
 /// Where a new player window goes: a step down and to the right of the
-/// window in front, so it doesn't hide it exactly, as long as it still
-/// fits on that window's screen. In logical pixels.
-fn cascade_position(app: &AppHandle, width: f64, height: f64) -> Option<(f64, f64)> {
-    const STEP: f64 = 28.0;
+/// window in front, so it doesn't hide it exactly, on that window's screen.
+/// On a screen too small for the usual size at that spot, the new window is
+/// made smaller to fit, down to `min`. In logical pixels: (position, size).
+fn cascade_position(app: &AppHandle, size: (f64, f64), min: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
     let windows = app.webview_windows();
     let front = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN))?;
     let scale = front.scale_factor().ok()?;
     let at = front.outer_position().ok()?.to_logical::<f64>(scale);
     let monitor = front.current_monitor().ok()??;
     let area = monitor.work_area();
-    let (left, top) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
-    let (right, bottom) = (left + area.size.width as f64 / scale, top + area.size.height as f64 / scale);
-    let (x, y) = (at.x + STEP, at.y + STEP);
-    (x >= left && y >= top && x + width <= right && y + height <= bottom).then_some((x, y))
+    let left_top = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+    let area_size = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+    cascade_in((at.x, at.y), (left_top, area_size), size, min)
+}
+
+/// `cascade_position` once the front window and its screen's work area are known.
+fn cascade_in(front: (f64, f64), area: ((f64, f64), (f64, f64)), size: (f64, f64), min: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+    const STEP: f64 = 28.0;
+    let ((left, top), (area_w, area_h)) = area;
+    let (x, y) = (front.0 + STEP, front.1 + STEP);
+    if x < left || y < top {
+        return None;
+    }
+    let (w, h) = (size.0.min(left + area_w - x), size.1.min(top + area_h - y));
+    (w >= min.0 && h >= min.1).then_some(((x, y), (w, h)))
 }
 
 #[cfg(target_os = "macos")]
@@ -5964,6 +5978,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_windows_step_down_and_shrink_to_fit_small_screens() {
+        let (size, min) = ((1280.0, 800.0), (720.0, 450.0));
+        // Room for the usual size: just a step down and right.
+        let big = ((0.0, 25.0), (1920.0, 1175.0));
+        assert_eq!(cascade_in((100.0, 100.0), big, size, min), Some(((128.0, 128.0), size)));
+        // A 1280×800 screen: each new window is a step further and smaller.
+        let small = ((-1280.0, 30.0), (1280.0, 770.0));
+        assert_eq!(cascade_in((-1280.0, 30.0), small, size, min), Some(((-1252.0, 58.0), (1252.0, 742.0))));
+        assert_eq!(cascade_in((-1252.0, 58.0), small, size, min), Some(((-1224.0, 86.0), (1224.0, 714.0))));
+        // Too far down for even the minimum size: no position (centred instead).
+        assert_eq!(cascade_in((-1280.0, 400.0), small, size, min), None);
+    }
+
+    #[test]
     fn history_skips_devices_and_passwords() {
         assert!(in_history("/Movies/a.mkv"));
         assert!(in_history("https://example.com/live.m3u8?x=a@b"));
@@ -6484,6 +6512,31 @@ mod tests {
         core.stop();
         assert!(mock.stops.load(Ordering::Acquire) >= 1);
         assert!(ui.events().iter().any(|(e, _)| e == "player://playlist"));
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clip_that_ends_before_any_progress_update_keeps_its_length() {
+        let (core, mock, _, dir) = test_core("short-clip");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+
+        let clip = dir.join("short.mp4").to_string_lossy().into_owned();
+        mock.length.store(2_000, Ordering::Release);
+        core.add(vec![clip.clone()], true).unwrap();
+        mock.send_event(EventKind::Playing, 100.0, -1);
+        mock.time.store(1_900, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 100.0, 1_900);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
+        // Well inside the progress interval, so only the end can record it.
+        assert!(wait_until(Duration::from_secs(2), || {
+            core.history().list().iter().any(|e| e.entry.uri == clip && e.entry.finished && e.entry.length == 2_000)
+        }));
+
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);

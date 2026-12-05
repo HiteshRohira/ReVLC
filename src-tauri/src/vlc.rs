@@ -840,7 +840,9 @@ impl Instance {
         // plugins, skip scanning hundreds of plugin files on every launch.
         let has_plugins_cache = dir.is_some_and(|d| d.join("plugins").join("plugins.dat").metadata().is_ok_and(|m| m.len() > 0));
         let plugins_scan: &[&str] = if has_plugins_cache { &["--no-plugins-scan"] } else { &[] };
-        let args: Vec<CString> = ["--no-snapshot-preview"]
+        // ReVLC shows its own notices. libVLC's on-video messages (such as
+        // the snapshot path) would only duplicate them.
+        let args: Vec<CString> = ["--no-snapshot-preview", "--no-osd"]
             .iter()
             .chain(plugins_scan)
             .chain(vout)
