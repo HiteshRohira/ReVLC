@@ -14,7 +14,12 @@ export const SCREENS: Record<string, (page: Page) => Promise<void>> = {
   },
   "media information": async (page) => {
     await SCREENS.player(page);
-    await page.getByRole("button", { name: "Settings" }).click();
+    // The controls hide after 2.5 s of a still mouse, and a click's retries
+    // don't move it: on a busy machine, wake them with a real move first.
+    const settings = page.getByRole("button", { name: "Settings" });
+    const box = (await settings.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await settings.click();
     await page.getByRole("button", { name: /^Media information/ }).click();
     await expect(page.getByRole("dialog", { name: "Media information" })).toBeVisible();
   },

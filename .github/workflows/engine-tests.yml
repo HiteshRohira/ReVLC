@@ -3,8 +3,8 @@
 # memory and a WAV file, and the tests check the frames and samples) and the
 # FFmpeg seek-preview tests (src-tauri/src/keyframes_it.rs). No screen, GPU
 # or sound card needed (macOS and Windows are tested locally). On every app
-# change, on main, in the merge queue and before a release; "Engine tests
-# passed" is the one gate.
+# change, on main and in the merge queue; "Engine tests passed" is the one
+# gate, and the release workflow builds only from a commit that passed it.
 name: Engine tests
 
 on:
@@ -13,7 +13,6 @@ on:
   push:
     branches: [main]
   merge_group:
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -48,23 +47,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          # The hosted runner's Azure mirror can stall; see linux-build.yml.
-          [[ -f /etc/apt/apt-mirrors.txt ]] && echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
-          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 update
-          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 install -y \
-            libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf \
+        uses: ./.github/actions/linux-deps
+        with:
+          packages: >-
+            libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
             libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output ffmpeg
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      # The checks job's cache (checks.yml): the same test binary. It saves it.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: linux-debug
+          save-if: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest

@@ -1,10 +1,13 @@
-# Builds a release on GitHub's runners, for the version in package.json:
-# runs the checks, UI checks and engine tests (checks.yml, ui-checks.yml,
-# engine-tests.yml) and stops if any fails, makes a draft pre-release (if there isn't one), builds macOS (Apple
-# Silicon) and Windows side by side, attaches their files, and writes the
-# update manifest with both platforms. The manifest is kept as the run's
-# "latest-json" artifact: download it into site/, commit it, publish the
-# release, then deploy the site.
+# Builds a release on GitHub's runners, for the version in package.json.
+# Run it on a main commit whose checks, UI checks and engine tests passed
+# (checks.yml, ui-checks.yml, engine-tests.yml run on every push to main);
+# they aren't run again. macOS (Apple Silicon) and Windows start building
+# straight away while `verify` confirms those results (waiting for them if
+# they're still running). Nothing reaches the release unless they passed:
+# the draft pre-release is made, and the files attached, only after
+# `verify`. Then it writes the update manifest with both platforms, kept as
+# the run's "latest-json" artifact: download it into site/, commit it,
+# publish the release, then deploy the site.
 #
 # Needs the updater key in the TAURI_SIGNING_PRIVATE_KEY secret, without
 # the trailing newline (the key must not have one):
@@ -20,19 +23,67 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
-  checks:
-    uses: ./.github/workflows/checks.yml
-
-  ui-checks:
-    uses: ./.github/workflows/ui-checks.yml
-
-  engine-tests:
-    uses: ./.github/workflows/engine-tests.yml
+  # The commit's runs of the three test workflows from its push to main:
+  # each must finish, and its gate job ("Checks passed", "UI checks passed",
+  # "Engine tests passed") pass. A failure, or no push run at all, stops the
+  # release before anything is published. (Not the commit's check runs: a
+  # gate job's check run only appears once the jobs it waits for finish,
+  # and a pull request or merge-queue run of the same commit has its own.)
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - name: Wait for this commit's checks to pass on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Release from main (this is $GITHUB_REF)." >&2; exit 1; }
+          workflows=("Checks" "UI checks" "Engine tests")
+          gates=("Checks passed" "UI checks passed" "Engine tests passed")
+          for attempt in $(seq 1 195); do
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&branch=main&per_page=100" --jq '.workflow_runs')"
+            pending=()
+            for i in "${!workflows[@]}"; do
+              workflow="${workflows[$i]}" gate="${gates[$i]}"
+              # The newest run (a re-run keeps its id and updates its status).
+              run="$(jq -c --arg n "$workflow" '[.[] | select(.name == $n)] | sort_by(.created_at) | last // empty' <<<"$runs")"
+              if [[ -z "$run" ]]; then
+                pending+=("$workflow (no push run)")
+                continue
+              fi
+              id="$(jq -r .id <<<"$run")"
+              if [[ "$(jq -r .status <<<"$run")" != completed ]]; then
+                pending+=("$workflow")
+                continue
+              fi
+              job="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq "[.jobs[] | select(.name == \"$gate\")] | last | .conclusion // \"missing\"")"
+              if [[ "$(jq -r .conclusion <<<"$run")" != success || "$job" != success ]]; then
+                echo "$workflow on $GITHUB_SHA: run $(jq -r .conclusion <<<"$run"), \"$gate\" $job: $(jq -r .html_url <<<"$run")" >&2
+                exit 1
+              fi
+            done
+            if (( ${#pending[@]} == 0 )); then
+              echo "All passed on $GITHUB_SHA: ${gates[*]}"
+              exit 0
+            fi
+            # Push runs start within seconds; none after 5 minutes means none.
+            if (( attempt == 15 )) && [[ "${pending[*]}" == *"no push run"* ]]; then
+              echo "No push run on main for $GITHUB_SHA: ${pending[*]}. Push it to main first." >&2
+              exit 1
+            fi
+            echo "Waiting for: ${pending[*]}"
+            sleep 20
+          done
+          echo "Timed out waiting for: ${pending[*]}" >&2
+          exit 1
 
   draft:
-    needs: [checks, ui-checks, engine-tests]
+    needs: verify
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -54,7 +105,8 @@ jobs:
           fi
 
   build:
-    needs: draft
+    # Holds the updater key: main only, like the release itself.
+    if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -93,18 +145,38 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: bash scripts/release-files.sh "$NOTES"
 
-      - name: Upload to the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.draft.outputs.tag }}" release/* --clobber
+      # Attached to the release by `upload`, once the checks are confirmed.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: release/
+          if-no-files-found: error
+          # Only `upload` needs them; the release keeps the copies.
+          retention-days: 1
 
       - uses: actions/upload-artifact@v4
         with:
           name: manifest-${{ matrix.os }}
           path: site/latest.json
+          retention-days: 1
+
+  upload:
+    needs: [draft, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Upload to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: gh release upload "$TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
 
   manifest:
-    needs: [draft, build]
+    needs: upload
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
