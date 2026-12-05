@@ -4304,18 +4304,28 @@ fn cascade_position(app: &AppHandle, size: (f64, f64), min: (f64, f64)) -> Optio
     let area = monitor.work_area();
     let left_top = (area.position.x as f64 / scale, area.position.y as f64 / scale);
     let area_size = (area.size.width as f64 / scale, area.size.height as f64 / scale);
-    cascade_in((at.x, at.y), (left_top, area_size), size, min)
+    // The size asked for is the inside of the window; its frame (a few
+    // pixels of border on Windows) comes on top and has to fit too.
+    let (outer, inner) = (front.outer_size().ok()?, front.inner_size().ok()?);
+    let frame = (outer.width.saturating_sub(inner.width) as f64 / scale, outer.height.saturating_sub(inner.height) as f64 / scale);
+    cascade_in((at.x, at.y), (left_top, area_size), frame, size, min)
 }
 
 /// `cascade_position` once the front window and its screen's work area are known.
-fn cascade_in(front: (f64, f64), area: ((f64, f64), (f64, f64)), size: (f64, f64), min: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+fn cascade_in(
+    front: (f64, f64),
+    area: ((f64, f64), (f64, f64)),
+    frame: (f64, f64),
+    size: (f64, f64),
+    min: (f64, f64),
+) -> Option<((f64, f64), (f64, f64))> {
     const STEP: f64 = 28.0;
     let ((left, top), (area_w, area_h)) = area;
     let (x, y) = (front.0 + STEP, front.1 + STEP);
     if x < left || y < top {
         return None;
     }
-    let (w, h) = (size.0.min(left + area_w - x), size.1.min(top + area_h - y));
+    let (w, h) = (size.0.min(left + area_w - x - frame.0), size.1.min(top + area_h - y - frame.1));
     (w >= min.0 && h >= min.1).then_some(((x, y), (w, h)))
 }
 
@@ -5986,16 +5996,18 @@ mod tests {
 
     #[test]
     fn new_windows_step_down_and_shrink_to_fit_small_screens() {
-        let (size, min) = ((1280.0, 800.0), (720.0, 450.0));
+        let (size, min, none) = ((1280.0, 800.0), (720.0, 450.0), (0.0, 0.0));
         // Room for the usual size: just a step down and right.
         let big = ((0.0, 25.0), (1920.0, 1175.0));
-        assert_eq!(cascade_in((100.0, 100.0), big, size, min), Some(((128.0, 128.0), size)));
+        assert_eq!(cascade_in((100.0, 100.0), big, none, size, min), Some(((128.0, 128.0), size)));
         // A 1280×800 screen: each new window is a step further and smaller.
         let small = ((-1280.0, 30.0), (1280.0, 770.0));
-        assert_eq!(cascade_in((-1280.0, 30.0), small, size, min), Some(((-1252.0, 58.0), (1252.0, 742.0))));
-        assert_eq!(cascade_in((-1252.0, 58.0), small, size, min), Some(((-1224.0, 86.0), (1224.0, 714.0))));
+        assert_eq!(cascade_in((-1280.0, 30.0), small, none, size, min), Some(((-1252.0, 58.0), (1252.0, 742.0))));
+        assert_eq!(cascade_in((-1252.0, 58.0), small, none, size, min), Some(((-1224.0, 86.0), (1224.0, 714.0))));
+        // A window frame (Windows' border) has to fit on screen as well.
+        assert_eq!(cascade_in((-1280.0, 30.0), small, (8.0, 8.0), size, min), Some(((-1252.0, 58.0), (1244.0, 734.0))));
         // Too far down for even the minimum size: no position (centred instead).
-        assert_eq!(cascade_in((-1280.0, 400.0), small, size, min), None);
+        assert_eq!(cascade_in((-1280.0, 400.0), small, none, size, min), None);
     }
 
     #[test]
