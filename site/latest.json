@@ -1,15 +1,15 @@
 {
-  "version": "0.2.15",
-  "notes": "Click the video to pause and double click for fullscreen. Web videos now get seek bar previews and faster seeking via a local cache. Audio and subtitle tracks are remembered per video, release filenames show as clean film or episode titles, and Windows/Linux title-bar menus can be hidden while playing.",
-  "pub_date": "2026-12-03T18:48:59Z",
+  "version": "0.2.16",
+  "notes": "Faster everywhere: files opened from Finder or Explorer start playing in about a third of a second, Home appears straight away, and large libraries scroll smoothly with thumbnails made in parallel. Settings now opens inside the window. Also fixed: shortcuts work right after opening a file, snapshots say where they were saved, new windows no longer open on top of each other, and files that fail to play stay out of Recent.",
+  "pub_date": "2026-12-05T06:22:55Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejhGbHlJY3lrdUpKMWRIRmVBcDR3VkNiYStQeHQ5akZrRkY3Q1plQzlPZzl6N2VneFpCdEF1NnF5cnpSM0prcVM0RWhxK3R5NE5Wc2ViWlp5eTQrZ0E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzIzNDQ1CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNQpORnUxckQ5T1hsdXpVSnR3clFERU9rUkpFMU80OFlqcUZyUnhTZnFDUzVUY2VBT3ZLRXJsUytqWGJJWno2b3ZWbDNIczcySEdVbkdBL3NzVzYvRndDUT09Cg==",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.15-alpha/ReVLC-0.2.15-alpha-arm64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBenhscUYraHBOSXhsZm5kVVRaYkFiaExrTEEwdkI4djgwbVZzUVRsOEhIa0RqUnkxQkJEeDdkWDRzQkMvWFVscHV1aXBoWFFqVVMwMjUyRlI3TlNBZGdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDUxNDQ0CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNgpkdzZubXRMUVFGYmx0RW9HVVZ1bWZwdEVLNkdrWWl0QXFYLzVWNEhDbEVxWi9KYlpjTlFibzZ3SnRjbi9NUHBIbWMvUU5FZmRhYnpRaEVGMnZxaU9EUT09Cg==",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.16-alpha/ReVLC-0.2.16-alpha-arm64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejZiSk5WcHVsU3ZkRkQ5OHU4L1l5QkRCcjJUSXFyWjFyUm1LVUZFY3F1U0tMMGpqcWlUZ1BERjdDaFR0Q1VQd1JUUXdYWERnTS9OK2dFY2ZIYzU5SmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzIzNjc0CWZpbGU6UmVWTENfMC4yLjE1X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTUKYlFlV2JFNjZGdzI0SkhqNGF4NmdGdnlaZzJSdUVURCtzejFEMWJGcldvcVdlc21FdkhIOWRMRy91d2c5K2ZQK2ZLYkdsbUs1cTNqVDVwbkhJUnozQ2c9PQo=",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.15-alpha/ReVLC-0.2.15-alpha-x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejMxOHhOVlk3dTFFQkpnZUxPNDBMaHVrMGhyT1JMNFdNL29oR2tBdjUrZFNESFBjbXZNNlpiajc0bXEwUFRTemF3RnBIWGJ0R0x3V0VKWTZqajgwTGdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDUxNzExCWZpbGU6UmVWTENfMC4yLjE2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTYKRE9WQWIwYytsdEdrVTRUd21ERlVxaFR2N0ZZOGxMc0pkQ2xPcXV0dVh2Wk5GdmpIUWhJb3VDMHdQMUU2cVBUVVQzclp1Sm9pWXVrcmluenFUdlpKQXc9PQo=",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.16-alpha/ReVLC-0.2.16-alpha-x64-setup.exe"
     }
   }
 }
