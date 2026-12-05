@@ -350,3 +350,16 @@ window.__mock = {
   },
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };
+
+// `boot=1`: the app's boot data carries the library as the last launch listed
+// it, and this launch's scan lands late.
+if (params.get("boot") === "1") {
+  delays.library_list = [1500];
+  (window as unknown as { __REVLC_BOOT__: Json }).__REVLC_BOOT__ = {
+    settings,
+    defaults: settingsDefaults,
+    history,
+    hasLaunchFiles: false,
+    library,
+  };
+}

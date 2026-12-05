@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { HistoryEntry } from "./player.svelte";
+import type { HistoryEntry, Library } from "./player.svelte";
 import type { Settings } from "./settings.svelte";
 
 export interface BootData {
@@ -7,6 +7,8 @@ export interface BootData {
   defaults: Settings;
   history: HistoryEntry[];
   hasLaunchFiles: boolean;
+  /** The library as the last launch listed it, so Home's first frame shows it. */
+  library?: Library;
 }
 
 declare global {
