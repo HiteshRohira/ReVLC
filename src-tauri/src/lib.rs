@@ -322,6 +322,11 @@ struct LibraryScan {
 /// How long a library scan is reused. Refreshes come every couple of
 /// seconds while thumbnails are made; new files show up after this.
 const LIBRARY_SCAN_TTL: Duration = Duration::from_secs(30);
+/// The last library listing, kept in the cache folder so Home's first frame
+/// shows the library instead of filling it in when the scan lands.
+const LIBRARY_LIST_CACHE: &str = "library-list.json";
+/// Larger listings aren't put in the boot data; Home fills them in after the scan.
+const BOOT_LIBRARY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Files macOS hands over before `setup` has made the player: on a cold
 /// launch from Finder, the open event can come first. `setup` plays them.
@@ -1459,7 +1464,23 @@ impl Shared {
             "meta_jobs": n_meta_jobs,
             "thumb_jobs": n_thumb_jobs,
         }));
-        LibraryList { folders, items, music }
+        let list = LibraryList { folders, items, music };
+        self.save_library_list(&list);
+        list
+    }
+
+    /// Keeps `list` for the next launch's boot data (see [`boot_library`]),
+    /// writing only when it changed.
+    fn save_library_list(&self, list: &LibraryList) {
+        let Some(cache_dir) = self.thumbs_dir.parent() else { return };
+        let path = cache_dir.join(LIBRARY_LIST_CACHE);
+        let Ok(json) = serde_json::to_vec(list) else { return };
+        if std::fs::read(&path).is_ok_and(|old| old == json) {
+            return;
+        }
+        if let Err(e) = store::write_json(&path, list, false) {
+            eprintln!("{e}");
+        }
     }
 
     /// Queues metadata scan jobs for the parallel pure-Rust metadata scanner pool.
@@ -4605,6 +4626,25 @@ struct BootData {
     defaults: Settings,
     history: Vec<UiEntry>,
     has_launch_files: bool,
+    /// The last library listing, when it was made for the current folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    library: Option<serde_json::Value>,
+}
+
+/// The library listing saved by the last launch, for Home's first frame. None
+/// when there's no library, the folders have changed since, or it's too big
+/// to inline.
+fn boot_library(cache_dir: &Path, folders: &[String]) -> Option<serde_json::Value> {
+    if folders.is_empty() {
+        return None;
+    }
+    let path = cache_dir.join(LIBRARY_LIST_CACHE);
+    if std::fs::metadata(&path).ok()?.len() > BOOT_LIBRARY_MAX_BYTES {
+        return None;
+    }
+    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let saved: Vec<String> = serde_json::from_value(list.get("folders")?.clone()).ok()?;
+    (saved == folders && list.get("items")?.is_array() && list.get("music")?.is_array()).then_some(list)
 }
 
 /// Background startup preload either still running or already joined (e.g. when
@@ -4696,17 +4736,20 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
             let sp_boot = perf::Span::start("preload_boot_json");
             let (settings, settings_damaged) = Settings::load(&data_dir);
             let history = History::load(data_dir.clone(), cache_dir.clone());
+            let library = Library::load(&data_dir);
+            // A direct launch opens on the player; returning Home lists the library.
+            let has_launch_files = !cli.files.is_empty();
             let _ = boot_tx.send(BootData {
                 settings: settings.clone(),
                 defaults: Settings::default(),
                 history: history.list(),
-                has_launch_files: !cli.files.is_empty(),
+                has_launch_files,
+                library: if has_launch_files { None } else { boot_library(&cache_dir, &library.folders) },
             });
             sp_boot.end();
 
             let sp_stores = perf::Span::start("preload_stores");
             let languages = preferred_languages();
-            let library = Library::load(&data_dir);
             let meta = MetaCache::load(&cache_dir);
             let bookmarks = Bookmarks::load(&data_dir);
             let playlists = Playlists::load(&data_dir);
@@ -5131,11 +5174,13 @@ fn setup(
             cli.resolve_paths(&cwd);
         }
         let startup_volume = args.iter().chain(&cli.vlc_args).any(|a| sets_volume(a));
+        let has_launch_files = !cli.files.is_empty();
         let boot = BootData {
             settings: settings.clone(),
             defaults: Settings::default(),
             history: history.list(),
-            has_launch_files: !cli.files.is_empty(),
+            has_launch_files,
+            library: if has_launch_files { None } else { boot_library(&cache_dir, &Library::load(&data_dir).folders) },
         };
         sp_boot.end();
         (resource_dir, data_dir, cache_dir, settings, settings_damaged, history, args, cli, startup_volume, boot)
@@ -6665,6 +6710,40 @@ mod tests {
         // After cancel, previously cached frame immediately returns 404.
         core.scrub_cancel();
         assert_eq!(scrub_protocol_response(Some(&core.scrub_cache), &format!("/{nonce}-{run2}/3.jpg")).status(), 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_next_launch_gets_the_last_library_listing_for_the_same_folders() {
+        let (shared, _mock, _ui, dir) = test_shared("boot-library");
+        let cache_dir = shared.thumbs_dir.parent().unwrap().to_path_buf();
+        let media = dir.join("media");
+        std::fs::create_dir_all(media.join("Show/Season 1")).unwrap();
+        std::fs::write(media.join("Show/Season 1/Show S01E01.mkv"), b"x").unwrap();
+        std::fs::write(media.join("song.mp3"), b"x").unwrap();
+        shared.library().add(&media.to_string_lossy()).unwrap();
+        let folders = shared.library().folders.clone();
+        assert_eq!(boot_library(&cache_dir, &folders), None, "nothing listed yet");
+
+        let listed = serde_json::to_value(shared.library_list()).unwrap();
+        let boot = boot_library(&cache_dir, &folders).expect("the listing is kept for the next launch");
+        assert_eq!(boot, listed);
+        assert_eq!(boot["items"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["music"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["items"][0]["show"], "Show");
+
+        // Another folder list, or none, starts from an empty library as before.
+        assert_eq!(boot_library(&cache_dir, &[dir.join("other").to_string_lossy().into_owned()]), None);
+        assert_eq!(boot_library(&cache_dir, &[]), None);
+        // So does a damaged or oversized file.
+        let path = cache_dir.join(LIBRARY_LIST_CACHE);
+        std::fs::write(&path, b"{\"folders\":").unwrap();
+        assert_eq!(boot_library(&cache_dir, &folders), None);
+        std::fs::write(&path, vec![b' '; BOOT_LIBRARY_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(boot_library(&cache_dir, &folders), None);
+        // The next listing writes it again.
+        shared.library_list();
+        assert_eq!(boot_library(&cache_dir, &folders), Some(listed));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
