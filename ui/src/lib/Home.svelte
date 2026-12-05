@@ -517,9 +517,12 @@
   .forget:focus-visible {
     opacity: 1;
   }
+  /* One line each at a fixed height, so every tile and grid row is the same
+     height whether or not it has a subtitle (the video grid relies on it). */
   .n {
     margin-top: 9px;
     font-size: 13.5px;
+    line-height: 18px;
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -528,8 +531,12 @@
   .m {
     margin-top: 2px;
     font-size: 12px;
+    line-height: 16px;
+    height: 16px;
     color: var(--muted);
-    min-height: 1em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .foot {
     margin: 0;

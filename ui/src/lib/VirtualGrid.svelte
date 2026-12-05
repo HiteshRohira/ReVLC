@@ -8,7 +8,7 @@
     gapX = 16,
     gapY = 20,
     aspectRatio = 16 / 9,
-    captionHeight = 46,
+    captionHeight = 45,
     threshold = 24,
     children,
   }: {
@@ -28,13 +28,16 @@
   // Signed offsets of the scroll viewport relative to this grid's top edge.
   let visibleTop = $state(0);
   let visibleBottom = $state(1200);
+  // Caption height read from the rendered rows; the prop is only a first guess.
+  let measuredCaption = $state<number | null>(null);
+  const caption = $derived(measuredCaption ?? captionHeight);
 
   const virtual = $derived(items.length > threshold);
   const cols = $derived(width > 0 ? Math.max(1, Math.floor((width + gapX) / (minWidth + gapX))) : 4);
   const rowHeight = $derived.by(() => {
     const w = width > 0 ? width : cols * minWidth + (cols - 1) * gapX;
     const tileW = (w - gapX * (cols - 1)) / cols;
-    return tileW / aspectRatio + captionHeight + gapY;
+    return tileW / aspectRatio + caption + gapY;
   });
   const totalRows = $derived(Math.ceil(items.length / cols));
   const totalHeight = $derived(totalRows * rowHeight);
@@ -62,39 +65,62 @@
     const scrollEl = el.closest(".scroll") as HTMLElement | null;
     let raf = 0;
 
-    // Where the top of the view is in this grid: the item at the start of
-    // that row, and how far down the row.
+    // Where the top of the view is in this grid.
     const viewTop = () => (scrollEl ? scrollEl.getBoundingClientRect().top - el.getBoundingClientRect().top : 0);
+
+    // The item at the top of the view and how far down its row, as of the
+    // last settled layout. A new width reflows the rows (more or fewer
+    // columns, taller or shorter tiles), so the old pixel offset would show
+    // other items; this is what gets put back at the top instead. It is not
+    // read while a resize is being settled, when the layout is half updated.
+    let anchor: { index: number; frac: number } | null = null;
+    let restoring = 0;
+
+    const readCaption = () => {
+      const kids = el.children;
+      if (kids.length < 2) return;
+      const first = kids[0].getBoundingClientRect();
+      for (let i = 1; i < kids.length; i++) {
+        const r = kids[i].getBoundingClientRect();
+        if (r.top > first.top + 1) {
+          const c = r.top - first.top - gapY - first.width / aspectRatio;
+          if (c > 0 && Math.abs(c - caption) > 0.25) measuredCaption = c;
+          return;
+        }
+      }
+    };
 
     const measure = () => {
       raf = 0;
       const w = el.clientWidth;
-      // A new width reflows the rows (more or fewer columns, taller or
-      // shorter tiles), which would leave the same pixel offset on other
-      // items. Keep the item at the top of the view there instead.
-      let anchor: { index: number; frac: number } | null = null;
-      if (scrollEl && w > 0 && width > 0 && w !== width) {
-        const top = viewTop();
-        if (top > 0 && top < totalHeight) {
-          const row = Math.floor(top / rowHeight);
-          anchor = { index: row * cols, frac: top / rowHeight - row };
-        }
-      }
+      const resized = w > 0 && width > 0 && w !== width;
+      if (!resized && !restoring) readCaption();
       if (w > 0) width = w;
       if (!scrollEl) return;
       const hostRect = el.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
       visibleTop = scrollRect.top - hostRect.top;
       visibleBottom = scrollRect.bottom - hostRect.top;
-      if (anchor) {
+      if (resized && anchor) {
         const { index, frac } = anchor;
+        const token = ++restoring;
         // Once the grids have laid out at the new width.
         tick().then(() =>
           requestAnimationFrame(() => {
+            if (token !== restoring) return;
             const want = (Math.floor(index / cols) + frac) * rowHeight;
             scrollEl.scrollTop += want - viewTop();
+            restoring = 0;
           }),
         );
+      } else if (!resized && !restoring) {
+        const top = viewTop();
+        if (top > 0 && top < totalHeight) {
+          const row = Math.floor(top / rowHeight);
+          anchor = { index: row * cols, frac: top / rowHeight - row };
+        } else {
+          anchor = null;
+        }
       }
     };
 
