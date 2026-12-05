@@ -4,6 +4,8 @@
   import { X } from "@lucide/svelte";
   import { player, type MediaInfo, type Stats, type TrackInfo } from "./player.svelte";
   import { ui } from "./ui.svelte";
+  import { shownLocation } from "./location";
+  import { isWindows } from "./platform";
 
   const TABS = [["general", "General"], ["codec", "Codec"], ["stats", "Statistics"]] as const;
 
@@ -114,7 +116,7 @@
       {:else if ui.infoTab === "general"}
         <dl>
           {#each info.meta as [field, value]}<dt>{field}</dt><dd>{value}</dd>{/each}
-          <dt>Location</dt><dd class="loc">{info.location}</dd>
+          <dt>Location</dt><dd class="loc">{shownLocation(info.location, isWindows)}</dd>
         </dl>
       {:else if ui.infoTab === "codec"}
         {#each tracks as t (t.kind + t.id)}

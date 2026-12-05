@@ -249,6 +249,28 @@ test("a resume offer continues from where it says", async ({ page }) => {
   await expect(page.getByText("Continue from")).toHaveCount(0);
 });
 
+test("notices show below the resume prompt, not under it", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
+  const prompt = page.getByRole("alertdialog", { name: "Continue where you left off" });
+  await expect(prompt).toBeVisible();
+  await page.evaluate(() => window.__mock.emit("player://notice", { kind: "osd", text: "Snapshot saved: a.png in screenshots" }));
+  const notice = page.getByText("Snapshot saved: a.png in screenshots");
+  await expect(notice).toBeVisible();
+  const [p, n] = [(await prompt.boundingBox())!, (await notice.boundingBox())!];
+  expect(n.y).toBeGreaterThanOrEqual(p.y + p.height);
+});
+
+test("the sleep timer sits clear of the window buttons", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS has its window buttons on the left");
+  await page.evaluate(() => window.__mock.setState({ sleepAt: Date.now() + 15 * 60_000 }));
+  const pill = page.getByRole("button", { name: /^Sleep timer: 15 min/ });
+  await expect(pill).toBeVisible();
+  // Minimise, maximise and close take the top right 138 by 36 px.
+  const box = (await pill.boundingBox())!;
+  const width = page.viewportSize()!.width;
+  expect(box.x + box.width).toBeLessThanOrEqual(width - 138);
+});
+
 test("errors from the backend show as notices", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://notice", { kind: "error", text: "Could not play Sintel.mkv" }));
   await expect(page.getByText("Could not play Sintel.mkv")).toBeVisible();

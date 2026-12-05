@@ -122,7 +122,7 @@ test("Open network stream only takes something that can be an address", async ({
   await open(page, "home");
   await page.getByRole("button", { name: "Open URL" }).first().click();
   const dialog = page.getByRole("dialog", { name: "Open network stream" });
-  const input = dialog.getByRole("textbox");
+  const input = dialog.getByRole("textbox", { name: "Stream address" });
   const play = dialog.getByRole("button", { name: "Play" });
   for (const bad of ["not a url at all", "hello", "foo:bar"]) {
     await input.fill(bad);

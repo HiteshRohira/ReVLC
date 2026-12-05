@@ -32,5 +32,5 @@
 </script>
 
 <Dialog title="Open network stream" text="HTTP(S), HLS, DASH, RTSP, RTMP or UDP." canSubmit={target !== null} onsubmit={submit}>
-  <input bind:this={input} bind:value={url} type="text" placeholder="https://example.com/video.m3u8" spellcheck="false" autocomplete="off" />
+  <input bind:this={input} bind:value={url} type="text" aria-label="Stream address" placeholder="https://example.com/video.m3u8" spellcheck="false" autocomplete="off" />
 </Dialog>
