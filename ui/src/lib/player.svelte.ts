@@ -527,6 +527,7 @@ class Player {
         this.notify(e.payload.kind, e.payload.text),
       ),
       listen<ResumeOffer>("player://resume-prompt", (e) => this.offerResume(e.payload)),
+      listen("history://changed", () => this.loadHistory()),
     ]);
     const snap = await invoke<Snapshot>("snapshot");
     perfMark("ui_snapshot_done", { perfNow: performance.now(), state: snap.state?.state ?? null });

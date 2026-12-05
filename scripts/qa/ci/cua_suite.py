@@ -406,19 +406,20 @@ class App:
             self.key("escape")
             wait_for(lambda: not self.find(contains="Playback speed"), "the gear menu to close", 5)
 
-    def text_field(self, placeholder):
+    def text_field(self, name):
         """A text field: by role where the platform reports one, else by its
-        placeholder, which is its name on Linux."""
+        accessible name (its aria-label, or its placeholder when it has none),
+        which is its label on Linux."""
         def find():
             for e in self.read():
                 role = (e.get("role") or "").lower()
                 if ("text" in role and "field" in role) or role in ("edit", "entry", "axtextfield"):
                     return e
             for e in self.elements:
-                if e.get("label") == placeholder:
+                if e.get("label") == name:
                     return e
             return None
-        return wait_for(find, f"the {placeholder!r} field", 8)
+        return wait_for(find, f"the {name!r} field", 8)
 
     def type_into(self, element, text):
         """Types into a text field, replacing what's there: focus it, then
@@ -2009,7 +2010,7 @@ def streams(ctx):
 
     def dialog():
         app.command(("File", "Open Network Stream…"), "n")
-        app.type_into(app.text_field("https://example.com/video.m3u8"), url)
+        app.type_into(app.text_field("Stream address"), url)
         app.key("return")
         app.wait_playing(30)
         return "opened from the dialog and playing"

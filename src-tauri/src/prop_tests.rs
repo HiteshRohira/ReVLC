@@ -71,7 +71,7 @@ proptest! {
             match op {
                 0 => h.touch(&uri(n), "t"),
                 1 => h.update(&uri(n), a, b),
-                2 => h.finish(&uri(n)),
+                2 => h.finish(&uri(n), 0),
                 3 => h.remove(&uri(n)),
                 _ => h.set_title(&uri(n), "renamed"),
             }

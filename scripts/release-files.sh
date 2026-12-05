@@ -17,7 +17,11 @@
 # apps will be offered a download that doesn't exist yet.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUNDLE="$ROOT/src-tauri/target/release/bundle"
+# Cargo builds into CARGO_TARGET_DIR when it's set (relative to src-tauri,
+# where the Tauri CLI runs Cargo).
+TARGET="${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}"
+case "$TARGET" in /* | [A-Za-z]:*) ;; *) TARGET="$ROOT/src-tauri/$TARGET" ;; esac
+BUNDLE="$TARGET/release/bundle"
 VERSION="$(cd "$ROOT" && node -p "require('./package.json').version")"
 TAG="v$VERSION-alpha"
 NOTES="${1:-See https://github.com/HiteshRohira/ReVLC/releases/tag/$TAG}"

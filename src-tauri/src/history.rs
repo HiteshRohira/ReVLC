@@ -212,8 +212,13 @@ impl History {
         }
     }
 
-    pub fn finish(&mut self, uri: &str) {
+    /// Marks `uri` as watched to its end, and records its `length` when
+    /// known: a short clip can end before any progress update carried it.
+    pub fn finish(&mut self, uri: &str, length: i64) {
         if let Some(e) = self.find(uri) {
+            if length > 0 {
+                e.length = length;
+            }
             e.position = 0;
             e.finished = true;
             e.updated = now();
@@ -225,6 +230,17 @@ impl History {
         self.entries.retain(|e| e.uri != uri);
         let _ = std::fs::remove_file(self.thumb_path(uri));
         self.dirty = true;
+    }
+
+    /// Forgets `uri` if it has never played (no length or time on record):
+    /// a file or stream that failed to open isn't anything to go back to.
+    /// Returns whether it did.
+    pub fn forget_unplayed(&mut self, uri: &str) -> bool {
+        let unplayed = self.entries.iter().any(|e| e.uri == uri && e.length == 0 && e.position == 0 && !e.finished);
+        if unplayed {
+            self.remove(uri);
+        }
+        unplayed
     }
 
     /// Where to resume `uri`, if it was left part-way through. Never for
@@ -318,6 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn only_media_that_never_played_is_forgotten_after_failing() {
+        let dir = std::env::temp_dir().join(format!("revlc-history-unplayed-{}", std::process::id()));
+        let mut h = History::load(dir.clone(), dir.clone());
+        h.touch("/missing.mp4", "missing");
+        h.touch("/film.mp4", "film");
+        h.update("/film.mp4", 30_000, 120_000);
+        // Live radio has no length, only how long it played.
+        h.touch("http://radio.example/stream", "radio");
+        h.update("http://radio.example/stream", 60_000, 0);
+        assert!(h.forget_unplayed("/missing.mp4"));
+        assert!(!h.forget_unplayed("/film.mp4"));
+        assert!(!h.forget_unplayed("http://radio.example/stream"));
+        assert!(!h.forget_unplayed("/never-opened.mp4"));
+        let uris: Vec<_> = h.list().into_iter().map(|e| e.entry.uri).collect();
+        assert_eq!(uris, ["http://radio.example/stream", "/film.mp4"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn only_media_played_to_its_end_counts_as_watched() {
         assert!(reached_the_end(119_750, 120_000));
         assert!(reached_the_end(108_000, 120_000), "within a tenth of the end");
@@ -348,7 +383,7 @@ mod tests {
         h.update("a", 595_000, 600_000);
         assert_eq!(h.resume_point("a"), None);
         h.update("a", 120_000, 600_000);
-        h.finish("a");
+        h.finish("a", 0);
         assert_eq!(h.resume_point("a"), None);
     }
 

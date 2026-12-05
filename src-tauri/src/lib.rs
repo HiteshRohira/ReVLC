@@ -261,8 +261,6 @@ struct Session {
     active_playback: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
-    /// Distinguishes the user's snapshots from thumbnail captures.
-    user_snapshot: AtomicBool,
     /// Serializes `scrub_prepare` and `scrub_cancel` so two concurrent calls can
     /// never share a run ID or cancel token.
     scrub_lock: Mutex<()>,
@@ -437,6 +435,12 @@ struct Thumbnails {
     /// Serializes fallback libVLC `vmem` thumbnail calls for exotic formats so
     /// parallel workers never spin up multiple heavy software decoders at once.
     fallback_lock: Mutex<()>,
+    /// Jobs (by key) the native extractor couldn't read, waiting for libVLC.
+    /// They go back in the queue, and only one worker at a time takes them
+    /// (`fallback_busy`), so the others keep making the quick ones instead of
+    /// queueing behind the slow software decoder.
+    needs_fallback: Mutex<HashSet<String>>,
+    fallback_busy: AtomicBool,
 }
 
 struct ThumbJob {
@@ -1856,16 +1860,26 @@ fn make_thumbnails(core: Arc<Shared>) {
             loop {
                 let playing = core.any_playing();
                 let mut in_flight = core.thumbs.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                let needs_fallback = core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner());
+                let fallback_busy = core.thumbs.fallback_busy.load(Ordering::Acquire);
                 let next = queue.iter().position(|j| {
-                    (!playing || !matches!(j.kind, JobKind::Frame(_))) && !in_flight.contains(&j.key())
+                    let key = j.key();
+                    (!playing || !matches!(j.kind, JobKind::Frame(_)))
+                        && !in_flight.contains(&key)
+                        && !(fallback_busy && needs_fallback.contains(&key))
                 });
                 if let Some(job) = next.and_then(|i| queue.remove(i)) {
                     let key = job.key();
+                    if needs_fallback.contains(&key) {
+                        core.thumbs.fallback_busy.store(true, Ordering::Release);
+                    }
+                    drop(needs_fallback);
                     in_flight.insert(key.clone());
                     drop(in_flight);
                     let guard = InFlightGuard { core: Arc::clone(&core), key };
                     break (job, guard);
                 }
+                drop(needs_fallback);
                 drop(in_flight);
                 // Flush any coalesced library thumbnail notification once idle.
                 if core.thumbs.pending_emit.swap(false, Ordering::AcqRel) {
@@ -1889,10 +1903,28 @@ fn make_thumbnails(core: Arc<Shared>) {
             JobKind::Frame(at) => {
                 #[cfg(any(target_os = "macos", windows))]
                 {
-                    preview::extract_thumbnail(Path::new(&job.uri), &job.out, at, 480).or_else(|_| {
-                        let _guard = core.thumbs.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        core.engine.thumbnail(&job.uri, &job.out, at, 480)
-                    })
+                    let key = job.key();
+                    let fallback = core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
+                    if fallback {
+                        let result = {
+                            let _guard = core.thumbs.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            core.engine.thumbnail(&job.uri, &job.out, at, 480)
+                        };
+                        let _queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                        core.thumbs.fallback_busy.store(false, Ordering::Release);
+                        core.thumbs.wake.notify_all();
+                        result
+                    } else if preview::extract_thumbnail(Path::new(&job.uri), &job.out, at, 480).is_ok() {
+                        Ok(())
+                    } else {
+                        // Back in the queue for the one libVLC worker; this
+                        // worker goes on to the next job.
+                        let mut queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+                        queue.push_back(job);
+                        continue;
+                    }
                 }
                 #[cfg(not(any(target_os = "macos", windows)))]
                 {
@@ -2047,15 +2079,24 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 let did_play = played == Some(generation);
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
+                    let length = core.engine.length();
                     if let Some(uri) = core.current_uri()
-                        && history::reached_the_end(reached, core.engine.length())
+                        && history::reached_the_end(reached, length)
                     {
-                        core.history().finish(&uri);
+                        core.history().finish(&uri, length);
                         core.save_history();
                     }
                 } else {
                     // An error part-way keeps its place in the history, to resume from.
                     core.notice("error", format!("Could not play {}", core.current_title()));
+                    // One that never played at all doesn't belong there.
+                    if !did_play && let Some(uri) = core.current_uri() {
+                        let forgotten = core.history().forget_unplayed(&uri);
+                        if forgotten {
+                            core.save_history();
+                            core.emit("history://changed", ());
+                        }
+                    }
                 }
                 if did_play || chained != Some(generation) {
                     failed.clear();
@@ -2221,9 +2262,6 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 }
                 core.emit_playlist();
             }
-        }
-        if has(EventKind::SnapshotTaken) && core.user_snapshot.swap(false, Ordering::AcqRel) {
-            core.notice("info", "Snapshot saved");
         }
         if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
             core.restore_tracks(current(EventKind::Playing));
@@ -2964,6 +3002,45 @@ async fn open_settings(app: AppHandle) -> Res {
     show_settings(&app).map_err(|e| e.to_string())
 }
 
+/// Windows whose page listens for menu commands. Until it does, commands
+/// for it wait in `MENU_WAITING`: a launch with a file plays, and shows its
+/// menus, before the page has loaded.
+static MENU_READY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MENU_WAITING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Sends a menu command to `label`'s page, or keeps it until the page is ready.
+fn send_menu_action(app: &AppHandle, label: &str, id: &str) {
+    let ready = MENU_READY.lock().unwrap_or_else(|e| e.into_inner());
+    if ready.iter().any(|l| l == label) {
+        let _ = app.emit_to(label, "menu://action", id.to_string());
+    } else {
+        let mut waiting = MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        // A page that never gets there mustn't collect them forever.
+        if waiting.len() < 16 {
+            waiting.push((label.to_string(), id.to_string()));
+        }
+    }
+}
+
+/// The page now listens for menu commands: hands it the ones that waited.
+#[tauri::command]
+fn menu_ready(window: tauri::Window) -> Vec<String> {
+    let label = window.label();
+    let mut ready = MENU_READY.lock().unwrap_or_else(|e| e.into_inner());
+    if !ready.iter().any(|l| l == label) {
+        ready.push(label.to_string());
+    }
+    let mut waiting = MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let (mine, rest) = std::mem::take(&mut *waiting).into_iter().partition::<Vec<_>, _>(|(l, _)| l == label);
+    *waiting = rest;
+    mine.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A page (re)loading isn't listening yet.
+fn menu_not_ready(label: &str) {
+    MENU_READY.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l != label);
+}
+
 #[cfg(target_os = "macos")]
 static MENU_INSTALLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
@@ -3010,7 +3087,14 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
                 "ReVLC {}\n\nA media player built on libVLC.\nThe licences of ReVLC and the software it includes are under Help → Third-Party Licences.",
                 app.package_info().version
             );
-            app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info).show(|_| {});
+            let mut dialog = app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info);
+            // Owned by the window in front, so it stays above it instead of
+            // getting lost behind it.
+            let windows = app.webview_windows();
+            if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN)) {
+                dialog = dialog.parent(window);
+            }
+            dialog.show(|_| {});
         }
         "licenses" => {
             if let Ok(dir) = app.path().resource_dir() {
@@ -3478,16 +3562,24 @@ async fn take_snapshot(app: AppHandle, player: Player) -> Res {
         let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
         let format = core.settings().snapshot_format.clone();
         let before = snapshot_pngs(&dir);
-        core.user_snapshot.store(true, Ordering::Release);
         core.engine.snapshot(&dir, 0)?;
         // libVLC's snapshot call always writes PNG, whatever the format setting.
         // Its name comes from the prefix setting, cleaned of characters a file
         // name can't have, so the new file is found by what wasn't there before.
+        let made: Vec<PathBuf> = snapshot_pngs(&dir).difference(&before).cloned().collect();
+        let mut saved = made.first().cloned();
         if format != "png" {
-            for png in snapshot_pngs(&dir).difference(&before) {
-                convert_snapshot(png, &format)?;
+            for png in &made {
+                saved = Some(convert_snapshot(png, &format)?);
             }
         }
+        // Says where it went, as VLC does.
+        let name = saved.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+        let folder = dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        core.notice("info", match name {
+            Some(name) => format!("Snapshot saved: {name} in {folder}"),
+            None => format!("Snapshot saved in {folder}"),
+        });
         Ok(())
     })
     .await?
@@ -3501,7 +3593,7 @@ fn snapshot_pngs(dir: &Path) -> HashSet<PathBuf> {
 
 /// Re-encodes the PNG snapshot at `png` as `format` ("jpg" or "tiff") beside
 /// it, under the same name when that's free, and removes the PNG.
-fn convert_snapshot(png: &Path, format: &str) -> Res {
+fn convert_snapshot(png: &Path, format: &str) -> Result<PathBuf, String> {
     let ext = if format == "tiff" { "tiff" } else { "jpg" };
     let image = image::open(png).map_err(|e| format!("could not read the snapshot: {e}"))?.to_rgb8();
     let free = |p: &Path| !p.exists() && !p.with_extension("png").exists();
@@ -3531,7 +3623,7 @@ fn convert_snapshot(png: &Path, format: &str) -> Res {
     };
     std::fs::write(&out, bytes).map_err(|e| format!("could not save the snapshot: {e}"))?;
     let _ = std::fs::remove_file(png);
-    Ok(())
+    Ok(out)
 }
 
 /// An uncompressed baseline TIFF of 8-bit RGB pixels.
@@ -4070,7 +4162,6 @@ impl Session {
             claimed: AtomicBool::new(false),
             active_playback: AtomicBool::new(false),
             resume: Mutex::default(),
-            user_snapshot: AtomicBool::new(false),
             scrub_lock: Mutex::default(),
             scrub_cache: Arc::new(preview::cache::ScrubCache::default()),
             scrub_priority: Mutex::new(None),
@@ -4170,6 +4261,11 @@ fn open_player_as(
             let sp_win = perf::Span::start("open_player_create_window");
             let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).cloned().ok_or("main window missing from tauri.conf")?;
             config.label = label.to_string();
+            let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
+            if let Some(((x, y), (w, h))) = cascade_position(app, (config.width, config.height), min) {
+                (config.x, config.y, config.center) = (Some(x), Some(y), false);
+                (config.width, config.height) = (w, h);
+            }
             #[cfg(windows)]
             let browser_args = webview_windows::additional_browser_args();
             let window = WebviewWindowBuilder::from_config(app, &config)
@@ -4193,6 +4289,44 @@ fn open_player_as(
     attach_surface(&session, &window).map_err(|e| e.to_string())?;
     sp_open.end_with(serde_json::json!({ "label": label }));
     Ok(session)
+}
+
+/// Where a new player window goes: a step down and to the right of the
+/// window in front, so it doesn't hide it exactly, on that window's screen.
+/// On a screen too small for the usual size at that spot, the new window is
+/// made smaller to fit, down to `min`. In logical pixels: (position, size).
+fn cascade_position(app: &AppHandle, size: (f64, f64), min: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+    let windows = app.webview_windows();
+    let front = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN))?;
+    let scale = front.scale_factor().ok()?;
+    let at = front.outer_position().ok()?.to_logical::<f64>(scale);
+    let monitor = front.current_monitor().ok()??;
+    let area = monitor.work_area();
+    let left_top = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+    let area_size = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+    // The size asked for is the inside of the window; its frame (a few
+    // pixels of border on Windows) comes on top and has to fit too.
+    let (outer, inner) = (front.outer_size().ok()?, front.inner_size().ok()?);
+    let frame = (outer.width.saturating_sub(inner.width) as f64 / scale, outer.height.saturating_sub(inner.height) as f64 / scale);
+    cascade_in((at.x, at.y), (left_top, area_size), frame, size, min)
+}
+
+/// `cascade_position` once the front window and its screen's work area are known.
+fn cascade_in(
+    front: (f64, f64),
+    area: ((f64, f64), (f64, f64)),
+    frame: (f64, f64),
+    size: (f64, f64),
+    min: (f64, f64),
+) -> Option<((f64, f64), (f64, f64))> {
+    const STEP: f64 = 28.0;
+    let ((left, top), (area_w, area_h)) = area;
+    let (x, y) = (front.0 + STEP, front.1 + STEP);
+    if x < left || y < top {
+        return None;
+    }
+    let (w, h) = (size.0.min(left + area_w - x - frame.0), size.1.min(top + area_h - y - frame.1));
+    (w >= min.0 && h >= min.1).then_some(((x, y), (w, h)))
 }
 
 #[cfg(target_os = "macos")]
@@ -5560,6 +5694,9 @@ pub fn run() {
             scrub_protocol_response(cache.as_deref(), req.uri().path())
         })
         .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                menu_not_ready(webview.label());
+            }
             perf::mark("page_load", None, serde_json::json!({ "label": webview.label(), "event": format!("{:?}", payload.event()), "url": payload.url().as_str() }));
         })
         // Tauri panics on a setup error, which with panic = "abort" closes
@@ -5573,6 +5710,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                menu_not_ready(window.label());
+                MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(l, _)| l != window.label());
+            }
             let Some(shared) = shared_of(window.app_handle()) else {
                 // Without the engine there's only the first window, showing
                 // why: closing it quits, even with Settings open.
@@ -5639,11 +5780,12 @@ pub fn run() {
                 if !run_app_item(app, id)
                     && let Some(label) = target_label(app)
                 {
-                    let _ = app.emit_to(label.as_str(), "menu://action", id.to_string());
+                    send_menu_action(app, &label, id);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            menu_ready,
             updater::update_state,
             updater::update_check,
             updater::update_install,
@@ -5851,6 +5993,22 @@ fn scrub_protocol_response(cache: Option<&preview::cache::ScrubCache>, path: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_windows_step_down_and_shrink_to_fit_small_screens() {
+        let (size, min, none) = ((1280.0, 800.0), (720.0, 450.0), (0.0, 0.0));
+        // Room for the usual size: just a step down and right.
+        let big = ((0.0, 25.0), (1920.0, 1175.0));
+        assert_eq!(cascade_in((100.0, 100.0), big, none, size, min), Some(((128.0, 128.0), size)));
+        // A 1280×800 screen: each new window is a step further and smaller.
+        let small = ((-1280.0, 30.0), (1280.0, 770.0));
+        assert_eq!(cascade_in((-1280.0, 30.0), small, none, size, min), Some(((-1252.0, 58.0), (1252.0, 742.0))));
+        assert_eq!(cascade_in((-1252.0, 58.0), small, none, size, min), Some(((-1224.0, 86.0), (1224.0, 714.0))));
+        // A window frame (Windows' border) has to fit on screen as well.
+        assert_eq!(cascade_in((-1280.0, 30.0), small, (8.0, 8.0), size, min), Some(((-1252.0, 58.0), (1244.0, 734.0))));
+        // Too far down for even the minimum size: no position (centred instead).
+        assert_eq!(cascade_in((-1280.0, 400.0), small, none, size, min), None);
+    }
 
     #[test]
     fn history_skips_devices_and_passwords() {
@@ -6379,6 +6537,31 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_that_ends_before_any_progress_update_keeps_its_length() {
+        let (core, mock, _, dir) = test_core("short-clip");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+
+        let clip = dir.join("short.mp4").to_string_lossy().into_owned();
+        mock.length.store(2_000, Ordering::Release);
+        core.add(vec![clip.clone()], true).unwrap();
+        mock.send_event(EventKind::Playing, 100.0, -1);
+        mock.time.store(1_900, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 100.0, 1_900);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
+        // Well inside the progress interval, so only the end can record it.
+        assert!(wait_until(Duration::from_secs(2), || {
+            core.history().list().iter().any(|e| e.entry.uri == clip && e.entry.finished && e.entry.length == 2_000)
+        }));
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn core_skips_unplayable_items_without_looping_forever() {
         let (core, mock, ui, dir) = test_core("unplayable");
         let (tx, rx) = mpsc::channel();
@@ -6403,6 +6586,11 @@ mod tests {
             ui.events().iter().any(|(e, p)| e == "player://notice" && p["text"].as_str().is_some_and(|t| t.contains("2.mp4")))
         }));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
+        // Neither played, so neither stays in the history.
+        assert!(wait_until(Duration::from_secs(2), || {
+            core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)
+        }));
+        assert!(ui.events().iter().any(|(e, _)| e == "history://changed"));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();

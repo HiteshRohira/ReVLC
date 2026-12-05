@@ -13,6 +13,9 @@
   let { hidden, onfullscreen, onadd, menusWidth = 0 }: { hidden: boolean; onfullscreen: () => void; onadd: () => void; menusWidth?: number } = $props();
 
   const s = $derived(player.state);
+  // Leaving the player with the pointer on the bar mustn't keep the next
+  // video's controls up.
+  $effect(() => () => (ui.overControls = false));
   const VolumeIcon = $derived(s.muted || s.volume === 0 ? VolumeX : s.volume < 50 ? Volume1 : Volume2);
   // Placeholder names like "Chapter 01" add nothing next to the title.
   // Chapters turned off for the seek bar are off here too.
@@ -104,7 +107,7 @@
     </div>
   </div>
 
-  <div class="bottom">
+  <div class="bottom" role="presentation" onpointerenter={() => (ui.overControls = true)} onpointerleave={() => (ui.overControls = false)}>
     <SeekBar />
     <div class="row">
       <div class="grp">
