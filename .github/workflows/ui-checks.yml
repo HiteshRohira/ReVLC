@@ -1,12 +1,13 @@
-# On every app change, on main, in the merge queue and before a release.
-# browser: the UI with the backend mocked (tests/ui), in Chromium and WebKit
-# on Linux, with axe accessibility checks (macOS and Windows are tested
-# locally). screenshots: the main screens against saved pictures, in
-# Playwright's Linux container so the fonts never change under them. linux:
-# the built Linux package driven through Cua (scripts/qa/ci/cua_suite.py),
-# the same suite that runs on the Mac, the PC, Tart and Windows Sandbox
-# (see docs/testing.md). "UI checks passed" is the one gate; docs/site-only
-# PRs pass it without running the rest.
+# On every app change, on main and in the merge queue; the release workflow
+# builds only from a commit that passed it. browser: the UI with the
+# backend mocked (tests/ui), in Chromium and WebKit, with axe accessibility
+# checks (macOS and Windows are tested locally). screenshots: the main
+# screens against saved pictures. Both run in Playwright's Linux container,
+# which has the browsers and pinned fonts. linux: the built Linux package
+# driven through Cua (scripts/qa/ci/cua_suite.py), the same suite that runs
+# on the Mac, the PC, Tart and Windows Sandbox (see docs/testing.md), split
+# into two shards that run side by side. "UI checks passed" is the one gate;
+# docs/site-only PRs pass it without running the rest.
 #
 # The linux job writes its results to the run summary and uploads
 # screenshots, the accessibility tree of every failed check, logs and a
@@ -25,7 +26,6 @@ on:
   push:
     branches: [main]
   merge_group:
-  workflow_call:
   workflow_dispatch:
     inputs:
       update-screenshots:
@@ -66,17 +66,12 @@ jobs:
     if: needs.scope.outputs.run_app_checks == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
+    # The browsers come with the container (no download each run). Keep the
+    # tag at the @playwright/test version in package-lock.json.
+    container: mcr.microsoft.com/playwright:v1.64.1-noble
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium webkit
       - run: npm run test:ui
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -114,9 +109,16 @@ jobs:
             test-results/
           if-no-files-found: ignore
 
+  # Each shard builds the package itself (from the same cache) rather than
+  # waiting for a shared build job and its upload: faster end to end.
   linux:
     needs: scope
     if: needs.scope.outputs.run_app_checks == 'true'
+    name: linux (${{ matrix.shard }}/2)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -129,17 +131,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: linux-deb
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Install Linux dependencies
-        timeout-minutes: 5
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          # The hosted runner's Azure mirror can stall; see linux-build.yml.
-          [[ -f /etc/apt/apt-mirrors.txt ]] && echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
-          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 update
-          sudo -E apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=2 install -y \
-            libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf \
-            libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output \
+        timeout-minutes: 8
+        uses: ./.github/actions/linux-deps
+        with:
+          packages: >-
+            libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
+            libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output
             xvfb dbus-x11 at-spi2-core openbox xcompmgr ffmpeg python3-pil
       - run: npm ci
       - name: Block analytics
@@ -150,6 +150,10 @@ jobs:
         env:
           # Empty: this build has no analytics key, so it can't send.
           REVLC_POSTHOG_KEY: ''
+          # The release profile without its whole-program optimisation: the
+          # same code, built in about half the time. Shipped builds keep it.
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         run: |
           bash scripts/build-linux.sh
           sudo apt-get install -y ./src-tauri/target/release/bundle/deb/*.deb
@@ -157,7 +161,8 @@ jobs:
           if grep -qa 'phc_' "$(command -v revlc)"; then echo "The test build has an analytics key" >&2; exit 1; fi
       # Generated test media; the suite keys its own folder by its media
       # code and the FFmpeg version, so a stale cache is never used.
-      - uses: actions/cache@v4
+      - id: media
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/revlc-qa-media
           key: cua-media-${{ runner.os }}-${{ hashFiles('scripts/qa/ci/cua_suite.py') }}
@@ -176,6 +181,7 @@ jobs:
           REVLC_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           # The suite runs this if Cua's daemon dies mid-run.
           CUA_DAEMON_RESTART: cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay >/dev/null 2>&1 &
+          SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p "$RUNNER_TEMP/run/logs"
           # Xvfb has no DRI3 device: keep WebKit off its DMA-BUF path.
@@ -192,14 +198,20 @@ jobs:
               -vf "scale=1280:-2" -c:v libx264 -pix_fmt yuv420p "$run/recording.mp4" >"$run/recording.log" 2>&1 &
             rec=$!
             status=0
-            python3 -I scripts/qa/ci/cua_suite.py --out "$run" --ffmpeg ffmpeg -- revlc || status=$?
+            python3 -I scripts/qa/ci/cua_suite.py --out "$run" --ffmpeg ffmpeg --shard "$SHARD/2" -- revlc || status=$?
             kill -INT "$rec" 2>/dev/null || true
             wait "$rec" || true
             exit "$status"'
+      - if: steps.media.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && matrix.shard == 1
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/.cache/revlc-qa-media
+          key: cua-media-${{ runner.os }}-${{ hashFiles('scripts/qa/ci/cua_suite.py') }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ui-checks-linux
+          name: ui-checks-linux-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/run/report.json
             ${{ runner.temp }}/run/report.md
