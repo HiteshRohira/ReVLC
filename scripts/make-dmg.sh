@@ -2,7 +2,11 @@
 # Packs the built ReVLC.app into a drag-to-Applications disk image.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUNDLE="$ROOT/src-tauri/target/release/bundle"
+# Cargo builds into CARGO_TARGET_DIR when it's set (relative to src-tauri,
+# where the Tauri CLI runs Cargo).
+TARGET="${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}"
+case "$TARGET" in /* | [A-Za-z]:*) ;; *) TARGET="$ROOT/src-tauri/$TARGET" ;; esac
+BUNDLE="$TARGET/release/bundle"
 VERSION="$(node -p "require('$ROOT/package.json').version")"
 OUT="$BUNDLE/dmg/ReVLC_${VERSION}_$(uname -m).dmg"
 

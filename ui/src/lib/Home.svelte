@@ -75,8 +75,9 @@
   const tileFrom = (i: LibraryItem) => (i.show ? `${i.show} · ${episodeCode(i)}` : [i.year, i.folder || base(i.root)].filter(Boolean).join(" · "));
 </script>
 
-{#snippet thumb(src: string | null, length: number, progress: number | null, onclick: () => void, title: string)}
-  <button class="th" {title} {onclick}>
+{#snippet thumb(src: string | null, length: number, progress: number | null, onclick: () => void, title: string, name: string)}
+  <!-- Named for the video: otherwise a screen reader hears only the duration. -->
+  <button class="th" data-tip={title} aria-label={length > 0 ? `Play ${name}, ${formatTime(length)}` : `Play ${name}`} {onclick}>
     {#if src}<img class="th-img" {src} alt="" loading="lazy" decoding="async" draggable="false" />{:else}<Clapperboard size={28} strokeWidth={1.5} />{/if}
     <span class="hover"><Play size={26} fill="currentColor" /></span>
     {#if length > 0}<span class="dur tnum">{formatTime(length)}</span>{/if}
@@ -86,7 +87,7 @@
 
 {#snippet historyTile(e: HistoryEntry, withProgress: boolean)}
   <div class="tile">
-    {@render thumb(thumbUrl(e.thumb, player.thumbVersionFor(e.uri)), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), e.uri)}
+    {@render thumb(thumbUrl(e.thumb, player.thumbVersionFor(e.uri)), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), e.uri, cleanTitle(e.title))}
     <button class="forget" data-tip="Remove from history" aria-label="Remove {cleanTitle(e.title)} from history" onclick={() => player.forget(e.uri)}><X size={14} /></button>
     <!-- The tip has the whole name, quality and all. -->
     <div class="n" data-tip={e.title}>{cleanTitle(e.title)}</div>
@@ -96,7 +97,7 @@
 
 {#snippet libraryTile(item: LibraryItem, name: string, sub: string)}
   <div class="tile">
-    {@render thumb(thumbUrl(item.thumb ?? item.art, player.thumbVersionFor(item.uri)), item.duration, null, () => playFromFolder(item), item.uri)}
+    {@render thumb(thumbUrl(item.thumb ?? item.art, player.thumbVersionFor(item.uri)), item.duration, null, () => playFromFolder(item), item.uri, name)}
     <div class="n" data-tip={name}>{name}</div>
     <div class="m">{sub}</div>
   </div>
@@ -432,6 +433,8 @@
   }
   .empty {
     color: var(--muted);
+    /* The same gap below as a folder's grid of videos. */
+    margin-bottom: 30px;
   }
   .grid {
     display: grid;
@@ -453,6 +456,8 @@
     background: #1f1f23;
     color: var(--faint);
     overflow: hidden;
+    /* Tabbing to a tile scrolls it in with room for its focus ring. */
+    scroll-margin-block: 12px;
   }
   .th-img {
     position: absolute;
@@ -514,9 +519,12 @@
   .forget:focus-visible {
     opacity: 1;
   }
+  /* One line each at a fixed height, so every tile and grid row is the same
+     height whether or not it has a subtitle (the video grid relies on it). */
   .n {
     margin-top: 9px;
     font-size: 13.5px;
+    line-height: 18px;
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -525,8 +533,12 @@
   .m {
     margin-top: 2px;
     font-size: 12px;
+    line-height: 16px;
+    height: 16px;
     color: var(--muted);
-    min-height: 1em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .foot {
     margin: 0;

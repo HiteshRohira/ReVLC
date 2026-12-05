@@ -76,3 +76,68 @@ test("scrolling past a large virtualized library folder reaches the next folder"
   const afterHeight = await scroll.evaluate((el) => el.scrollHeight);
   expect(afterHeight).toBeLessThanOrEqual(initialHeight + 250);
 });
+
+test("a library grid keeps its place when a resize changes the columns", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible();
+  const scroll = page.locator(".scroll");
+  // The movies in the first row whose thumbnails are fully in view, and where that row is.
+  const topRow = () =>
+    scroll.evaluate((el) => {
+      const top = el.getBoundingClientRect().top;
+      const thumbs = [...el.querySelectorAll(".th")]
+        .map((n) => ({ m: /^Play Movie Clip (\d+)/.exec(n.getAttribute("aria-label") ?? ""), top: n.getBoundingClientRect().top - top }))
+        .filter((t) => t.m && t.top >= -0.5)
+        .map((t) => ({ n: Number(t.m![1]), top: t.top }));
+      const first = Math.min(...thumbs.map((t) => t.top));
+      return { items: thumbs.filter((t) => Math.abs(t.top - first) < 1).map((t) => t.n), y: first };
+    });
+  const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const settle = async () => {
+    await frames();
+    await frames();
+  };
+  // Part way down a row, so the row above is cut off at the top.
+  await scroll.evaluate((el) => (el.scrollTop = 1500));
+  await expect.poll(async () => (await topRow()).items.length).toBeGreaterThan(0);
+  await settle();
+  const before = await topRow();
+  const n = before.items[0];
+  const height = await scroll.evaluate((el) => el.scrollHeight);
+  for (let trip = 0; trip < 3; trip++) {
+    await page.setViewportSize({ width: 760, height: 800 });
+    // Narrower, the grid has fewer columns and so more rows.
+    await expect.poll(() => scroll.evaluate((el) => el.scrollHeight)).toBeGreaterThan(height);
+    await settle();
+    // The movie that was first in view is still in the first row in view.
+    expect((await topRow()).items).toContain(n);
+    // And back at the old width, the same row is in the same place again.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect.poll(() => scroll.evaluate((el) => el.scrollHeight)).toBeLessThan(height + 1);
+    await settle();
+    const after = await topRow();
+    expect(after.items).toEqual(before.items);
+    expect(Math.abs(after.y - before.y)).toBeLessThan(1);
+  }
+});
+
+test("Open network stream only takes something that can be an address", async ({ page }) => {
+  await open(page, "home");
+  await page.getByRole("button", { name: "Open URL" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Open network stream" });
+  const input = dialog.getByRole("textbox", { name: "Stream address" });
+  const play = dialog.getByRole("button", { name: "Play" });
+  for (const bad of ["not a url at all", "hello", "foo:bar"]) {
+    await input.fill(bad);
+    await expect(play, bad).toBeDisabled();
+  }
+  for (const good of ["example.com/video.m3u8", "localhost:8080/live", "udp://@:1234", "rtsp://cam.local/stream"]) {
+    await input.fill(good);
+    await expect(play, good).toBeEnabled();
+  }
+  await input.fill("example.com/a.m3u8");
+  await play.click();
+  expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["https://example.com/a.m3u8"] });
+});
