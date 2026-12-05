@@ -68,13 +68,16 @@
     // Where the top of the view is in this grid.
     const viewTop = () => (scrollEl ? scrollEl.getBoundingClientRect().top - el.getBoundingClientRect().top : 0);
 
-    // The item at the top of the view and how far down its row, as of the
-    // last settled layout. A new width reflows the rows (more or fewer
-    // columns, taller or shorter tiles), so the old pixel offset would show
-    // other items; this is what gets put back at the top instead. It is not
-    // read while a resize is being settled, when the layout is half updated.
-    let anchor: { index: number; frac: number } | null = null;
+    // The first item fully in view and how far below the top of the view its
+    // row starts, as of the last settled layout. A new width reflows the rows
+    // (more or fewer columns, taller or shorter tiles), so the old pixel
+    // offset would show other items; this is what gets put back instead. It
+    // is not read while a resize is being settled, when the layout is half
+    // updated, nor after one until the view is scrolled, so that resizing
+    // back and forth always comes back to the same place.
+    let anchor: { index: number; offset: number } | null = null;
     let restoring = 0;
+    let restoredAt: number | null = null;
 
     const readCaption = () => {
       const kids = el.children;
@@ -102,22 +105,25 @@
       visibleTop = scrollRect.top - hostRect.top;
       visibleBottom = scrollRect.bottom - hostRect.top;
       if (resized && anchor) {
-        const { index, frac } = anchor;
+        const { index, offset } = anchor;
         const token = ++restoring;
         // Once the grids have laid out at the new width.
         tick().then(() =>
           requestAnimationFrame(() => {
             if (token !== restoring) return;
-            const want = (Math.floor(index / cols) + frac) * rowHeight;
-            scrollEl.scrollTop += want - viewTop();
+            const want = Math.floor(index / cols) * rowHeight - offset;
+            scrollEl.scrollTop = Math.round(scrollEl.scrollTop + want - viewTop());
+            restoredAt = scrollEl.scrollTop;
             restoring = 0;
           }),
         );
-      } else if (!resized && !restoring) {
+      } else if (!resized && !restoring && scrollEl.scrollTop !== restoredAt) {
+        restoredAt = null;
         const top = viewTop();
         if (top > 0 && top < totalHeight) {
-          const row = Math.floor(top / rowHeight);
-          anchor = { index: row * cols, frac: top / rowHeight - row };
+          // The first row that starts in view, or the last one if none does.
+          const row = Math.min(Math.ceil(top / rowHeight - 0.001), totalRows - 1);
+          anchor = { index: row * cols, offset: row * rowHeight - top };
         } else {
           anchor = null;
         }
