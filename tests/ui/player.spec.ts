@@ -555,6 +555,21 @@ test("a menu command chosen over Settings closes it, so its dialog shows", async
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
+test("a Ctrl shortcut over Settings closes it and runs, as the macOS menu bar does", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "on macOS the menu bar runs ⌘ shortcuts (the test above)");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "More settings…" }).click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await expect(settings).toBeVisible();
+  // Other keys stay with Settings: Space doesn't pause.
+  await page.keyboard.press("Space");
+  await expect(settings).toBeVisible();
+  expect(await calls(page, "toggle_pause")).toEqual([]);
+  await page.keyboard.press("Control+t");
+  await expect(settings).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
+});
+
 test("the controls stay up while the pointer rests on them, and fade once it leaves", async ({ page }) => {
   const box = await page.locator(".player .bottom").boundingBox();
   await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);

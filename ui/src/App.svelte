@@ -208,6 +208,15 @@
       if (e.key === "Escape") {
         ui.settingsOpen = false;
         e.preventDefault();
+      } else if (!isMac && !e.repeat && !(e.target as HTMLElement | null)?.closest("input, select, textarea")) {
+        // Ctrl shortcuts are menu commands: they work over Settings as the
+        // macOS menu bar's do, closing it first. Other keys stay with it.
+        const binding = eventBinding(e);
+        const action = binding?.includes("Cmd") ? ACTIONS.find((a) => bindings[a.id] === binding) : undefined;
+        if (action) {
+          e.preventDefault();
+          runMenuAction(action.id);
+        }
       }
       return;
     }
