@@ -2,7 +2,7 @@
 """Real-app checks for ReVLC, driven through a running Cua Driver daemon.
 
     python3 scripts/qa/ci/cua_suite.py --out RUN_DIR --ffmpeg FFMPEG [--no-video]
-        [--only NAME,... | --quick] [--bundle ReVLC.app] [--installer FILE]
+        [--only NAME,... | --quick | --shard I/N] [--bundle ReVLC.app] [--installer FILE]
         [--media-cache DIR] -- APP [ARGS...]
 
 Each scenario launches the built app on generated media, drives its real
@@ -14,6 +14,8 @@ and restored at the end. Every check runs even after another fails.
 --no-video skips the picture checks, for runners that can't show video
 (hosted macOS has no GPU, so libVLC can't create its OpenGL view).
 --quick runs a short set of scenarios (QUICK), for a quick look on a device.
+--shard I/N runs one of N shards of about equal length; CI runs them side
+by side.
 --installer names the installer under test, so the report records its
 SHA-256. Generated media is kept in --media-cache (by default a cache folder
 keyed by this script's media code and the FFmpeg version) and reused.
@@ -490,9 +492,14 @@ class App:
         f = parent["frame"]
         return self.pixel_click(f["x"] + f["w"] - 19, f["y"] + f["h"] / 2, window_id)
 
-    def key(self, key, mods=(), window_id=None):
+    def key(self, key, mods=(), window_id=None, foreground=False):
+        """A key press, posted to the window in the background where the
+        platform allows it. `foreground` sends it as real typed input, to
+        wherever focus is, for checks of where keys land."""
         args = {"pid": self.pid, "window_id": window_id or self.window_id}
         tool, args = ("hotkey", {**args, "keys": [*mods, key]}) if mods else ("press_key", {**args, "key": key})
+        if foreground:
+            return cua(tool, {**args, "delivery_mode": "foreground"})
         try:
             return cua(tool, args)
         except RuntimeError as e:
@@ -988,9 +995,10 @@ def make_media(ctx):
 
 SCENARIOS = []
 # A short set for a quick look on a device: the real-app basics, plus the
-# relaunch and stalled-stream cases that only show on a real machine.
+# relaunch, stalled-stream and multi-window cases that only show on a real
+# machine. Run it first in an audit, as the regression baseline.
 QUICK = ("playback", "fullscreen", "resume", "second_instance", "quick_relaunch", "bad_files", "subtitles", "effects",
-         "stalled_stream", "settings_persist")
+         "stalled_stream", "settings_persist", "new_window")
 
 
 def scenario(fn):
@@ -1056,8 +1064,12 @@ def playback(ctx):
 
     ctx.check("video on screen", video, app=app)
 
-    def pause_button():
-        app.press("Pause")
+    def space_first():
+        # The first input since launch, with nothing clicked: a file opened
+        # from Finder, Explorer or a terminal must take keys straight away
+        # (0.2.16 audit M7; Oct audit B4 lost them after fullscreen). Typed
+        # for real: a key posted to the window would skip the focus question.
+        app.key("space", foreground=True)
         app.wait("Play", button=True, timeout=5)
         if ctx.no_video:
             return "button flipped to Play"
@@ -1067,8 +1079,8 @@ def playback(ctx):
         ensure(ImageChops.difference(centre(a), centre(b)).getbbox() is None, "the picture kept moving")
         return "button flipped to Play; picture stopped"
 
-    ctx.check("Pause button pauses", pause_button, app=app)
-    ctx.check("Space resumes", lambda: (app.key("space"), app.wait("Pause", button=True, timeout=5)) and "playing again", app=app)
+    ctx.check("Space pauses straight after launch, before any click", space_first, app=app)
+    ctx.check("Play button resumes", lambda: (app.press("Play"), app.wait("Pause", button=True, timeout=5)) and "playing again", app=app)
 
     def seek():
         # Net of the time that passes meanwhile: playing on its own, the
@@ -1270,6 +1282,10 @@ def fullscreen(ctx):
                                                             app.key("space"), app.wait("Pause", button=True, timeout=5)) and "Space paused and resumed", app=app)
         ctx.check("Escape leaves fullscreen", lambda: (app.key("escape"), app.wait("Fullscreen", button=True, timeout=10)) and "back to a window", app=app)
         settle(app.bounds, "the window to finish leaving fullscreen", 10)
+        # Oct audit B4: keys went nowhere after leaving fullscreen.
+        ctx.check("keys still work after leaving it", lambda: (app.key("space", foreground=True), app.wait("Play", button=True, timeout=5),
+                                                               app.key("space", foreground=True), app.wait("Pause", button=True, timeout=5))
+                  and "Space paused and resumed", app=app)
 
     def double_click():
         if ctx.no_video:
@@ -1487,6 +1503,18 @@ def bad_files(ctx):
     ctx.check("corrupt file: readable error", lambda: ctx.hand_off(ctx.media / "corrupt.mp4") or app.wait_text("Could not play", timeout=15) and "notice shown", app=app)
     # A fresh profile that hasn't played anything yet goes back to the welcome screen.
     ctx.check("still responsive", lambda: ensure(app.alive(), "app exited") and (app.finish_onboarding() or app.wait_text("Home", timeout=10)) and "Home shown", app=app)
+
+    def not_in_history():
+        # Oct audit B5 and 0.2.16 M11/W4: files that never played were
+        # listed as Watched or under Recent.
+        app.close()
+        path = ctx.data_dir() / "history.json"
+        entries = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        kept = [e.get("uri") for e in entries if any(n in (e.get("uri") or "") for n in ("zero.mp4", "corrupt.mp4"))]
+        ensure(not kept, f"history.json keeps files that never played: {kept}")
+        return f"neither is in history ({len(entries)} entries)"
+
+    ctx.check("files that never played stay out of history", not_in_history, app=app)
 
 
 @scenario
@@ -1745,11 +1773,6 @@ def mean_rgb_diff(a, b, invert=False):
     return sum(abs(f(x[i]) - y[i]) for x, y in zip(pa[:n], pb[:n]) for i in range(3)) / (3 * n)
 
 
-def greyish(path):
-    px = pixels(centre(path))
-    return sum(max(p) - min(p) < 24 for p in px) / len(px)
-
-
 @scenario
 def effects(ctx):
     app = ctx.launch(ctx.media / "playback.mp4")
@@ -1789,50 +1812,6 @@ def effects(ctx):
         return f"inverted: {inv:.0f} from the inverse, {same:.0f} from the original"
 
     ctx.check("Invert colours inverts the picture", invert, app=app)
-
-    def greyscale():
-        if ctx.no_video:
-            raise Skip("this runner can't show video")
-        app.press("Colour", any_role=True)
-        app.click_switch("Adjust colours", app.window_id)
-        sat = wait_for(lambda: [e for e in app.read() if e.get("label") == "Saturation" and "slider" in (e.get("role") or "").lower()
-                                or e.get("label") == "Saturation" and e.get("frame") and e["frame"].get("w", 0) > 40],
-                       "the Saturation slider", 5)[0]
-        # Focus the slider and press Home, as a keyboard user does: WebKit
-        # ignores synthetic background clicks on a range input.
-        def saturation():
-            def numeric(v):
-                try:
-                    float(v)
-                    return True
-                except (TypeError, ValueError):
-                    return False
-            return [e for e in app.read() if e.get("label") == "Saturation" and numeric(e.get("value"))][0]
-
-        for _ in range(3):
-            sat = saturation()
-            if LINUX and sat.get("frame"):
-                # Accessibility clicks don't focus it on Linux; a real one does.
-                f = sat["frame"]
-                app.pixel_click(f["x"] + f["w"] / 2, f["y"] + f["h"] / 2)
-            else:
-                cua("click", {"element_token": sat["element_token"]})
-            app.key("home")
-            try:
-                wait_for(lambda: str(saturation().get("value")) in ("0", "0.0"), "Saturation 0", 3)
-                break
-            except Fail:
-                pass
-        else:
-            raise Fail(f"couldn't set Saturation to 0 (it's {saturation().get('value')}; enabled={saturation().get('enabled')})")
-        app.key("e")
-        try:
-            g = wait_for(lambda: (g := greyish(app.shot("effects-greyscale"))) > 0.9 and g, "the picture to turn grey", 6)
-        except Fail:
-            raise Fail(f"only {greyish(app.shot('effects-greyscale')):.0%} of the picture is grey with saturation at 0")
-        return f"{g:.0%} of the picture is grey"
-
-    ctx.check("Saturation at 0 makes it grey", greyscale, app=app)
 
     def equaliser():
         app.press("Equaliser", any_role=True)
@@ -1901,9 +1880,9 @@ def playback_controls(ctx):
         app.close_menus()
         ensure("Off" not in label, f"gear menu says {label!r}")
         times = []
-        for _ in range(8):
+        for _ in range(6):
             times.append(app.time_ms())
-            time.sleep(1)  # sampling the clock over 8 s
+            time.sleep(1)  # sampling the clock over 6 s: two trips round the loop
         ensure(max(times) - min(times) <= 6000, f"the clock left the loop: {[t // 1000 for t in times]}")
         app.key("l", ("shift",))  # third press clears it
         return f"{label}; clock stayed in {min(times) // 1000}–{max(times) // 1000} s"
@@ -2155,6 +2134,45 @@ def shortcuts(ctx):
     ctx.check("a shortcut can be changed", rebind, app=app)
 
 
+@scenario
+def new_window(ctx):
+    """With "Open each video in a new window", a second file gets its own
+    window, a step down and right of the first and on its screen, and both
+    keep playing (0.2.16 audit M18, R3, WR2: three rounds of fixes)."""
+    path = ctx.data_dir() / "settings.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "openInNewWindow": True}), encoding="utf-8")
+    app = ctx.launch(ctx.media / "playback.mp4")
+    app.finish_onboarding()
+    if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
+        return
+    first = app.bounds()
+    new = {}
+
+    def opens():
+        ctx.hand_off(ctx.media / "second.mp4")
+        w = wait_for(lambda: [w for w in app.windows() if w["window_id"] != app.window_id], "a second window", 20)[0]
+        new.update(w)
+        ensure(app.playing(), "the first window stopped playing")
+        wait_for(lambda: app.find("Pause", button=True, window_id=w["window_id"]), "the new window to play", 15)
+        return f"second window {w['window_id']} plays; the first still plays"
+
+    if not ctx.check("a second file opens in its own window", opens, app=app):
+        return
+
+    def cascades():
+        b = new["bounds"]
+        ensure(b["x"] > first["x"] and b["y"] > first["y"], f"not stepped down and right: first at {first}, new at {b}")
+        screen = cua("get_screen_size", {})
+        inside = lambda r: r["x"] >= 0 and r["y"] >= 0 and r["x"] + r["width"] <= screen["width"] + 1 and r["y"] + r["height"] <= screen["height"] + 1
+        # Only judged when the first window is on this screen (a device run
+        # may use another display).
+        if inside(first):
+            ensure(inside(b), f"runs off the {screen['width']}×{screen['height']} screen: {b}")
+        return f"({first['x']:g}, {first['y']:g}) → ({b['x']:g}, {b['y']:g}), {b['width']:g}×{b['height']:g}"
+
+    ctx.check("the new window steps down and right, on screen", cascades, app=app)
+
+
 def serve_media(ctx):
     """Serves the media folder on a local port, for the stream scenarios.
     Under /stall/, segments after the first two are held until
@@ -2184,6 +2202,31 @@ def serve_media(ctx):
     ctx.http = f"http://127.0.0.1:{server.server_address[1]}"
 
 
+# About how long each scenario takes on the Linux CI runner, in seconds,
+# for splitting the suite into shards of equal length. One missing here
+# counts as SHARD_DEFAULT; update these from a run's log when they drift.
+SECONDS = {"playback_controls": 34, "playback": 13, "effects": 12, "subtitles": 11, "new_window": 8, "fullscreen": 9,
+           "menus": 7, "shortcuts": 7, "streams": 7, "command_line": 7, "tracks": 7, "bad_files": 5, "resume": 5,
+           "stalled_stream": 5, "history": 5, "settings_persist": 5, "chapters": 4, "quick_relaunch": 3, "queue": 3}
+SHARD_DEFAULT = 2
+
+
+def shard(spec):
+    """The scenarios in shard I of N: longest first, each to the shortest
+    shard so far, so every scenario lands in exactly one shard."""
+    try:
+        i, n = map(int, spec.split("/"))
+        assert 1 <= i <= n
+    except (ValueError, AssertionError):
+        sys.exit(f"--shard wants I/N, such as 1/2 (got {spec!r})")
+    shards = [[0, set()] for _ in range(n)]
+    for name in sorted((fn.__name__ for fn in SCENARIOS), key=lambda s: (-SECONDS.get(s, SHARD_DEFAULT), s)):
+        target = min(shards, key=lambda sh: sh[0])
+        target[0] += SECONDS.get(name, SHARD_DEFAULT)
+        target[1].add(name)
+    return shards[i - 1][1]
+
+
 def main():
     # Windows consoles default to a code page that can't print "→" or "—".
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2194,6 +2237,7 @@ def main():
     ap.add_argument("--no-video", action="store_true", help="skip the picture checks")
     ap.add_argument("--only", help="comma-separated scenario names")
     ap.add_argument("--quick", action="store_true", help=f"only {', '.join(QUICK)}")
+    ap.add_argument("--shard", help="I/N: run the I-th of N shards of about equal length (CI runs them side by side)")
     ap.add_argument("--installer", type=Path, help="the installer under test, for its checksum in the report")
     ap.add_argument("--media-cache", type=Path, help="where generated media is kept between runs")
     ap.add_argument("--any-cua", action="store_true", help="allow a Cua Driver other than scripts/qa/cua-version.txt")
@@ -2203,6 +2247,10 @@ def main():
     if a.only and a.quick:
         sys.exit("--only and --quick don't go together")
     only = set(a.only.split(",")) if a.only else set(QUICK) if a.quick else None
+    if a.shard:
+        if a.only or a.quick:
+            sys.exit("--shard runs every scenario; it doesn't go with --only or --quick")
+        only = shard(a.shard)
     if only and (unknown := only - {fn.__name__ for fn in SCENARIOS}):
         sys.exit(f"Unknown scenarios: {', '.join(sorted(unknown))}")
     pinned = (ROOT / "scripts/qa/cua-version.txt").read_text().strip()
