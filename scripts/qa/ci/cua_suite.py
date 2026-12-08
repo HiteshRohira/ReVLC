@@ -620,9 +620,10 @@ class App:
         return items[0]["label"]
 
     def close_menus(self):
-        if self.find(contains="Playback speed"):
+        if self.find(contains="Playback speed") or self.find(role="menu", query="Settings|Subtitles|Sleep timer"):
             self.key("escape")
-            wait_for(lambda: not self.find(contains="Playback speed"), "the gear menu to close", 5)
+            wait_for(lambda: not self.find(contains="Playback speed") and not self.find(role="menu", query="Settings|Subtitles|Sleep timer"),
+                     "the gear menu to close", 5)
 
     def text_field(self, name):
         """A text field: by role where the platform reports one, else by its
@@ -937,6 +938,7 @@ class Context:
         stem = Path(media_name).stem
         app = self.shared_app
         if app and app.alive() and app.window_id and (self.shared_media == media_name or not MAC or self.bundle):
+            app.close_menus()
             if self.shared_media != media_name:
                 self.hand_off(path)
                 wait_for(lambda: stem.lower() in (app.title() or "").lower(), f"the window to switch to {media_name}", 15)
@@ -2197,7 +2199,9 @@ def playback_controls(ctx):
         app.click_el(app.find(contains="Sleep timer")[0])
         choice = wait_for(lambda: [e for e in app.read() if (e.get("label") or "").endswith("minutes")], "sleep timer choices", 5)[0]
         app.click_el(choice)
-        app.close_menus()
+        # On the Sleep timer sub-page, Escape closes the gear menu.
+        app.key("escape")
+        app.wait_gone(choice["label"], timeout=5)
         badge = wait_for(lambda: app.find(contains="Turn off", button=True), "the sleep timer badge", 5)[0]
         app.click_el(badge)
         wait_for(lambda: not app.find(contains="Turn off", button=True), "the badge to clear", 5)
