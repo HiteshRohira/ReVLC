@@ -10,8 +10,7 @@
 # docs/site-only PRs pass it without running the rest.
 #
 # The linux job writes its results to the run summary and uploads
-# screenshots, the accessibility tree of every failed check, logs and a
-# screen recording.
+# screenshots, the accessibility tree of every failed check, and logs.
 #
 # Analytics can't be sent from here: the test package is built with an
 # empty PostHog key (so it has nothing to send with), PostHog's hosts are
@@ -180,7 +179,7 @@ jobs:
           # The commit under test, for the report (not the PR's merge commit).
           REVLC_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           # The suite runs this if Cua's daemon dies mid-run.
-          CUA_DAEMON_RESTART: cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay >/dev/null 2>&1 &
+          CUA_DAEMON_RESTART: cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay --glide-ms 0 --dwell-ms 0 >/dev/null 2>&1 &
           SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p "$RUNNER_TEMP/run/logs"
@@ -191,17 +190,9 @@ jobs:
             run="$RUNNER_TEMP/run"
             openbox >"$run/logs/openbox.log" 2>&1 &
             xcompmgr >"$run/logs/compositor.log" 2>&1 &
-            cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay >"$run/logs/cua-serve.log" 2>&1 &
+            cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay --glide-ms 0 --dwell-ms 0 >"$run/logs/cua-serve.log" 2>&1 &
             for _ in {1..30}; do cua-driver status && break; sleep 1; done
-            # The recording is evidence only; the run does not depend on it.
-            ffmpeg -hide_banner -loglevel error -y -f x11grab -framerate 15 -video_size 1920x1080 -i "$DISPLAY" \
-              -vf "scale=1280:-2" -c:v libx264 -pix_fmt yuv420p "$run/recording.mp4" >"$run/recording.log" 2>&1 &
-            rec=$!
-            status=0
-            python3 -I scripts/qa/ci/cua_suite.py --out "$run" --ffmpeg ffmpeg --shard "$SHARD/2" -- revlc || status=$?
-            kill -INT "$rec" 2>/dev/null || true
-            wait "$rec" || true
-            exit "$status"'
+            python3 -I scripts/qa/ci/cua_suite.py --out "$run" --ffmpeg ffmpeg --shard "$SHARD/2" -- revlc'
       - if: steps.media.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && matrix.shard == 1
         uses: actions/cache/save@v4
         continue-on-error: true
@@ -215,8 +206,6 @@ jobs:
           path: |
             ${{ runner.temp }}/run/report.json
             ${{ runner.temp }}/run/report.md
-            ${{ runner.temp }}/run/recording.mp4
-            ${{ runner.temp }}/run/recording.log
             ${{ runner.temp }}/run/screenshots/
             ${{ runner.temp }}/run/logs/
           if-no-files-found: warn

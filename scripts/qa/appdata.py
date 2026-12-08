@@ -93,67 +93,90 @@ def verify(run):
     return ok
 
 
+def backup_data(run, quiet=False):
+    run = Path(run).expanduser().resolve()
+    backup = run / "backup"
+    if running():
+        raise RuntimeError("ReVLC is running; kill it first")
+    if (backup / "manifest.json").exists():
+        raise RuntimeError(f"{backup} already holds a backup; not overwriting it")
+    backup.mkdir(parents=True, exist_ok=True)
+    info = {}
+    for label, path in data_dirs().items():
+        info[label] = {"path": str(path), "existed": path.exists(), "files": manifest(path)}
+        if path.exists():
+            shutil.copytree(path, backup / label, symlinks=True)
+        if not quiet:
+            print(f"{label}: {len(info[label]['files'])} files from {path}")
+    (backup / "manifest.json").write_text(json.dumps(info, indent=2))
+
+
+def seed_data(run, quiet=False):
+    run = Path(run).expanduser().resolve()
+    backup = run / "backup"
+    if running():
+        raise RuntimeError("ReVLC is running; kill it first")
+    if not (backup / "manifest.json").exists():
+        raise RuntimeError("back up first")
+    # Seeding empties every data dir, so each must be in the backup.
+    if missing := set(data_dirs()) - set(json.loads((backup / "manifest.json").read_text())):
+        raise RuntimeError(f"the backup doesn't cover {', '.join(sorted(missing))}; restore it and start a new run")
+    for path in data_dirs().values():
+        if path.exists():
+            shutil.rmtree(path)
+    support = next(iter(data_dirs().values()))
+    support.mkdir(parents=True)
+    settings = {
+        "analytics": False,  # never let QA runs reach PostHog
+        "autoUpdate": False,
+        "audio": False,
+        "snapshotPath": str(run / "screenshots"),
+        "resume": "ask",
+    }
+    (support / "settings.json").write_text(json.dumps(settings, indent=2))
+    if not quiet:
+        print(f"seeded {support / 'settings.json'}")
+
+
+def restore_data(run):
+    run = Path(run).expanduser().resolve()
+    backup = run / "backup"
+    if running():
+        raise RuntimeError("ReVLC is running; kill it first")
+    if not (backup / "manifest.json").exists():
+        raise RuntimeError("no backup to restore")
+    info = json.loads((backup / "manifest.json").read_text())
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for label, path in data_dirs().items():
+        if label not in info:
+            continue
+        if path.exists():
+            kept = run / "logs" / f"qa-appdata-{label}-{stamp}"
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(kept))
+        if info[label]["existed"]:
+            shutil.copytree(backup / label, path, symlinks=True)
+    return verify(run)
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     cmd, run = sys.argv[1], Path(sys.argv[2]).expanduser().resolve()
-    backup = run / "backup"
-    if cmd != "verify" and running():
-        sys.exit("ReVLC is running; kill it first")
-
-    if cmd == "backup":
-        if (backup / "manifest.json").exists():
-            sys.exit(f"{backup} already holds a backup; not overwriting it")
-        backup.mkdir(parents=True, exist_ok=True)
-        info = {}
-        for label, path in data_dirs().items():
-            info[label] = {"path": str(path), "existed": path.exists(), "files": manifest(path)}
-            if path.exists():
-                shutil.copytree(path, backup / label, symlinks=True)
-            print(f"{label}: {len(info[label]['files'])} files from {path}")
-        (backup / "manifest.json").write_text(json.dumps(info, indent=2))
-
-    elif cmd == "seed":
-        if not (backup / "manifest.json").exists():
-            sys.exit("back up first")
-        # Seeding empties every data dir, so each must be in the backup.
-        if missing := set(data_dirs()) - set(json.loads((backup / "manifest.json").read_text())):
-            sys.exit(f"the backup doesn't cover {', '.join(sorted(missing))}; restore it and start a new run")
-        for path in data_dirs().values():
-            if path.exists():
-                shutil.rmtree(path)
-        support = next(iter(data_dirs().values()))
-        support.mkdir(parents=True)
-        settings = {
-            "analytics": False,  # never let QA runs reach PostHog
-            "autoUpdate": False,
-            "audio": False,
-            "snapshotPath": str(run / "screenshots"),
-            "resume": "ask",
-        }
-        (support / "settings.json").write_text(json.dumps(settings, indent=2))
-        print(f"seeded {support / 'settings.json'}")
-
-    elif cmd == "restore":
-        if not (backup / "manifest.json").exists():
-            sys.exit("no backup to restore")
-        info = json.loads((backup / "manifest.json").read_text())
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        for label, path in data_dirs().items():
-            if label not in info:
-                continue
-            if path.exists():
-                kept = run / "logs" / f"qa-appdata-{label}-{stamp}"
-                kept.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(path), str(kept))
-            if info[label]["existed"]:
-                shutil.copytree(backup / label, path, symlinks=True)
-        sys.exit(0 if verify(run) else 1)
-
-    elif cmd == "verify":
-        sys.exit(0 if verify(run) else 1)
-    else:
-        sys.exit(__doc__)
+    try:
+        if cmd == "backup":
+            backup_data(run)
+        elif cmd == "seed":
+            seed_data(run)
+        elif cmd == "restore":
+            sys.exit(0 if restore_data(run) else 1)
+        elif cmd == "verify":
+            sys.exit(0 if verify(run) else 1)
+        else:
+            sys.exit(__doc__)
+    except RuntimeError as e:
+        sys.exit(str(e))
 
 
-main()
+if __name__ == "__main__":
+    main()

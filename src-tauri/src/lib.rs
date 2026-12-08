@@ -4706,6 +4706,9 @@ fn build_init_script(boot: Option<&BootData>) -> String {
     if perf::enabled() {
         script.push_str("window.__REVLC_PERF__=true;");
     }
+    if std::env::var_os("REVLC_SKIP_ONBOARDING").is_some_and(|v| !v.is_empty() && v != "0") {
+        script.push_str("try{localStorage.setItem('revlc.onboarded','1');}catch(_){}");
+    }
     if let Some(boot) = boot
         && let Ok(json) = serde_json::to_string(boot)
     {
