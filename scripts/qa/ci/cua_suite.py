@@ -633,11 +633,20 @@ class App:
                          f'"{prefix}" in the gear menu', 5)
         return items[0]["label"]
 
+    def _menu_open(self):
+        if self.find(contains="Playback speed"):
+            return True
+        # Match only an open in-app popup menu container, never macOS's native
+        # menu bar (AXMenuBar / AXMenuBarItem) or toolbar buttons.
+        return any(
+            (e.get("role") or "").lower() in ("menu", "axmenu") and e.get("in_web_content")
+            for e in self.read(query="Settings|Subtitles|Sleep timer")
+        )
+
     def close_menus(self):
-        if self.find(contains="Playback speed") or self.find(role="menu", query="Settings|Subtitles|Sleep timer"):
+        if self._menu_open():
             self.key("escape")
-            wait_for(lambda: not self.find(contains="Playback speed") and not self.find(role="menu", query="Settings|Subtitles|Sleep timer"),
-                     "the gear menu to close", 5)
+            wait_for(lambda: not self._menu_open(), "the gear menu to close", 5)
 
     def text_field(self, name):
         """A text field: by role where the platform reports one, else by its
