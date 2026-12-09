@@ -77,7 +77,7 @@ tart stop "$BASE" >/dev/null
 launchctl submit -l "$job" -o "$work/vm.log" -e "$work/vm.log" -- "$(command -v tart)" run "$BASE"
 ip="$(tart ip "$BASE" --wait 300)"
 for _ in {1..60}; do vssh 'who | grep -q console' 2>/dev/null && break; sleep 5; done
-vssh 'open -n -g /Applications/CuaDriver.app --args serve --no-overlay; sleep 3;
+vssh 'open -n -g /Applications/CuaDriver.app --args serve --no-overlay --glide-ms 0 --dwell-ms 0; sleep 3;
       open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"'
 cat <<'EOF'
 

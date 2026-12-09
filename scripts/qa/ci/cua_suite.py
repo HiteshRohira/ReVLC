@@ -7,8 +7,9 @@
 
 Each scenario launches the built app on generated media, drives its real
 window through Cua (the accessibility tree, clicks and key presses) and checks
-what it shows. Every scenario starts from freshly seeded app data with
-analytics off (scripts/qa/appdata.py), so the data dirs are backed up first
+what it shows. Isolated scenarios start from freshly seeded app data with
+analytics off (scripts/qa/appdata.py), while consecutive compatible playback
+scenarios reuse one running player window; the data dirs are backed up first
 and restored at the end. Every check runs even after another fails.
 
 --no-video skips the picture checks, for runners that can't show video
@@ -31,22 +32,28 @@ bugs that still fail don't fail the run. Uses the Cua Driver version in
 scripts/qa/cua-version.txt, the same everywhere; --any-cua allows another.
 """
 import argparse
+import atexit
+import concurrent.futures
 import hashlib
 import inspect
 import json
 import platform
 import os
+import queue as queue_mod
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageStat
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts/qa"))
+import appdata as appdata_mod
 # A fresh Cua session per run: a long-running daemon can end an old one.
 SESSION = f"revlc-suite-{os.getpid()}"
 MAC = sys.platform == "darwin"
@@ -90,7 +97,15 @@ class Skip(Exception):
     pass
 
 
-DAEMON_GONE = ("daemon is not running", "closed connection without response")
+DAEMON_GONE = (
+    "daemon is not running",
+    "closed connection without response",
+    "connection refused",
+    "connection reset",
+    "broken pipe",
+    "daemon unavailable",
+    "failed to connect",
+)
 
 # App log lines that mean something went wrong, whatever the scenario.
 # libVLC logs many harmless "error" lines (a corrupt file, a stream format
@@ -131,7 +146,148 @@ def kill_revlc_webview():
                    capture_output=True)
 
 
-def cua(tool, args, shot=None, timeout=60, retry=True):
+class CuaClient:
+    """Persistent stdio MCP connection to the running Cua Driver daemon.
+    Avoids spawning a new CLI subprocess for every poll, click or screenshot."""
+
+    def __init__(self):
+        self.proc = None
+        self.next_id = 1
+        self.responses = queue_mod.Queue()
+        self.reader = None
+        self.use_cli = False
+        atexit.register(self.close)
+
+    def _detect_socket(self):
+        try:
+            r = subprocess.run(["cua-driver", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0:
+            return None
+        m = re.search(r"socket:\s*(\S+)", r.stdout or "")
+        return m.group(1) if m else None
+
+    def _read_loop(self, proc, q):
+        try:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "id" in msg:
+                    q.put(msg)
+        except Exception:
+            pass
+        finally:
+            q.put(None)
+
+    def close(self):
+        proc = self.proc
+        self.proc = None
+        if proc:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _connect(self):
+        self.close()
+        sock = self._detect_socket()
+        cmd = ["cua-driver", "mcp"]
+        if sock:
+            cmd += ["--socket", sock]
+        elif not MAC:
+            # On Windows/Linux, bare `cua-driver mcp` starts its own runtime
+            # rather than attaching to `serve`; require a detected socket.
+            raise RuntimeError("daemon is not running (no socket from cua-driver status)")
+        # Binary pipes with explicit UTF-8 + LF avoid CRLF issues on Windows,
+        # and DEVNULL prevents an undrained stderr pipe from ever blocking.
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        q = queue_mod.Queue()
+        t = threading.Thread(target=self._read_loop, args=(proc, q), daemon=True)
+        t.start()
+        self.proc, self.responses, self.reader = proc, q, t
+        self._rpc("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "revlc-cua-suite", "version": "1"},
+        }, timeout=15)
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def _rpc(self, method, params, timeout=60):
+        rid = self.next_id
+        self.next_id += 1
+        try:
+            self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except OSError as e:
+            self.close()
+            raise RuntimeError(f"closed connection without response: {e}")
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.close()
+                raise RuntimeError(f"timed out after {timeout} s waiting for Cua Driver")
+            try:
+                msg = self.responses.get(timeout=rem)
+            except queue_mod.Empty:
+                self.close()
+                raise RuntimeError(f"timed out after {timeout} s waiting for Cua Driver")
+            if msg is None:
+                self.close()
+                raise RuntimeError("closed connection without response")
+            if msg.get("id") == rid:
+                return msg
+
+    def call_mcp(self, tool, args, shot=None, timeout=60):
+        if self.proc is None or self.proc.poll() is not None:
+            self._connect()
+        payload = {**args, "session": SESSION}
+        if shot:
+            payload["screenshot_out_file"] = str(shot)
+        msg = self._rpc("tools/call", {"name": tool, "arguments": payload}, timeout=timeout)
+        if "error" in msg:
+            raise RuntimeError(f"{tool}: {msg['error'].get('message', msg['error'])}")
+        res = msg.get("result") or {}
+        structured = res.get("structuredContent")
+        if res.get("isError"):
+            parts = []
+            if isinstance(structured, dict) and structured.get("code"):
+                parts.append(str(structured["code"]))
+            for c in res.get("content") or ():
+                if isinstance(c, dict) and c.get("text"):
+                    parts.append(c["text"])
+            raise RuntimeError(f"{tool}: {': '.join(parts)[:600]}")
+        if isinstance(structured, dict):
+            return structured
+        for c in res.get("content") or ():
+            if isinstance(c, dict) and c.get("text"):
+                try:
+                    return json.loads(c["text"])
+                except json.JSONDecodeError:
+                    pass
+        return {}
+
+
+_cua_client = CuaClient()
+
+
+def _cua_cli(tool, args, shot=None, timeout=60):
     cmd = ["cua-driver", "call", tool, json.dumps({**args, "session": SESSION})]
     if shot:
         cmd += ["--screenshot-out-file", str(shot)]
@@ -139,19 +295,34 @@ def cua(tool, args, shot=None, timeout=60, retry=True):
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if r.returncode:
         message = (r.stderr or r.stdout or "").strip()
-        if retry and "session has ended" in message:
-            subprocess.run(["cua-driver", "call", "start_session", json.dumps({"session": SESSION})], capture_output=True)
+        raise RuntimeError(f"{tool}: {message[:600]}")
+    return json.loads(r.stdout) if r.stdout.strip() else {}
+
+
+def cua(tool, args, shot=None, timeout=60, retry=True):
+    try:
+        if _cua_client.use_cli:
+            return _cua_cli(tool, args, shot, timeout)
+        return _cua_client.call_mcp(tool, args, shot, timeout)
+    except RuntimeError as err:
+        message = str(err)
+        low = message.lower()
+        if retry and "session has ended" in low:
+            try:
+                _cua_client.call_mcp("start_session", {}) if not _cua_client.use_cli else _cua_cli("start_session", {})
+            except RuntimeError:
+                pass
             return cua(tool, args, shot, timeout, retry=False)
         restart = os.environ.get("CUA_DAEMON_RESTART")
-        if retry and restart and any(m in message for m in DAEMON_GONE):
+        if retry and restart and any(m in low for m in DAEMON_GONE):
             # The daemon can crash on a hosted runner; Cua's own CI restarts
             # it with a watchdog. Restart it once and retry the call.
             print(f"  (Cua daemon gone during {tool}; restarting it)", flush=True)
+            _cua_client.close()
             subprocess.run(restart, shell=True)
             wait_for(lambda: subprocess.run(["cua-driver", "status"], capture_output=True).returncode == 0, "the Cua daemon", 30)
             return cua(tool, args, shot, timeout, retry=False)
-        raise RuntimeError(f"{tool}: {message[:600]}")
-    return json.loads(r.stdout) if r.stdout.strip() else {}
+        raise
 
 
 def ensure(ok, message):
@@ -160,11 +331,13 @@ def ensure(ok, message):
     return ok
 
 
-def wait_for(fn, what, timeout=10.0, interval=0.5):
+def wait_for(fn, what, timeout=10.0, interval=None):
     """Polls fn until it returns something truthy; Fail if it never does.
+    Without an explicit interval, starts fast (80 ms) and backs off to 400 ms.
     A Cua error while polling (a stale element, say) is retried; if the
     last try ended in one, the timeout is a Cua error, not an app failure."""
     end = time.monotonic() + timeout
+    delay = 0.08 if interval is None else interval
     while True:
         error = None
         try:
@@ -179,10 +352,12 @@ def wait_for(fn, what, timeout=10.0, interval=0.5):
             if error:
                 raise RuntimeError(f"timed out after {timeout:g} s waiting for {what}; Cua said: {error}")
             raise Fail(f"timed out after {timeout:g} s waiting for {what}")
-        time.sleep(interval)
+        time.sleep(delay)
+        if interval is None:
+            delay = min(0.4, delay * 1.5)
 
 
-def settle(fn, what, timeout=5.0, interval=0.3):
+def settle(fn, what, timeout=5.0, interval=0.15):
     """Waits until fn returns the same thing twice in a row: for a window
     that's still resizing, or a value still changing."""
     last = object()
@@ -204,17 +379,47 @@ def centre(path):
     return im.crop((w // 4, h // 3, 3 * w // 4, 2 * h // 3))
 
 
-def pixels(im):
-    """RGB tuples of an image (Pillow deprecates getdata)."""
-    data = im.convert("RGB").tobytes()
-    return [tuple(data[i:i + 3]) for i in range(0, len(data), 3)]
+_LUT_GT_100 = [255 if i > 100 else 0 for i in range(256)]
+_LUT_GT_150 = [255 if i > 150 else 0 for i in range(256)]
+_LUT_GT_60 = [255 if i > 60 else 0 for i in range(256)]
+_LUT_GT_80 = [255 if i > 80 else 0 for i in range(256)]
+_LUT_GT_200 = [255 if i > 200 else 0 for i in range(256)]
+
+
+def saturated_share(im, diff_lut=_LUT_GT_100, max_lut=_LUT_GT_150):
+    """Share of RGB pixels matching (max-min > d) and (max > m), in Pillow C."""
+    if im.width == 0 or im.height == 0:
+        return 0.0
+    r, g, b = im.convert("RGB").split()
+    mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    mn = ImageChops.darker(ImageChops.darker(r, g), b)
+    mask = ImageChops.darker(ImageChops.subtract(mx, mn).point(diff_lut), mx.point(max_lut))
+    return ImageStat.Stat(mask).mean[0] / 255.0
 
 
 def colourful(path):
     """Share of centre pixels that are saturated: testsrc2 is, a black or
     covered video surface is not."""
-    px = pixels(centre(path))
-    return sum(max(p) - min(p) > 100 and max(p) > 150 for p in px) / len(px)
+    return saturated_share(centre(path))
+
+
+def white_pixel_count(im):
+    """Count of pixels with all RGB channels > 200, in Pillow C."""
+    if im.width == 0 or im.height == 0:
+        return 0
+    r, g, b = im.convert("RGB").split()
+    mn = ImageChops.darker(ImageChops.darker(r, g), b)
+    return int(round(ImageStat.Stat(mn.point(_LUT_GT_200)).sum[0] / 255.0))
+
+
+def mean_diff_images(im_a, im_b):
+    """Mean per-channel absolute RGB difference between two same-sized images."""
+    if im_a.size != im_b.size:
+        w, h = min(im_a.width, im_b.width), min(im_a.height, im_b.height)
+        im_a, im_b = im_a.crop((0, 0, w, h)), im_b.crop((0, 0, w, h))
+    if im_a.width == 0 or im_a.height == 0:
+        return 0.0
+    return sum(ImageStat.Stat(ImageChops.difference(im_a, im_b)).mean) / 3.0
 
 
 def is_button(e):
@@ -241,7 +446,13 @@ class App:
         if pid:  # started by someone else, such as Launch Services
             self.proc, self.pid = None, pid
         else:
-            e = dict(os.environ, REVLC_VLC_ARGS="--no-audio", **(env or {}))
+            e = dict(os.environ, REVLC_VLC_ARGS="--no-audio")
+            if ctx.scenario == "onboarding":
+                e.pop("REVLC_SKIP_ONBOARDING", None)
+            else:
+                e.setdefault("REVLC_SKIP_ONBOARDING", "1")
+            if env:
+                e.update(env)
             self.proc = subprocess.Popen([*ctx.app, *map(str, args)], env=e, stdout=self.log, stderr=subprocess.STDOUT)
             self.pid = self.proc.pid
         self.window_id = None
@@ -250,14 +461,16 @@ class App:
         self.elements = []
         self.killed = False  # by the suite, so its exit code doesn't count
         self.known_crash = None  # a known bug's crash: its log isn't checked
+        self.log_offset = 0  # incremental log scanning across shared-app scenarios
 
     # Windows and state
 
     def windows(self):
         ws = cua("list_windows", {"pid": self.pid}).get("windows", [])
-        # Layer 0 only: macOS also lists the app's menu-bar strip as a window.
+        # Layer 0 only: macOS also lists the app's menu-bar strip and capture
+        # sharing indicator as windows.
         return [w for w in ws if w.get("bounds", {}).get("width", 0) > 300 and w.get("bounds", {}).get("height", 0) > 200
-                and w.get("layer", 0) == 0]
+                and w.get("layer", 0) == 0 and w.get("kind") != "window_sharing_indicator"]
 
     def wait_window(self, timeout=40, title=None):
         def find():
@@ -271,12 +484,23 @@ class App:
         w = max(ws, key=lambda w: w["bounds"]["width"] * w["bounds"]["height"])
         self.window_id = w["window_id"]
         self.frame = w["bounds"]
-        try:
-            # On Windows the runner's console starts on top; recordings and
-            # foreground key delivery want ReVLC in front.
-            cua("bring_to_front", {"pid": self.pid, "window_id": self.window_id})
-        except RuntimeError:
-            pass
+        if self.ctx.virtual_display:
+            vd = self.ctx.virtual_display
+            bw = min(self.frame["width"], vd["width"] - 80)
+            bh = min(self.frame["height"], vd["height"] - 80)
+            try:
+                cua("set_window_frame", {"pid": self.pid, "window_id": self.window_id,
+                                         "x": vd["x"] + 40, "y": vd["y"] + 40, "width": bw, "height": bh})
+                self.frame = self.bounds() or self.frame
+            except RuntimeError:
+                pass
+        else:
+            try:
+                # On Windows the runner's console starts on top; recordings and
+                # foreground key delivery want ReVLC in front.
+                cua("bring_to_front", {"pid": self.pid, "window_id": self.window_id})
+            except RuntimeError:
+                pass
         return w
 
     def title(self):
@@ -287,27 +511,33 @@ class App:
         ws = [w for w in self.windows() if w["window_id"] == self.window_id]
         return ws[0]["bounds"] if ws else None
 
-    def read(self, window_id=None):
-        s = cua("get_window_state", {
+    def read(self, window_id=None, query=None):
+        args = {
             "pid": self.pid, "window_id": window_id or self.window_id, "tree_format": "elements",
             "include_screenshot": False, "max_elements": 1500,
-        })
+        }
+        if query:
+            args["query"] = query
+        s = cua("get_window_state", args)
         self.snapshot = s.get("snapshot_id")
-        self.elements = s.get("elements", [])
+        # Cua 0.73+ places display-only static text in `observations` alongside
+        # interactive `elements`; merge both so text and label lookups see all rows.
+        self.elements = list(s.get("elements") or ()) + list(s.get("observations") or ())
         return self.elements
 
-    def text(self, window_id=None):
+    def text(self, window_id=None, query=None):
         """Every label and value in the window, one per line."""
         out = []
-        for e in self.read(window_id):
+        for e in self.read(window_id, query=query):
             for k in ("label", "value", "title", "description"):
                 v = e.get(k)
                 if isinstance(v, str) and v.strip():
                     out.append(v.strip())
         return "\n".join(out)
 
-    def find(self, label=None, contains=None, role=None, button=False, window_id=None, fresh=True):
-        els = self.read(window_id) if fresh else self.elements
+    def find(self, label=None, contains=None, role=None, button=False, window_id=None, fresh=True, query=None):
+        q = query if query is not None else (label or contains)
+        els = self.read(window_id, query=q) if fresh else self.elements
         found = []
         for e in els:
             lab = e.get("label") or ""
@@ -332,7 +562,7 @@ class App:
         return wait_for(lambda: not self.find(label, **kw), f'"{label}" to go away', timeout)
 
     def wait_text(self, needle, timeout=10, window_id=None):
-        return wait_for(lambda: needle.lower() in self.text(window_id).lower(), f'text "{needle}"', timeout)
+        return wait_for(lambda: needle.lower() in self.text(window_id, query=needle).lower(), f'text "{needle}"', timeout)
 
     # Actions
 
@@ -399,14 +629,15 @@ class App:
         if not self.find(contains="Playback speed"):
             self.press("Settings")
         # Not the title bar's menu of the same name (Audio), which is always there.
-        items = wait_for(lambda: [e for e in self.read() if (e.get("label") or "").startswith(prefix) and e.get("label") not in TITLE_MENUS],
+        items = wait_for(lambda: [e for e in self.read(query=prefix) if (e.get("label") or "").startswith(prefix) and e.get("label") not in TITLE_MENUS],
                          f'"{prefix}" in the gear menu', 5)
         return items[0]["label"]
 
     def close_menus(self):
-        if self.find(contains="Playback speed"):
+        if self.find(contains="Playback speed") or self.find(role="menu", query="Settings|Subtitles|Sleep timer"):
             self.key("escape")
-            wait_for(lambda: not self.find(contains="Playback speed"), "the gear menu to close", 5)
+            wait_for(lambda: not self.find(contains="Playback speed") and not self.find(role="menu", query="Settings|Subtitles|Sleep timer"),
+                     "the gear menu to close", 5)
 
     def text_field(self, name):
         """A text field: by role where the platform reports one, else by its
@@ -441,11 +672,29 @@ class App:
         """The first button after the element named `label`: the control in
         a row whose name isn't linked to it (the shortcut list)."""
         els = self.read(window_id)
-        idx = [i for i, e in enumerate(els) if e.get("label") == label and not is_button(e)]
-        ensure(idx, f'no "{label}"')
-        for e in els[idx[0] + 1:]:
-            if is_button(e):
-                return e
+        matches = [(i, e) for i, e in enumerate(els) if e.get("label") == label and not is_button(e)]
+        ensure(matches, f'no "{label}"')
+        idx, target = matches[0]
+        # Prefer the standard element-order scan when `label` is in `elements`.
+        if "element_index" in target:
+            for e in els[idx + 1:]:
+                if is_button(e):
+                    return e
+        # If `label` came back in Cua 0.73+ `observations` (appended after
+        # `elements`), match the button in the same parent container or row.
+        parent = target.get("parent_index")
+        if parent is not None:
+            siblings = [e for e in els if is_button(e) and e.get("parent_index") == parent]
+            if siblings:
+                return siblings[0]
+        tf = target.get("frame")
+        if tf and tf.get("h"):
+            ty = tf["y"] + tf["h"] / 2
+            row = [e for e in els if is_button(e) and (f := e.get("frame")) and f.get("h")
+                   and abs((f["y"] + f["h"] / 2) - ty) <= max(tf["h"], f["h"]) and f["x"] >= tf["x"]]
+            if row:
+                row.sort(key=lambda e: e["frame"]["x"])
+                return row[0]
         raise Fail(f'no button after "{label}"')
 
     def reveal(self, label, window_id):
@@ -484,7 +733,7 @@ class App:
             except RuntimeError as e:
                 if "element_bounds_unavailable" not in str(e):
                     raise
-        by_index = {e["element_index"]: e for e in self.elements}
+        by_index = {e["element_index"]: e for e in self.elements if "element_index" in e}
         parent = by_index.get(els[0].get("parent_index"))
         while parent and not (parent.get("frame") or {}).get("w"):
             parent = by_index.get(parent.get("parent_index"))
@@ -576,8 +825,7 @@ class App:
     def time_ms(self):
         # Only the elements with a "/" (the time reads "0:12 / 9:56"): much
         # quicker than the whole window on a slow VM.
-        quick = cua("get_window_state", {"pid": self.pid, "window_id": self.window_id, "tree_format": "elements",
-                                         "include_screenshot": False, "query": "/"}).get("elements", [])
+        quick = self.read(query="/")
         for e in quick or self.read():
             t = parse_time(e.get("label"))
             if t is not None:
@@ -604,7 +852,8 @@ class App:
         Get started is pressed. Wait for the page to load, then pass it."""
         # Labels only the page has: Windows' own title bar has buttons too.
         page = ("Get started", "Back to home", "Home", "Open…", "Videos")
-        wait_for(lambda: [e for e in self.read() if e.get("label") in page], "the page to load", 20)
+        query = "Get started|Back to home|Home|Open|Videos"
+        wait_for(lambda: [e for e in self.read(query=query) if e.get("label") in page], "the page to load", 20)
         if self.find("Get started", button=True, fresh=False):
             try:
                 self.press("Get started")
@@ -681,23 +930,71 @@ class Context:
         self.results = []
         self.scenario = None
         self.apps = []
+        self.shared_app = None
+        self.shared_media = None
+        self.virtual_display = None
         for d in ("screenshots", "logs"):
             (self.out / d).mkdir(parents=True, exist_ok=True)
         self.media.mkdir(parents=True, exist_ok=True)
 
+    def screen_bounds(self):
+        if self.virtual_display:
+            return self.virtual_display
+        s = cua("get_screen_size", {})
+        return {"x": 0, "y": 0, "width": s["width"], "height": s["height"]}
+
     def appdata(self, cmd):
         for attempt in range(10):
-            r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/qa/appdata.py"), cmd, str(self.out)], capture_output=True, text=True)
-            if not r.returncode:
-                if cmd == "restore":
-                    print(r.stdout.strip(), flush=True)
+            try:
+                if cmd == "backup":
+                    appdata_mod.backup_data(self.out, quiet=True)
+                elif cmd == "seed":
+                    appdata_mod.seed_data(self.out, quiet=True)
+                elif cmd == "restore":
+                    if not appdata_mod.restore_data(self.out):
+                        raise RuntimeError("RESTORE MISMATCH")
+                else:
+                    raise RuntimeError(f"unknown appdata command {cmd}")
                 return
-            # On Windows, WebView2 helpers can hold the profile for a moment.
-            if not WIN or "PermissionError" not in r.stderr:
-                break
-            kill_revlc_webview()
-            time.sleep(1)
-        raise RuntimeError(f"appdata.py {cmd}: {r.stdout}{r.stderr}")
+            except PermissionError:
+                # On Windows, WebView2 helpers can hold the profile for a moment.
+                if not WIN or attempt == 9:
+                    raise
+                kill_revlc_webview()
+                time.sleep(1)
+
+    def get_player(self, media_name):
+        """Returns a running ReVLC playing `media_name`, reusing the shared
+        player window from the previous scenario when healthy."""
+        path = self.media / media_name
+        stem = Path(media_name).stem
+        app = self.shared_app
+        if app and app.alive() and app.window_id and (self.shared_media == media_name or not MAC or self.bundle):
+            app.close_menus()
+            if self.shared_media != media_name:
+                self.hand_off(path)
+                wait_for(lambda: stem.lower() in (app.title() or "").lower(), f"the window to switch to {media_name}", 15)
+                self.shared_media = media_name
+            if not app.playing():
+                app.key("space")
+                app.wait_playing()
+            if app not in self.apps:
+                self.apps.append(app)
+            return app
+        if self.shared_app is not None:
+            self.close_shared()
+            self.appdata("seed")
+        app = self.launch(path)
+        app.finish_onboarding()
+        self.shared_app = app
+        self.shared_media = media_name
+        return app
+
+    def close_shared(self):
+        if self.shared_app:
+            self.shared_app.kill()
+            self.shared_app = None
+            self.shared_media = None
 
     def data_dir(self):
         """Where ReVLC keeps history.json: Tauri's app data dir."""
@@ -727,7 +1024,23 @@ class Context:
             if not app.log.closed:
                 app.log.flush()
             path = self.out / "logs" / f"{app.name}.log"
-            text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            if path.exists():
+                raw = path.read_bytes()
+                chunk = raw[app.log_offset:]
+                if app.alive():
+                    # Advance only to the last complete line while running so a
+                    # line being flushed isn't split across two scenarios.
+                    nl = chunk.rfind(b"\n")
+                    if nl >= 0:
+                        chunk = chunk[:nl + 1]
+                        app.log_offset += nl + 1
+                    else:
+                        chunk = b""
+                else:
+                    app.log_offset = len(raw)
+                text = chunk.decode("utf-8", errors="replace")
+            else:
+                text = ""
             for line in text.splitlines():
                 if "keyframe pass failed" in line:
                     previews.append(f"{app.name}: {line.strip()}")
@@ -929,24 +1242,56 @@ def tested(a):
 
 def make_media(ctx):
     m = ctx.media
+    jobs = []
 
-    def ff(out, *args):
+    def queue_ff(out, *args):
         if not out.exists():
             out.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([ctx.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args, "-c:v", "mpeg4", "-q:v", "3", str(out)], check=True)
+            jobs.append([ctx.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *map(str, args), "-c:v", "mpeg4", "-q:v", "3", str(out)])
+
+    def queue_ff_raw(out, *args):
+        if not out.exists():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            jobs.append([ctx.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *map(str, args), str(out)])
 
     # Five minutes: a slow machine (a clean VM) takes longer than a minute
     # over some scenarios, and the clip mustn't end before their checks do.
-    ff(m / "playback.mp4", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-t", "300")
-    ff(m / "second.mp4", "-f", "lavfi", "-i", "smptebars=size=640x360:rate=24", "-t", "40")
-    ff(m / "subtitled.mp4", "-f", "lavfi", "-i", "color=c=0x204060:size=640x360:rate=24", "-t", "60")
+    queue_ff(m / "playback.mp4", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-t", "300")
+    queue_ff(m / "second.mp4", "-f", "lavfi", "-i", "smptebars=size=640x360:rate=24", "-t", "40")
+    queue_ff(m / "subtitled.mp4", "-f", "lavfi", "-i", "color=c=0x204060:size=640x360:rate=24", "-t", "60")
     (m / "subtitled.srt").write_text("1\n00:00:00,000 --> 00:01:00,000\nSUBTITLE CHECK\n", encoding="utf-8")
     (m / "zero.mp4").write_bytes(b"")
     if not (m / "corrupt.mp4").exists():
         (m / "corrupt.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + os.urandom(200_000))
+
+    # Three named chapters.
+    meta = m / "chapters.txt"
+    meta.write_text(";FFMETADATA1\n" + "".join(
+        f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={a * 1000}\nEND={(a + 20) * 1000}\ntitle={n}\n"
+        for a, n in ((0, "Opening"), (20, "Middle part"), (40, "Closing"))), encoding="utf-8")
+    queue_ff_raw(m / "chapters.mp4", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-i", meta, "-map", "0", "-map_metadata", "1",
+                 "-t", "60", "-c:v", "mpeg4", "-q:v", "3")
+    # Two audio tracks and two subtitle tracks, with languages.
+    for lang, text in (("eng", "ENGLISH LINE"), ("fre", "LIGNE FRANCAISE")):
+        (m / f"tracks-{lang}.srt").write_text(f"1\n00:00:00,000 --> 00:01:00,000\n{text}\n", encoding="utf-8")
+    queue_ff_raw(m / "tracks.mkv", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-f", "lavfi", "-i", "sine=frequency=440",
+                 "-f", "lavfi", "-i", "sine=frequency=880", "-i", m / "tracks-eng.srt", "-i", m / "tracks-fre.srt",
+                 "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-map", "4", "-t", "60", "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac",
+                 "-c:s", "srt", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fre",
+                 "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=fre")
+    # An HLS stream, served from a local web server while the suite runs.
+    queue_ff_raw(m / "hls" / "stream.m3u8", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-t", "30", "-c:v", "mpeg4", "-q:v", "3",
+                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_segment_type", "mpegts")
+
+    if jobs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(jobs), os.cpu_count() or 4)) as pool:
+            for fut in [pool.submit(subprocess.run, cmd, stdin=subprocess.DEVNULL, check=True) for cmd in jobs]:
+                fut.result()
+
     for name in ("a.mp4", "b.mp4"):
         (m / "folder").mkdir(exist_ok=True)
-        shutil.copyfile(m / "second.mp4", m / "folder" / name)
+        if not (m / "folder" / name).exists():
+            shutil.copyfile(m / "second.mp4", m / "folder" / name)
     # Over 300 characters with non-ASCII names: Windows' old 260-character
     # limit and Unicode handling both matter here. A fresh Windows has long
     # paths turned off, so no program can use them; keep Unicode only there.
@@ -956,29 +1301,6 @@ def make_media(ctx):
     if not long_file.exists():
         shutil.copyfile(m / "playback.mp4", long_file)
     ctx.long_file = long_file
-    def ff_raw(out, *args):
-        if not out.exists():
-            out.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([ctx.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *map(str, args), str(out)], check=True)
-
-    # Three named chapters.
-    meta = m / "chapters.txt"
-    meta.write_text(";FFMETADATA1\n" + "".join(
-        f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={a * 1000}\nEND={(a + 20) * 1000}\ntitle={n}\n"
-        for a, n in ((0, "Opening"), (20, "Middle part"), (40, "Closing"))), encoding="utf-8")
-    ff_raw(m / "chapters.mp4", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-i", meta, "-map", "0", "-map_metadata", "1",
-           "-t", "60", "-c:v", "mpeg4", "-q:v", "3")
-    # Two audio tracks and two subtitle tracks, with languages.
-    for lang, text in (("eng", "ENGLISH LINE"), ("fre", "LIGNE FRANCAISE")):
-        (m / f"tracks-{lang}.srt").write_text(f"1\n00:00:00,000 --> 00:01:00,000\n{text}\n", encoding="utf-8")
-    ff_raw(m / "tracks.mkv", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-f", "lavfi", "-i", "sine=frequency=440",
-           "-f", "lavfi", "-i", "sine=frequency=880", "-i", m / "tracks-eng.srt", "-i", m / "tracks-fre.srt",
-           "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-map", "4", "-t", "60", "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac",
-           "-c:s", "srt", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fre",
-           "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=fre")
-    # An HLS stream, served from a local web server while the suite runs.
-    ff_raw(m / "hls" / "stream.m3u8", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-t", "30", "-c:v", "mpeg4", "-q:v", "3",
-           "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_segment_type", "mpegts")
     # A playlist file of two items.
     (m / "two.m3u").write_text("#EXTM3U\n" + "".join(f"{m / n}\n" for n in ("playback.mp4", "second.mp4")), encoding="utf-8")
     # A libVLC that can't load: the files exist, so ReVLC tries them, and fails.
@@ -991,7 +1313,8 @@ def make_media(ctx):
     ctx.broken_vlc = broken
 
 
-# Scenarios. Each launches its own app(s) on freshly seeded data.
+# Scenarios. Shared player scenarios reuse one running ReVLC instance when
+# consecutive; isolated scenarios each start on freshly seeded data.
 
 SCENARIOS = []
 # A short set for a quick look on a device: the real-app basics, plus the
@@ -1001,9 +1324,14 @@ QUICK = ("playback", "fullscreen", "resume", "second_instance", "quick_relaunch"
          "stalled_stream", "settings_persist", "new_window")
 
 
-def scenario(fn):
-    SCENARIOS.append(fn)
-    return fn
+def scenario(fn=None, *, shared=False, fresh=False, dirties=False):
+    def wrap(f):
+        f._shared = shared
+        f._fresh = fresh
+        f._dirties = dirties
+        SCENARIOS.append(f)
+        return f
+    return wrap(fn) if fn is not None else wrap
 
 
 @scenario
@@ -1038,19 +1366,19 @@ def onboarding(ctx):
     ctx.check("Get started", lambda: (app.press("Get started"), app.wait_gone("Get started"), app.wait_text("Home"))[-1] and "Home shown", app=app)
 
 
-@scenario
+@scenario(shared=True, fresh=True)
 def playback(ctx):
-    app = ctx.launch(ctx.media / "playback.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("playback.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "Pause button shown", app=app):
         return
     controls = ("Pause", "Seek", "Volume", "Fullscreen", "Settings", "Up next")
+    controls_q = "|".join(controls)
 
     def readable():
         try:
-            wait_for(lambda: all(app.find(l) for l in controls), "the player's controls", 10)
+            wait_for(lambda: (app.read(query=controls_q), all(app.find(l, fresh=False) for l in controls))[-1], "the player's controls", 10)
         except Fail:
-            raise Fail(f"missing: {[l for l in controls if not app.find(l)]}")
+            raise Fail(f"missing: {[l for l in controls if not app.find(l, fresh=False)]}")
         return "all six found"
 
     ctx.check("controls readable", readable, app=app)
@@ -1059,8 +1387,8 @@ def playback(ctx):
     def video():
         if ctx.no_video:
             raise Skip("this runner can't show video")
-        f = colourful(app.shot("playing"))
-        return ensure(f > 0.2, f"only {f:.0%} of the centre shows the test pattern") and f"{f:.0%} of the centre is test pattern"
+        f = wait_for(lambda: (v := colourful(app.shot("playing"))) > 0.2 and v, "the test pattern on screen", 5)
+        return f"{f:.0%} of the centre is test pattern"
 
     ctx.check("video on screen", video, app=app)
 
@@ -1187,12 +1515,7 @@ def playback(ctx):
             ensure(pid == app.pid, f"another window covers the Seek bar: {title!r} (pid {pid})")
 
         def mean_diff(im_a, im_b, box):
-            pa = pixels(im_a.crop(box))
-            pb = pixels(im_b.crop(box))
-            n = min(len(pa), len(pb))
-            if n == 0:
-                return 0.0
-            return sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) for a, b in zip(pa[:n], pb[:n])) / (3 * n)
+            return mean_diff_images(im_a.crop(box), im_b.crop(box))
 
         def tooltip_box(hx, im):
             # .tip.framed sits 24px above .seek, holding a 168×95 preview image above the timestamp row.
@@ -1216,8 +1539,7 @@ def playback(ctx):
                     move_screen(hx + 2.0 + (nudge[0] % 3) * 3.0, hy)
                 im = Image.open(app.shot(shot_name)).convert("RGB")
                 box = tooltip_box(hx + 4.0, im)
-                px = pixels(im.crop(box))
-                sat = sum(max(p) - min(p) > 60 and max(p) > 80 for p in px) / max(1, len(px))
+                sat = saturated_share(im.crop(box), _LUT_GT_60, _LUT_GT_80)
                 diff = mean_diff(base_im, im, box)
                 # The "Making preview" placeholder is near-black monochrome (sat ~ 0),
                 # whereas a decoded testsrc2 preview frame is colourful AND differs from
@@ -1226,7 +1548,7 @@ def playback(ctx):
                     return (sat, diff)
                 return None
 
-            return wait_for(ready, f"visible seek preview tooltip at {int(frac * 100)}%", 30, interval=0.6)
+            return wait_for(ready, f"visible seek preview tooltip at {int(frac * 100)}%", 30, interval=0.35)
 
         was_playing = app.playing()
         try:
@@ -1259,10 +1581,9 @@ def playback(ctx):
     ctx.check("seek previews are made", previews, app=app)
 
 
-@scenario
+@scenario(shared=True)
 def fullscreen(ctx):
-    app = ctx.launch(ctx.media / "playback.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("playback.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
     before = app.bounds()
@@ -1270,10 +1591,10 @@ def fullscreen(ctx):
     def enter_f():
         app.key("f")
         app.wait("Exit fullscreen", button=True, timeout=10)
-        screen = cua("get_screen_size", {})
+        screen = ctx.screen_bounds()
         # Notched MacBooks keep fullscreen windows below the notch strip.
         b = wait_for(lambda: (b := app.bounds()) and b["width"] >= screen["width"] - 2 and b["height"] >= screen["height"] - 60 and b,
-                     f"the window to cover the {screen['width']}×{screen['height']} screen", 10)
+                     f"the window to cover the {screen['width']:g}×{screen['height']:g} screen", 10)
         app.shot("fullscreen")
         return f"{before['width']:g}×{before['height']:g} → {b['width']:g}×{b['height']:g}, the whole screen"
 
@@ -1302,12 +1623,11 @@ def fullscreen(ctx):
     ctx.check("double-click toggles fullscreen", double_click, app=app)
 
 
-@scenario
+@scenario(shared=True)
 def menus(ctx):
     """The native menus and the dialog they open. How the gear menu, focus
     in the dialog and the shortcut list behave are browser tests."""
-    app = ctx.launch(ctx.media / "playback.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("playback.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
 
@@ -1319,7 +1639,7 @@ def menus(ctx):
             app.gear_item("Media information")
             app.click_el(app.find(contains="Media information")[-1])
         # Windows doesn't expose the dialog's heading; its tabs show everywhere.
-        app.wait("Statistics", timeout=8)
+        app.wait("Statistics", timeout=8, query="General|Codec|Statistics")
         tabs = [l for l in ("General", "Codec", "Statistics") if app.find(l, fresh=False)]
         ensure(len(tabs) == 3, f"tabs found: {tabs}")
         app.press("Codec", any_role=True)
@@ -1341,7 +1661,8 @@ def menus(ctx):
     if not MAC:
         def title_menus():
             ensure(app.playing(), "not playing")
-            found = [n for n in TITLE_MENUS if app.find(n, button=True)]
+            app.read(query="|".join(TITLE_MENUS))
+            found = [n for n in TITLE_MENUS if app.find(n, button=True, fresh=False)]
             ensure(len(found) == len(TITLE_MENUS), f"menus while playing: {found or 'none'}")
             return "every menu reachable while playing"
 
@@ -1660,35 +1981,43 @@ def queue(ctx):
     ctx.check("N plays the next one", lambda: (app.key("n"), app.wait("second", timeout=10)) and "playing second.mp4", app=app)
 
 
-@scenario
+@scenario(shared=True)
 def small_window(ctx):
-    app = ctx.launch(ctx.media / "playback.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("playback.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
 
     def fits():
-        b = app.bounds()
-        cua("set_window_frame", {"pid": app.pid, "window_id": app.window_id, "x": b["x"], "y": b["y"], "width": 720, "height": 450})
-        b = settle(app.bounds, "the window to finish resizing")
-        ensure(abs(b["width"] - 720) < 40 and abs(b["height"] - 450) < 40, f"couldn't resize the window: it's {b['width']:g}×{b['height']:g}")
-        app.shot("player-720x450")
-        right, bottom = b["x"] + b["width"], b["y"] + b["height"]
-        missing, outside = [], []
-        # The volume slider stays collapsed until the speaker is hovered; Mute is its button.
-        for label in ("Pause", "Seek", "Mute", "Fullscreen", "Settings", "Up next", "Subtitles"):
-            els = app.find(label)
-            if not els:
-                missing.append(label)
-                continue
-            f = els[0].get("frame")
-            if not f:
-                missing.append(f"{label} (no position)")
-                continue
-            if f["x"] + f["w"] > right + 1 or f["y"] + f["h"] > bottom + 1:
-                outside.append(label)
-        ensure(not missing and not outside, f"missing {missing}, outside the window {outside}")
-        return f"all controls inside {b['width']:g}×{b['height']:g}"
+        orig = app.bounds()
+        try:
+            cua("set_window_frame", {"pid": app.pid, "window_id": app.window_id, "x": orig["x"], "y": orig["y"], "width": 720, "height": 450})
+            b = settle(app.bounds, "the window to finish resizing")
+            ensure(abs(b["width"] - 720) < 40 and abs(b["height"] - 450) < 40, f"couldn't resize the window: it's {b['width']:g}×{b['height']:g}")
+            app.shot("player-720x450")
+            right, bottom = b["x"] + b["width"], b["y"] + b["height"]
+            missing, outside = [], []
+            # The volume slider stays collapsed until the speaker is hovered; Mute is its button.
+            labels = ("Pause", "Seek", "Mute", "Fullscreen", "Settings", "Up next", "Subtitles")
+            app.read(query="|".join(labels))
+            for label in labels:
+                els = app.find(label, fresh=False)
+                if not els:
+                    missing.append(label)
+                    continue
+                f = els[0].get("frame")
+                if not f:
+                    missing.append(f"{label} (no position)")
+                    continue
+                if f["x"] + f["w"] > right + 1 or f["y"] + f["h"] > bottom + 1:
+                    outside.append(label)
+            ensure(not missing and not outside, f"missing {missing}, outside the window {outside}")
+            return f"all controls inside {b['width']:g}×{b['height']:g}"
+        finally:
+            try:
+                cua("set_window_frame", {"pid": app.pid, "window_id": app.window_id, "x": orig["x"], "y": orig["y"], "width": orig["width"], "height": orig["height"]})
+                settle(app.bounds, "the window to restore its size")
+            except Exception:
+                pass
 
     ctx.check("controls fit a 720×450 window", fits, app=app)
 
@@ -1703,7 +2032,7 @@ def subtitles(ctx):
     def tracks():
         """Opens the Subtitles menu and returns its track items."""
         app.press("Subtitles", lowest=True)  # the player's button, not the title bar's menu
-        wait_for(lambda: app.find("Off"), "the Subtitles menu", 5)
+        wait_for(lambda: app.find("Off", query="Off|Track"), "the Subtitles menu", 5)
         return [e for e in app.elements if (e.get("label") or "").startswith("Track")]
 
     def listed():
@@ -1718,13 +2047,13 @@ def subtitles(ctx):
         im = Image.open(app.shot(name)).convert("RGB")
         w, h = im.size
         band = im.crop((w // 6, int(h * 0.6), 5 * w // 6, int(h * 0.95)))
-        return sum(min(p) > 200 for p in pixels(band))
+        return white_pixel_count(band)
 
     def drawn():
         if ctx.no_video:
             raise Skip("this runner can't show video")
-        white = white_text("subtitle")
-        return ensure(white > 200, f"only {white} white pixels where the subtitle goes") and f"{white} white pixels of subtitle text"
+        white = wait_for(lambda: (w := white_text("subtitle")) > 200 and w, "subtitle text on the picture", 5)
+        return f"{white} white pixels of subtitle text"
 
     ctx.check("the subtitle is drawn", drawn, app=app)
 
@@ -1762,28 +2091,28 @@ def frame_pair(app, name):
         app.press("Pause")
         app.wait("Play", button=True, timeout=5)
     shots = iter(range(20))
-    settle(lambda: pixels(centre(app.shot(f"{name}-{next(shots)}"))), "the picture to hold still", 8)
+    settle(lambda: centre(app.shot(f"{name}-{next(shots)}")).tobytes(), "the picture to hold still", 8)
     return app.shot(name)
 
 
 def mean_rgb_diff(a, b, invert=False):
-    pa, pb = pixels(centre(a)), pixels(centre(b))
-    n = min(len(pa), len(pb))
-    f = (lambda x: 255 - x) if invert else (lambda x: x)
-    return sum(abs(f(x[i]) - y[i]) for x, y in zip(pa[:n], pb[:n]) for i in range(3)) / (3 * n)
+    ca, cb = centre(a), centre(b)
+    if invert:
+        ca = ImageChops.invert(ca)
+    return mean_diff_images(ca, cb)
 
 
-@scenario
+@scenario(shared=True, dirties=True)
 def effects(ctx):
-    app = ctx.launch(ctx.media / "playback.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("playback.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
 
     def opens():
         app.gear_item("Effects and filters")
         app.click_el(app.find(contains="Effects and filters")[-1])
-        wait_for(lambda: all(app.find(t, fresh=False) or app.find(t) for t in ("Equaliser", "Colour", "Overlays")), "the effects tabs", 8)
+        wait_for(lambda: (app.read(query="Equaliser|Colour|Overlays"), all(app.find(t, fresh=False) for t in ("Equaliser", "Colour", "Overlays")))[-1],
+                 "the effects tabs", 8)
         return "Equaliser, Audio, Colour, Video and Overlays tabs"
 
     if not ctx.check("panel opens from the gear menu", opens, app=app):
@@ -1836,10 +2165,9 @@ def effects(ctx):
     ctx.check("filters stay on for the next file", stays_on, app=app)
 
 
-@scenario
+@scenario(shared=True)
 def playback_controls(ctx):
-    app = ctx.launch(ctx.media / "playback.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("playback.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
 
@@ -1915,7 +2243,9 @@ def playback_controls(ctx):
         app.click_el(app.find(contains="Sleep timer")[0])
         choice = wait_for(lambda: [e for e in app.read() if (e.get("label") or "").endswith("minutes")], "sleep timer choices", 5)[0]
         app.click_el(choice)
-        app.close_menus()
+        # On the Sleep timer sub-page, Escape closes the gear menu.
+        app.key("escape")
+        app.wait_gone(choice["label"], timeout=5)
         badge = wait_for(lambda: app.find(contains="Turn off", button=True), "the sleep timer badge", 5)[0]
         app.click_el(badge)
         wait_for(lambda: not app.find(contains="Turn off", button=True), "the badge to clear", 5)
@@ -1924,10 +2254,9 @@ def playback_controls(ctx):
     ctx.check("Sleep timer", sleep_timer, app=app)
 
 
-@scenario
+@scenario(shared=True)
 def chapters(ctx):
-    app = ctx.launch(ctx.media / "chapters.mp4")
-    app.finish_onboarding()
+    app = ctx.get_player("chapters.mp4")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
     ctx.check("gear menu lists chapters", lambda: app.gear_item("Chapters") and (app.close_menus() or "Chapters shown"), app=app)
@@ -1941,10 +2270,9 @@ def chapters(ctx):
     ctx.check("Shift+N goes to the next chapter", next_chapter, app=app)
 
 
-@scenario
+@scenario(shared=True)
 def tracks(ctx):
-    app = ctx.launch(ctx.media / "tracks.mkv")
-    app.finish_onboarding()
+    app = ctx.get_player("tracks.mkv")
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
 
@@ -1960,7 +2288,7 @@ def tracks(ctx):
 
     def subs():
         app.press("Subtitles", lowest=True)  # the player's button, not the title bar's menu
-        wait_for(lambda: app.find("Off"), "the Subtitles menu", 5)
+        wait_for(lambda: app.find("Off", query="Off|Track|eng|fre"), "the Subtitles menu", 5)
         names = [e.get("label") for e in app.elements if "eng" in (e.get("label") or "").lower() or "fre" in (e.get("label") or "").lower()
                  or (e.get("label") or "").startswith("Track")]
         app.key("escape")
@@ -2162,12 +2490,13 @@ def new_window(ctx):
     def cascades():
         b = new["bounds"]
         ensure(b["x"] > first["x"] and b["y"] > first["y"], f"not stepped down and right: first at {first}, new at {b}")
-        screen = cua("get_screen_size", {})
-        inside = lambda r: r["x"] >= 0 and r["y"] >= 0 and r["x"] + r["width"] <= screen["width"] + 1 and r["y"] + r["height"] <= screen["height"] + 1
+        screen = ctx.screen_bounds()
+        sx, sy = screen["x"], screen["y"]
+        inside = lambda r: r["x"] >= sx and r["y"] >= sy and r["x"] + r["width"] <= sx + screen["width"] + 1 and r["y"] + r["height"] <= sy + screen["height"] + 1
         # Only judged when the first window is on this screen (a device run
         # may use another display).
         if inside(first):
-            ensure(inside(b), f"runs off the {screen['width']}×{screen['height']} screen: {b}")
+            ensure(inside(b), f"runs off the {screen['width']:g}×{screen['height']:g} screen: {b}")
         return f"({first['x']:g}, {first['y']:g}) → ({b['x']:g}, {b['y']:g}), {b['width']:g}×{b['height']:g}"
 
     ctx.check("the new window steps down and right, on screen", cascades, app=app)
@@ -2195,7 +2524,10 @@ def serve_media(ctx):
                 m = re.search(r"(\d+)\.ts$", self.path)
                 if m and int(m.group(1)) >= 2:
                     ctx.release.wait(120)
-            super().do_GET()
+            try:
+                super().do_GET()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(ctx.media)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -2241,6 +2573,7 @@ def main():
     ap.add_argument("--installer", type=Path, help="the installer under test, for its checksum in the report")
     ap.add_argument("--media-cache", type=Path, help="where generated media is kept between runs")
     ap.add_argument("--any-cua", action="store_true", help="allow a Cua Driver other than scripts/qa/cua-version.txt")
+    ap.add_argument("--virtual-display", action="store_true", help="macOS: create a virtual display so windows stay off the user's screen")
     ap.add_argument("app", nargs="+")
     a = ap.parse_args()
     a.out = a.out.resolve()
@@ -2266,18 +2599,33 @@ def main():
     print("Testing: " + "; ".join(f"{k} {v}" for k, v in ctx.tested.items()), flush=True)
     make_media(ctx)
     serve_media(ctx)
+    if a.virtual_display and MAC:
+        ctx.virtual_display = cua("agent_display", {"action": "create", "width": 1280, "height": 800, "name": "Agent Test Display"})
+        print(f"Virtual display {ctx.virtual_display.get('display_id')} at ({ctx.virtual_display.get('x')}, {ctx.virtual_display.get('y')})", flush=True)
     # A backup that wasn't restored is from a run cut short: it holds your
     # data, and what's in the data folders now is test data. Keep it.
     if not (ctx.out / "backup/manifest.json").exists():
         ctx.appdata("backup")
+    # Order selected scenarios so shared player scenarios run contiguously
+    # (fresh-start first, clean shared next, state-dirtying last).
+    selected = [fn for fn in SCENARIOS if not only or fn.__name__ in only]
+    shared_fns = [fn for fn in selected if fn._shared]
+    shared_fns.sort(key=lambda f: (0 if f._fresh else 2 if f._dirties else 1))
+    isolated_fns = [fn for fn in selected if not fn._shared]
+    ordered = ([fn for fn in isolated_fns if fn.__name__ == "onboarding"]
+               + shared_fns
+               + [fn for fn in isolated_fns if fn.__name__ != "onboarding"])
     started = time.monotonic()
     try:
-        for fn in SCENARIOS:
-            if only and fn.__name__ not in only:
-                continue
+        for idx, fn in enumerate(ordered):
             ctx.scenario = fn.__name__
             print(f"== {ctx.scenario}", flush=True)
-            ctx.appdata("seed")
+            keep_shared = (fn._shared and not fn._fresh and ctx.shared_app is not None
+                           and ctx.shared_app.alive() and ctx.shared_app.window_id)
+            if not keep_shared:
+                ctx.close_shared()
+                ctx.appdata("seed")
+            before_results = len(ctx.results)
             try:
                 fn(ctx)
             except Exception as e:
@@ -2285,12 +2633,31 @@ def main():
                                     "detail": f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}", "known_bug": None, "seconds": 0})
                 print(f"  [FAIL ] scenario crashed: {e}", flush=True)
             finally:
+                scenario_failed = any(r["status"] in ("fail", "error") for r in ctx.results[before_results:])
+                next_fn = ordered[idx + 1] if idx + 1 < len(ordered) else None
+                can_keep = (fn._shared and not fn._dirties and not scenario_failed
+                            and next_fn is not None and next_fn._shared and not next_fn._fresh
+                            and ctx.shared_app is not None and ctx.shared_app.alive())
                 apps = ctx.apps
                 for app in apps:
+                    if can_keep and app is ctx.shared_app:
+                        continue
                     app.kill()
-                ctx.apps = []
+                before_logs = len(ctx.results)
                 ctx.check_logs(apps)
+                logs_failed = any(r["status"] in ("fail", "error") for r in ctx.results[before_logs:])
+                if not can_keep or logs_failed:
+                    ctx.close_shared()
+                    can_keep = False
+                ctx.apps = [ctx.shared_app] if can_keep else []
     finally:
+        ctx.close_shared()
+        if ctx.virtual_display and ctx.virtual_display.get("display_id") is not None:
+            try:
+                cua("agent_display", {"action": "remove", "display_id": ctx.virtual_display["display_id"]})
+            except RuntimeError:
+                pass
+        _cua_client.close()
         try:
             ctx.appdata("restore")
         except Exception as e:

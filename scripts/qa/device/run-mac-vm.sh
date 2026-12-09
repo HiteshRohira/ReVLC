@@ -73,7 +73,7 @@ vssh 'set -e; m=$(mktemp -d); hdiutil attach -nobrowse -readonly -mountpoint "$m
       defaults read /Applications/ReVLC.app/Contents/Info.plist CFBundleShortVersionString' | tee "$run/version.txt"
 
 # Cua's daemon, in the logged-in session, with the grants made by hand.
-vssh 'open -n -g /Applications/CuaDriver.app --args serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay'
+vssh '~/.local/bin/cua-driver stop >/dev/null 2>&1 || true; for _ in 1 2 3 4 5 6 7 8 9 10; do ~/.local/bin/cua-driver status >/dev/null 2>&1 || break; sleep 0.5; done; open -n -g /Applications/CuaDriver.app --args serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay --glide-ms 0 --dwell-ms 0'
 cua_up=""
 for _ in {1..30}; do vssh '~/.local/bin/cua-driver status' >/dev/null 2>&1 && { cua_up=1; break; }; sleep 2; done
 [[ -n "$cua_up" ]] || { echo "Cua Driver's daemon didn't start in the VM." >&2; exit 1; }

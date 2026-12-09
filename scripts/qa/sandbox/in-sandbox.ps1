@@ -36,7 +36,7 @@ if (-not $installer) { throw "No installer in $Share" }
 
 # Cua's daemon, in this session.
 $ErrorActionPreference = "Continue"
-Start-Process "$Tools\cua-driver\cua-driver.exe" -ArgumentList "serve" -WindowStyle Hidden -WorkingDirectory $env:USERPROFILE
+Start-Process "$Tools\cua-driver\cua-driver.exe" -ArgumentList "serve", "--permission-mode", "unrestricted", "--dangerously-bypass-approvals", "--no-overlay", "--glide-ms", "0", "--dwell-ms", "0" -WindowStyle Hidden -WorkingDirectory $env:USERPROFILE
 foreach ($i in 1..30) { Start-Sleep 1; & cua-driver status *> $null; if ($LASTEXITCODE -eq 0) { break } }
 $ErrorActionPreference = "Stop"
 "Cua Driver: $(& cua-driver --version)" | Set-Content $result
