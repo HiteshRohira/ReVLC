@@ -7,8 +7,9 @@
 
 Each scenario launches the built app on generated media, drives its real
 window through Cua (the accessibility tree, clicks and key presses) and checks
-what it shows. Every scenario starts from freshly seeded app data with
-analytics off (scripts/qa/appdata.py), so the data dirs are backed up first
+what it shows. Isolated scenarios start from freshly seeded app data with
+analytics off (scripts/qa/appdata.py), while consecutive compatible playback
+scenarios reuse one running player window; the data dirs are backed up first
 and restored at the end. Every check runs even after another fails.
 
 --no-video skips the picture checks, for runners that can't show video
@@ -96,7 +97,15 @@ class Skip(Exception):
     pass
 
 
-DAEMON_GONE = ("daemon is not running", "closed connection without response")
+DAEMON_GONE = (
+    "daemon is not running",
+    "closed connection without response",
+    "connection refused",
+    "connection reset",
+    "broken pipe",
+    "daemon unavailable",
+    "failed to connect",
+)
 
 # App log lines that mean something went wrong, whatever the scenario.
 # libVLC logs many harmless "error" lines (a corrupt file, a stream format
@@ -161,8 +170,8 @@ class CuaClient:
 
     def _read_loop(self, proc, q):
         try:
-            for line in proc.stdout:
-                line = line.strip()
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 try:
@@ -204,8 +213,9 @@ class CuaClient:
             # On Windows/Linux, bare `cua-driver mcp` starts its own runtime
             # rather than attaching to `serve`; require a detected socket.
             raise RuntimeError("daemon is not running (no socket from cua-driver status)")
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding="utf-8", errors="replace")
+        # Binary pipes with explicit UTF-8 + LF avoid CRLF issues on Windows,
+        # and DEVNULL prevents an undrained stderr pipe from ever blocking.
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         q = queue_mod.Queue()
         t = threading.Thread(target=self._read_loop, args=(proc, q), daemon=True)
         t.start()
@@ -215,14 +225,14 @@ class CuaClient:
             "capabilities": {},
             "clientInfo": {"name": "revlc-cua-suite", "version": "1"},
         }, timeout=15)
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
         proc.stdin.flush()
 
     def _rpc(self, method, params, timeout=60):
         rid = self.next_id
         self.next_id += 1
         try:
-            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+            self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
         except OSError as e:
             self.close()
@@ -239,13 +249,8 @@ class CuaClient:
                 self.close()
                 raise RuntimeError(f"timed out after {timeout} s waiting for Cua Driver")
             if msg is None:
-                err = ""
-                try:
-                    err = self.proc.stderr.read() if self.proc and self.proc.stderr else ""
-                except Exception:
-                    pass
                 self.close()
-                raise RuntimeError(f"closed connection without response: {err.strip()[:300]}")
+                raise RuntimeError("closed connection without response")
             if msg.get("id") == rid:
                 return msg
 
@@ -301,14 +306,15 @@ def cua(tool, args, shot=None, timeout=60, retry=True):
         return _cua_client.call_mcp(tool, args, shot, timeout)
     except RuntimeError as err:
         message = str(err)
-        if retry and "session has ended" in message:
+        low = message.lower()
+        if retry and "session has ended" in low:
             try:
                 _cua_client.call_mcp("start_session", {}) if not _cua_client.use_cli else _cua_cli("start_session", {})
             except RuntimeError:
                 pass
             return cua(tool, args, shot, timeout, retry=False)
         restart = os.environ.get("CUA_DAEMON_RESTART")
-        if retry and restart and any(m in message for m in DAEMON_GONE):
+        if retry and restart and any(m in low for m in DAEMON_GONE):
             # The daemon can crash on a hosted runner; Cua's own CI restarts
             # it with a watchdog. Restart it once and retry the call.
             print(f"  (Cua daemon gone during {tool}; restarting it)", flush=True)
@@ -382,6 +388,8 @@ _LUT_GT_200 = [255 if i > 200 else 0 for i in range(256)]
 
 def saturated_share(im, diff_lut=_LUT_GT_100, max_lut=_LUT_GT_150):
     """Share of RGB pixels matching (max-min > d) and (max > m), in Pillow C."""
+    if im.width == 0 or im.height == 0:
+        return 0.0
     r, g, b = im.convert("RGB").split()
     mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
     mn = ImageChops.darker(ImageChops.darker(r, g), b)
@@ -397,6 +405,8 @@ def colourful(path):
 
 def white_pixel_count(im):
     """Count of pixels with all RGB channels > 200, in Pillow C."""
+    if im.width == 0 or im.height == 0:
+        return 0
     r, g, b = im.convert("RGB").split()
     mn = ImageChops.darker(ImageChops.darker(r, g), b)
     return int(round(ImageStat.Stat(mn.point(_LUT_GT_200)).sum[0] / 255.0))
@@ -407,6 +417,8 @@ def mean_diff_images(im_a, im_b):
     if im_a.size != im_b.size:
         w, h = min(im_a.width, im_b.width), min(im_a.height, im_b.height)
         im_a, im_b = im_a.crop((0, 0, w, h)), im_b.crop((0, 0, w, h))
+    if im_a.width == 0 or im_a.height == 0:
+        return 0.0
     return sum(ImageStat.Stat(ImageChops.difference(im_a, im_b)).mean) / 3.0
 
 
@@ -435,7 +447,9 @@ class App:
             self.proc, self.pid = None, pid
         else:
             e = dict(os.environ, REVLC_VLC_ARGS="--no-audio")
-            if ctx.scenario != "onboarding":
+            if ctx.scenario == "onboarding":
+                e.pop("REVLC_SKIP_ONBOARDING", None)
+            else:
                 e.setdefault("REVLC_SKIP_ONBOARDING", "1")
             if env:
                 e.update(env)
@@ -658,11 +672,29 @@ class App:
         """The first button after the element named `label`: the control in
         a row whose name isn't linked to it (the shortcut list)."""
         els = self.read(window_id)
-        idx = [i for i, e in enumerate(els) if e.get("label") == label and not is_button(e)]
-        ensure(idx, f'no "{label}"')
-        for e in els[idx[0] + 1:]:
-            if is_button(e):
-                return e
+        matches = [(i, e) for i, e in enumerate(els) if e.get("label") == label and not is_button(e)]
+        ensure(matches, f'no "{label}"')
+        idx, target = matches[0]
+        # Prefer the standard element-order scan when `label` is in `elements`.
+        if "element_index" in target:
+            for e in els[idx + 1:]:
+                if is_button(e):
+                    return e
+        # If `label` came back in Cua 0.73+ `observations` (appended after
+        # `elements`), match the button in the same parent container or row.
+        parent = target.get("parent_index")
+        if parent is not None:
+            siblings = [e for e in els if is_button(e) and e.get("parent_index") == parent]
+            if siblings:
+                return siblings[0]
+        tf = target.get("frame")
+        if tf and tf.get("h"):
+            ty = tf["y"] + tf["h"] / 2
+            row = [e for e in els if is_button(e) and (f := e.get("frame")) and f.get("h")
+                   and abs((f["y"] + f["h"] / 2) - ty) <= max(tf["h"], f["h"]) and f["x"] >= tf["x"]]
+            if row:
+                row.sort(key=lambda e: e["frame"]["x"])
+                return row[0]
         raise Fail(f'no button after "{label}"')
 
     def reveal(self, label, window_id):
@@ -701,7 +733,7 @@ class App:
             except RuntimeError as e:
                 if "element_bounds_unavailable" not in str(e):
                     raise
-        by_index = {e["element_index"]: e for e in self.elements}
+        by_index = {e["element_index"]: e for e in self.elements if "element_index" in e}
         parent = by_index.get(els[0].get("parent_index"))
         while parent and not (parent.get("frame") or {}).get("w"):
             parent = by_index.get(parent.get("parent_index"))
@@ -949,7 +981,9 @@ class Context:
             if app not in self.apps:
                 self.apps.append(app)
             return app
-        self.close_shared()
+        if self.shared_app is not None:
+            self.close_shared()
+            self.appdata("seed")
         app = self.launch(path)
         app.finish_onboarding()
         self.shared_app = app
@@ -993,7 +1027,17 @@ class Context:
             if path.exists():
                 raw = path.read_bytes()
                 chunk = raw[app.log_offset:]
-                app.log_offset = len(raw)
+                if app.alive():
+                    # Advance only to the last complete line while running so a
+                    # line being flushed isn't split across two scenarios.
+                    nl = chunk.rfind(b"\n")
+                    if nl >= 0:
+                        chunk = chunk[:nl + 1]
+                        app.log_offset += nl + 1
+                    else:
+                        chunk = b""
+                else:
+                    app.log_offset = len(raw)
                 text = chunk.decode("utf-8", errors="replace")
             else:
                 text = ""
@@ -1241,7 +1285,7 @@ def make_media(ctx):
 
     if jobs:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(jobs), os.cpu_count() or 4)) as pool:
-            for fut in [pool.submit(subprocess.run, cmd, check=True) for cmd in jobs]:
+            for fut in [pool.submit(subprocess.run, cmd, stdin=subprocess.DEVNULL, check=True) for cmd in jobs]:
                 fut.result()
 
     for name in ("a.mp4", "b.mp4"):
@@ -2599,10 +2643,13 @@ def main():
                     if can_keep and app is ctx.shared_app:
                         continue
                     app.kill()
-                if not can_keep:
-                    ctx.close_shared()
-                ctx.apps = [ctx.shared_app] if can_keep else []
+                before_logs = len(ctx.results)
                 ctx.check_logs(apps)
+                logs_failed = any(r["status"] in ("fail", "error") for r in ctx.results[before_logs:])
+                if not can_keep or logs_failed:
+                    ctx.close_shared()
+                    can_keep = False
+                ctx.apps = [ctx.shared_app] if can_keep else []
     finally:
         ctx.close_shared()
         if ctx.virtual_display and ctx.virtual_display.get("display_id") is not None:

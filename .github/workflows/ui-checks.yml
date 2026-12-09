@@ -179,7 +179,7 @@ jobs:
           # The commit under test, for the report (not the PR's merge commit).
           REVLC_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           # The suite runs this if Cua's daemon dies mid-run.
-          CUA_DAEMON_RESTART: cua-driver stop >/dev/null 2>&1 || true; cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay --glide-ms 0 --dwell-ms 0 >/dev/null 2>&1 &
+          CUA_DAEMON_RESTART: cua-driver stop >/dev/null 2>&1 || true; for _ in {1..10}; do cua-driver status >/dev/null 2>&1 || break; sleep 0.5; done; cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay --glide-ms 0 --dwell-ms 0 >/dev/null 2>&1 &
           SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p "$RUNNER_TEMP/run/logs"
@@ -188,8 +188,9 @@ jobs:
           xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash -c '
             set -euo pipefail
             run="$RUNNER_TEMP/run"
-            # Stop any daemon the installer started outside Xvfb/D-Bus.
+            # Stop any daemon the installer started outside Xvfb/D-Bus and wait for it to exit.
             cua-driver stop >/dev/null 2>&1 || true
+            for _ in {1..10}; do cua-driver status >/dev/null 2>&1 || break; sleep 0.5; done
             openbox >"$run/logs/openbox.log" 2>&1 &
             xcompmgr >"$run/logs/compositor.log" 2>&1 &
             cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals --no-overlay --glide-ms 0 --dwell-ms 0 >"$run/logs/cua-serve.log" 2>&1 &
