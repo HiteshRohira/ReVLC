@@ -178,7 +178,7 @@ class CuaClient:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if "id" in msg:
+                if "id" in msg and "method" not in msg:
                     q.put(msg)
         except Exception:
             pass
@@ -206,13 +206,12 @@ class CuaClient:
     def _connect(self):
         self.close()
         sock = self._detect_socket()
-        cmd = ["cua-driver", "mcp"]
-        if sock:
-            cmd += ["--socket", sock]
-        elif not MAC:
-            # On Windows/Linux, bare `cua-driver mcp` starts its own runtime
-            # rather than attaching to `serve`; require a detected socket.
+        if not sock:
+            # Require a running daemon on every platform: bare `cua-driver mcp`
+            # starts its own runtime (or launches CuaDriver.app in standard
+            # mode on macOS) instead of attaching to the configured daemon.
             raise RuntimeError("daemon is not running (no socket from cua-driver status)")
+        cmd = ["cua-driver", "mcp", "--socket", sock]
         # Binary pipes with explicit UTF-8 + LF avoid CRLF issues on Windows,
         # and DEVNULL prevents an undrained stderr pipe from ever blocking.
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -634,14 +633,14 @@ class App:
         return items[0]["label"]
 
     def _menu_open(self):
-        if self.find(contains="Playback speed"):
-            return True
-        # Match only an open in-app popup menu container, never macOS's native
-        # menu bar (AXMenuBar / AXMenuBarItem) or toolbar buttons.
-        return any(
-            (e.get("role") or "").lower() in ("menu", "axmenu") and e.get("in_web_content")
-            for e in self.read(query="Settings|Subtitles|Sleep timer")
-        )
+        # Match only the root gear menu or an open in-app popup menu container,
+        # never native menu bars (AXMenuBar / AXMenuBarItem) or toolbar buttons.
+        for e in self.read(query="Playback speed|Settings|Subtitles"):
+            if "playback speed" in (e.get("label") or "").lower():
+                return True
+            if (e.get("role") or "").lower() in ("menu", "axmenu") and e.get("in_web_content"):
+                return True
+        return False
 
     def close_menus(self):
         if self._menu_open():
@@ -1627,6 +1626,7 @@ def fullscreen(ctx):
         settle(app.bounds, "the window to finish entering fullscreen", 10)
         app.double_click_centre()
         app.wait("Fullscreen", button=True, timeout=10)
+        settle(app.bounds, "the window to finish leaving fullscreen", 10)
         return "double-click entered and left fullscreen"
 
     ctx.check("double-click toggles fullscreen", double_click, app=app)
@@ -1960,11 +1960,32 @@ def paths_and_folders(ctx):
         app.press("Back to home")
         app.wait_text("Videos", timeout=10)
         # The count sits in the Videos button: in its name ("Videos 2"), or
-        # on some platforms as its own element right after it.
+        # as a child / observation inside the Videos button's row (Cua 0.73+
+        # places display-only text in observations after interactive elements).
         els = app.read()
         label = lambda e: (e.get("label") or e.get("value") or "").strip()
-        counts = [label(e).removeprefix("Videos").strip() or (label(els[i + 1]) if i + 1 < len(els) else "")
-                  for i, e in enumerate(els) if label(e).startswith("Videos")]
+        counts = []
+        for i, e in enumerate(els):
+            lab = label(e)
+            if not lab.startswith("Videos"):
+                continue
+            rest = lab.removeprefix("Videos").strip()
+            if rest:
+                counts.append(rest)
+                continue
+            if i + 1 < len(els) and label(els[i + 1]).isdigit():
+                counts.append(label(els[i + 1]))
+            idx = e.get("element_index")
+            if idx is not None:
+                counts.extend(label(c) for c in els if c.get("parent_index") == idx and label(c).isdigit())
+            ef = e.get("frame")
+            if ef and ef.get("w") and ef.get("h"):
+                counts.extend(
+                    label(c) for c in els
+                    if c is not e and label(c).isdigit() and (cf := c.get("frame")) and cf.get("w") and cf.get("h")
+                    and ef["x"] - 4 <= cf["x"] and cf["x"] + cf["w"] <= ef["x"] + ef["w"] + 4
+                    and ef["y"] - 4 <= cf["y"] and cf["y"] + cf["h"] <= ef["y"] + ef["h"] + 4
+                )
         ensure("2" in counts, f"Videos doesn't show the folder's 2 files (count: {counts or 'no Videos button'})")
         return "the folder is in the library"
 
@@ -2608,9 +2629,6 @@ def main():
     print("Testing: " + "; ".join(f"{k} {v}" for k, v in ctx.tested.items()), flush=True)
     make_media(ctx)
     serve_media(ctx)
-    if a.virtual_display and MAC:
-        ctx.virtual_display = cua("agent_display", {"action": "create", "width": 1280, "height": 800, "name": "Agent Test Display"})
-        print(f"Virtual display {ctx.virtual_display.get('display_id')} at ({ctx.virtual_display.get('x')}, {ctx.virtual_display.get('y')})", flush=True)
     # A backup that wasn't restored is from a run cut short: it holds your
     # data, and what's in the data folders now is test data. Keep it.
     if not (ctx.out / "backup/manifest.json").exists():
@@ -2626,6 +2644,9 @@ def main():
                + [fn for fn in isolated_fns if fn.__name__ != "onboarding"])
     started = time.monotonic()
     try:
+        if a.virtual_display and MAC:
+            ctx.virtual_display = cua("agent_display", {"action": "create", "width": 1280, "height": 800, "name": "Agent Test Display"})
+            print(f"Virtual display {ctx.virtual_display.get('display_id')} at ({ctx.virtual_display.get('x')}, {ctx.virtual_display.get('y')})", flush=True)
         for idx, fn in enumerate(ordered):
             ctx.scenario = fn.__name__
             print(f"== {ctx.scenario}", flush=True)
