@@ -151,27 +151,27 @@
     margin-top: 6px;
   }
   /* A short window (the smallest is 720×450): closer together, so the
-     last note still fits. */
+     last note still fits on Windows, macOS and Linux. */
   @media (max-height: 540px) {
     h1 {
-      font-size: 28px;
+      font-size: 26px;
     }
     .lede {
-      margin: 6px 0 18px;
+      margin: 4px 0 14px;
     }
     .preview {
-      height: 96px;
-      padding: 14px 18px;
+      height: 84px;
+      padding: 12px 16px;
     }
     .label {
-      padding: 10px 16px;
+      padding: 8px 14px;
     }
     .go {
-      margin-top: 18px;
-      padding: 10px 34px;
+      margin-top: 14px;
+      padding: 9px 32px;
     }
     .note {
-      margin-top: 10px;
+      margin-top: 8px;
     }
   }
 </style>
