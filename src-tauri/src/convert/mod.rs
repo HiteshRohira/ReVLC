@@ -256,7 +256,9 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     files::sweep(folder);
     let part = Part(files::temporary(folder)?);
     let output = profile.container.mux(Module::new("std").chain("access", &[Module::new("file").flag("no-format")])).text("dst", part.0.to_string_lossy());
-    let modules: Vec<Module> = profile.transcode().into_iter().chain([output]).collect();
+    let shape = source.and_then(|tracks| tracks.iter().find(|t| t.kind == "video"));
+    let fitted = shape.map_or_else(|| profile.clone(), |shape| profile.clone().fitted(shape));
+    let modules: Vec<Module> = fitted.transcode().into_iter().chain([output]).collect();
     let mut options = item.options.clone();
     options.extend(job_options());
     options.extend(direct(&item.uri));
@@ -313,7 +315,11 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
         _ => format!("The {what} couldn't be converted to this format"),
     };
     // Without a look at the source, either will do.
-    let (video, audio) = (count(&made, "video"), count(&made, "audio"));
+    let (mut video, mut audio) = (count(&made, "video"), count(&made, "audio"));
+    // libVLC doesn't list an MPEG-PS file's tracks until it plays.
+    if profile.container == Container::Ps {
+        (video, audio) = (usize::from(wants_video), usize::from(wants_audio));
+    }
     if video == 0 && wants_video && (source.is_some() || audio == 0) {
         return Err(Failure::Error(missing("video", profile.video.mode)));
     }
