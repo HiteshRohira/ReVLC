@@ -18,7 +18,7 @@ const MAX_TEXT: usize = 64 * 1024;
 /// Elements inside each other. Real feeds have about six.
 const MAX_DEPTH: usize = 256;
 /// Markup errors to read past before giving up on the rest.
-const MAX_ERRORS: usize = 200;
+pub const MAX_ERRORS: usize = 200;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -106,7 +106,7 @@ pub fn parse(bytes: &[u8], charset: Option<&str>, base: &Url) -> Result<Feed, St
                     append(text, &format!("<{name}>"));
                 } else {
                     root.get_or_insert_with(|| name.clone());
-                    if matches!(name.as_str(), "item" | "entry") && item.is_none() {
+                    if matches!(name.as_str(), "item" | "entry") && item.is_none() && !empty {
                         item = Some(Draft::default());
                     } else {
                         let parent = stack.last().map_or("", String::as_str);
@@ -590,7 +590,7 @@ mod tests {
     fn an_rss_feed_with_itunes_tags() {
         let feed = read(
             r#"<?xml version="1.0" encoding="UTF-8"?>
-            <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+            <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><item/>
               <title>Q&amp;amp;A &#8212; the show</title>
               <image><url>https://example.org/small.jpg</url><title>Not the title</title></image>
               <itunes:image href="/art.jpg?a=1&amp;b=2"/>

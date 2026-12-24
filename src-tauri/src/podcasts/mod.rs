@@ -34,8 +34,8 @@ const MAX_ANSWER: usize = 8 * 1024 * 1024;
 const FRESH: Duration = Duration::from_secs(10 * 60);
 /// How long feeds and artwork that were only looked at are kept.
 const KEEP_UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// Artwork is saved at most this wide: twice the size it's shown at.
-const ARTWORK_WIDTH: u32 = 400;
+/// Artwork is saved at most this wide and high: twice the size it's shown at.
+const ARTWORK_SIZE: u32 = 400;
 
 const OFFLINE: &str = "Couldn't reach that address. Check it and your internet connection";
 
@@ -269,6 +269,12 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())
 }
 
+/// When each feed was last fetched, by its address.
+fn checked() -> MutexGuard<'static, HashMap<String, Instant>> {
+    static CHECKED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CHECKED.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Brings the cached copy of a feed up to date. Returns whether it changed,
 /// and what the feed says about itself now.
 async fn refresh(cache_dir: PathBuf, url: String) -> Result<(bool, Subscription), String> {
@@ -413,7 +419,7 @@ fn save_artwork(bytes: &[u8], out: &Path) -> Res {
     (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(8_000), Some(8_000), Some(256 * 1024 * 1024));
     reader.limits(limits);
     let picture = reader.decode().map_err(|e| e.to_string())?;
-    let picture = if picture.width() > ARTWORK_WIDTH { picture.thumbnail(ARTWORK_WIDTH, ARTWORK_WIDTH) } else { picture };
+    let picture = if picture.width().max(picture.height()) > ARTWORK_SIZE { picture.thumbnail(ARTWORK_SIZE, ARTWORK_SIZE) } else { picture };
     std::fs::create_dir_all(out.parent().unwrap_or(out)).map_err(|e| e.to_string())?;
     // Under another name first, so half a picture is never shown.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -456,15 +462,13 @@ pub(crate) async fn podcast_open(player: Player, url: String) -> Result<Option<F
 /// anyway). Returns whether there's anything new in it.
 #[tauri::command]
 pub(crate) async fn podcast_refresh(player: Player, url: String, force: bool) -> Result<bool, String> {
-    static CHECKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-    let checked = || CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-    if !force && checked().as_ref().and_then(|c| c.get(&url)).is_some_and(|at| at.elapsed() < FRESH) {
+    let url = feed_address(&url)?.to_string();
+    if !force && checked().get(&url).is_some_and(|at| at.elapsed() < FRESH) {
         return Ok(false);
     }
-    let url = feed_address(&url)?.to_string();
     let core = player.shared()?.clone();
     let (changed, show) = refresh(cache_dir(&core).to_path_buf(), url.clone()).await?;
-    checked().get_or_insert_default().insert(url, Instant::now());
+    checked().insert(url, Instant::now());
     blocking(move || subscriptions(&core).update(&show)).await??;
     Ok(changed)
 }
@@ -502,6 +506,8 @@ pub(crate) async fn podcast_add(player: Player, address: String) -> Result<Strin
         return Ok(known);
     }
     let (_, show) = refresh(cache_dir(&core).to_path_buf(), url.clone()).await?;
+    // Its page opens next, and needn't fetch it again.
+    checked().insert(url.clone(), Instant::now());
     blocking(move || subscriptions(&core).add(vec![show])).await??;
     Ok(url)
 }
@@ -547,11 +553,17 @@ pub(crate) async fn podcast_artwork(player: Player, url: String) -> Result<Optio
         return Ok(Some(path));
     }
     let reply = fetch(&url, MAX_ARTWORK, &[]).await?;
+    if reply.status.is_server_error() || matches!(reply.status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT) {
+        // It may well answer next time: the page asks again after an error.
+        return Err(refusal(reply.status));
+    }
     if !reply.status.is_success() {
         return Ok(None);
     }
-    let saved = blocking(move || save_artwork(&reply.body, &out)).await?;
-    Ok(saved.is_ok().then_some(path))
+    // Another window may have saved it first, and be showing it: Windows
+    // doesn't replace a file that's open.
+    let saved = blocking(move || save_artwork(&reply.body, &out).is_ok() || out.exists()).await?;
+    Ok(saved.then_some(path))
 }
 
 /// Subscribes to everything in an OPML file from another podcast app. Their
@@ -649,6 +661,18 @@ mod tests {
         std::fs::write(feed_file(&dir, url), b"{\"url\": tru").unwrap();
         assert!(read_cached(&dir, url).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artwork_is_scaled_down_whichever_side_is_long() {
+        let out = std::env::temp_dir().join(format!("revlc-podcast-art-{}.jpg", std::process::id()));
+        for (from, to) in [((300, 2000), (60, 400)), ((2000, 300), (400, 60)), ((200, 100), (200, 100))] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(from.0, from.1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            save_artwork(png.get_ref(), &out).unwrap();
+            assert_eq!(image::image_dimensions(&out).unwrap(), to);
+        }
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
