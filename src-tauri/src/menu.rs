@@ -46,6 +46,7 @@ const AUDIO: &[(&str, &str)] = &[
 ];
 const VIDEO: &[(&str, &str)] = &[
     ("fullscreen", "Toggle Fullscreen"),
+    ("miniPlayer", "Mini Player"),
     ("snapshot", "Take Snapshot"),
     ("-", ""),
     ("cycleAspect", "Next Aspect Ratio"),
