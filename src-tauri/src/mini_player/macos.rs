@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, ffi, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSEvent, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSWindow, NSWindowButton,
+    NSAnimatablePropertyContainer, NSEvent, NSPanel, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSWindow, NSWindowButton,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
@@ -19,9 +19,6 @@ use tauri::Window;
 use super::geometry::{Rect, Screen};
 
 pub const PULLS: bool = true;
-
-/// Joins every app's fullscreen Space (macOS 13 and later).
-const CAN_JOIN_ALL_APPLICATIONS: NSWindowCollectionBehavior = NSWindowCollectionBehavior(1 << 18);
 
 /// What's undone when the window is itself again.
 struct Undo {
@@ -127,8 +124,8 @@ pub fn enter(window: &Window, aspect: f64, hover: impl Fn(bool) + 'static) {
     let behaviour = ns.collectionBehavior();
     let own = NSWindowCollectionBehavior::Managed | NSWindowCollectionBehavior::FullScreenPrimary | NSWindowCollectionBehavior::MoveToActiveSpace;
     let floating = NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary;
-    let everywhere = if objc2::available!(macos = 13.0) { CAN_JOIN_ALL_APPLICATIONS } else { NSWindowCollectionBehavior(0) };
-    ns.setCollectionBehavior((behaviour & !own) | floating | everywhere);
+    ns.setCollectionBehavior((behaviour & !own) | floating);
+    set_floats_over_fullscreen(ns, true);
 
     let tracking = ns.contentView().map(|view| {
         let watcher = Watcher::new(mtm, Box::new(hover));
@@ -168,8 +165,33 @@ pub fn leave(window: &Window) {
     }
     // Setting the increments is how AppKit is told to forget the shape.
     ns.setContentResizeIncrements(NSSize::new(1.0, 1.0));
+    set_floats_over_fullscreen(ns, false);
     ns.setCollectionBehavior(undo.behaviour);
     set_buttons_hidden(ns, false);
+}
+
+/// Sets whether the window is of the "non-activating" style, the only one
+/// macOS shows over other apps in fullscreen.
+fn set_floats_over_fullscreen(window: &NSWindow, floats: bool) {
+    let (mask, panel) = (window.styleMask(), NSPanel::class());
+    let wanted = if floats { mask | NSWindowStyleMask::NonactivatingPanel } else { mask - NSWindowStyleMask::NonactivatingPanel };
+    let own = AnyObject::class(window);
+    // AppKit takes this style from panels only, but keeps it whatever the
+    // window's class is after. NSPanel adds methods and no storage, so
+    // being one for the length of a call is safe; if that changes, the mini
+    // player just isn't shown over fullscreen apps.
+    if mask == wanted || panel.instance_size() != NSWindow::class().instance_size() {
+        return;
+    }
+    // SAFETY: as above, on the main thread, with the class put straight
+    // back. (Not `set_class`: it insists on equal sizes, and Tauri's class
+    // has a field more, which stays where it is.)
+    unsafe {
+        let object: *mut AnyObject = std::ptr::from_ref(window).cast_mut().cast();
+        ffi::object_setClass(object, panel);
+        window.setStyleMask(wanted);
+        ffi::object_setClass(object, own);
+    }
 }
 
 /// The traffic lights would cover a good part of the picture.

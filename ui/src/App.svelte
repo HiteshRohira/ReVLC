@@ -604,6 +604,12 @@
     padding: 0 10px;
     font-size: 12px;
   }
+  /* Clear of the seek line, where there's room. */
+  @media (min-height: 160px) {
+    .app.mini .resume {
+      bottom: 34px;
+    }
+  }
   .notice {
     max-width: 420px;
     padding: 8px 13px;

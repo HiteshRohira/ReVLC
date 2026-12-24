@@ -257,6 +257,11 @@
     padding: 0 18px;
     box-sizing: border-box;
     animation: appear 0.2s 0.25s backwards;
+    transition: opacity 0.2s;
+  }
+  /* The buttons are on top of it. */
+  .shown .what {
+    opacity: 0.35;
   }
   .what * {
     pointer-events: none;
@@ -342,7 +347,8 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .controls {
+    .controls,
+    .what {
       transition: none;
     }
     .ring {

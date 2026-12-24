@@ -203,6 +203,7 @@ fn enter(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result
         let _ = window.set_maximizable(false);
         platform::enter(window, aspect, move |over| page.emit("mini://hover", over));
         platform::set_frame(window, geometry::in_corner(saved.corner, geometry::size(saved.side, aspect, &screen), &screen));
+        focus_page(window);
         Ok(())
     })?
 }
@@ -228,10 +229,24 @@ fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(),
         if mini.maximized {
             let _ = window.maximize();
         }
+        // The mini player may have been used with another app in front.
+        let _ = window.set_focus();
+        focus_page(window);
         if fullscreen {
             let _ = window.set_fullscreen(true);
         }
     })
+}
+
+/// Gives the page the keyboard back: changing what a window can do takes it
+/// away, and the shortcuts with it.
+fn focus_page(window: &Window) {
+    // On Windows this would take the focus from another app.
+    if cfg!(target_os = "macos") || window.is_focused().unwrap_or(false) {
+        for webview in window.webviews() {
+            let _ = webview.set_focus();
+        }
+    }
 }
 
 fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(), String> {
