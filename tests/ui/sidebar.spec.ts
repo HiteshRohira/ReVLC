@@ -1,14 +1,14 @@
 import { test, expect, open, calls, isMacProject } from "./fixtures";
 
 // The sidebar's sections beyond Home and Videos: Music, Playlists, Network
-// shares and Internet radio, on the mocked backend (ui/tests/mock.ts).
+// shares, Internet radio and Podcasts, on the mocked backend (ui/tests/mock.ts).
 
 const section = (page: import("@playwright/test").Page, name: string) => page.locator("aside").getByRole("button", { name, exact: false });
 
 test("every sidebar section opens, and none is marked Soon", async ({ page }) => {
   await open(page, "home");
   await expect(page.locator("aside").getByText("Soon")).toHaveCount(0);
-  for (const name of ["Music", "Playlists", "Network shares", "Internet radio", "Videos", "Home"]) {
+  for (const name of ["Music", "Playlists", "Network shares", "Internet radio", "Podcasts", "Videos", "Home"]) {
     await section(page, name).click();
     await expect(page.getByRole("heading", { level: 1, name, exact: true })).toBeVisible();
     await expect(section(page, name)).toHaveAttribute("aria-current", "page");
