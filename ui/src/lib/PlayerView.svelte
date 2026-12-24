@@ -38,7 +38,8 @@
   $effect(() => {
     time;
     stalled = false;
-    if (playState !== "playing") return;
+    // A still disc menu isn't waiting for anything.
+    if (playState !== "playing" || player.inMenu) return;
     const timer = setTimeout(() => (stalled = true), 700);
     return () => clearTimeout(timer);
   });
