@@ -10,7 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, ffi, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSEvent, NSPanel, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSWindow, NSWindowButton,
+    NSAnimatablePropertyContainer, NSEvent, NSPanel, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
@@ -20,10 +20,24 @@ use super::geometry::{Rect, Screen};
 
 pub const PULLS: bool = true;
 
+/// Where the pointer is watched. The area doesn't keep its watcher alive, so
+/// it's taken off the view before they go.
+struct Tracking {
+    view: Retained<NSView>,
+    area: Retained<NSTrackingArea>,
+    _watcher: Retained<Watcher>,
+}
+
+impl Drop for Tracking {
+    fn drop(&mut self) {
+        self.view.removeTrackingArea(&self.area);
+    }
+}
+
 /// What's undone when the window is itself again.
 struct Undo {
     behaviour: NSWindowCollectionBehavior,
-    tracking: Option<(Retained<NSTrackingArea>, Retained<Watcher>)>,
+    tracking: Option<Tracking>,
     webview: Option<usize>,
 }
 
@@ -136,7 +150,7 @@ pub fn enter(window: &Window, aspect: f64, hover: impl Fn(bool) + 'static) {
             NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(&watcher), None)
         };
         view.addTrackingArea(&area);
-        (area, watcher)
+        Tracking { view, area, _watcher: watcher }
     });
     let label = window.label().to_string();
     UNDO.with(|u| u.borrow_mut().insert(label.clone(), Undo { behaviour, tracking, webview: None }));
@@ -154,19 +168,23 @@ pub fn enter(window: &Window, aspect: f64, hover: impl Fn(bool) + 'static) {
     }
 }
 
-pub fn leave(window: &Window) {
-    let undo = UNDO.with(|u| u.borrow_mut().remove(window.label()));
-    let (Some(ns), Some(undo)) = (ns_window(window), undo) else { return };
+/// Stops following the window's pointer and clicks. It may be gone already.
+pub fn forget(label: &str) -> Option<NSWindowCollectionBehavior> {
+    let undo = UNDO.with(|u| u.borrow_mut().remove(label))?;
     if let Some(webview) = undo.webview {
         EAGER.with(|e| e.borrow_mut().remove(&webview));
     }
-    if let (Some(view), Some((area, _))) = (ns.contentView(), &undo.tracking) {
-        view.removeTrackingArea(area);
-    }
+    drop(undo.tracking);
+    Some(undo.behaviour)
+}
+
+pub fn leave(window: &Window) {
+    let behaviour = forget(window.label());
+    let (Some(ns), Some(behaviour)) = (ns_window(window), behaviour) else { return };
     // Setting the increments is how AppKit is told to forget the shape.
     ns.setContentResizeIncrements(NSSize::new(1.0, 1.0));
     set_floats_over_fullscreen(ns, false);
-    ns.setCollectionBehavior(undo.behaviour);
+    ns.setCollectionBehavior(behaviour);
     set_buttons_hidden(ns, false);
 }
 

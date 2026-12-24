@@ -10,15 +10,27 @@ test("the mini player opens, works, and gives the window back", async ({ page })
   await expect.poll(() => calls(page, "mini_enter")).toEqual([{ aspect: null }]);
   // The smallest it gets.
   await page.setViewportSize({ width: 208, height: 117 });
-  // The controls fade once the pointer has left, and a click's retries don't move it.
-  await page.mouse.move(100, 80);
-
+  // The controls fade once the pointer has left or rests on the picture, and
+  // a click's retries don't move it. Resting on a control keeps them, however
+  // long a slow machine takes.
+  const pause = (await mini.getByRole("button", { name: "Pause" }).boundingBox())!;
+  await page.mouse.move(pause.x + pause.width / 2, pause.y + pause.height / 2);
+  await page.waitForTimeout(3000);
   await mini.getByRole("button", { name: "Pause" }).click();
   await expect(mini.getByRole("button", { name: "Play" })).toBeVisible();
   await mini.getByRole("button", { name: "Mute" }).click();
   await expect.poll(() => calls(page, "set_muted")).toEqual([{ muted: true }]);
   await mini.getByRole("button", { name: "Next" }).click();
   await expect.poll(() => calls(page, "next")).toHaveLength(1);
+
+  // The seek line is dragged by itself, without the window.
+  const line = (await mini.getByRole("slider", { name: "Seek" }).boundingBox())!;
+  await page.mouse.move(line.x + 12, line.y + line.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(line.x + 120, line.y + line.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(() => calls(page, "seek")).toHaveLength(1);
+  expect(await calls(page, "plugin:window|start_dragging")).toHaveLength(0);
 
   // Dragging the picture moves the window, and doesn't play.
   const paused = (await calls(page, "toggle_pause")).length;

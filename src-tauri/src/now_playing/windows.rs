@@ -38,6 +38,7 @@ pub fn load() -> std::result::Result<(), String> {
 
 struct Controls {
     controls: SystemMediaTransportControls,
+    on: bool,
     /// The cover shown last, which isn't sent again.
     cover: Option<Arc<Vec<u8>>>,
     /// What the text shown last says.
@@ -75,7 +76,14 @@ pub fn show(app: &AppHandle, now: Now) {
 }
 
 pub fn clear(app: &AppHandle) {
-    let _ = app.run_on_main_thread(|| CONTROLS.with(|all| all.borrow_mut().values_mut().for_each(Controls::switch_off)));
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        CONTROLS.with(|all| {
+            let mut all = all.borrow_mut();
+            all.retain(|label, _| handle.get_window(label).is_some());
+            all.values_mut().for_each(Controls::switch_off);
+        });
+    });
 }
 
 impl Controls {
@@ -105,10 +113,13 @@ impl Controls {
                 Ok(())
             }),
         )?;
-        Ok(Self { controls, cover: None, text: None })
+        Ok(Self { controls, on: false, cover: None, text: None })
     }
 
     fn switch_off(&mut self) {
+        if !std::mem::take(&mut self.on) {
+            return;
+        }
         (self.cover, self.text) = (None, None);
         // The window may be on its way out, taking the controls with it.
         let _ = self.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
@@ -120,6 +131,8 @@ impl Controls {
     }
 
     fn show(&mut self, now: &Now) -> Result<()> {
+        // Before anything that can fail, so it's switched off again even then.
+        self.on = true;
         let (controls, status) = (&self.controls, &now.status);
         controls.SetIsEnabled(true)?;
         controls.SetIsPlayEnabled(true)?;

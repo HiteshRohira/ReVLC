@@ -109,6 +109,9 @@ pub fn leave(window: &Window) {
     }
 }
 
+/// The window has gone; `sizing` unhooked itself.
+pub fn forget(_: &str) {}
+
 unsafe extern "system" fn sizing(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, aspect: usize) -> LRESULT {
     // SAFETY: WM_SIZING's lParam is the rectangle being dragged, ours to change.
     unsafe {

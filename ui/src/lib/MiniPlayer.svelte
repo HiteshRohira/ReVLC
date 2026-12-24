@@ -23,10 +23,17 @@
   // they show for a moment too.
   let over = $state(true);
   let onControl = $state(false);
+  // With another app in front, macOS tells web pages nothing about the
+  // pointer, so the app says when it comes and goes (never on other
+  // systems). It can't tell when it rests, so the controls stay.
+  let watched = $state(false);
+  let inFront = $state(document.hasFocus());
   let keyboard = $state(false);
   /** Where the seek line is being dragged to. */
   let dragTo = $state<number | null>(null);
-  const shown = $derived(dragTo !== null || keyboard || (over && (!idle || onControl)));
+  const shown = $derived(dragTo !== null || keyboard || (over && (!idle || onControl)) || (watched && !inFront));
+
+  const hideCursor = $derived(over && !shown && player.playing && player.showsVideo);
 
   function leave() {
     over = false;
@@ -34,15 +41,13 @@
   }
 
   $effect(() => {
-    if (over && !shown && player.playing) invoke("hide_cursor");
+    if (hideCursor) invoke("hide_cursor");
   });
 
   onMount(() => {
-    // macOS tells web pages nothing about the pointer while another app is
-    // in front, so the app does.
     const off = listenHere<boolean>("mini://hover", ({ payload }) => {
-      if (payload) over = true;
-      else leave();
+      watched = payload;
+      if (!payload) leave();
     });
     return () => off.then((f) => f());
   });
@@ -82,7 +87,8 @@
   let dragged = false;
   function onDown(e: PointerEvent) {
     dragged = false;
-    pressedAt = e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
+    // Not from a control: the seek line is dragged too.
+    pressedAt = e.button === 0 && !(e.target as Element).closest("button, input") ? { x: e.clientX, y: e.clientY } : null;
   }
   function onMove(e: PointerEvent) {
     over = true;
@@ -101,10 +107,11 @@
   const keyboardOn = (e: FocusEvent) => (keyboard = (e.target as HTMLElement).matches(":focus-visible"));
 </script>
 
+<svelte:window onfocus={() => (inFront = true)} onblur={() => (inFront = false)} />
 <svelte:document onpointerleave={leave} onpointerenter={() => (over = true)} />
 
 <!-- The keyboard has the same: Space, Escape. -->
-<div class="mini" class:shown role="presentation" onpointerdown={onDown} onpointermove={onMove}
+<div class="mini" class:shown class:hide-cursor={hideCursor} role="presentation" onpointerdown={onDown} onpointermove={onMove}
   onclick={(e) => !dragged && videoClick(e)} ondblclick={(e) => !dragged && videoDoubleClick(e, () => leaveMini())}>
   {#if !player.showsVideo}
     <div class="card" data-backdrop>
@@ -131,7 +138,8 @@
       </button>
       <button aria-label="Back to the full window" data-tip="Full window (Esc)" onclick={() => leaveMini()}><Maximize2 size={15} /></button>
     </div>
-    <div class="middle" role="presentation" onpointerenter={() => (onControl = true)} onpointerleave={() => (onControl = false)}>
+    <!-- Music has them beside the cover, under its title. -->
+    <div class="middle" class:beside={!player.showsVideo} role="presentation" onpointerenter={() => (onControl = true)} onpointerleave={() => (onControl = false)}>
       <button aria-label="Previous" onclick={player.previous}><SkipBack size={18} fill="currentColor" /></button>
       <button class="play" aria-label={player.playing ? "Pause" : "Play"} onclick={player.togglePause}><Transport playing={player.playing} size={26} /></button>
       <button aria-label="Next" onclick={player.next}><SkipForward size={18} fill="currentColor" /></button>
@@ -157,6 +165,14 @@
     inset: 0;
     container-type: size;
     overflow: hidden;
+    /* The cover of what has no picture, and what's beside it. */
+    --cover: min(42cqw, 68cqh);
+    --pad: min(5cqw, 16cqh);
+    --gap: 14px;
+  }
+  .mini.hide-cursor,
+  .hide-cursor :global(*) {
+    cursor: none !important;
   }
   .controls {
     position: absolute;
@@ -209,6 +225,13 @@
     gap: 10px;
     transform: translate(-50%, -50%);
   }
+  .middle.beside {
+    left: calc(var(--pad) + var(--cover) + var(--gap));
+    top: calc(50% + var(--cover) / 2);
+    gap: 4px;
+    /* The first icon lines up with the title. */
+    transform: translate(-8px, -100%);
+  }
   .middle button {
     width: 34px;
     height: 34px;
@@ -235,8 +258,8 @@
   .card {
     position: absolute;
     inset: 0;
-    display: grid;
-    place-items: center;
+    display: flex;
+    align-items: center;
     background: radial-gradient(ellipse at 50% 40%, #26262b, #0d0d0f 75%);
   }
   .glow {
@@ -252,16 +275,11 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 14px;
-    max-width: 100%;
-    padding: 0 18px;
+    gap: var(--gap);
+    width: 100%;
+    padding: 0 var(--pad);
     box-sizing: border-box;
     animation: appear 0.2s 0.25s backwards;
-    transition: opacity 0.2s;
-  }
-  /* The buttons are on top of it. */
-  .shown .what {
-    opacity: 0.35;
   }
   .what * {
     pointer-events: none;
@@ -270,7 +288,7 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: min(42cqw, 62cqh);
+    width: var(--cover);
     aspect-ratio: 1;
     border-radius: 8px;
     overflow: hidden;
@@ -284,7 +302,19 @@
     object-fit: cover;
   }
   .names {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
     min-width: 0;
+    height: var(--cover);
+    box-sizing: border-box;
+    transition:
+      padding-bottom 0.2s,
+      opacity 0.2s;
+  }
+  /* Up, out of the way of the buttons. */
+  .shown .names {
+    padding-bottom: 46px;
   }
   .title,
   .artist {
@@ -305,10 +335,31 @@
     color: var(--muted);
   }
   /* Too small for more than the buttons. */
-  @container (max-height: 130px) {
+  @container (max-height: 190px) {
+    .artist {
+      -webkit-line-clamp: 1;
+      line-clamp: 1;
+    }
+  }
+  @container (max-height: 150px) {
+    .mini > * {
+      --cover: min(38cqw, 62cqh);
+      --pad: 10px;
+      --gap: 10px;
+    }
     .middle .play {
       width: 38px;
       height: 38px;
+    }
+    /* No room for both: the buttons take the title's place. */
+    .shown .names {
+      padding-bottom: 0;
+      opacity: 0;
+    }
+    .middle.beside {
+      top: 50%;
+      gap: 0;
+      transform: translate(-6px, -50%);
     }
   }
   @container (max-width: 250px) {
@@ -348,7 +399,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .controls,
-    .what {
+    .names {
       transition: none;
     }
     .ring {

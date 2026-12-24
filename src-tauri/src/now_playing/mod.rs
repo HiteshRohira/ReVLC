@@ -34,6 +34,7 @@ mod platform;
 mod platform;
 
 /// VLC's "short jump", for the skip buttons and their keys.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const SKIP_SECONDS: i64 = 10;
 /// Covers are shown small; larger ones are scaled down to this.
 const COVER_SIZE: u32 = 512;
@@ -108,8 +109,10 @@ impl Status {
         // beyond them is a seek, a loop, or a stream that stalled.
         let slack = 1000 + (new.speed * 500.0) as i64;
         !same
-            || (self.position_at(new.at) - new.position).abs() > slack
-            || platform::REFRESH.is_some_and(|every| new.pace > 0.0 && new.at.saturating_duration_since(self.at) >= every)
+            // Without a length no position is shown.
+            || new.length.is_some()
+                && ((self.position_at(new.at) - new.position).abs() > slack
+                    || platform::REFRESH.is_some_and(|every| new.pace > 0.0 && new.at.saturating_duration_since(self.at) >= every))
     }
 }
 
@@ -608,6 +611,9 @@ mod tests {
         assert!(later(3_000, |s| (s.playing, s.pace) = (false, 0.0)), "a pause");
         assert!(later(3_000, |s| s.uri = "/m/b.mkv".into()), "another item");
         assert!(later(3_000, |s| s.length = None), "a length lost");
+        let live = Status { length: None, ..status(10_000) };
+        let stalled = Status { at: live.at + Duration::from_secs(9), ..live.clone() };
+        assert!(!live.differs(&stalled), "a live stream's clock isn't shown");
     }
 
     #[test]
