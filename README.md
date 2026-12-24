@@ -214,7 +214,7 @@ off in Settings → General → Privacy. Details in [docs/analytics.md](docs/ana
 
 - Subtitles can overlap the control bar while it's visible (Settings → Subtitles → "Raise subtitles by" moves them up).
 - HDR is tone-mapped to SDR by libVLC 3 (true HDR on XDR displays is milestone M2).
-- Linux support is experimental; see the Mint 22.x build instructions above.
+- Linux support is experimental; see the Mint 22.x build instructions above. Zoom, pan and crop have no effect there yet.
 - Windows: the installer isn't code-signed yet.
 
 ## Contributing
