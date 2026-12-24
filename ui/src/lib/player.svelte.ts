@@ -13,6 +13,8 @@ export interface PlayerState {
   length: number;
   seekable: boolean;
   hasVideo: boolean;
+  /** A visualisation is showing, for something without video. */
+  visualising: boolean;
   rate: number;
   volume: number;
   muted: boolean;
@@ -405,6 +407,7 @@ class Player {
     length: 0,
     seekable: false,
     hasVideo: false,
+    visualising: false,
     rate: 1,
     volume: 100,
     muted: false,
@@ -424,7 +427,7 @@ class Player {
   switchingVideo = $state(false);
   #switchTimer?: ReturnType<typeof setTimeout>;
   /** Whether to show the picture rather than the audio screen. */
-  showsVideo = $derived(this.state.hasVideo || (this.switchingVideo && this.state.state !== "stopped"));
+  showsVideo = $derived(this.state.hasVideo || this.state.visualising || (this.switchingVideo && this.state.state !== "stopped"));
   effects = $state<Effects>(structuredClone(DEFAULT_EFFECTS));
   /** `--fullscreen` was given on the command line. */
   startFullscreen = $state(false);

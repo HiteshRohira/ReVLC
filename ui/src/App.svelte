@@ -34,9 +34,9 @@
   // in the player's top row, unless turned off; the title starts after them.
   const playerMenus = $derived(!isMac && !ui.fullscreen && settings.value?.playerMenus !== false);
   let menusWidth = $state(0);
-  // Hide the controls and cursor while video plays and the mouse is still.
+  // Hide the controls and cursor while a picture plays and the mouse is still.
   const controlsHidden = $derived(
-    idle && player.playing && player.state.hasVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
+    idle && player.playing && player.showsVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
