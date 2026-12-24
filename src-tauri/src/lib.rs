@@ -18,6 +18,7 @@ mod perf;
 mod playlist;
 mod playlist_file;
 mod playlists;
+mod podcasts;
 mod preview;
 mod quality;
 mod radio;
@@ -5929,6 +5930,16 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            podcasts::podcasts_list,
+            podcasts::podcasts_search,
+            podcasts::podcasts_import,
+            podcasts::podcasts_export,
+            podcasts::podcast_open,
+            podcasts::podcast_refresh,
+            podcasts::podcast_subscribe,
+            podcasts::podcast_add,
+            podcasts::podcast_play,
+            podcasts::podcast_artwork,
         ])
         .build(context)
     {
