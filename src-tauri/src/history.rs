@@ -159,6 +159,10 @@ impl History {
         self.dirty = true;
     }
 
+    pub fn title(&self, uri: &str) -> Option<String> {
+        self.entries.iter().find(|e| e.uri == uri).map(|e| e.title.clone())
+    }
+
     pub fn set_title(&mut self, uri: &str, title: &str) {
         if let Some(e) = self.find(uri) {
             e.title = title.to_string();
