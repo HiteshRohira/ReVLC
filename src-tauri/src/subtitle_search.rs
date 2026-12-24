@@ -279,7 +279,7 @@ fn save(data_dir: &Path, item: &Item, language: &str, format: &str, text: &[u8])
 // The account
 
 /// What's kept in the data folder. Nothing secret, so showing it doesn't
-/// need the Keychain.
+/// need the stored login.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Saved {
@@ -288,11 +288,12 @@ struct Saved {
     own_key: bool,
 }
 
-/// What's kept in the Keychain or Credential Manager.
+/// What's kept by [`secrets`].
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Secrets {
     key: Option<String>,
+    /// Only where [`secrets::KEEPS_PASSWORD`].
     password: Option<String>,
     token: Option<String>,
     /// When the token stops working, in Unix seconds.
@@ -350,6 +351,17 @@ impl Account {
         Ok(self.secrets.clone().unwrap_or_default())
     }
 
+    /// Who's signed in: nobody once the token has run out, unless there's a
+    /// password to get another with. Downloads then go on without an account.
+    fn signed_in(&mut self) -> Option<String> {
+        let user = self.saved.user.clone()?;
+        if secrets::KEEPS_PASSWORD {
+            return Some(user);
+        }
+        let secrets = self.secrets().ok()?;
+        (secrets.password.is_some() || (secrets.token.is_some() && secrets.token_until > now())).then_some(user)
+    }
+
     /// Uses the new login and key from now on, and saves them. If saving
     /// fails they still work until ReVLC quits.
     fn set(&mut self, saved: Saved, secrets: Secrets) -> Result<(), Problem> {
@@ -372,8 +384,15 @@ impl Account {
         }
     }
 
-    fn info(&self) -> AccountInfo {
-        AccountInfo { user: self.saved.user.clone(), own_key: self.saved.own_key, built_in: !BUILT_IN_KEY.is_empty(), place: secrets::PLACE }
+    fn info(&mut self) -> AccountInfo {
+        AccountInfo {
+            user: self.signed_in(),
+            last_user: self.saved.user.clone(),
+            own_key: self.saved.own_key,
+            built_in: !BUILT_IN_KEY.is_empty(),
+            place: secrets::PLACE,
+            keeps_password: secrets::KEEPS_PASSWORD,
+        }
     }
 }
 
@@ -382,13 +401,19 @@ impl Account {
 fn login(account: &Mutex<Account>, api: &Api, renew: bool) -> Result<Option<Login>, Problem> {
     let (user, secrets) = {
         let mut account = lock(account);
-        let Some(user) = account.saved.user.clone() else { return Ok(None) };
+        let Some(user) = account.signed_in() else { return Ok(None) };
         (user, account.secrets()?)
     };
     if let (Some(token), false) = (&secrets.token, renew || secrets.token_until <= now()) {
         return Ok(Some(Login { token: token.clone(), host: secrets.host }));
     }
-    let password = secrets.password.as_deref().unwrap_or_default();
+    let Some(password) = secrets.password.as_deref() else {
+        // Refused early, with no password to get another: signed out.
+        let mut account = lock(account);
+        let saved = account.saved.clone();
+        let _ = account.set(saved, Secrets { token: None, ..secrets });
+        return Err(Problem::new(Kind::Login, "OpenSubtitles no longer accepts your sign-in. Sign in again"));
+    };
     let login = api.login(&user, password).map_err(|p| match p.kind {
         Kind::Login => Problem::new(Kind::Login, "OpenSubtitles no longer accepts your saved login. Sign in again"),
         _ => p,
@@ -444,11 +469,15 @@ pub(crate) struct Start {
 pub(crate) struct AccountInfo {
     /// Who's signed in.
     user: Option<String>,
+    /// Who was last, if that has run out.
+    last_user: Option<String>,
     own_key: bool,
     /// This build has an API key.
     built_in: bool,
     /// Where the login is kept.
     place: &'static str,
+    /// The password is kept too, so signing in lasts.
+    keeps_password: bool,
 }
 
 #[derive(Deserialize)]
@@ -596,7 +625,7 @@ pub(crate) async fn subtitle_sign_in(player: Player, user: String, password: Str
         let login = api.login(&user, &password)?;
         let mut account = account(&core.data_dir);
         let secrets = Secrets {
-            password: Some(password),
+            password: secrets::KEEPS_PASSWORD.then_some(password),
             token: Some(login.token),
             token_until: now() + TOKEN_SECONDS,
             host: login.host,
@@ -800,7 +829,14 @@ mod tests {
         assert!(requests[2].contains("Bearer new"));
         // The file itself is asked for without the key or the login.
         assert!(!requests[3].contains("Bearer") && !requests[3].contains("test-key"));
-        // What's kept in the data folder has nothing secret in it.
+        // With only the token kept, being signed in ends when it does.
+        let token = |until| Some(Secrets { token: Some("t".into()), token_until: until, ..Default::default() });
+        let signed_in = |secrets| {
+            Account { dir: dir.clone(), saved: Saved { user: Some("me".into()), own_key: false }, secrets }.signed_in().is_some()
+        };
+        assert!(signed_in(token(now() + 60)));
+        assert_eq!(signed_in(token(now())), secrets::KEEPS_PASSWORD);
+        // opensubtitles.json has nothing secret in it.
         let kept = std::fs::read_to_string(file(&dir)).unwrap();
         assert!(kept.contains("me") && !kept.contains("pw") && !kept.contains("new"));
         let _ = std::fs::remove_dir_all(&dir);

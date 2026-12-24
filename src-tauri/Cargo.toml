@@ -38,8 +38,6 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 block2 = "0.6"
-# The OpenSubtitles login, in the Keychain; the TLS code uses it too.
-security-framework = "3"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

@@ -1,65 +1,31 @@
-//! Where the OpenSubtitles login is kept: the Keychain on macOS, Credential
-//! Manager on Windows. Linux has no store that's always there, so it's a
-//! file in the app's data folder that only the user can read.
+//! Where the OpenSubtitles login is kept: Credential Manager on Windows,
+//! elsewhere a file in the app's data folder that only the user can read.
+//! Not the Keychain on macOS: it knows an app by its signature, and ReVLC's
+//! is new in every version, so macOS would ask for the user's Mac password
+//! after each update. Linux has no store that's always there.
 
 use std::path::Path;
 
 /// Debug builds keep their own, so trying things out can't touch the real one.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
 const NAME: &str = if cfg!(debug_assertions) { "ReVLC OpenSubtitles (debug)" } else { "ReVLC OpenSubtitles" };
 
 /// What the system calls the place, for messages.
-pub const PLACE: &str = if cfg!(target_os = "macos") {
-    "the Keychain"
-} else if cfg!(windows) {
-    "Credential Manager"
-} else {
-    "ReVLC's data folder"
-};
+pub const PLACE: &str = if cfg!(windows) { "Credential Manager" } else { "ReVLC's data folder" };
 
-/// The saved secret, `None` if there isn't one. May wait for the user to
-/// allow it (macOS asks after an update), so not on the main thread.
+/// Whether the password may be kept there. Not in a plain file: that gets
+/// only the token OpenSubtitles gives for it, which works for a day.
+pub const KEEPS_PASSWORD: bool = cfg!(windows);
+
+/// The saved secret, `None` if there isn't one.
 pub fn read(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
-    // Tests keep it in memory only: nothing of theirs goes in the user's Keychain.
+    // Tests keep it in memory only: nothing of theirs is saved with the user's.
     if cfg!(test) { Ok(None) } else { system::read(data_dir) }
 }
 
 /// Saves the secret, or with `None` removes it.
 pub fn write(data_dir: &Path, secret: Option<&[u8]>) -> Result<(), String> {
     if cfg!(test) { Ok(()) } else { system::write(data_dir, secret) }
-}
-
-#[cfg(target_os = "macos")]
-mod system {
-    use std::path::Path;
-
-    use security_framework::base::Error;
-    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
-
-    use super::NAME;
-
-    const ACCOUNT: &str = "login";
-    /// errSecItemNotFound
-    const NOT_FOUND: i32 = -25300;
-
-    pub fn read(_: &Path) -> Result<Option<Vec<u8>>, String> {
-        match get_generic_password(NAME, ACCOUNT) {
-            Ok(secret) => Ok(Some(secret)),
-            Err(e) if e.code() == NOT_FOUND => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    pub fn write(_: &Path, secret: Option<&[u8]>) -> Result<(), String> {
-        let done: Result<(), Error> = match secret {
-            Some(secret) => set_generic_password(NAME, ACCOUNT, secret),
-            None => delete_generic_password(NAME, ACCOUNT),
-        };
-        match done {
-            Err(e) if secret.is_none() && e.code() == NOT_FOUND => Ok(()),
-            done => done.map_err(|e| e.to_string()),
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -131,7 +97,7 @@ mod system {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(windows))]
 mod system {
     use std::io::Write;
     use std::path::Path;

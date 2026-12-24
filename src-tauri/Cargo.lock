@@ -3222,7 +3222,6 @@ dependencies = [
  "proptest",
  "reqwest",
  "rustls",
- "security-framework",
  "serde",
  "serde_json",
  "tauri",
