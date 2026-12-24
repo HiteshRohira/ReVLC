@@ -155,6 +155,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>) -> 
             &sep()?,
             &item("savePlaylist", "Save Playlist…")?,
             &item("convert", "Convert / Save…")?,
+            &item("stream", "Stream…")?,
             &sep()?,
             &PredefinedMenuItem::close_window(app, None)?,
         ],

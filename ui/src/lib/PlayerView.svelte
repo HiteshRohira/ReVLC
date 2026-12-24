@@ -3,6 +3,7 @@
   import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
+  import { jobs } from "./jobs.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
@@ -126,6 +127,8 @@
         </button>
       </div>
       <div class="grp">
+        <button class="icon record" class:on={jobs.recordingSince !== null} data-tip="{jobs.recordingSince !== null ? 'Stop recording' : 'Record'} (Shift+R)"
+          aria-label="Record" aria-pressed={jobs.recordingSince !== null} onclick={() => jobs.record()}><span></span></button>
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
@@ -244,6 +247,16 @@
   }
   .play {
     width: 40px;
+  }
+  .record span {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #ff453a;
+    transition: border-radius 0.15s;
+  }
+  .record.on span {
+    border-radius: 3px;
   }
   .cc {
     position: relative;

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, RefreshCw, TriangleAlert } from "@lucide/svelte";
+  import { Cast, Check, RefreshCw, TriangleAlert } from "@lucide/svelte";
   import { jobs } from "./jobs.svelte";
   import { ui } from "./ui.svelte";
 
@@ -7,9 +7,13 @@
   // the dialog about it.
   const failed = $derived(jobs.unseen.some((j) => j.state === "failed"));
   const percent = $derived(jobs.running?.progress != null ? ` ${Math.floor(jobs.running.progress * 100)}%` : "");
+  const streaming = $derived(jobs.streams.filter((s) => s.state === "starting" || s.state === "running"));
   const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
 </script>
 
+{#if streaming.length}
+  <button class="pill" data-tip="Show streams" onclick={() => (ui.dialog = "streams")}><Cast size={13} />{streaming.length > 1 ? `${streaming.length} streams` : "Streaming"}</button>
+{/if}
 {#if jobs.running || jobs.waiting}
   <button class="pill tnum" data-tip="Show conversions" onclick={() => (ui.dialog = "jobs")}><RefreshCw size={13} />Converting{percent}{more}</button>
 {:else if jobs.unseen.length}
