@@ -52,7 +52,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Font, size, colour, opacity, outline, shadow, background, position
 - [ ] Secondary subtitle track. Needs libVLC 4: libVLC 3 can only show one subtitle track at a time (VLC 3.0 desktop can't either).
 - [x] Teletext
-- [ ] Online subtitle search
+- [x] Online subtitle search, by the file's hash or by title, like VLC's VLSub (OpenSubtitles.com; its old .org service, which VLC 3.0.24's VLSub uses, is closed to other apps)
 
 ## Audio
 - [x] Audio track selection
