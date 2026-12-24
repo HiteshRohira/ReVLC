@@ -87,10 +87,28 @@ test("leaving the page before the list is there fetches no feeds", async ({ page
   await page.getByRole("button", { name: "Podcasts" }).last().click();
   await nav.getByRole("button", { name: "Home" }).click();
   const before = (await calls(page, "podcast_refresh")).length;
-  await page.evaluate(() => (window.__mock.delays.podcasts_list = [500]));
+  await page.evaluate(() => (window.__mock.delays.podcasts_list = [2000]));
   await nav.getByRole("button", { name: "Podcasts" }).click();
   await expect.poll(async () => (await calls(page, "podcasts_list")).length).toBeGreaterThan(1);
   await nav.getByRole("button", { name: "Home" }).click();
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(2300);
   expect((await calls(page, "podcast_refresh")).length).toBe(before);
+});
+
+test("a search still under way when the page was left doesn't replace a newer one", async ({ page }) => {
+  await open(page, "home");
+  const nav = page.locator("aside");
+  const search = page.getByRole("textbox", { name: "Search podcasts" });
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await page.evaluate(() => (window.__mock.delays.podcasts_search = [1500]));
+  await search.fill("cooking");
+  await search.press("Enter");
+  await expect(page.getByText("Searching…")).toBeVisible();
+  await nav.getByRole("button", { name: "Home" }).click();
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await search.fill("space");
+  await search.press("Enter");
+  await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
+  await page.waitForTimeout(1700);
+  await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
 });
