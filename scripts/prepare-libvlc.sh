@@ -12,9 +12,9 @@
 set -euo pipefail
 
 VLC_VERSION="${VLC_VERSION:-3.0.24}"
-# Bump when the pruned plugin set changes so existing src-tauri/vlc trees get
-# re-pruned and their plugins.dat regenerated without re-downloading VLC.
-PRUNE_VERSION="2"
+# Bump when the pruned plugin set changes, so existing src-tauri/vlc trees are
+# made again: plugins that are now kept have to come from VLC.
+PRUNE_VERSION="3"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/src-tauri/vlc"
 
@@ -26,9 +26,10 @@ fi
 
 # Plugins ReVLC never uses: VLC's own UIs/controls, stream-out/muxers/VOD
 # servers, pure video/audio encoders (ReVLC only decodes; PNG/JPEG stay for
-# snapshots), audio visualisers, video wall splitters, and filters not exposed
+# snapshots), video wall splitters, and filters not exposed
 # by effects.rs. All playback decoders/demuxers, effects.rs filters, subtitles/
-# teletext, discs, capture, network/UPnP/SAP/Bonjour/Lua and snapshots remain.
+# teletext, visualisers, discs, capture, network/UPnP/SAP/Bonjour/Lua and
+# snapshots remain.
 PRUNE_NAMES=(
   # Interfaces, controls, speech
   macosx osx_notifications qt skins2 ncurses oldrc hotkeys gestures motion
@@ -37,8 +38,8 @@ PRUNE_NAMES=(
   x264 x26410b x265 twolame t140 edummy
   # Stream-out helpers, VOD server, Chromecast, recording/exporting
   vod_rtsp demux_chromecast record export demuxdump
-  # Visualisers, video splitters, remote OSD, addons/scrobbling/fingerprinting
-  goom visual projectm glspectrum wall clone panoramix remoteosd
+  # Video splitters, remote OSD, addons/scrobbling/fingerprinting
+  wall clone panoramix remoteosd
   addonsfsstorage addonsvorepository audioscrobbler fingerprinter
   blendbench flaschen yuv dynamicoverlay rss mosaic
   audiobargraph_v audiobargraph_a scene puzzle magnify erase alphamask
@@ -52,7 +53,7 @@ prune_plugins() {
   local dir="$DEST/plugins"
   # Windows lays plugins out in category subdirectories; macOS keeps them flat.
   rm -rf "$dir/gui" "$dir/stream_out" "$dir/access_output" "$dir/mux" \
-    "$dir/visualization" "$dir/video_splitter"
+    "$dir/video_splitter"
   find "$dir" -type f \( \
     -name "libstream_out_*_plugin.$ext" \
     -o -name "libaccess_output_*_plugin.$ext" \
@@ -86,20 +87,7 @@ vlc.libvlc_release(ctypes.c_void_p(inst))
 }
 
 if [[ $# -eq 0 && "$(cat "$DEST/VERSION" 2>/dev/null)" == "$VLC_VERSION" ]]; then
-  if [[ "$(cat "$DEST/PRUNE_VERSION" 2>/dev/null)" != "$PRUNE_VERSION" ]]; then
-    case "$(uname -s)" in
-      MINGW* | MSYS* | CYGWIN*)
-        # Windows needs vlc-cache-gen.exe from the zip to rebuild plugins.dat.
-        ;;
-      *)
-        prune_plugins dylib
-        make_plugin_cache_macos
-        echo "$PRUNE_VERSION" >"$DEST/PRUNE_VERSION"
-        du -sh "$DEST"
-        exit 0
-        ;;
-    esac
-  else
+  if [[ "$(cat "$DEST/PRUNE_VERSION" 2>/dev/null)" == "$PRUNE_VERSION" ]]; then
     if [[ "$(uname -s)" == Darwin && ! -f "$DEST/plugins/plugins.dat" ]]; then
       make_plugin_cache_macos
     fi
@@ -128,6 +116,9 @@ prepare_windows() {
   prune_plugins dll
   # Lua scripts (sites like Vimeo, playlist parsers) and HRTF data.
   cp -r "$src/lua" "$src/hrtfs" "$DEST/"
+  # Presets for projectM, where VLC looks for them; it comes with none.
+  mkdir -p "$DEST/visualization"
+  cp "$ROOT/assets/projectm/"*.milk "$DEST/visualization/"
   # A plugin cache makes libVLC start faster. libVLC checks each plugin's
   # modification time against it, and the NSIS installer keeps times only
   # to 2 seconds: a plugin copied in an odd second looks stale once
