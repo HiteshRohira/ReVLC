@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::sout::Module;
+use crate::engine::TrackInfo;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -312,6 +313,35 @@ impl Profile {
         Ok(self)
     }
 
+    /// The profile with its size and frame rate set to what the encoder
+    /// takes, for a source that has none of these. Without a word to anyone,
+    /// libVLC leaves the video out when its encoder refuses it.
+    pub fn fitted(mut self, source: &TrackInfo) -> Self {
+        let video = &mut self.video;
+        // The sizes x265 takes.
+        const STEP: u32 = 8;
+        if video.codec == VideoCodec::H265 && source.width > 0 && source.height > 0 {
+            let (w, h) = (f64::from(source.width), f64::from(source.height));
+            let scale = match (video.width, video.height) {
+                (0, 0) if video.scale > 0.0 => video.scale,
+                (0, 0) => 1.0,
+                (width, 0) => f64::from(width) / w,
+                (_, height) => f64::from(height) / h,
+            };
+            let round = |set: u32, size: f64| {
+                let size = if set > 0 { f64::from(set) } else { size * scale };
+                ((size / f64::from(STEP)).round().max(1.0) as u32) * STEP
+            };
+            (video.width, video.height) = (round(video.width, w), round(video.height, h));
+        }
+        // MPEG-4 can't write a rate like the 500000/20833 that Matroska's
+        // rounded frame times come to.
+        if video.codec == VideoCodec::Mpeg4 && video.fps == 0.0 && source.fps > 0.0 {
+            video.fps = (f64::from(source.fps) * 1000.0).round() / 1000.0;
+        }
+        self
+    }
+
     pub fn has_video(&self) -> bool {
         self.video.mode != Mode::Off
     }
@@ -525,6 +555,23 @@ mod tests {
             written(&p),
             "transcode{vcodec=h264,venc='x264{crf=20}',scale=0.5,deinterlace,deinterlace-module='deinterlace{mode=yadif}',vfilter='hqdn3d:sharpen{sigma=0.5}',soverlay}"
         );
+    }
+
+    #[test]
+    fn fits_what_encoders_take() {
+        let source = TrackInfo { width: 1280, height: 534, fps: 24.00038, ..Default::default() };
+        let of = |codec, width, height, scale| {
+            let mut p = Profile::default();
+            p.video = Video { codec, width, height, scale, ..p.video };
+            let v = p.fitted(&source).video;
+            (v.width, v.height, v.fps)
+        };
+        assert_eq!(of(VideoCodec::H265, 0, 0, 0.0), (1280, 536, 0.0));
+        assert_eq!(of(VideoCodec::H265, 0, 0, 0.5), (640, 264, 0.0));
+        assert_eq!(of(VideoCodec::H265, 854, 0, 0.0), (856, 360, 0.0));
+        assert_eq!(of(VideoCodec::H265, 640, 482, 0.0), (640, 480, 0.0));
+        assert_eq!(of(VideoCodec::Mpeg4, 0, 0, 0.0), (0, 0, 24.0));
+        assert_eq!(of(VideoCodec::H264, 0, 0, 0.0), (0, 0, 0.0));
     }
 
     #[test]
