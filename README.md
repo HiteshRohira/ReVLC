@@ -100,8 +100,13 @@ interface, send the video elsewhere, or move libVLC's settings and plugins
 (`--intf`, `--vout`, `--sout`, `--config`, `--reset-config`, `--help` and
 similar) are ignored, also with a notice.
 
-Options given on the command line override the same setting in Settings
-until ReVLC quits. On Windows, if ReVLC is already running, it plays the new
+The same options can be kept in Settings › Advanced, which lists every one
+libVLC and its plugins have, like VLC's Preferences with "Show settings: All".
+If ReVLC doesn't start properly after a change there, it starts without them
+the next time and says so.
+
+Options given on the command line override the same setting in Settings,
+Advanced included, until ReVLC quits. On Windows, if ReVLC is already running, it plays the new
 files (with their `--start-time` and friends) and ignores the other options.
 
 ## Building
