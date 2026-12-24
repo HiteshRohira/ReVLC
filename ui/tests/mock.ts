@@ -63,6 +63,8 @@ const effects: Json = {
   filters: {},
 };
 let settings: Json = { ...settingsDefaults };
+/** What's remembered for the video playing. */
+let kept: Json = { available: playing, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null };
 const history = [
   { uri: VIDEO, title: "Big Buck Bunny.mp4", position: 120_000, length: 596_000, updated: 1_790_000_000, finished: false, thumb: null },
 ];
@@ -165,11 +167,11 @@ function setState(patch: Json) {
 const handlers: Record<string, (args: Json) => unknown> = {
   snapshot: () =>
     scenario === "engine-error"
-      ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, startFullscreen: false,
+      ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, kept, startFullscreen: false,
           engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [], resume: null } }
       : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
-          titles: [], bookmarks: [], effects, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
+          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
   settings_get: () => {
     if (scenario === "engine-error" || scenario === "settings-error") throw "the playback engine couldn't start";
     return { settings, defaults: settingsDefaults, systemLanguages: ["en"], audioDevices: [["", "System default"]], fonts: ["Arial", "Helvetica Neue"] };
@@ -248,6 +250,13 @@ const handlers: Record<string, (args: Json) => unknown> = {
     const s = a.station as Json;
     favorites = [...favorites.filter((f) => f.id !== s.id), ...(a.on ? [s] : [])];
     return favorites;
+  },
+  keep_video_settings: (a) => {
+    kept = { ...kept, on: a.on, volume: a.volume, options: a.options };
+    void push("player://kept", kept);
+  },
+  open_with_options: (a) => {
+    if (String(a.options).includes(":sout")) throw "“:sout” can't be used in ReVLC";
   },
   filter_specs: () => ({
     video: [

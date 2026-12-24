@@ -331,6 +331,22 @@ export interface Playlist {
   shuffle: boolean;
 }
 
+/** Mirrors `View` in src-tauri/src/kept.rs. */
+export interface Kept {
+  /** Whether what's playing can have settings of its own. */
+  available: boolean;
+  /** "Remember for this video" is on. */
+  on: boolean;
+  /** Its volume is remembered too. */
+  volume: boolean;
+  /** libVLC options it's opened with, as text. */
+  options: string;
+  aspect: string | null;
+  crop: string | null;
+  /** `null` while Settings decides. */
+  deinterlace: boolean | null;
+}
+
 interface Snapshot {
   state: PlayerState | null;
   tracks: Tracks | null;
@@ -339,6 +355,7 @@ interface Snapshot {
   titles: Title[];
   bookmarks: Bookmark[];
   effects: Effects;
+  kept: Kept | null;
   /** `--fullscreen` was given on the command line. */
   startFullscreen: boolean;
   engine: { Ok: string } | { Err: string };
@@ -426,6 +443,8 @@ class Player {
   /** Whether to show the picture rather than the audio screen. */
   showsVideo = $derived(this.state.hasVideo || (this.switchingVideo && this.state.state !== "stopped"));
   effects = $state<Effects>(structuredClone(DEFAULT_EFFECTS));
+  /** The settings remembered for what's playing. */
+  kept = $state<Kept>({ available: false, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null });
   /** `--fullscreen` was given on the command line. */
   startFullscreen = $state(false);
   playlist = $state<Playlist>({ items: [], current: null, repeat: "off", shuffle: false });
@@ -517,6 +536,7 @@ class Player {
         else if (this.#scrubPreparing) this.#scrubFailed = e.payload.run;
       }),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
+      listen<Kept>("player://kept", (e) => this.#setKept(e.payload)),
       listen<string>("library://thumb", (e) => {
         if (e.payload) {
           this.thumbVersions[e.payload] = (this.thumbVersions[e.payload] ?? 0) + 1;
@@ -545,6 +565,7 @@ class Player {
     this.titles = snap.titles;
     this.bookmarks = snap.bookmarks;
     this.effects = snap.effects;
+    if (snap.kept) this.#setKept(snap.kept);
     this.startFullscreen = snap.startFullscreen;
     for (const n of snap.early.notices) this.notify(n.kind, n.text);
     if (snap.early.resume) this.offerResume(snap.early.resume);
@@ -562,6 +583,14 @@ class Player {
       }
     }
     perfMark("ui_init_done", { perfNow: performance.now(), items: this.library.items.length, music: this.library.music.length });
+  }
+
+  /** A video opened, which may have settings of its own. */
+  #setKept(kept: Kept) {
+    this.kept = kept;
+    this.aspect = kept.aspect;
+    this.crop = kept.crop;
+    this.deinterlaceChoice = kept.deinterlace;
   }
 
   #scrubEpoch = 0;
@@ -757,6 +786,10 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
+  /** Opens with libVLC options for just this time, written ":name=value". */
+  openWithOptions = (uris: string[], options: string) => this.#call("open_with_options", { uris, options });
+  /** Remembers this video's settings as they are and change, or forgets them. */
+  keepSettings = (on: boolean, volume = false, options = "") => this.#call("keep_video_settings", { on, volume, options });
   playIndex = (index: number) => this.#call("play_index", { index });
   togglePause = () => this.#call("toggle_pause");
   stop = async () => {

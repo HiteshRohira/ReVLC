@@ -6,6 +6,7 @@ mod disc;
 mod effects;
 mod engine;
 mod history;
+mod kept;
 mod keyframes;
 mod library;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -149,6 +150,8 @@ struct Shared {
     scrub_passes_active: Arc<(Mutex<usize>, Condvar)>,
     meta: Mutex<MetaCache>,
     bookmarks: Mutex<Bookmarks>,
+    /// The videos with settings of their own.
+    kept_store: kept::Store,
     /// The playlists the user saved.
     playlists: Mutex<Playlists>,
     /// Saved network servers.
@@ -300,6 +303,9 @@ struct Session {
     /// Equaliser, stereo mode, video effects and zoom; they stay on from
     /// one item to the next.
     effects: Mutex<Effects>,
+    /// What else this window's player is set to, and which of it is only
+    /// for the video that's open.
+    kept: Mutex<kept::Now>,
     /// `--fullscreen`: video goes fullscreen when it starts (first window only).
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
@@ -575,6 +581,7 @@ struct Snapshot {
     titles: Vec<Title>,
     bookmarks: Vec<Bookmark>,
     effects: Effects,
+    kept: Option<kept::View>,
     /// `--fullscreen` was given.
     start_fullscreen: bool,
     engine: Result<String, String>,
@@ -668,7 +675,8 @@ impl Session {
                 Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
-            if self.engine.open(&item.uri, &item.options, item.trusted).is_ok() {
+            self.kept_reopened();
+            if self.engine.open(&item.uri, &self.open_options(&item), item.trusted).is_ok() {
                 for uri in self.subtitles().iter() {
                     let _ = self.engine.add_subtitle(uri, subtitles_on);
                 }
@@ -824,6 +832,7 @@ impl Session {
 
     /// Records the current position, and grabs a thumbnail if there's video.
     fn save_progress(&self, thumbnail: bool) {
+        self.kept_save();
         let Some(uri) = self.current_uri() else { return };
         let started = match self.engine.state() {
             State::Playing | State::Paused => true,
@@ -960,6 +969,7 @@ impl Session {
             effects.clone()
         };
         self.emit("player://effects", effects.clone());
+        self.kept_changed();
         effects
     }
 
@@ -1010,9 +1020,10 @@ impl Session {
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let options = self.kept_open(&item);
         if in_history(uri) {
             // A start time from the command line says where to start.
-            if !item.options.iter().any(|o| o.starts_with(":start-time=")) {
+            if !options.iter().any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
             self.history().touch(uri, title);
@@ -1021,7 +1032,7 @@ impl Session {
         self.emit_playlist();
         self.emit_bookmarks();
         self.subtitles().clear();
-        let result = self.engine.open(uri, &item.options, item.trusted);
+        let result = self.engine.open(uri, &options, item.trusted);
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
@@ -2160,6 +2171,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // Something else was opened above: the rest of this batch belongs to
         // what was open before, so it mustn't touch the new media's resume point.
         let moved_on = core.engine.generation() != generation;
+        if current(EventKind::Playing) && !moved_on {
+            core.kept_playing();
+        }
         // The resume point belongs to what's open now: only its own start
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
@@ -2249,6 +2263,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
         if has(EventKind::TimeChanged) && !moved_on && last_progress.elapsed() >= PROGRESS_INTERVAL {
             last_progress = Instant::now();
+            core.kept_save();
             if let Some(uri) = core.current_uri() {
                 core.history().update(&uri, core.engine.time(), core.engine.length());
                 core.save_history();
@@ -2338,6 +2353,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             titles: Vec::new(),
             bookmarks: Vec::new(),
             effects: Effects::default(),
+            kept: None,
             start_fullscreen: false,
             engine: Err(e),
             early: Early::default(),
@@ -2354,6 +2370,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
         chapters: core.engine.chapters(),
         titles: core.engine.titles(),
         effects: core.effects().clone(),
+        kept: Some(core.kept_view()),
         start_fullscreen: core.start_fullscreen,
         engine: Ok(core.engine.name_and_version()),
         early: core.early().take().unwrap_or_default(),
@@ -3326,7 +3343,9 @@ fn set_volume(player: Player, volume: i32) -> Res {
         core.engine.set_start_volume(volume);
         core.engine.set_volume(volume);
     }
-    core.shared.remember_volume(volume);
+    if !core.kept_volume() {
+        core.shared.remember_volume(volume);
+    }
     if volume > 0 && core.engine.muted() {
         core.engine.set_muted(false);
     }
@@ -3346,6 +3365,7 @@ fn set_muted(player: Player, muted: bool) -> Res {
 fn set_rate(player: Player, rate: f32) -> Res {
     let core = player.core()?;
     core.engine.set_rate(rate);
+    core.adjusted(|look| look.rate = rate);
     core.emit_state();
     Ok(())
 }
@@ -3379,6 +3399,7 @@ fn add_subtitle(player: Player, uri: String) -> Res {
 fn set_audio_delay(player: Player, ms: i64) -> Res {
     let core = player.core()?;
     core.engine.set_audio_delay(ms);
+    core.adjusted(|look| look.audio_delay = ms);
     core.emit_state();
     Ok(())
 }
@@ -3387,25 +3408,32 @@ fn set_audio_delay(player: Player, ms: i64) -> Res {
 fn set_subtitle_delay(player: Player, ms: i64) -> Res {
     let core = player.core()?;
     core.engine.set_subtitle_delay(ms);
+    core.adjusted(|look| look.subtitle_delay = ms);
     core.emit_state();
     Ok(())
 }
 
 #[tauri::command]
 fn set_aspect_ratio(player: Player, ratio: Option<String>) -> Res {
-    player.core()?.engine.set_aspect_ratio(ratio.as_deref());
+    let core = player.core()?;
+    core.engine.set_aspect_ratio(ratio.as_deref());
+    core.adjusted(|look| look.aspect = ratio);
     Ok(())
 }
 
 #[tauri::command]
 fn set_crop(player: Player, geometry: Option<String>) -> Res {
-    player.core()?.engine.set_crop(geometry.as_deref());
+    let core = player.core()?;
+    core.engine.set_crop(geometry.as_deref());
+    core.adjusted(|look| look.crop = geometry);
     Ok(())
 }
 
 #[tauri::command]
 fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
-    player.core()?.engine.set_deinterlace(mode.as_deref());
+    let core = player.core()?;
+    core.engine.set_deinterlace(mode.as_deref());
+    core.adjusted(|look| look.deinterlace = Some(mode.unwrap_or_default()));
     Ok(())
 }
 
@@ -4199,6 +4227,7 @@ impl Session {
             early: Mutex::new(Some(Early::default())),
             quality: Mutex::default(),
             effects: Mutex::default(),
+            kept: Mutex::default(),
             start_fullscreen: launch.fullscreen,
             play_and_exit: launch.play_and_exit,
         }
@@ -4957,6 +4986,7 @@ fn start_macos_direct_playback(
         scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
         meta: Mutex::new(p.meta),
         bookmarks: Mutex::new(p.bookmarks),
+        kept_store: kept::Store::new(&data_dir),
         playlists: Mutex::new(p.playlists),
         servers: Mutex::new(p.servers),
         radio: Mutex::new(p.radio),
@@ -5264,6 +5294,7 @@ fn setup(
             scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
             meta: Mutex::new(meta),
             bookmarks: Mutex::new(bookmarks),
+            kept_store: kept::Store::new(&data_dir),
             playlists: Mutex::new(playlists),
             servers: Mutex::new(servers),
             radio: Mutex::new(radio),
@@ -5509,6 +5540,7 @@ fn setup(
         scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
         meta: Mutex::new(meta),
         bookmarks: Mutex::new(bookmarks),
+        kept_store: kept::Store::new(&data_dir),
         playlists: Mutex::new(playlists),
         servers: Mutex::new(servers),
         radio: Mutex::new(radio),
@@ -5929,6 +5961,8 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            kept::open_with_options,
+            kept::keep_video_settings,
         ])
         .build(context)
     {
@@ -6193,6 +6227,7 @@ mod tests {
             scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
             meta: Mutex::new(MetaCache::load(&dir)),
             bookmarks: Mutex::new(Bookmarks::load(&dir)),
+            kept_store: kept::Store::new(&dir),
             playlists: Mutex::new(Playlists::load(&dir)),
             servers: Mutex::new(Servers::load(&dir)),
             radio: Mutex::new(Favorites::load(&dir)),
@@ -6263,6 +6298,49 @@ mod tests {
         assert!(shared.sessions().is_empty());
         assert_eq!(shared.history().resume_point(&uri), Some(52_000));
         assert_eq!(mock.stops.load(Ordering::Acquire), 0, "stopping waits for libVLC, so it's left to another thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_videos_own_settings_end_with_it() {
+        let (shared, _, _, dir) = test_shared("kept");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let other = dir.join("other.mp4").to_string_lossy().into_owned();
+        session.add(vec![other.clone()], false).unwrap();
+        let rate = || *mock.rate.lock().unwrap();
+        let set_rate = |rate: f32| {
+            session.engine.set_rate(rate);
+            session.adjusted(|look| look.rate = rate);
+        };
+        // Changed for the film, then remembered: the next one gets the usual back.
+        set_rate(1.5);
+        session.update_effects(|e| e.zoom = 2.0);
+        session.kept_set(true, false, vec![":start-time=30".into()]).unwrap();
+        // Changes made while it's on are the film's too.
+        set_rate(1.25);
+        session.play_index(1).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (1.0, 0.0));
+        // Without the switch, changes stay from one video to the next.
+        set_rate(2.0);
+        session.play_index(0).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (1.25, 2.0));
+        assert_eq!(session.open_options(&session.current_item().unwrap()), [":start-time=30"]);
+        session.play_index(1).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (2.0, 0.0));
+        // Forgotten: back to the usual at once, and from then on.
+        session.play_index(0).unwrap();
+        session.kept_set(false, false, Vec::new()).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (2.0, 0.0));
+        assert_eq!(std::fs::read_to_string(dir.join("video-settings.json")).unwrap(), "{}", "{film}");
+        // A volume of its own isn't the one ReVLC starts with.
+        session.chosen_volume.store(80, Ordering::Relaxed);
+        session.kept_set(true, true, Vec::new()).unwrap();
+        session.chosen_volume.store(30, Ordering::Relaxed);
+        assert!(session.kept_volume());
+        session.play_index(1).unwrap();
+        assert_eq!(session.chosen_volume.load(Ordering::Relaxed), 80);
+        session.play_index(0).unwrap();
+        assert_eq!(session.chosen_volume.load(Ordering::Relaxed), 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

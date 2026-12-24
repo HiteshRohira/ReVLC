@@ -479,3 +479,24 @@ test("a menu command chosen before the page was ready still runs", async ({ page
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
+test("a video's settings are remembered, shown and forgotten", async ({ page }) => {
+  await page.mouse.move(400, 300);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^Remember for this video/ }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Remember for this video" }).click();
+  expect((await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: true, volume: false, options: "" });
+  await page.evaluate(() => window.__mock.setState({ rate: 1.5, audioDelay: -250 }));
+  const menu = page.getByRole("menu", { name: "Settings" });
+  await expect(menu.locator("dl")).toHaveText(/Speed\s*1.5×\s*Audio delay\s*-0.25 s/);
+  await menu.getByRole("menuitemcheckbox", { name: "The volume too" }).click();
+  await menu.getByLabel("libVLC options").fill(":start-time=30");
+  await menu.getByLabel("libVLC options").press("Enter");
+  await expect.poll(async () => (await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: true, volume: true, options: ":start-time=30" });
+  await menu.getByRole("button", { name: "Forget" }).click();
+  expect((await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: false, volume: false, options: "" });
+  // The crop a video was opened with shows in the menu.
+  await page.evaluate(() => window.__mock.emit("player://kept", { available: true, on: true, volume: false, options: "", aspect: null, crop: "4:3", deinterlace: true }));
+  await menu.getByRole("button", { name: "Remember for this video" }).first().click();
+  await expect(menu.getByRole("button", { name: /^Crop & aspect/ })).toContainText("Crop 4:3");
+  await expect(menu.getByRole("menuitemcheckbox", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
+});
