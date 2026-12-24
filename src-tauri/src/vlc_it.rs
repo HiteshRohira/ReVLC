@@ -674,7 +674,7 @@ fn vlc_it_browses_a_folder_the_way_it_browses_a_server() {
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
     use options::{Kind, Value};
-    let (vlc, _frames) = video_player();
+    let (vlc, frames) = video_player();
     let list = vlc.instance().options().unwrap();
     assert!(list.len() > 500, "only {} options", list.len());
     let find = |name: &str| list.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no {name}"));
@@ -700,4 +700,14 @@ fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
     assert_eq!(options::with_base_chain("video-filter", ""), "sepia");
     options::set_base_chain("video-filter", "");
     assert_eq!(options::with_base_chain("video-filter", "invert"), "invert");
+
+    // The next video takes them up, and drops them after a reset.
+    let red = |base: &str| {
+        options::set_base_chain("video-filter", base);
+        play(&vlc, &halves());
+        let (pixels, w, h) = frame(&frames, Duration::from_millis(500));
+        pixels[(h / 2 * w + w / 4) as usize][0]
+    };
+    assert!(red("invert") < 60);
+    assert!(red("") > 200);
 }
