@@ -217,6 +217,16 @@ fn mask_word(word: &str) -> String {
         }
         from = at;
     }
+    // libVLC also says addresses without their scheme: "path `me:pw@host/…'".
+    from = 0;
+    while let Some(at) = word[from..].find('@').map(|i| from + i) {
+        let login = word[..at].rfind(['/', '\'', '"', '`', '=', '(', '<', ',']).map_or(0, |i| i + 1);
+        from = at + 1;
+        if let Some(colon) = word[login..at].find(':').map(|i| login + i + 1) {
+            word.replace_range(colon..at, HIDDEN);
+            from = colon + HIDDEN.len() + 1;
+        }
+    }
     // name=value pairs: all of them after a "?" or "#", else the secret ones.
     let mut out = String::with_capacity(word.len());
     let mut query = false;
@@ -303,6 +313,8 @@ mod tests {
             ("password: hunter2 ok", "password: ••• ok"),
             ("rtsp://user@cam.local/1", "rtsp://user@cam.local/1"),
             ("using decoder module \"avcodec\", width=1920", "using decoder module \"avcodec\", width=1920"),
+            ("access `http' path `me:hunter2@host:9/a?token=x'", "access `http' path `me:•••@host:9/a?token=•••'"),
+            ("location='me:hunter2@host/a' file='(null)'", "location='me:•••@host/a' file='(null)'"),
             ("ftp://a:b@c:d@host/x é", "ftp://a:•••@host/x é"),
         ] {
             assert_eq!(mask(text), masked);
