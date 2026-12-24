@@ -55,3 +55,42 @@ test("podcasts are searched, played, queued, subscribed to and added by URL", as
   await expect(page.getByRole("button", { name: "Cooking Together", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
 });
+
+test("a search passed over by a newer one doesn't keep the page searching", async ({ page }) => {
+  await open(page, "home");
+  await page.locator("aside").getByRole("button", { name: "Podcasts" }).click();
+  const search = page.getByRole("textbox", { name: "Search podcasts" });
+  const look = async (text: string) => {
+    await search.fill(text);
+    await search.press("Enter");
+  };
+  await look("space");
+  await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
+  await page.evaluate(() => (window.__mock.delays.podcasts_search = [600]));
+  await look("cooking");
+  await expect(page.getByText("Searching…")).toBeVisible();
+  await look("space");
+  await expect(page.getByText("Searching…")).toHaveCount(0);
+  await page.waitForTimeout(800);
+  await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cooking Together", exact: true })).toHaveCount(0);
+});
+
+test("leaving the page before the list is there fetches no feeds", async ({ page }) => {
+  await open(page, "home");
+  const nav = page.locator("aside");
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await page.getByRole("button", { name: "Add by URL" }).first().click();
+  await page.getByRole("textbox", { name: "Feed address" }).fill("https://podcasts.example/cooking");
+  await page.getByRole("textbox", { name: "Feed address" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Cooking Together" })).toBeVisible();
+  await page.getByRole("button", { name: "Podcasts" }).last().click();
+  await nav.getByRole("button", { name: "Home" }).click();
+  const before = (await calls(page, "podcast_refresh")).length;
+  await page.evaluate(() => (window.__mock.delays.podcasts_list = [500]));
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await expect.poll(async () => (await calls(page, "podcasts_list")).length).toBeGreaterThan(1);
+  await nav.getByRole("button", { name: "Home" }).click();
+  await page.waitForTimeout(800);
+  expect((await calls(page, "podcast_refresh")).length).toBe(before);
+});

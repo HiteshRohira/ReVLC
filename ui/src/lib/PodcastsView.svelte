@@ -45,6 +45,9 @@
   let addError = $state<string | null>(null);
   let input = $state<HTMLInputElement>();
   let scroller = $state<HTMLElement>();
+  /** The newest search and load: an older one no longer says how things stand. */
+  let searches = 0;
+  let loads = 0;
 
   const open = $derived(at.show && feed?.url === at.show ? feed.feed : null);
   /** What's known of the open show before its feed has loaded. */
@@ -66,12 +69,20 @@
   const latest = (ms: number | null) => (ms === null ? "" : dates.format(ms));
 
   onMount(() => {
-    void podcasts.load().then(() => podcasts.refresh());
+    let gone = false;
+    void podcasts.load().then(() => {
+      if (!gone) void podcasts.refresh();
+    });
+    // Asked again if the page was left before the answer came.
+    void search();
     if (at.show) {
       void tick().then(() => scroller?.scrollTo(0, at.scroll));
       void load(at.show);
     }
-    return () => podcasts.stop();
+    return () => {
+      gone = true;
+      podcasts.stop();
+    };
   });
 
   $effect(() => {
@@ -86,8 +97,10 @@
   }
 
   async function load(url: string, force = false) {
+    const id = ++loads;
     loading = true;
     showError = null;
+    // Whichever load asks, the cache has the newest there is.
     const read = async () => {
       const cached = await invoke<Feed | null>("podcast_open", { url });
       if (cached && at.show === url) feed = { url, feed: cached };
@@ -101,29 +114,33 @@
         if (podcasts.has(url)) await podcasts.load();
       }
     } catch (e) {
-      if (at.show === url) showError = String(e);
+      if (id === loads) showError = String(e);
     } finally {
-      if (at.show === url) loading = false;
+      if (id === loads) loading = false;
     }
   }
 
   function back() {
+    loads++;
     at.show = null;
+    loading = false;
     showError = null;
   }
 
   async function search() {
+    const id = ++searches;
     const query = at.query;
+    searching = false;
+    searchError = null;
     if (!query || found?.query === query) return;
     searching = true;
-    searchError = null;
     try {
       const answer = await invoke<FoundShow[]>("podcasts_search", { query });
-      if (at.query === query) found = { query, shows: answer };
+      if (id === searches) found = { query, shows: answer };
     } catch (e) {
-      if (at.query === query) searchError = String(e);
+      if (id === searches) searchError = String(e);
     } finally {
-      if (at.query === query) searching = false;
+      if (id === searches) searching = false;
     }
   }
 
@@ -134,6 +151,7 @@
   }
 
   function clearSearch() {
+    searches++;
     typed = at.query = "";
     searching = false;
     searchError = null;
