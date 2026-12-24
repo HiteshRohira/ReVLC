@@ -5943,6 +5943,7 @@ pub fn run() {
             mini_player::mini_enter,
             mini_player::mini_exit,
             mini_player::mini_fit,
+            mini_player::mini_card,
         ])
         .build(context)
     {

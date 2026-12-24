@@ -9,9 +9,10 @@
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
-  import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, effectiveBindings, eventBinding, formatBinding, syncMenu, type Host } from "./lib/actions";
+  import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, formatBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { formatTime } from "./lib/player.svelte";
   import { Moon } from "@lucide/svelte";
+  import { leaveMini } from "./lib/mini.svelte";
   import { settings } from "./lib/settings.svelte";
   import { theme } from "./lib/theme.svelte";
   import { ui } from "./lib/ui.svelte";
@@ -40,7 +41,7 @@
   );
 
   $effect(() => {
-    if (controlsHidden) invoke("hide_cursor");
+    if (controlsHidden && !ui.mini) invoke("hide_cursor");
   });
 
   // Tauri runs each setTitle on its own task, so two quick calls can reach
@@ -99,7 +100,8 @@
 
   let appliedAlwaysOnTop = false;
   $effect(() => {
-    if (!settings.value) return;
+    // The mini player always is; leaving it applies the setting again.
+    if (!settings.value || ui.mini) return;
     const next = settings.value.alwaysOnTop;
     if (next === appliedAlwaysOnTop) return;
     appliedAlwaysOnTop = next;
@@ -124,6 +126,8 @@
     const start = settings.value?.startFullscreen || player.startFullscreen;
     if (!uri || !player.state.hasVideo || !start || fullscreenedFor === uri) return;
     fullscreenedFor = uri;
+    // The next video in the mini player stays in it.
+    if (ui.mini) return;
     appWindow.isFullscreen().then(async (fs) => {
       if (!fs) await appWindow.setFullscreen(true);
       ui.fullscreen = await appWindow.isFullscreen();
@@ -186,7 +190,18 @@
   }
 
   async function toggleFullscreen() {
+    if (ui.mini) return leaveMini(true);
     await appWindow.setFullscreen(!(await appWindow.isFullscreen()));
+  }
+
+  async function run(action: Action) {
+    if (ui.mini && NEEDS_ROOM.has(action.id)) await leaveMini();
+    action.run(host);
+  }
+
+  async function openSettings() {
+    await leaveMini();
+    ui.settingsOpen = true;
   }
 
   async function exitFullscreen() {
@@ -235,7 +250,8 @@
       // DVD and Blu-ray menus take the arrow keys and Return.
       player.navigate(menuKey);
     } else if (e.key === "Escape") {
-      if (ui.menu) ui.menu = null;
+      if (ui.mini) leaveMini();
+      else if (ui.menu) ui.menu = null;
       else if (ui.effectsOpen) ui.effectsOpen = false;
       else if (ui.playlistOpen) ui.playlistOpen = false;
       else if (ui.helpOpen) ui.helpOpen = false;
@@ -249,8 +265,8 @@
       const action = ACTIONS.find((a) => bindings[a.id] === binding);
       if (action) {
         // Holding a key repeats it: fine for seeking, not for play/pause.
-        if (!e.repeat || REPEATABLE.has(action.id)) action.run(host);
-      } else if (binding === "Cmd+,") ui.settingsOpen = true;
+        if (!e.repeat || REPEATABLE.has(action.id)) run(action);
+      } else if (binding === "Cmd+,") openSettings();
       else return;
     }
     e.preventDefault();
@@ -303,7 +319,7 @@
     // A menu command chosen over Settings closes it first: what the
     // command opens would otherwise sit hidden under the modal.
     ui.settingsOpen = false;
-    action.run(host);
+    run(action);
     wake();
   }
 
@@ -326,7 +342,7 @@
     let chromeTimer: ReturnType<typeof setTimeout> | undefined;
     const unlisteners: Promise<() => void>[] = [
       listen("ui://open-settings", () => {
-        ui.settingsOpen = true;
+        openSettings();
         wake();
       }),
     ];
@@ -373,10 +389,12 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} onwheel={onWheel} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
   <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
+  {:else if ui.mini}
+    {#await import("./lib/MiniPlayer.svelte") then { default: MiniPlayer }}<MiniPlayer {idle} />{/await}
   {:else if expectingPlayer}
     <div class="stage" role="presentation"></div>
   {:else if showPlayer}
@@ -403,7 +421,7 @@
     </div>
   {/if}
 
-  {#if updater.prompt && !controlsHidden}
+  {#if updater.prompt && !controlsHidden && !ui.mini}
     <div class="update" role="alertdialog" aria-label="Update ready">
       <span><b>ReVLC {updater.state.version}</b> is ready. Restart to finish updating.</span>
       <button class="btn pri" onclick={updater.restart}>Restart now</button>
@@ -421,7 +439,7 @@
     <div class="drop"><div>Drop to play{#if player.active} · subtitle files are added to this video{/if}</div></div>
   {/if}
 
-  {#if sleepLeft && showPlayer && !controlsHidden}
+  {#if sleepLeft && showPlayer && !controlsHidden && !ui.mini}
     <button class="sleep tnum" class:captions={!isMac && !ui.fullscreen} data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 
@@ -432,7 +450,7 @@
   {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
   </div>
 
-  {#if !isMac && !ui.fullscreen}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
+  {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if ui.settingsOpen}
     <div class="backdrop" role="presentation" tabindex="-1" {@attach focusHelp} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
@@ -553,6 +571,38 @@
     right: 50%;
     transform: translateX(50%);
     align-items: center;
+  }
+  /* The mini player has room for one short line. */
+  .app.mini .notices {
+    top: 8px;
+    right: 8px;
+    bottom: auto;
+    left: 8px;
+    transform: none;
+    align-items: center;
+  }
+  .app.mini .notice {
+    max-width: 100%;
+    box-sizing: border-box;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+  .app.mini .resume {
+    top: auto;
+    bottom: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    width: calc(100% - 16px);
+    max-width: 340px;
+    box-sizing: border-box;
+    padding: 6px;
+    font-size: 12px;
+  }
+  .app.mini .resume .btn {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .notice {
     max-width: 420px;
