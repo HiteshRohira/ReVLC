@@ -175,7 +175,7 @@
     </header>
 
     {#if at.start && !ready}
-      <SubtitleForm mode="key" place={at.start.account.place} ondone={changed} />
+      <SubtitleForm mode="key" account={at.start.account} ondone={changed} />
     {:else if at.start}
       <form class="query" role="search" onsubmit={submit}>
         <input class="title" type="text" bind:this={titleInput} bind:value={at.title} aria-label="Title" placeholder="Film or show" spellcheck="false" autocomplete="off" />
@@ -199,7 +199,7 @@
         </p>
       {/if}
       {#if form}
-        <SubtitleForm mode={form} place={at.start.account.place} ondone={changed} oncancel={() => (form = null)} />
+        <SubtitleForm mode={form} account={at.start.account} ondone={changed} oncancel={() => (form = null)} />
       {/if}
 
       <div class="results" aria-busy={loading !== null}>
@@ -262,6 +262,7 @@
     z-index: 50;
   }
   .dialog {
+    --form-pad: 20px;
     display: flex;
     flex-direction: column;
     width: min(680px, calc(100vw - 48px));

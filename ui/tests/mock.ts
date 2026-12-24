@@ -142,7 +142,7 @@ const subtitles = (fileId: number, language: string, release: string, more: Json
   fileId, language, release, title: "Big Buck Bunny (2008)", downloads: 22_643, rating: 0, hashMatch: false, hearingImpaired: false, trusted: false, machine: false, foreignParts: false, ...more,
 });
 /** What OpenSubtitles has, and who's signed in to it. */
-let subtitleAccount: Json = { user: null, ownKey: false, builtIn: params.get("key") !== "none", place: "the Keychain" };
+let subtitleAccount: Json = { user: null, lastUser: null, ownKey: false, builtIn: params.get("key") !== "none", place: "ReVLC's data folder", keepsPassword: false };
 
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];

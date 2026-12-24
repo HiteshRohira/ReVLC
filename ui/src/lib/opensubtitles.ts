@@ -5,12 +5,16 @@ import { invoke } from "@tauri-apps/api/core";
 export interface Account {
   /** Who's signed in to OpenSubtitles. */
   user: string | null;
+  /** Who was last, if that has run out. */
+  lastUser: string | null;
   /** The user entered an API key of their own. */
   ownKey: boolean;
   /** This build has an API key. */
   builtIn: boolean;
-  /** Where the login is kept: "the Keychain". */
+  /** Where the login is kept: "Credential Manager". */
   place: string;
+  /** The password is kept too, so signing in lasts; without it, a day. */
+  keepsPassword: boolean;
 }
 
 export interface Start {

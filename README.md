@@ -218,9 +218,12 @@ off in Settings → General → Privacy. Details in [docs/analytics.md](docs/ana
 "Find subtitles online…" asks [OpenSubtitles.com](https://www.opensubtitles.com),
 and only when you open it. It sends the video's title, season and episode, your
 subtitle languages, and for a file its size and a fingerprint (a hash of its
-first and last 64 KB); your user name and password only if you sign in. The
-login is kept in the Keychain, in Credential Manager on Windows, or on Linux in
-a file only you can read. macOS may ask to allow that again after an update.
+first and last 64 KB); your user name and password only if you sign in.
+Windows keeps the login in Credential Manager. On macOS and Linux it's in
+`opensubtitles-login` in ReVLC's data folder, a plain file only your user
+account can read, so the password isn't saved: just a token that works for a
+day (and your own API key, if you use one). It isn't in the Mac's Keychain
+because macOS would ask for your password after every ReVLC update.
 
 ## Known issues
 
