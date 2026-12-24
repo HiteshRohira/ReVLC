@@ -71,6 +71,8 @@ pub struct Picture {
     centre: (f64, f64),
     /// The crop and scale libVLC was last given.
     applied: Applied,
+    /// It was ever given one, which its video output may still have.
+    used: bool,
 }
 
 /// The crop geometry and the scale (0 fits the window).
@@ -109,6 +111,7 @@ impl Default for Picture {
             magnify: 1.0,
             centre: (0.5, 0.5),
             applied: (None, 0.0),
+            used: false,
         }
     }
 }
@@ -234,7 +237,9 @@ impl Picture {
         let at = |c: f64, from: f64, of: f64, size: f64, part: u32| ((from + c * of) * size - part as f64 / 2.0).round().clamp(0.0, size - part as f64) as u32;
         let x = at(u, layout.cropped.x, layout.cropped.w, size.0, w);
         let y = at(v, layout.cropped.y, layout.cropped.h, size.1, h);
-        (Some(format!("{w}x{h}+{x}+{y}")), 0.0)
+        // What to cut from the left, top, right and bottom. libVLC's other
+        // form, "WxH+X+Y", takes the size for the far corner (in 3.0).
+        (Some(format!("{x}+{y}+{}+{}", source.width - x - w, source.height - y - h)), 0.0)
     }
 
     /// Zooms to `magnify`, keeping what's at `at` (in fractions of the
@@ -327,14 +332,21 @@ impl Session {
     /// Changes the picture, then hands libVLC and the UI what's new. The
     /// lock is held throughout, so the last change is the one that shows.
     fn change_picture(&self, change: impl FnOnce(&mut Picture)) -> Shown {
+        self.place_picture(change, false)
+    }
+
+    /// The same; `again` also sends what libVLC was already given.
+    fn place_picture(&self, change: impl FnOnce(&mut Picture), again: bool) -> Shown {
         let mut picture = self.picture();
         let before = picture.shown();
         change(&mut picture);
         let wanted = picture.wanted();
-        if wanted.0 != picture.applied.0 {
+        picture.used |= wanted != (None, 0.0);
+        let again = again && picture.used;
+        if again || wanted.0 != picture.applied.0 {
             self.engine.set_crop(wanted.0.as_deref());
         }
-        if wanted.1 != picture.applied.1 {
+        if again || wanted.1 != picture.applied.1 {
             self.engine.set_zoom(wanted.1);
         }
         picture.applied = wanted;
@@ -346,15 +358,19 @@ impl Session {
         shown
     }
 
-    /// The video on screen may be another one now, or another size.
-    pub fn picture_changed(&self) {
+    /// The video on screen may be another one now, or another size. libVLC
+    /// goes on with the last item's video output and its crop, and a new
+    /// crop only reaches it once it belongs to the new item: whatever was
+    /// sent before `new_output` may have been missed.
+    pub fn picture_changed(&self, new_output: bool) {
         let plain = self.picture().plain();
         let source = if plain { None } else { self.engine.source() };
-        self.change_picture(|p| {
+        let change = |p: &mut Picture| {
             if plain || source.is_some() {
                 p.source = source;
             }
-        });
+        };
+        self.place_picture(change, new_output);
     }
 
     /// The window has a new size. Called on the main thread, which mustn't
@@ -471,10 +487,11 @@ mod tests {
         Picture { window, source: Some(Source { width, height, sar, orientation: 0 }), ..Picture::default() }
     }
 
+    /// The size and place of the part that shows.
     fn crop_of(p: &Picture) -> (u32, u32, u32, u32) {
-        let text = p.wanted().0.expect("a crop");
-        let n: Vec<u32> = text.split(['x', '+']).map(|n| n.parse().unwrap()).collect();
-        (n[0], n[1], n[2], n[3])
+        let (text, source) = (p.wanted().0.expect("a crop"), p.source.unwrap());
+        let n: Vec<u32> = text.split('+').map(|n| n.parse().unwrap()).collect();
+        (source.width - n[0] - n[2], source.height - n[1] - n[3], n[0], n[1])
     }
 
     #[test]
