@@ -530,6 +530,9 @@ fn vlc_it_shows_rotated_video_turned() {
     play(&vlc, &turned);
     let (px, w, h) = frame(&frames, Duration::from_millis(300));
     assert_eq!((w, h), (310, 318), "frame size");
+    // What the mini player takes its shape from.
+    let aspect = Engine::video_aspect(&vlc).expect("the picture's shape");
+    assert!((aspect - 310.0 / 318.0).abs() < 0.001, "shape {aspect}");
     // A quarter turn anticlockwise: red on the left goes to the bottom.
     let rows = |y0: f64, y1: f64| -> Vec<[u8; 3]> { px[(h as f64 * y0) as usize * w as usize..(h as f64 * y1) as usize * w as usize].to_vec() };
     let (top, bottom) = (mean(&rows(0.1, 0.4)), mean(&rows(0.6, 0.9)));
@@ -566,6 +569,8 @@ fn vlc_it_switches_video_tracks() {
         (c[2] > 180.0 && c[0] < 80.0).then_some((px, w, h))
     });
     assert_eq!((w, h), (320, 180), "second track");
+    let aspect = Engine::video_aspect(&vlc).expect("the second track's shape");
+    assert!((aspect - 320.0 / 180.0).abs() < 0.001, "shape {aspect}");
 
     // Paused, the other track's picture shows without playing on.
     vlc.set_pause(true);
