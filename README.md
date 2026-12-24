@@ -116,7 +116,8 @@ sudo apt install ./ReVLC-0.2.16-alpha-amd64.deb
 ```
 
 APT installs libVLC 3 and its plugins from your distribution. Launch ReVLC
-from the application menu or run `revlc`. These experimental packages don't
+from the application menu or run `revlc`. (Visualisations need
+`vlc-plugin-visualization`, which APT adds unless told not to.) These experimental packages don't
 self-update; install a newer `.deb` to update. Development packages and smoke-test
 evidence are also available from the **Linux build** workflow in GitHub Actions.
 
@@ -133,7 +134,7 @@ To build on Mint 22.x / Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential libwebkit2gtk-4.1-dev libssl-dev librsvg2-dev libx11-dev patchelf \
-  libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output ffmpeg
+  libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output vlc-plugin-visualization ffmpeg
 npm ci
 npm run build:app
 ```
