@@ -202,6 +202,11 @@ Updates are signed with the key in the `TAURI_SIGNING_PRIVATE_KEY` secret
 updates signed with it. `npm run build:app` and `scripts/release-files.sh`
 still build and collect a release locally, signed with that file.
 
+"Find subtitles online…" needs an [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers)
+(free, with "Allow anonymous downloads" on), read from `REVLC_OPENSUBTITLES_KEY`
+when the app is built; the workflows pass the secret of that name. A build
+without one asks each person for a key of their own.
+
 ## Privacy
 
 ReVLC sends usage statistics with no personal information: the app version,
@@ -209,6 +214,13 @@ the kind of computer, how quickly videos start and seek, and what kind of
 video played (codec, resolution, length, time watched). Never file names,
 titles or links. Turn it
 off in Settings → General → Privacy. Details in [docs/analytics.md](docs/analytics.md).
+
+"Find subtitles online…" asks [OpenSubtitles.com](https://www.opensubtitles.com),
+and only when you open it. It sends the video's title, season and episode, your
+subtitle languages, and for a file its size and a fingerprint (a hash of its
+first and last 64 KB); your user name and password only if you sign in. The
+login is kept in the Keychain, in Credential Manager on Windows, or on Linux in
+a file only you can read. macOS may ask to allow that again after an update.
 
 ## Known issues
 
