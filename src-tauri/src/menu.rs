@@ -153,6 +153,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>) -> 
             &item("openCapture", "Open Capture Device…")?,
             &sep()?,
             &item("savePlaylist", "Save Playlist…")?,
+            &item("convert", "Convert / Save…")?,
             &sep()?,
             &PredefinedMenuItem::close_window(app, None)?,
         ],
