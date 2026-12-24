@@ -180,6 +180,9 @@ fn artwork(cover: &Cover) -> Option<Retained<AnyObject>> {
     })
 }
 
+/// An `MPRemoteCommand`, whether it can do something now, and what it asks for.
+type Command = (Retained<AnyObject>, bool, fn(&AnyObject) -> Press);
+
 /// Turns on the commands that can do something now, giving them their
 /// handlers the first time.
 fn set_commands(now: &Now) -> Option<()> {
@@ -190,7 +193,7 @@ fn set_commands(now: &Now) -> Option<()> {
     // Skip buttons only stand where there's nothing to move on to.
     let skip = status.seekable && !status.next && !status.previous;
     // SAFETY: each is a property holding an MPRemoteCommand (or a subclass of it).
-    let commands: [(Retained<AnyObject>, bool, fn(&AnyObject) -> Press); 9] = unsafe {
+    let commands: [Command; 9] = unsafe {
         [
             (msg_send![&*center, playCommand], true, |_| Press::Play),
             (msg_send![&*center, pauseCommand], true, |_| Press::Pause),
