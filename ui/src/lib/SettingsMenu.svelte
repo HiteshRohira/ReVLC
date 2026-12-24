@@ -134,12 +134,15 @@
       {#each STEREO_MODES as [mode, label]}{@render choice(label, player.effects.stereo === mode, () => player.setStereoMode(mode))}{/each}
     </div>
     <hr />
-    <h6>Visualisation</h6>
-    <div class="cols" role="group" aria-label="Visualisation">
-      {#each visualisations.available as v}{@render choice(VISUALISATIONS[v], (settings.value?.visualisation ?? "off") === v, () => settings.set({ visualisation: v }))}{/each}
-    </div>
-    {#if s.hasVideo}<p class="note">Shows when what's playing has no video.</p>{/if}
-    <hr />
+    <!-- On Linux they come in a package of their own, which may be missing. -->
+    {#if visualisations.available.length > 1}
+      <h6>Visualisation</h6>
+      <div class="cols" role="group" aria-label="Visualisation">
+        {#each visualisations.available as v}{@render choice(VISUALISATIONS[v], (settings.value?.visualisation ?? "off") === v, () => settings.set({ visualisation: v }))}{/each}
+      </div>
+      {#if s.hasVideo}<p class="note">Shows when what's playing has no video.</p>{/if}
+      <hr />
+    {/if}
     {@render delay("Audio delay", s.audioDelay, (v) => player.setAudioDelay(v))}
   {:else if page === "video"}
     {@render header("Video")}
