@@ -135,7 +135,7 @@
     </div>
     <hr />
     <h6>Visualisation</h6>
-    <div class="cols">
+    <div class="cols" role="group" aria-label="Visualisation">
       {#each visualisations.available as v}{@render choice(VISUALISATIONS[v], (settings.value?.visualisation ?? "off") === v, () => settings.set({ visualisation: v }))}{/each}
     </div>
     {#if s.hasVideo}<p class="note">Shows when what's playing has no video.</p>{/if}
