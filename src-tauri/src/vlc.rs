@@ -20,6 +20,7 @@ use crate::engine::{
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
 use crate::settings::Settings;
+use crate::visualisation::Visualisation;
 
 type Inst = c_void;
 type Player = c_void;
@@ -386,6 +387,8 @@ struct CoreApi {
     /// vlc_list_children and vlc_list_release.
     list_children: unsafe extern "C" fn(*mut c_void) -> *mut VlcList,
     list_release: unsafe extern "C" fn(*mut VlcList),
+    /// Finds a plugin's module by name; null without it.
+    module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
 }
 
 /// vlc_list_t: `count` held objects, one per 8-byte vlc_value_t.
@@ -531,6 +534,8 @@ pub struct Instance {
     pub rejected_args: Vec<String>,
     /// Running network discoveries: each one's name and its libVLC object.
     discoverers: Mutex<Vec<(String, usize)>>,
+    /// The folder of projectM's presets, if there is one.
+    presets: Option<CString>,
 }
 
 // libVLC's instance API is thread-safe.
@@ -570,6 +575,7 @@ pub struct VlcEngine {
     /// because `libvlc_media_player_set_media(mp, NULL)` resets libVLC's
     /// reported state from `Stopped` back to `NothingSpecial` (`Idle`).
     stopped: AtomicBool,
+    visual: vlc_visual::Visual,
 }
 
 // libVLC's media player API is thread-safe.
@@ -714,6 +720,7 @@ impl VlcEngine {
                 #[cfg(any(target_os = "linux", test))]
                 gtk_output: AtomicPtr::new(std::ptr::null_mut()),
                 stopped: AtomicBool::new(false),
+                visual: Default::default(),
             })
         }
     }
@@ -730,6 +737,7 @@ impl VlcEngine {
     fn apply_player_settings(&self, settings: &Settings) {
         self.set_hardware_decoding(settings.hardware_decoding);
         crate::webcache::set_enabled(settings.web_cache);
+        self.choose_visualisation(settings.visualisation);
         // libVLC's player has its own title-display default; apply ours.
         self.set_title_display(settings.show_title, settings.title_position, settings.title_timeout);
         if !settings.audio_device.is_empty() {
@@ -826,6 +834,7 @@ impl Instance {
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
+                module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
             }
         };
         sp_dl.end();
@@ -898,6 +907,7 @@ impl Instance {
                 openings: Default::default(),
                 making_opening: Default::default(),
                 discoverers: Default::default(),
+                presets: vlc_visual::preset_dir(dir.map(PathBuf::as_path)),
             }))
         }
     }
@@ -1035,6 +1045,7 @@ impl VlcEngine {
     /// Sets the window libVLC draws into (an `HWND` on Windows).
     #[cfg(windows)]
     pub fn set_hwnd(&self, hwnd: *mut c_void) {
+        self.set_visual_window(hwnd);
         unsafe { (self.api.libvlc_media_player_set_hwnd)(self.mp, hwnd) }
     }
 
@@ -1113,6 +1124,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
             (self.api.libvlc_media_player_set_media)(self.mp, media);
+            self.reset_visualisation();
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             let volume = self.start_volume.load(Ordering::Relaxed);
@@ -1244,8 +1256,9 @@ impl VlcEngine {
         unsafe { (self.api.libvlc_media_player_is_seekable)(self.mp) != 0 }
     }
 
+    /// Whether the media's own video is showing (a visualisation isn't).
     pub fn has_video(&self) -> bool {
-        unsafe { (self.api.libvlc_media_player_has_vout)(self.mp) > 0 }
+        unsafe { (self.api.libvlc_media_player_has_vout)(self.mp) > 0 && !self.visual_output() }
     }
 
     /// The codecs, size and frame rate of what's playing.
@@ -2060,8 +2073,12 @@ impl Vlc {
     /// Calls `f` with each of the player's child objects of `kind`
     /// ("audio output" or "video output"), held for the call.
     fn each_child(&self, kind: &str, f: impl Fn(*mut c_void)) {
+        self.each_child_of(self.mp, kind, f);
+    }
+
+    fn each_child_of(&self, parent: *mut c_void, kind: &str, f: impl Fn(*mut c_void)) {
         unsafe {
-            let list = (self.core.list_children)(self.mp);
+            let list = (self.core.list_children)(parent);
             if list.is_null() {
                 return;
             }
@@ -2888,6 +2905,7 @@ impl Engine for VlcEngine {
                 }
             }
         }
+        self.choose_visualisation(settings.visualisation);
         if previous.is_none_or(|p| p.audio_device != settings.audio_device) {
             self.set_audio_device(&self.audio_device_id(&settings.audio_device));
         }
@@ -2926,6 +2944,18 @@ impl Engine for VlcEngine {
         if effects.stereo != StereoMode::Stereo && self.stereo_mode() != effects.stereo.code() {
             VlcEngine::set_stereo_mode(self, effects.stereo.code());
         }
+    }
+
+    fn visualisations(&self) -> Vec<Visualisation> {
+        self.available_visualisations()
+    }
+
+    fn update_visualisation(&self) {
+        self.follow_visualisation()
+    }
+
+    fn visualising(&self) -> bool {
+        self.is_visualising()
     }
 
     fn equalizer_info(&self) -> EqualizerInfo {
@@ -3098,6 +3128,9 @@ mod tests {
         assert_eq!(vlc_number(5.6, true), "6");
     }
 }
+
+#[path = "vlc_visual.rs"]
+mod vlc_visual;
 
 #[cfg(test)]
 #[path = "vlc_it.rs"]

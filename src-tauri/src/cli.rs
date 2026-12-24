@@ -11,6 +11,8 @@ const BLOCKED: &[&str] = &[
     "plugins-scan", "plugin-path", "data-path", "one-instance", "one-instance-when-started-from-file",
     "playlist-enqueue", "started-from-file", "help", "full-help", "longhelp", "version", "list", "list-verbose",
     "module", "save-config", "quiet",
+    // Would run over videos too, in a window of its own; ReVLC's menu has them.
+    "audio-visual", "effect-list",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
