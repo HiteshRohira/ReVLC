@@ -28,7 +28,7 @@
   const opened = new SvelteSet<string>();
   const closed = new SvelteSet<string>();
 
-  const words = $derived(query.toLowerCase().split(/\s+/).filter(Boolean));
+  const words = $derived(query.toLowerCase().split(/\s+/).map((w) => w.replace(/^--/, "")).filter(Boolean));
   const filtering = $derived(words.length > 0 || onlyChanged);
   const changed = $derived(Object.keys(now.values).length);
   const shown = $derived(
