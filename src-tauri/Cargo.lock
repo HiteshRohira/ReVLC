@@ -3210,6 +3210,7 @@ version = "0.2.16"
 dependencies = [
  "block2",
  "dunce",
+ "flate2",
  "gtk",
  "image",
  "libc",
@@ -3221,6 +3222,7 @@ dependencies = [
  "proptest",
  "reqwest",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",
