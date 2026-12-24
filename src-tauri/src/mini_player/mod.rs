@@ -1,0 +1,320 @@
+//! The mini player: the player's own window, made small, kept on top and out
+//! of the way in a corner of the screen, and put back exactly as it was. The
+//! video view stays where it is, so nothing is restarted.
+//!
+//! Each platform's file reads and sets a window's frame, keeps its shape
+//! while it's resized, and does what its system needs for a window that
+//! floats over the others.
+
+mod geometry;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+#[cfg(not(any(target_os = "macos", windows)))]
+#[path = "linux.rs"]
+mod platform;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{LogicalSize, Manager, Window, WindowEvent};
+
+use crate::effects::Transform;
+use crate::{Player, Session, Shared, roster, shared_of, store};
+use geometry::{Corner, Rect, Screen};
+
+/// The shape of the window for music, and while a video's own isn't known.
+const PLAIN: f64 = 16.0 / 9.0;
+/// How long the window must be still before it counts as put somewhere.
+const STILL: Duration = Duration::from_millis(180);
+
+/// What's kept for the next time, in `mini-player.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Saved {
+    /// The side of the square with the window's area, in logical pixels.
+    side: f64,
+    corner: Corner,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        // 400 × 225 for a widescreen video.
+        Self { side: 300.0, corner: Corner::default() }
+    }
+}
+
+/// A window that is a mini player now.
+struct Mini {
+    /// The full window's frame, and what it was besides.
+    frame: Rect,
+    maximized: bool,
+    fullscreen: bool,
+    aspect: f64,
+    /// Counts moves and resizes, to tell when they've stopped.
+    moves: u64,
+    /// Set while a thread waits for that.
+    waiting: bool,
+}
+
+static MINIS: Mutex<Option<HashMap<String, Mini>>> = Mutex::new(None);
+/// Whether there are any, so other windows' events cost nothing.
+static ANY: AtomicBool = AtomicBool::new(false);
+
+struct Minis(MutexGuard<'static, Option<HashMap<String, Mini>>>);
+
+impl std::ops::Deref for Minis {
+    type Target = HashMap<String, Mini>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("made by minis()")
+    }
+}
+
+impl std::ops::DerefMut for Minis {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("made by minis()")
+    }
+}
+
+impl Drop for Minis {
+    fn drop(&mut self) {
+        ANY.store(!self.is_empty(), Ordering::Release);
+    }
+}
+
+fn minis() -> Minis {
+    let mut minis = MINIS.lock().unwrap_or_else(|e| e.into_inner());
+    minis.get_or_insert_with(HashMap::new);
+    Minis(minis)
+}
+
+fn file(shared: &Shared) -> PathBuf {
+    shared.data_dir.join("mini-player.json")
+}
+
+fn load(shared: &Shared) -> Saved {
+    let saved: Saved = store::read_json(&file(shared)).ok().flatten().unwrap_or_default();
+    if saved.side.is_finite() && saved.side > 0.0 { saved } else { Saved::default() }
+}
+
+/// Runs `work` on the main thread, where windows are handled, and waits for it.
+fn on_main<T: Send + 'static>(window: &Window, work: impl FnOnce(&Window) -> T + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = tx.send(work(&handle));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv().map_err(|_| "the window has gone".into())
+}
+
+/// The screens as Tauri has them, in physical pixels.
+#[cfg(not(target_os = "macos"))]
+fn monitors(window: &Window) -> Vec<Screen> {
+    let monitors = window.available_monitors().unwrap_or_default();
+    // The main one first: it's where a window goes that's on none.
+    let main = window.primary_monitor().ok().flatten();
+    let screen = |m: &tauri::Monitor| {
+        let area = m.work_area();
+        Screen {
+            area: Rect { x: area.position.x.into(), y: area.position.y.into(), w: area.size.width.into(), h: area.size.height.into() },
+            unit: m.scale_factor(),
+        }
+    };
+    let others = monitors.iter().filter(|m| main.as_ref().is_none_or(|main| main.position() != m.position()));
+    main.iter().chain(others).map(screen).collect()
+}
+
+/// The shape to give the window. `chosen` is the user's crop or aspect
+/// ratio, which is how the picture is shown whatever its own shape.
+fn aspect(session: &Session, chosen: Option<f64>) -> f64 {
+    if !session.engine.has_video() {
+        return PLAIN;
+    }
+    let turned = matches!(
+        session.effects().transform,
+        Transform::Rotate90 | Transform::Rotate270 | Transform::Transpose | Transform::AntiTranspose
+    );
+    let own = || session.engine.video_aspect().map(|a| if turned { 1.0 / a } else { a });
+    geometry::clamp_aspect(chosen.or_else(own).unwrap_or(PLAIN))
+}
+
+/// Turns the calling window into a mini player.
+#[tauri::command]
+pub async fn mini_enter(window: Window, player: Player, aspect: Option<f64>) -> Result<(), String> {
+    blocking(player, move |session| enter(&window, session, aspect)).await
+}
+
+/// Puts the calling window back as it was, or in fullscreen if that's asked for.
+#[tauri::command]
+pub async fn mini_exit(window: Window, player: Player, fullscreen: bool) -> Result<(), String> {
+    blocking(player, move |session| exit(&window, session, fullscreen)).await
+}
+
+/// Gives the mini player the shape of what plays now, keeping its corner.
+#[tauri::command]
+pub async fn mini_fit(window: Window, player: Player, aspect: Option<f64>) -> Result<(), String> {
+    blocking(player, move |session| fit(&window, session, aspect)).await
+}
+
+async fn blocking(player: Player, work: impl FnOnce(&Arc<Session>) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    let session = player.core()?.clone();
+    tauri::async_runtime::spawn_blocking(move || work(&session)).await.map_err(|e| e.to_string())?
+}
+
+fn enter(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(), String> {
+    let label = window.label().to_string();
+    if minis().contains_key(&label) {
+        return Ok(());
+    }
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
+    if fullscreen {
+        window.set_fullscreen(false).map_err(|e| e.to_string())?;
+        platform::wait_for_window(window);
+    }
+    let aspect = aspect(session, chosen);
+    let saved = load(session);
+    let page = session.clone();
+    on_main(window, move |window| {
+        let maximized = platform::unmaximize(window);
+        let frame = platform::frame(window).ok_or("the window has no frame")?;
+        let screens = platform::screens(window);
+        let screen = geometry::screen_of(&frame, &screens).ok_or("there is no screen")?;
+        minis().insert(label, Mini { frame, maximized, fullscreen, aspect, moves: 0, waiting: false });
+        let _ = window.set_always_on_top(true);
+        let (min_w, min_h) = geometry::min_size(aspect);
+        let _ = window.set_min_size(Some(LogicalSize::new(min_w, min_h)));
+        let _ = window.set_maximizable(false);
+        platform::enter(window, aspect, move |over| page.emit("mini://hover", over));
+        platform::set_frame(window, geometry::in_corner(saved.corner, geometry::size(saved.side, aspect, &screen), &screen));
+        Ok(())
+    })?
+}
+
+fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(), String> {
+    // Out of the list first, so its moves aren't taken for the mini player's.
+    let Some(mini) = minis().remove(window.label()) else { return Ok(()) };
+    let on_top = session.settings().always_on_top;
+    // Fullscreen was for the video: with nothing playing, not for Home.
+    let fullscreen = fullscreen || (mini.fullscreen && session.is_busy());
+    on_main(window, move |window| {
+        platform::leave(window);
+        let screens = platform::screens(window);
+        let here = platform::frame(window).and_then(|f| geometry::screen_of(&f, &screens));
+        let frame = here.map_or(mini.frame, |here| geometry::returned(&mini.frame, &screens, &here));
+        platform::set_frame(window, frame);
+        let _ = window.set_maximizable(true);
+        // After the frame: a window under its minimum size is made larger at once.
+        let config = window.config().app.windows.iter().find(|w| w.label == roster::MAIN).cloned();
+        let min = config.and_then(|c| c.min_width.zip(c.min_height));
+        let _ = window.set_min_size(min.map(|(w, h)| LogicalSize::new(w, h)));
+        let _ = window.set_always_on_top(on_top);
+        if mini.maximized {
+            let _ = window.maximize();
+        }
+        if fullscreen {
+            let _ = window.set_fullscreen(true);
+        }
+    })
+}
+
+fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(), String> {
+    let aspect = aspect(session, chosen);
+    {
+        let mut minis = minis();
+        let Some(mini) = minis.get_mut(window.label()) else { return Ok(()) };
+        if (mini.aspect / aspect - 1.0).abs() < 0.005 {
+            return Ok(());
+        }
+        mini.aspect = aspect;
+    }
+    on_main(window, move |window| {
+        let screens = platform::screens(window);
+        let Some(frame) = platform::frame(window) else { return };
+        let Some(screen) = geometry::screen_of(&frame, &screens) else { return };
+        let (min_w, min_h) = geometry::min_size(aspect);
+        // The old shape's minimum could be in the way of the new one's size.
+        let _ = window.set_min_size(None::<LogicalSize<f64>>);
+        platform::set_aspect(window, aspect);
+        platform::set_frame(window, reshaped(&frame, aspect, &screen));
+        let _ = window.set_min_size(Some(LogicalSize::new(min_w, min_h)));
+    })
+}
+
+/// `frame` in another shape of the same area, in the corner it's in.
+fn reshaped(frame: &Rect, aspect: f64, screen: &Screen) -> Rect {
+    let side = (frame.w * frame.h).sqrt() / screen.unit;
+    frame.resized(geometry::size(side, aspect, screen), geometry::corner_of(frame, screen))
+}
+
+/// Follows a mini player being moved or resized: once it's let go, it's
+/// drawn into a corner that's close, and its place is remembered.
+pub fn on_window_event(window: &Window, event: &WindowEvent) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    match event {
+        WindowEvent::Destroyed => {
+            minis().remove(window.label());
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            let mut minis = minis();
+            let Some(mini) = minis.get_mut(window.label()) else { return };
+            mini.moves += 1;
+            if !std::mem::replace(&mut mini.waiting, true) {
+                let window = window.clone();
+                thread::spawn(move || settle(&window));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn settle(window: &Window) {
+    let mut seen = u64::MAX;
+    loop {
+        thread::sleep(STILL);
+        let held = platform::held(window);
+        let mut minis = minis();
+        let Some(mini) = minis.get_mut(window.label()) else { return };
+        if !held && mini.moves == seen {
+            mini.waiting = false;
+            break;
+        }
+        seen = mini.moves;
+    }
+    let placed = on_main(window, |window| {
+        let aspect = minis().get(window.label())?.aspect;
+        let screens = platform::screens(window);
+        let mut frame = platform::frame(window)?;
+        let screen = geometry::screen_of(&frame, &screens)?;
+        // Where the system doesn't keep the shape while it's resized.
+        if (frame.w / frame.h / aspect - 1.0).abs() > 0.03 {
+            frame = reshaped(&frame, aspect, &screen);
+            platform::set_frame(window, frame);
+        }
+        if let Some(spot) = platform::PULLS.then(|| geometry::settled(&frame, &screens)).flatten()
+            && ((spot.x - frame.x).abs() >= 1.0 || (spot.y - frame.y).abs() >= 1.0)
+        {
+            frame = spot;
+            platform::glide(window, spot);
+        }
+        Some(Saved { side: (frame.w * frame.h).sqrt() / screen.unit, corner: geometry::corner_of(&frame, &screen) })
+    });
+    if let Ok(Some(saved)) = placed
+        && let Some(shared) = shared_of(window.app_handle())
+        && load(&shared) != saved
+        && let Err(e) = store::write_json(&file(&shared), &saved, false)
+    {
+        eprintln!("revlc: {e}");
+    }
+}

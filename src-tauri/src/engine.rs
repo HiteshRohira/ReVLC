@@ -374,6 +374,11 @@ pub trait Engine: Send + Sync {
 
     // Info, stats, metadata parsing, thumbnails & network.
     fn stream_info(&self) -> StreamInfo;
+    /// Width over height of the selected video track as it's meant to be
+    /// seen: with its pixel shape and rotation, but not the user's effects.
+    fn video_aspect(&self) -> Option<f64> {
+        None
+    }
     fn media_title(&self) -> Option<String>;
     fn media_info(&self) -> Option<MediaInfo>;
     fn stats(&self) -> Option<Stats>;
@@ -875,6 +880,9 @@ impl Engine for LazyEngine {
     }
     fn stream_info(&self) -> StreamInfo {
         self.live.get().map_or_else(StreamInfo::default, |e| e.stream_info())
+    }
+    fn video_aspect(&self) -> Option<f64> {
+        self.live.get().and_then(|e| e.video_aspect())
     }
     fn media_title(&self) -> Option<String> {
         self.live.get().and_then(|e| e.media_title())
