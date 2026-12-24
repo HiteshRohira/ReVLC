@@ -51,3 +51,5 @@ pub fn leave(window: &Window) {
 }
 
 pub fn set_aspect(_: &Window, _: f64) {}
+
+pub fn forget(_: &str) {}

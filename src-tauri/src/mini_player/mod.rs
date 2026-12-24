@@ -215,6 +215,9 @@ fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(),
     // Fullscreen was for the video: with nothing playing, not for Home.
     let fullscreen = fullscreen || (mini.fullscreen && session.is_busy());
     on_main(window, move |window| {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         platform::leave(window);
         let screens = platform::screens(window);
         let here = platform::frame(window).and_then(|f| geometry::screen_of(&f, &screens));
@@ -260,16 +263,33 @@ fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(
         mini.aspect = aspect;
     }
     on_main(window, move |window| {
-        let screens = platform::screens(window);
-        let Some(frame) = platform::frame(window) else { return };
-        let Some(screen) = geometry::screen_of(&frame, &screens) else { return };
-        let (min_w, min_h) = geometry::min_size(aspect);
-        // The old shape's minimum could be in the way of the new one's size.
-        let _ = window.set_min_size(None::<LogicalSize<f64>>);
-        platform::set_aspect(window, aspect);
-        platform::set_frame(window, reshaped(&frame, aspect, &screen));
-        let _ = window.set_min_size(Some(LogicalSize::new(min_w, min_h)));
+        // Minimised, it gets the shape once it's back (see `settle`).
+        let Some(frame) = visible_frame(window) else { return };
+        if let Some(screen) = geometry::screen_of(&frame, &platform::screens(window)) {
+            reshape(window, &frame, aspect, &screen);
+        }
     })
+}
+
+/// The window's frame, unless it's minimised: Windows then has it far off
+/// every screen, with no size.
+fn visible_frame(window: &Window) -> Option<Rect> {
+    if window.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    platform::frame(window).filter(|f| f.w > 0.0 && f.h > 0.0)
+}
+
+/// Gives the window another shape, and returns its new frame.
+fn reshape(window: &Window, frame: &Rect, aspect: f64, screen: &Screen) -> Rect {
+    let (min_w, min_h) = geometry::min_size(aspect);
+    let to = reshaped(frame, aspect, screen);
+    // The old shape's minimum could be in the way of the new one's size.
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    platform::set_aspect(window, aspect);
+    platform::set_frame(window, to);
+    let _ = window.set_min_size(Some(LogicalSize::new(min_w, min_h)));
+    to
 }
 
 /// `frame` in another shape of the same area, in the corner it's in.
@@ -286,7 +306,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     }
     match event {
         WindowEvent::Destroyed => {
-            minis().remove(window.label());
+            if minis().remove(window.label()).is_some() {
+                platform::forget(window.label());
+            }
         }
         WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
             let mut minis = minis();
@@ -317,12 +339,12 @@ fn settle(window: &Window) {
     let placed = on_main(window, |window| {
         let aspect = minis().get(window.label())?.aspect;
         let screens = platform::screens(window);
-        let mut frame = platform::frame(window)?;
+        let mut frame = visible_frame(window)?;
         let screen = geometry::screen_of(&frame, &screens)?;
-        // Where the system doesn't keep the shape while it's resized.
+        // Where the system doesn't keep the shape while it's resized, or it
+        // was minimised when the picture's shape changed.
         if (frame.w / frame.h / aspect - 1.0).abs() > 0.03 {
-            frame = reshaped(&frame, aspect, &screen);
-            platform::set_frame(window, frame);
+            frame = reshape(window, &frame, aspect, &screen);
         }
         if let Some(spot) = platform::PULLS.then(|| geometry::settled(&frame, &screens)).flatten()
             && ((spot.x - frame.x).abs() >= 1.0 || (spot.y - frame.y).abs() >= 1.0)
