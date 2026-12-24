@@ -669,3 +669,95 @@ fn vlc_it_browses_a_folder_the_way_it_browses_a_server() {
     assert_eq!(vlc.discovered(), []);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A short video with two audio tracks and subtitles.
+fn many_tracks() -> PathBuf {
+    let srt = work().join("many.srt");
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:08,000\nHELLO THERE\n").unwrap();
+    media("many.mkv", &[
+        "-f", "lavfi", "-i", "color=c=black:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-f", "lavfi", "-i", "sine=frequency=880",
+        "-i", srt.to_str().unwrap(), "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-t", "6", "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt",
+    ])
+}
+
+/// Decodes all of `path` with FFmpeg, which must find nothing wrong with it.
+fn decodes(path: &Path) {
+    let ffmpeg = std::env::var("REVLC_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let out = std::process::Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(path).args(["-map", "0:v?", "-map", "0:a", "-f", "null", "-"]).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+}
+
+/// An empty folder with characters stream output chains give a meaning to.
+fn odd_folder(name: &str) -> PathBuf {
+    let dir = work().join(format!("{name}, it's {{ö}}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn job(profile: &str, folder: &Path) -> crate::convert::Work {
+    crate::convert::Work {
+        item: crate::playlist::Item::new(many_tracks().to_string_lossy()),
+        profile: crate::convert::profiles::builtin().into_iter().find(|p| p.id == profile).unwrap().profile,
+        all_audio: true,
+        subtitle: None,
+        folder: folder.into(),
+        name: "made".into(),
+    }
+}
+
+fn kinds(vlc: &Vlc, path: &Path) -> (i64, Vec<(&'static str, String)>) {
+    let (length, tracks) = vlc.inspect(path.to_str().unwrap(), &[], 10_000).unwrap();
+    let mut kinds: Vec<_> = tracks.into_iter().map(|t| (t.kind, t.codec)).collect();
+    kinds.sort();
+    (length, kinds)
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_converts_and_draws_subtitles() {
+    let (vlc, dir) = (load(&[]), odd_folder("convert"));
+    let mut work = job("h264-mp4", &dir);
+    work.profile.video.subtitles = true;
+    work.profile.video.width = 160;
+    let mut times = Vec::new();
+    let done = crate::convert::convert(&vlc, &work, &Default::default(), &mut |p| times.push(p.time)).unwrap();
+    assert_eq!((done.output.as_path(), done.note), (dir.join("made.mp4").as_path(), None));
+    decodes(&done.output);
+    let (length, tracks) = kinds(&vlc, &done.output);
+    assert!((5000..=6500).contains(&length), "{length} ms");
+    assert_eq!(tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ["audio", "video"]);
+    assert_eq!(tracks[1].1, "h264");
+    // White letters on black, in a picture half the size.
+    let (player, frames) = video_player();
+    play(&player, &done.output);
+    let (px, w, _) = frame(&frames, Duration::from_millis(500));
+    assert_eq!(w, 160);
+    assert!(px.iter().any(|p| p[0] > 150), "no subtitles in the picture");
+    player.stop();
+    // The next one with the same name doesn't replace it, and nothing else is left.
+    crate::convert::convert(&vlc, &job("mp3", &dir), &Default::default(), &mut |_| {}).unwrap();
+    let again = crate::convert::convert(&vlc, &work, &Default::default(), &mut |_| {}).unwrap();
+    assert_eq!(again.output, dir.join("made (2).mp4"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_remuxes() {
+    let (vlc, dir) = (load(&[]), odd_folder("remux"));
+    let done = crate::convert::convert(&vlc, &job("keep-mp4", &dir), &Default::default(), &mut |_| {}).unwrap();
+    decodes(&done.output);
+    let (_, tracks) = kinds(&vlc, &done.output);
+    assert_eq!(tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ["audio", "audio", "text", "video"]);
+    assert_eq!((tracks[0].1.as_str(), done.note), ("mp4a", None));
+    // Matroska output has no subtitles, which is said.
+    let done = crate::convert::convert(&vlc, &job("keep-mkv", &dir), &Default::default(), &mut |_| {}).unwrap();
+    assert!(done.note.unwrap().contains("subtitles"));
+    // A track the format can't hold fails the job rather than going missing.
+    let mut work = job("keep-mp4", &dir);
+    work.profile.container = crate::convert::profiles::Container::Webm;
+    let failed = crate::convert::convert(&vlc, &work, &Default::default(), &mut |_| {});
+    assert!(matches!(failed, Err(crate::convert::Failure::Error(_))), "{failed:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
