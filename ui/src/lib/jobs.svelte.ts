@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listenHere as listen } from "./events";
 import { player, type DiscKind, type TrackInfo } from "./player.svelte";
+import { ui } from "./ui.svelte";
 
 // Mirrors src-tauri/src/convert.
 
@@ -61,6 +62,22 @@ export interface Job {
   error: string | null;
 }
 
+export type StreamMethod = "http" | "rtsp" | "rtp" | "udp";
+
+/** A running stream; mirrors src-tauri/src/stream.rs. */
+export interface Stream {
+  id: number;
+  title: string;
+  method: StreamMethod;
+  state: "starting" | "running" | "ended" | "failed";
+  /** Where others open it, and where this computer does. */
+  url: string;
+  local: string;
+  address: string | null;
+  since: number;
+  error: string | null;
+}
+
 export const VIDEO_CODECS: Record<VideoCodec, string> = {
   h264: "H.264", h265: "H.265 (HEVC)", mpeg4: "MPEG-4", mpeg2: "MPEG-2", mpeg1: "MPEG-1", vp8: "VP8", theora: "Theora", wmv: "WMV", dirac: "Dirac",
 };
@@ -70,9 +87,12 @@ export const AUDIO_CODECS: Record<AudioCodec, string> = {
 /** Formats that can hold several audio tracks. */
 export const MANY_AUDIO: Container[] = ["mp4", "mov", "mkv", "ts"];
 
-/** What's being converted, in every window. */
+/** What ReVLC does besides playing: conversions and streams, in every window, and this window's recording. */
 class Jobs {
   list = $state<Job[]>([]);
+  streams = $state<Stream[]>([]);
+  /** When the recording of what's playing began, in Unix ms. */
+  recordingSince = $state<number | null>(null);
   /** Files dropped on the window while the Convert dialog is open. */
   dropped = $state<string[]>([]);
 
@@ -83,9 +103,34 @@ class Jobs {
   seen = $state<number[]>([]);
   readonly unseen = $derived(this.finished.filter((j) => j.state !== "cancelled" && !this.seen.includes(j.id)));
 
-  /** Follows the jobs. The answer to unlisten when the window goes. */
-  start() {
+  /** Follows it all. Returns what stops that when the window goes. */
+  async start() {
     invoke<Job[]>("convert_jobs").then((list) => (this.list = list ?? [])).catch(() => {});
+    invoke<Stream[]>("stream_list").then((list) => (this.streams = list ?? [])).catch(() => {});
+    const offs = await Promise.all([this.#jobs(), this.#streams(), listen<{ since: number | null }>("record://state", (e) => (this.recordingSince = e.payload.since))]);
+    return () => offs.forEach((off) => off());
+  }
+
+  /** Starts or ends recording what's playing. */
+  record() {
+    if (!player.active) return player.notify("info", "Play something to record it");
+    invoke("record_toggle").catch((e) => player.notify("error", String(e)));
+  }
+
+  #streams() {
+    return listen<Stream[]>("stream://changed", ({ payload }) => {
+      for (const s of payload) {
+        const was = this.streams.find((o) => o.id === s.id)?.state;
+        // The dialog that starts one says itself why it couldn't.
+        if (!was || was === s.state || (was === "starting" && ui.dialog === "stream")) continue;
+        if (s.state === "ended") player.notify("info", `Stream ended: ${s.title}`);
+        else if (s.state === "failed") player.notify("error", `The stream of ${s.title} stopped: ${s.error}`);
+      }
+      this.streams = payload;
+    });
+  }
+
+  #jobs() {
     return listen<Job[]>("convert://jobs", ({ payload }) => {
       const before = new Map(this.list.map((j) => [j.id, j.state]));
       this.list = payload;

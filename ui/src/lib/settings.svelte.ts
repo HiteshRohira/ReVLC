@@ -25,6 +25,7 @@ export interface Settings {
   deinterlace: number;
   deinterlaceMode: string;
   snapshotPath: string;
+  recordPath: string;
   snapshotPrefix: string;
   snapshotFormat: string;
   snapshotSequential: boolean;
