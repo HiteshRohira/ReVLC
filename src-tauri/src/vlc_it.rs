@@ -67,7 +67,7 @@ fn wait<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 fn play(vlc: &Vlc, path: &Path) {
-    vlc.open(path.to_str().unwrap(), &[], true).unwrap();
+    vlc.open(path.to_str().unwrap(), &[], true, &[]).unwrap();
     wait("playback to start", 15, || (vlc.state() == State::Playing && vlc.time() > 0).then_some(()));
 }
 
@@ -278,7 +278,7 @@ fn record(path: &Path, setup: impl FnOnce(&Vlc)) -> (Vec<f32>, Vec<f32>) {
     let _ = std::fs::remove_file(&wav);
     let file = format!("--audiofile-file={}", wav.display());
     let vlc = load(&["--no-video", "--aout=afile", &file, "--audiofile-format=s16", "--audiofile-channels=2", "--audiofile-wav"]);
-    vlc.open(path.to_str().unwrap(), &[], true).unwrap();
+    vlc.open(path.to_str().unwrap(), &[], true, &[]).unwrap();
     wait("audio to play", 15, || (vlc.time() > 200).then_some(()));
     // Like ReVLC, which applies audio settings once the output exists.
     setup(&vlc);
@@ -602,7 +602,7 @@ fn vlc_it_broken_files_end_cleanly_and_the_next_file_plays() {
     std::fs::write(&empty, b"").unwrap();
     let (vlc, frames) = video_player();
     for bad in [&truncated, &garbage, &empty] {
-        vlc.open(bad.to_str().unwrap(), &[], true).unwrap();
+        vlc.open(bad.to_str().unwrap(), &[], true, &[]).unwrap();
         // Ends or fails within a few seconds; never stuck opening.
         wait(&format!("{} to end or fail", bad.display()), 20, || {
             matches!(vlc.state(), State::Ended | State::Error | State::Stopped).then_some(())
@@ -675,9 +675,8 @@ fn vlc_it_browses_a_folder_the_way_it_browses_a_server() {
 #[test]
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_messages_reach_the_panel() {
-    use crate::messages::{messages_close, messages_read};
     let read = |verbosity| {
-        let messages = tauri::async_runtime::block_on(messages_read(0, verbosity));
+        let messages = crate::messages::read("test", 0, verbosity);
         serde_json::to_value(messages).unwrap()["messages"].as_array().unwrap().clone()
     };
     let debug = |messages: &[serde_json::Value]| messages.iter().filter(|m| m["level"] == "debug").count();
@@ -692,9 +691,26 @@ fn vlc_it_messages_reach_the_panel() {
     // One with a formatted string in it.
     assert!(messages.iter().any(|m| m["text"].as_str().unwrap().contains("pattern.mp4")), "{messages:?}");
     assert!(messages.iter().all(|m| m["source"].as_str().unwrap().len() > 3));
-    tauri::async_runtime::block_on(messages_close());
+    crate::messages::close("test");
     assert_eq!(debug(&read(1)), 0);
     // A file that isn't there is an error, which is always kept.
-    let _ = vlc.open("/nowhere/at-all.mp4", &[], true);
+    let _ = vlc.open("/nowhere/at-all.mp4", &[], true, &[]);
     wait("the error", 10, || read(0).iter().any(|m| m["level"] == "error" && m["text"].as_str().unwrap().contains("at-all.mp4")).then_some(()));
+}
+
+/// A file the user plays along gives a second audio track; one a playlist
+/// file asks for doesn't: libVLC only takes that from someone it trusts.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_only_the_users_options_are_trusted() {
+    let film = media("one-track.mkv", &["-f", "lavfi", "-i", "color=c=red:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "20", "-c:v", "mpeg4", "-c:a", "aac"]);
+    let along = [format!(":input-slave={}", crate::playlist_file::file_uri(left_tone().to_str().unwrap()))];
+    let vlc = load(&["--aout=dummy", "--vout=dummy"]);
+    let tracks = |options: &[String], user_options: &[String]| {
+        vlc.open(film.to_str().unwrap(), options, false, user_options).unwrap();
+        wait("playback to start", 15, || (vlc.state() == State::Playing && vlc.time() > 500).then_some(()));
+        vlc.audio_tracks().iter().filter(|t| t.id >= 0).count()
+    };
+    assert_eq!(tracks(&along, &[]), 1);
+    assert_eq!(tracks(&[], &along), 2);
 }

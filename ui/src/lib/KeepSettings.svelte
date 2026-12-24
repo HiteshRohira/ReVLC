@@ -32,10 +32,27 @@
   });
 
   let options = $derived(kept.options);
-  const saveOptions = () => options.trim() !== kept.options && player.keepSettings(true, kept.volume, options);
+  // One change at a time, in order: a click on a button here first leaves the
+  // options field, which saves what was typed. Each builds on the one before.
+  let volume = $derived(kept.volume);
+  let saved = $derived(kept.options);
+  let last: Promise<unknown> = Promise.resolve();
+  const inTurn = (change: () => Promise<unknown>) => (last = last.then(change));
+  function saveOptions() {
+    const typed = options.trim();
+    void inTurn(async () => {
+      if (kept.on && typed !== saved && (await player.keepSettings(true, volume, typed))) saved = typed;
+    });
+  }
+  const toggleVolume = () =>
+    inTurn(async () => {
+      const next = !volume;
+      if (await player.keepSettings(true, next, saved)) volume = next;
+    });
+  const keep = (on: boolean) => inTurn(() => player.keepSettings(on));
 </script>
 
-<button class="it" role="menuitemcheckbox" aria-checked={kept.on} onclick={() => player.keepSettings(!kept.on)}>
+<button class="it" role="menuitemcheckbox" aria-checked={kept.on} onclick={() => keep(!kept.on)}>
   <span class="lab">Remember for this video</span><span class="tog" class:on={kept.on}></span>
 </button>
 {#if kept.on}
@@ -45,7 +62,7 @@
     {#each list as [name, value]}<dt>{name}</dt><dd>{value}</dd>{:else}<p class="none">Everything is as usual so far. What you change now is kept.</p>{/each}
   </dl>
   <hr />
-  <button class="it" role="menuitemcheckbox" aria-checked={kept.volume} onclick={() => player.keepSettings(true, !kept.volume, kept.options)}>
+  <button class="it" role="menuitemcheckbox" aria-checked={kept.volume} onclick={toggleVolume}>
     <span class="lab">The volume too</span><span class="tog" class:on={kept.volume}></span>
   </button>
   <div class="opts">
@@ -54,7 +71,7 @@
       onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") saveOptions(); }} onblur={saveOptions} />
   </div>
   <hr />
-  <button class="it" onclick={() => player.keepSettings(false)}><span class="lab">Forget</span></button>
+  <button class="it" onclick={() => keep(false)}><span class="lab">Forget</span></button>
 {:else}
   <p>Keeps the speed, delays, picture, effects and sound you set now for this video only. The audio and subtitle tracks you pick are always remembered.</p>
 {/if}

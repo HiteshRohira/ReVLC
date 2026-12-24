@@ -686,7 +686,7 @@ impl Session {
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
             self.kept_reopened();
-            if self.engine.open(&item.uri, &self.open_options(&item), item.trusted).is_ok() {
+            if self.engine.open(&item.uri, &item.options, item.trusted, &self.user_options(&item)).is_ok() {
                 for uri in self.subtitles().iter() {
                     let _ = self.engine.add_subtitle(uri, subtitles_on);
                 }
@@ -1035,10 +1035,10 @@ impl Session {
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let options = self.kept_open(&item);
+        let user_options = self.kept_open(&item);
         if in_history(uri) {
             // A start time from the command line says where to start.
-            if !options.iter().any(|o| o.starts_with(":start-time=")) {
+            if !item.options.iter().chain(&user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
             self.history().touch(uri, title);
@@ -1047,7 +1047,7 @@ impl Session {
         self.emit_playlist();
         self.emit_bookmarks();
         self.subtitles().clear();
-        let result = self.engine.open(uri, &options, item.trusted);
+        let result = self.engine.open(uri, &item.options, item.trusted, &user_options);
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
@@ -1097,6 +1097,7 @@ impl Session {
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
+        self.kept_end();
         self.thumbs.wake.notify_all();
         self.emit_state();
         self.ui.set_window_memory_low(&self.label, true);
@@ -1109,8 +1110,8 @@ impl Session {
         self.add_with_options(uris, play, &[])
     }
 
-    /// [`Core::add`], giving each new item the libVLC `options` (from the
-    /// command line, like ":start-time=30").
+    /// [`Core::add`], giving each new item the libVLC `options` the user gave
+    /// (on the command line or under More options, like ":start-time=30").
     fn add_with_options(&self, uris: Vec<String>, play: bool, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
         // A folder joins the library even if nothing in it, or in the rest, can play.
@@ -1127,7 +1128,7 @@ impl Session {
             self.notice("error", e);
         }
         for item in &mut items {
-            item.options.extend(options.iter().cloned());
+            item.user_options.extend(options.iter().cloned());
         }
         self.add_with_subtitles(items, subtitles, play)
     }
@@ -2109,6 +2110,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     chained = Some(core.engine.generation());
                 }
                 core.quality().followed(core.engine.generation());
+                // Its media is new to libVLC: the delays start over.
+                core.kept_reopened();
                 if let Some(uri) = core.current_uri() {
                     core.set_resume(&uri);
                 }
@@ -2158,6 +2161,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 // Like VLC's --play-and-exit: quit once there's nothing left to play.
                 if core.play_and_exit && next.is_none() {
                     core.ui.exit(0);
+                }
+                if sleep_now || stop_after_each || next.is_none() {
+                    core.kept_end();
                 }
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
@@ -3748,6 +3754,7 @@ async fn playlist_remove(player: Player, index: usize) -> Res {
         if was_current {
             core.quality().close("stopped");
             core.engine.stop();
+            core.kept_end();
         }
         core.emit_playlist();
     })
@@ -4136,7 +4143,7 @@ async fn radio_play(player: Player, station: Station) -> Res {
     if !radio::playable(&station.url) {
         return Err("That station has no address to play".into());
     }
-    let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false };
+    let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false, user_options: Vec::new() };
     off_main(player, move |core| core.add_items(vec![item], true)).await?
 }
 
@@ -6349,7 +6356,7 @@ mod tests {
         set_rate(2.0);
         session.play_index(0).unwrap();
         assert_eq!((rate(), session.effects().zoom), (1.25, 2.0));
-        assert_eq!(session.open_options(&session.current_item().unwrap()), [":start-time=30"]);
+        assert_eq!(session.user_options(&session.current_item().unwrap()), [":start-time=30"]);
         session.play_index(1).unwrap();
         assert_eq!((rate(), session.effects().zoom), (2.0, 0.0));
         // Forgotten: back to the usual at once, and from then on.
@@ -6359,6 +6366,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("video-settings.json")).unwrap(), "{}", "{film}");
         // A volume of its own isn't the one ReVLC starts with.
         session.chosen_volume.store(80, Ordering::Relaxed);
+        session.play_index(0).unwrap();
+        // Lowered for this one, then remembered: the usual is as before.
+        session.chosen_volume.store(50, Ordering::Relaxed);
         session.kept_set(true, true, Vec::new()).unwrap();
         session.chosen_volume.store(30, Ordering::Relaxed);
         assert!(session.kept_volume());
@@ -6366,6 +6376,12 @@ mod tests {
         assert_eq!(session.chosen_volume.load(Ordering::Relaxed), 80);
         session.play_index(0).unwrap();
         assert_eq!(session.chosen_volume.load(Ordering::Relaxed), 30);
+        // Stopped: what's changed now isn't the film's.
+        session.stop();
+        assert_eq!((session.chosen_volume.load(Ordering::Relaxed), session.kept_volume()), (80, false));
+        set_rate(1.75);
+        session.play_index(0).unwrap();
+        assert_eq!((rate(), session.chosen_volume.load(Ordering::Relaxed)), (2.0, 30));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

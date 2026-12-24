@@ -144,6 +144,8 @@ pub struct Now {
     options: Vec<String>,
     /// The delays are still to be set: libVLC only takes them while playing.
     delays_due: bool,
+    /// The volume when it was opened, for when it gets one of its own.
+    volume_at_open: i32,
     /// Changed since it was written.
     dirty: bool,
     /// Changing over to another video, so nothing here is this one's yet.
@@ -204,14 +206,16 @@ impl Session {
             (now.look.audio_delay, now.look.subtitle_delay) = (0, 0);
             let mut global = now.global.take().unwrap_or_else(|| Global { look: now.look.clone(), effects, volume: None });
             now.uri = item.uri.clone();
-            now.options = kept.as_ref().map(|k| k.options.clone()).unwrap_or_default();
+            // Read from a file, but trusted like what's typed: checked again.
+            now.options = kept.iter().flat_map(|k| &k.options).filter_map(|o| parse_options(o).ok()).flatten().collect();
             now.at_open = Global { volume: None, ..global.clone() };
             now.changing = true;
             let back = global.volume.take();
+            now.volume_at_open = back.unwrap_or_else(|| self.chosen_volume.load(Ordering::Relaxed));
             match kept {
                 Some(kept) => {
                     if kept.volume.is_some() {
-                        global.volume = Some(back.unwrap_or_else(|| self.chosen_volume.load(Ordering::Relaxed)));
+                        global.volume = Some(now.volume_at_open);
                     }
                     now.global = Some(global);
                     (kept.look, kept.effects, kept.volume.or(back))
@@ -222,12 +226,36 @@ impl Session {
         self.kept_apply(look, effects, volume);
         self.kept().changing = false;
         self.emit("player://kept", self.kept_view());
-        self.open_options(item)
+        self.user_options(item)
     }
 
-    /// The video's own options, then the item's, which win.
-    pub fn open_options(&self, item: &Item) -> Vec<String> {
-        [self.kept().options.clone(), item.options.clone()].concat()
+    /// The options the user gave: the video's own, then those it was opened
+    /// with this time, which win.
+    pub fn user_options(&self, item: &Item) -> Vec<String> {
+        [self.kept().options.clone(), item.user_options.clone()].concat()
+    }
+
+    /// Nothing is open any more: saves the video's settings and goes back to
+    /// the global ones, so what's changed until the next one isn't taken for
+    /// this one's. Transition lock held.
+    pub fn kept_end(&self) {
+        self.kept_save();
+        let global = {
+            let mut now = self.kept();
+            if now.uri.is_empty() {
+                return;
+            }
+            let global = now.global.take();
+            now.uri.clear();
+            now.options.clear();
+            now.delays_due = false;
+            (now.look.audio_delay, now.look.subtitle_delay) = (0, 0);
+            global
+        };
+        if let Some(Global { look, effects, volume }) = global {
+            self.kept_apply(look, effects, volume);
+        }
+        self.emit("player://kept", self.kept_view());
     }
 
     /// Sets the player to `look` and `effects`, touching only what differs.
@@ -370,7 +398,6 @@ impl Session {
     pub fn kept_set(&self, on: bool, volume: bool, options: Vec<String>) -> Res {
         let reopen = {
             let _transition = self.transition();
-            let chosen = self.chosen_volume.load(Ordering::Relaxed);
             let (reopen, back) = {
                 let mut now = self.kept();
                 if now.uri.is_empty() || !in_history(&now.uri) {
@@ -380,10 +407,14 @@ impl Session {
                 let reopen = now.options != options;
                 now.options = options;
                 if on {
-                    let at_open = now.at_open.clone();
+                    let (at_open, usual) = (now.at_open.clone(), now.volume_at_open);
                     let global = now.global.get_or_insert(at_open);
                     let back = if volume {
-                        global.volume.get_or_insert(chosen);
+                        // Until now, a change was to the usual one.
+                        if global.volume.is_none() {
+                            global.volume = Some(usual);
+                            self.shared.remember_volume(usual);
+                        }
                         None
                     } else {
                         global.volume.take()
@@ -438,12 +469,12 @@ pub fn parse_options(text: &str) -> Result<Vec<String>, String> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err(format!("“:{option}” isn't an option"));
         }
-        if cli::BLOCKED.contains(&name.strip_prefix("no-").unwrap_or(name)) {
+        // libVLC takes both --no-name and --noname.
+        if [Some(name), name.strip_prefix("no-"), name.strip_prefix("no")].iter().flatten().any(|n| cli::BLOCKED.contains(n)) {
             return Err(format!("“:{name}” can't be used in ReVLC"));
         }
-        // libVLC wants the address of a file to play along, not its path.
         options.push(match value {
-            Some(path) if name == "input-slave" && !path.contains("://") => format!(":{name}={}", file_uri(path)),
+            Some(file) if name == "input-slave" => input_slave(file),
             Some(value) => format!(":{name}={value}"),
             None => format!(":{name}"),
         });
@@ -451,10 +482,20 @@ pub fn parse_options(text: &str) -> Result<Vec<String>, String> {
     Ok(options)
 }
 
-/// Opens `uris` with libVLC options for just this time.
+/// The option to play `file`, a path or an address, along.
+fn input_slave(file: &str) -> String {
+    // libVLC wants the address of a file, not its path.
+    format!(":input-slave={}", if file.contains("://") { file.to_string() } else { file_uri(file) })
+}
+
+/// Opens `uris` with libVLC options for just this time, and perhaps another
+/// file to play along.
 #[tauri::command]
-pub async fn open_with_options(app: tauri::AppHandle, player: Player, uris: Vec<String>, options: String) -> Res {
-    let options = parse_options(&options)?;
+pub async fn open_with_options(app: tauri::AppHandle, player: Player, uris: Vec<String>, options: String, slave: Option<String>) -> Res {
+    let mut options = parse_options(&options)?;
+    if let Some(slave) = slave {
+        options.push(input_slave(&slave));
+    }
     let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
     tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, options).map(|_| ()))
         .await
@@ -478,7 +519,7 @@ mod tests {
         assert_eq!(parse_options(":meta-title=My film: part 2 :avi-index=1").unwrap(), [":meta-title=My film: part 2", ":avi-index=1"]);
         assert_eq!(parse_options(":input-slave=http://a.example/b.mp3").unwrap(), [":input-slave=http://a.example/b.mp3"]);
         assert!(parse_options("").unwrap().is_empty());
-        for bad in ["start-time=30", ":", ":=3", ":sout=#file{dst=x}", ":no-embedded-video"] {
+        for bad in ["start-time=30", ":", ":=3", ":sout=#file{dst=x}", ":no-embedded-video", ":noembedded-video"] {
             assert!(parse_options(bad).is_err(), "{bad}");
         }
         #[cfg(unix)]

@@ -173,10 +173,13 @@ test("a stream opens with options, which are checked first", async ({ page }) =>
   // Refused by the app: still there to correct.
   await expect(page.locator(".notice.error")).toContainText("can't be used");
   await dialog.getByLabel("libVLC options").fill(":no-audio");
+  await dialog.getByLabel("Address or file").fill('"C:\\Videos\\a b.mkv"');
+  await dialog.getByLabel(/^Play another file along/).fill("/Music/a --b :c.mp3");
   await play.click();
   await expect(dialog).toHaveCount(0);
   expect((await calls(page, "open_with_options")).at(-1)).toEqual({
-    uris: ["https://example.com/a.mp4"],
+    uris: ["C:\\Videos\\a b.mkv"],
+    slave: "/Music/a --b :c.mp3",
     options: ":file-caching=3000 :live-caching=3000 :disc-caching=3000 :network-caching=3000 :start-time=90 :stop-time=3720 :no-audio",
   });
 });

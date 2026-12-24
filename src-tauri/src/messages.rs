@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
@@ -58,13 +58,16 @@ pub struct Message {
 struct Log {
     messages: VecDeque<Message>,
     next: u64,
+    /// The windows whose panel shows everything, and until when (Unix ms)
+    /// they still count as open.
+    leases: Vec<(String, u64)>,
     /// Why libVLC's own messages aren't here, if they aren't.
     note: Option<&'static str>,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { messages: VecDeque::new(), next: 1, note: None });
-/// Until when (Unix ms) every message is wanted; 0 while no panel is open.
-static DEBUG_UNTIL: AtomicU64 = AtomicU64::new(0);
+static LOG: Mutex<Log> = Mutex::new(Log { messages: VecDeque::new(), next: 1, leases: Vec::new(), note: None });
+/// Whether every message is wanted: whether there are leases.
+static DEBUG: AtomicBool = AtomicBool::new(false);
 /// The verbosity libVLC's messages also go to stderr at, as they do by
 /// themselves without the panel (see [`echo`]); -1 for none.
 static ECHO: AtomicI32 = AtomicI32::new(0);
@@ -99,7 +102,7 @@ pub fn echo<'a>(args: impl Iterator<Item = &'a String>) -> bool {
 /// Whether anything wants a message of this level. Called for each one
 /// libVLC has, so it has to be quick: usually no.
 pub fn wanted(level: Level) -> bool {
-    level != Level::Debug || DEBUG_UNTIL.load(Ordering::Relaxed) != 0 || ECHO.load(Ordering::Relaxed) >= 2
+    level != Level::Debug || DEBUG.load(Ordering::Relaxed) || ECHO.load(Ordering::Relaxed) >= 2
 }
 
 /// Adds one of libVLC's messages.
@@ -118,15 +121,15 @@ pub fn own(level: Level, text: &str) {
 
 fn add(level: Level, source: String, text: String) {
     let time = unix_ms();
-    let until = DEBUG_UNTIL.load(Ordering::Relaxed);
-    let open = until != 0 && time < until;
-    if until != 0 && !open {
-        close();
+    let mut log = log();
+    if log.leases.iter().any(|(_, until)| *until < time) {
+        log.leases.retain(|(_, until)| *until >= time);
+        log.leases_changed();
     }
+    let open = !log.leases.is_empty();
     if level == Level::Debug && !open {
         return;
     }
-    let mut log = log();
     let seq = log.next;
     log.next += 1;
     if let Some(last) = log.messages.back_mut().filter(|m| m.level == level && m.source == source && m.text == text) {
@@ -141,14 +144,25 @@ fn add(level: Level, source: String, text: String) {
     }
 }
 
-/// No panel is open any more: back to the last errors and warnings.
-fn close() {
-    DEBUG_UNTIL.store(0, Ordering::Relaxed);
-    let mut log = log();
-    log.messages.retain(|m| m.level != Level::Debug);
-    let extra = log.messages.len().saturating_sub(KEPT);
-    log.messages.drain(..extra);
-    log.messages.shrink_to_fit();
+impl Log {
+    /// Collects everything, or, when the last lease went, goes back to the
+    /// last errors and warnings.
+    fn leases_changed(&mut self) {
+        DEBUG.store(!self.leases.is_empty(), Ordering::Relaxed);
+        if self.leases.is_empty() {
+            self.messages.retain(|m| m.level != Level::Debug);
+            let extra = self.messages.len().saturating_sub(KEPT);
+            self.messages.drain(..extra);
+            self.messages.shrink_to_fit();
+        }
+    }
+
+    /// `window`'s panel shows everything until `until`, or not any more.
+    fn lease(&mut self, window: &str, until: Option<u64>) {
+        self.leases.retain(|(w, _)| w != window);
+        self.leases.extend(until.map(|until| (window.to_string(), until)));
+        self.leases_changed();
+    }
 }
 
 fn word(level: Level) -> &'static str {
@@ -177,26 +191,61 @@ fn mask_line(line: &str) -> String {
     if let Some(end) = HEADERS.iter().filter_map(|h| lower.find(h).map(|at| at + h.len())).min() {
         return format!("{} {HIDDEN}{}", mask_words(&line[..end]), if line.ends_with('\n') { "\n" } else { "" });
     }
-    mask_words(line)
+    mask_words(&mask_values(line))
+}
+
+/// Masks the values after secret names, however they're written: `pwd=x`,
+/// `pwd = 'a b'`, `token: x`, `{"token":"x"}`.
+fn mask_values(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find([':', '=']) {
+        let (before, after) = (&rest[..at], &rest[at + 1..]);
+        out.push_str(&rest[..=at]);
+        rest = after;
+        // "secret://" is an address.
+        if after.starts_with("//") || !is_secret(before.trim_end()) {
+            continue;
+        }
+        let value = after.trim_start();
+        out.push_str(&after[..after.len() - value.len()]);
+        let quote = value.chars().next().filter(|c| ['"', '\'', '`'].contains(c));
+        let end = match quote {
+            Some(quote) => {
+                out.push(quote);
+                rest = &value[1..];
+                closing(rest, if quote == '`' { '\'' } else { quote })
+            }
+            None => {
+                rest = value;
+                value.find(|c: char| c.is_whitespace() || ['&', '"', '\'', '`'].contains(&c)).unwrap_or(value.len())
+            }
+        };
+        if end > 0 {
+            out.push_str(HIDDEN);
+        }
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// Where the text in quotes ends: at `quote`, unless it's escaped.
+fn closing(text: &str, quote: char) -> usize {
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if c == quote && !escaped {
+            return i;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    text.trim_end().len()
 }
 
 fn mask_words(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut secret_next = false;
-    for word in line.split_inclusive(char::is_whitespace) {
+    line.split_inclusive(char::is_whitespace).map(|word| {
         let bare = word.trim_end();
-        let space = &word[bare.len()..];
-        if secret_next && !bare.is_empty() {
-            out.push_str(HIDDEN);
-            secret_next = false;
-        } else {
-            out.push_str(&mask_word(bare));
-            // "password: x" and "password = x".
-            secret_next = (secret_next && bare.is_empty()) || bare.strip_suffix([':', '=']).is_some_and(is_secret);
-        }
-        out.push_str(space);
-    }
-    out
+        mask_word(bare) + &word[bare.len()..]
+    }).collect()
 }
 
 fn is_secret(name: &str) -> bool {
@@ -227,7 +276,7 @@ fn mask_word(word: &str) -> String {
             from = colon + HIDDEN.len() + 1;
         }
     }
-    // name=value pairs: all of them after a "?" or "#", else the secret ones.
+    // The values in a query, whatever their names.
     let mut out = String::with_capacity(word.len());
     let mut query = false;
     let mut rest = word.as_str();
@@ -239,8 +288,8 @@ fn mask_word(word: &str) -> String {
         match mark {
             '?' | '#' => query = true,
             '\'' | '"' | '`' => query = false,
-            '=' if query || is_secret(name) => {
-                let end = rest.find(if query { ['&', '#', '\'', '"', '`'] } else { ['&', '\'', '"', '`', '`'] }).unwrap_or(rest.len());
+            '=' if query => {
+                let end = rest.find(['&', '#', '\'', '"', '`']).unwrap_or(rest.len());
                 if end > 0 {
                     out.push_str(HIDDEN);
                 }
@@ -263,12 +312,18 @@ pub struct Messages {
 /// The messages after `since`, up to VLC's `verbosity` (2 also starts
 /// collecting everything libVLC says). A panel asks again and again.
 #[tauri::command]
-pub async fn messages_read(since: u64, verbosity: i32) -> Messages {
-    if verbosity >= 2 {
-        DEBUG_UNTIL.store(unix_ms() + LEASE_MS, Ordering::Relaxed);
-    }
+pub async fn messages_read(webview: tauri::Webview, since: u64, verbosity: i32) -> Messages {
+    read(webview.label(), since, verbosity)
+}
+
+pub fn read(window: &str, since: u64, verbosity: i32) -> Messages {
     let (mut messages, last, note): (Vec<_>, _, _) = {
-        let log = log();
+        let mut log = log();
+        if verbosity >= 2 {
+            log.lease(window, Some(unix_ms() + LEASE_MS));
+        } else if log.leases.iter().any(|(w, _)| w == window) {
+            log.lease(window, None);
+        }
         let new = log.messages.iter().rev().take_while(|m| m.seq > since).filter(|m| m.level.verbosity() <= verbosity).cloned().collect();
         (new, log.next - 1, log.note)
     };
@@ -281,8 +336,12 @@ pub async fn messages_read(since: u64, verbosity: i32) -> Messages {
 
 /// The panel closed.
 #[tauri::command]
-pub async fn messages_close() {
-    close();
+pub async fn messages_close(webview: tauri::Webview) {
+    close(webview.label());
+}
+
+pub fn close(window: &str) {
+    log().lease(window, None);
 }
 
 #[tauri::command]
@@ -311,6 +370,12 @@ mod tests {
             ("Authorization: Basic bWU6cHc=\n", "Authorization: •••\n"),
             ("set option: ftp-pwd=x,y", "set option: ftp-pwd=•••"),
             ("password: hunter2 ok", "password: ••• ok"),
+            ("http-pwd='hunter2' x", "http-pwd='•••' x"),
+            ("token=\"a b\", next", "token=\"•••\", next"),
+            ("password = hunter2 ok", "password = ••• ok"),
+            ("password:hunter2", "password:•••"),
+            ("{\"token\":\"a\\\"c\",\"n\":1}", "{\"token\":\"•••\",\"n\":1}"),
+            ("token://a.example/b password=", "token://a.example/b password="),
             ("rtsp://user@cam.local/1", "rtsp://user@cam.local/1"),
             ("using decoder module \"avcodec\", width=1920", "using decoder module \"avcodec\", width=1920"),
             ("access `http' path `me:hunter2@host:9/a?token=x'", "access `http' path `me:•••@host:9/a?token=•••'"),
@@ -324,7 +389,7 @@ mod tests {
 
     #[test]
     fn debug_messages_are_only_kept_while_open() {
-        let read = |since, verbosity| tauri::async_runtime::block_on(messages_read(since, verbosity));
+        let read = |since, verbosity| read("a", since, verbosity);
         let mine = |m: &Messages| m.messages.iter().filter(|m| m.source == "test").map(|m| (m.text.clone(), m.count)).collect::<Vec<_>>();
         let say = |level, text: &str| add(level, "test".into(), text.into());
         say(Level::Debug, "unheard");
@@ -337,7 +402,11 @@ mod tests {
         assert_eq!(mine(&next), [("heard".to_string(), 1)]);
         assert!(mine(&read(next.last, 2)).is_empty());
         // Closing drops the debug messages and keeps the rest.
-        close();
+        super::read("b", 0, 2);
+        close("a");
+        say(Level::Debug, "for b");
+        assert!(mine(&super::read("b", next.last, 2)).contains(&("for b".to_string(), 1)), "another window still shows everything");
+        close("b");
         assert_eq!(mine(&read(0, 1)), [("late".to_string(), 2)]);
         assert!(mine(&read(0, 0)).is_empty());
         for i in 0..KEPT + 50 {

@@ -786,8 +786,8 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
-  /** Opens with libVLC options for just this time, written ":name=value". */
-  openWithOptions = (uris: string[], options: string) => this.#call("open_with_options", { uris, options });
+  /** Opens with libVLC options for just this time, written ":name=value", and perhaps another file to play along. */
+  openWithOptions = (uris: string[], options: string, slave: string | null) => this.#call("open_with_options", { uris, options, slave });
   /** Remembers this video's settings as they are and change, or forgets them. */
   keepSettings = (on: boolean, volume = false, options = "") => this.#call("keep_video_settings", { on, volume, options });
   playIndex = (index: number) => this.#call("play_index", { index });
