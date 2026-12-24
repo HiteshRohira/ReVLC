@@ -21,6 +21,10 @@ use serde::Serialize;
 use crate::effects::Transform;
 use crate::{Player, Res, Session, off_main};
 
+/// Whether zoom and crop reach the screen. On Linux libVLC draws to memory
+/// and GTK shows whole frames, fitted by their pixels (see surface_linux).
+const PLACED_BY_VLC: bool = !cfg!(target_os = "linux");
+
 /// How far zooming goes, as a multiple of the size it starts from.
 const MIN_MAGNIFY: f64 = 0.25;
 const MAX_MAGNIFY: f64 = 10.0;
@@ -294,6 +298,14 @@ impl Picture {
         Some(((u * source.width as f64) as i32, (v * source.height as f64) as i32))
     }
 
+    /// The picture as it's really on screen, for finding what's under the mouse.
+    fn on_screen(&self) -> Self {
+        if PLACED_BY_VLC {
+            return self.clone();
+        }
+        Self { window: self.window, source: self.source.map(|s| Source { sar: 1.0, ..s }), ..Self::default() }
+    }
+
     /// Whether nothing about it depends on the window or the video.
     fn plain(&self) -> bool {
         self.zoom == 0.0 && self.magnify == 1.0
@@ -326,7 +338,8 @@ impl Session {
             self.engine.set_zoom(wanted.1);
         }
         picture.applied = wanted;
-        let shown = picture.shown();
+        let mut shown = picture.shown();
+        shown.pannable &= PLACED_BY_VLC;
         if shown != before {
             self.emit("player://picture", shown);
         }
@@ -412,6 +425,9 @@ pub async fn set_zoom(window: tauri::Window, player: Player, zoom: f32) -> Res {
 /// `x` and `y` are the spot of the window that stays put, in fractions.
 #[tauri::command]
 pub async fn zoom_picture(window: tauri::Window, player: Player, step: i32, factor: Option<f64>, x: Option<f64>, y: Option<f64>) -> Result<Shown, String> {
+    if !PLACED_BY_VLC {
+        return Err("Zooming in isn't available on Linux yet".into());
+    }
     off_main(player, move |core| {
         core.measure(&window);
         let at = (x.unwrap_or(0.5).clamp(0.0, 1.0), y.unwrap_or(0.5).clamp(0.0, 1.0));
@@ -439,7 +455,7 @@ pub async fn menu_pointer(window: tauri::Window, player: Player, x: f64, y: f64,
     off_main(player, move |core| {
         core.measure(&window);
         let transform = core.effects().transform;
-        let at = core.picture().pixel_at((x, y), transform);
+        let at = core.picture().on_screen().pixel_at((x, y), transform);
         if let Some((x, y)) = at {
             core.engine.menu_pointer(x, y, click);
         }
