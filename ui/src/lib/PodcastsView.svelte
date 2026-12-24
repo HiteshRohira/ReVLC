@@ -16,6 +16,10 @@
   // Raw: a feed can have thousands of episodes, and changes as a whole.
   let feed = $state.raw<{ url: string; feed: Feed } | null>(null);
   let found = $state.raw<{ query: string; shows: FoundShow[] } | null>(null);
+  // The newest search and load: an older one no longer says how things stand,
+  // even one that was under way when the page was last left.
+  let searches = 0;
+  let loads = 0;
 </script>
 
 <script lang="ts">
@@ -45,9 +49,6 @@
   let addError = $state<string | null>(null);
   let input = $state<HTMLInputElement>();
   let scroller = $state<HTMLElement>();
-  /** The newest search and load: an older one no longer says how things stand. */
-  let searches = 0;
-  let loads = 0;
 
   const open = $derived(at.show && feed?.url === at.show ? feed.feed : null);
   /** What's known of the open show before its feed has loaded. */
