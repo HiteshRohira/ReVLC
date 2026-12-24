@@ -62,6 +62,8 @@ pub struct Settings {
     pub snapshot_prefix: String,
     pub snapshot_format: String,
     pub snapshot_sequential: bool,
+    /// Where recordings go. Empty means Movies on macOS, Videos elsewhere.
+    pub record_path: String,
 
     // Audio
     pub audio: bool,
@@ -131,6 +133,7 @@ impl Default for Settings {
             snapshot_prefix: "vlcsnap-".into(),
             snapshot_format: "png".into(),
             snapshot_sequential: false,
+            record_path: String::new(),
 
             audio: true,
             audio_device: String::new(),

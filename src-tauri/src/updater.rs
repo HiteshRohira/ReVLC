@@ -242,6 +242,7 @@ pub async fn update_restart(app: AppHandle) {
             for session in shared.sessions() {
                 session.stop();
             }
+            crate::quit::end(&player);
             // The Windows installer ends the app without the usual exit.
             let _ = shared.write_history(true);
             shared.freeze_volume();

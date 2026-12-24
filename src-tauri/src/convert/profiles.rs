@@ -347,7 +347,8 @@ impl Profile {
     }
 
     /// The module that converts, or `None` when everything is kept as it is.
-    pub fn transcode(&self) -> Option<Module> {
+    /// `live` puts keeping up with playback before the smallest size.
+    pub fn transcode(&self, live: bool) -> Option<Module> {
         let (video, audio) = (&self.video, &self.audio);
         let mut m = Module::new("transcode");
         if video.mode == Mode::Encode {
@@ -360,6 +361,9 @@ impl Profile {
                     let mut x264 = Module::new("x264");
                     if video.bitrate == 0 && video.quality > 0 {
                         x264 = x264.number("crf", video.quality);
+                    }
+                    if live {
+                        x264 = x264.word("preset", "veryfast");
                     }
                     if video.baseline { x264.word("profile", "baseline") } else { x264 }
                 }),
@@ -520,7 +524,7 @@ mod tests {
     use crate::convert::sout::chain;
 
     fn written(profile: &Profile) -> String {
-        profile.transcode().map(|m| chain(&[m])).unwrap_or_default()
+        profile.transcode(false).map(|m| chain(&[m])).unwrap_or_default()
     }
 
     #[test]

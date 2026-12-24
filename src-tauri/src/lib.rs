@@ -23,10 +23,12 @@ mod preview;
 mod quality;
 mod quit;
 mod radio;
+mod record;
 mod roster;
 mod scrub;
 mod settings;
 mod store;
+mod stream;
 mod telemetry;
 #[cfg(test)]
 mod bench;
@@ -297,6 +299,8 @@ struct Session {
     /// What the UI is told before it's listening, handed over with its
     /// first snapshot. `None` once it has been.
     early: Mutex<Option<Early>>,
+    /// The recording of what's playing, if any.
+    recorder: record::Recorder,
     /// Playback quality measurements, for analytics.
     quality: Mutex<quality::Quality>,
     /// Equaliser, stereo mode, video effects and zoom; they stay on from
@@ -4203,6 +4207,7 @@ impl Session {
             subtitles: Mutex::new(Vec::new()),
             track_restore: Mutex::new(None),
             early: Mutex::new(Some(Early::default())),
+            recorder: record::Recorder::default(),
             quality: Mutex::default(),
             effects: Mutex::default(),
             start_fullscreen: launch.fullscreen,
@@ -5698,7 +5703,7 @@ pub fn run() {
     let mut boot_slot = boot_rx;
     #[cfg(target_os = "macos")]
     let mut boot_slot: Option<mpsc::Receiver<BootData>> = None;
-    let builder = tauri::Builder::default().manage(convert::Jobs::default());
+    let builder = tauri::Builder::default().manage(convert::Jobs::default()).manage(stream::Streams::default());
     // Windows starts a new process for each file opened from Explorer; it
     // hands its files to the running copy and exits. They play where
     // [`open_handed_over`] says.
@@ -5899,6 +5904,11 @@ pub fn run() {
             media_info,
             media_stats,
             take_snapshot,
+            record::record_toggle,
+            stream::stream_preview,
+            stream::stream_start,
+            stream::stream_list,
+            stream::stream_stop,
             convert::convert_options,
             convert::convert_profile_save,
             convert::convert_profile_delete,
