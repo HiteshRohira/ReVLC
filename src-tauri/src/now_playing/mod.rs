@@ -397,6 +397,42 @@ impl Details {
     }
 }
 
+/// An item's title, artist and cover, for the mini player to show.
+#[derive(serde::Serialize)]
+pub struct Card {
+    title: String,
+    artist: Option<String>,
+    /// A file the page may load.
+    cover: Option<PathBuf>,
+}
+
+/// What the window plays, or played last. Reads files.
+pub(crate) fn card(session: &Session) -> Option<Card> {
+    let item = {
+        let playlist = session.playlist();
+        playlist.current.and_then(|i| playlist.items.get(i)).cloned()?
+    };
+    let path = (!item.uri.contains("://")).then(|| Path::new(&item.uri)).filter(|p| p.is_file());
+    let video = path.is_some_and(library::is_video);
+    let tags = path.and_then(|p| file_tags(session, p)).unwrap_or_else(|| engine_tags(session));
+    let (title, artist, _) = names(path, video, &tags);
+    let cover = path.and_then(|p| {
+        covers(session, p, video, &tags).into_iter().find_map(|source| {
+            // The page can only load pictures from this folder.
+            if source.starts_with(&session.thumbs_dir) {
+                return source.is_file().then_some(source);
+            }
+            let copy = meta::art_cache_path(&session.thumbs_dir, &source);
+            (copy.is_file() || (small_enough(&source) && meta::resize_art(&source, &copy, COVER_SIZE).is_ok())).then_some(copy)
+        })
+    });
+    Some(Card { title: title.unwrap_or_default(), artist, cover })
+}
+
+fn small_enough(picture: &Path) -> bool {
+    std::fs::metadata(picture).is_ok_and(|m| m.len() <= COVER_MAX_BYTES)
+}
+
 fn file_tags(shared: &Shared, path: &Path) -> Option<MediaMeta> {
     let cached = shared.meta.lock().unwrap_or_else(|e| e.into_inner()).get(&path.to_string_lossy()).cloned();
     cached.or_else(|| container::parse_metadata(path, &shared.embedded_art_dir))
@@ -447,7 +483,7 @@ fn covers(shared: &Shared, path: &Path, video: bool, tags: &MediaMeta) -> Vec<Pa
 
 /// A picture file as a JPEG small enough for the system's controls.
 fn load_cover(path: &Path) -> Option<Arc<Vec<u8>>> {
-    if std::fs::metadata(path).ok()?.len() > COVER_MAX_BYTES {
+    if !small_enough(path) {
         return None;
     }
     let image = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;

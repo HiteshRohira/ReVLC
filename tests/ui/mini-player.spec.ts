@@ -1,0 +1,51 @@
+import { test, expect, open, calls } from "./fixtures";
+
+test("the mini player opens, works, and gives the window back", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 600 });
+  await open(page, "playing");
+  await page.getByRole("button", { name: "Mini player" }).click();
+  const mini = page.getByRole("group", { name: "Mini player" });
+  await expect(mini).toBeVisible();
+  await expect(page.getByRole("button", { name: "Up next" })).toHaveCount(0);
+  await expect.poll(() => calls(page, "mini_enter")).toEqual([{ aspect: null }]);
+  // The smallest it gets.
+  await page.setViewportSize({ width: 208, height: 117 });
+  // The controls fade once the pointer has left, and a click's retries don't move it.
+  await page.mouse.move(100, 80);
+
+  await mini.getByRole("button", { name: "Pause" }).click();
+  await expect(mini.getByRole("button", { name: "Play" })).toBeVisible();
+  await mini.getByRole("button", { name: "Mute" }).click();
+  await expect.poll(() => calls(page, "set_muted")).toEqual([{ muted: true }]);
+  await mini.getByRole("button", { name: "Next" }).click();
+  await expect.poll(() => calls(page, "next")).toHaveLength(1);
+
+  // Dragging the picture moves the window, and doesn't play.
+  const paused = (await calls(page, "toggle_pause")).length;
+  await page.mouse.move(20, 60);
+  await page.mouse.down();
+  await page.mouse.move(40, 70, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(() => calls(page, "plugin:window|start_dragging")).toHaveLength(1);
+  await page.waitForTimeout(300);
+  expect(await calls(page, "toggle_pause")).toHaveLength(paused);
+
+  // Without a picture it shows what the music is.
+  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
+  await expect(page.getByText("Teardrop")).toBeVisible();
+  await expect(page.getByText("Massive Attack")).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect.poll(() => calls(page, "mini_exit")).toEqual([{ fullscreen: false }]);
+  await page.setViewportSize({ width: 960, height: 600 });
+  await expect(page.getByRole("button", { name: "Up next" })).toBeVisible();
+});
+
+test("what needs more room leaves the mini player first", async ({ page }) => {
+  await open(page, "playing");
+  await page.getByRole("button", { name: "Mini player" }).click();
+  await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
+  await page.evaluate(() => window.__mock.emit("menu://action", "openUrl"));
+  await expect(page.getByRole("dialog")).toBeVisible();
+  expect(await calls(page, "mini_exit")).toHaveLength(1);
+});

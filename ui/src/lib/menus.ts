@@ -75,6 +75,7 @@ export const MENUS: MenuDef[] = [
     label: "Video",
     items: [
       ["fullscreen", "Toggle Fullscreen"],
+      ["miniPlayer", "Mini Player"],
       ["snapshot", "Take Snapshot"],
       SEP,
       ["cycleAspect", "Next Aspect Ratio"],

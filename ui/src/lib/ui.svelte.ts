@@ -16,6 +16,8 @@ export const ui = $state({
   helpOpen: false,
   settingsOpen: false,
   fullscreen: false,
+  /** This window is the mini player now (see mini.svelte.ts). */
+  mini: false,
   /** The sidebar section on show. Kept here so it's still there after playback. */
   homeView: "home" as HomeView,
 });

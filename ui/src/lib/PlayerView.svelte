@@ -1,12 +1,13 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
+  import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
-  import { modKey } from "./platform";
+  import { enterMini } from "./mini.svelte";
+  import { isMac, modKey } from "./platform";
   import { videoClick, videoDoubleClick } from "./videoClick";
 
   // `menusWidth`: room to leave after the back button for the Windows and Linux menus.
@@ -141,6 +142,7 @@
         <button class="icon" class:active={ui.playlistOpen} data-tip="Up next ({modKey}L)" aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
           <ListVideo size={21} />
         </button>
+        <button class="icon" data-tip="Mini player ({isMac ? '⇧⌘M' : 'Ctrl+Shift+M'})" aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
         <button class="icon" data-tip="Fullscreen (F)" aria-label={ui.fullscreen ? "Exit fullscreen" : "Fullscreen"} onclick={onfullscreen}>
           {#if ui.fullscreen}<Minimize size={19} />{:else}<Maximize size={19} />{/if}
         </button>

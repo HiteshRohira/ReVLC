@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{LogicalSize, Manager, Window, WindowEvent};
 
 use crate::effects::Transform;
-use crate::{Player, Session, Shared, roster, shared_of, store};
+use crate::{Player, Session, Shared, now_playing, roster, shared_of, store};
 use geometry::{Corner, Rect, Screen};
 
 /// The shape of the window for music, and while a video's own isn't known.
@@ -134,18 +134,19 @@ fn monitors(window: &Window) -> Vec<Screen> {
     main.iter().chain(others).map(screen).collect()
 }
 
-/// The shape to give the window. `chosen` is the user's crop or aspect
-/// ratio, which is how the picture is shown whatever its own shape.
-fn aspect(session: &Session, chosen: Option<f64>) -> f64 {
+/// The shape to give the window, or `None` while the picture's isn't known
+/// yet. `chosen` is the user's crop or aspect ratio, which is how the
+/// picture is shown whatever its own shape.
+fn aspect(session: &Session, chosen: Option<f64>) -> Option<f64> {
     if !session.engine.has_video() {
-        return PLAIN;
+        return Some(PLAIN);
     }
     let turned = matches!(
         session.effects().transform,
         Transform::Rotate90 | Transform::Rotate270 | Transform::Transpose | Transform::AntiTranspose
     );
     let own = || session.engine.video_aspect().map(|a| if turned { 1.0 / a } else { a });
-    geometry::clamp_aspect(chosen.or_else(own).unwrap_or(PLAIN))
+    chosen.or_else(own).map(geometry::clamp_aspect)
 }
 
 /// Turns the calling window into a mini player.
@@ -166,7 +167,13 @@ pub async fn mini_fit(window: Window, player: Player, aspect: Option<f64>) -> Re
     blocking(player, move |session| fit(&window, session, aspect)).await
 }
 
-async fn blocking(player: Player, work: impl FnOnce(&Arc<Session>) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+/// What the mini player shows for what has no picture.
+#[tauri::command]
+pub async fn mini_card(player: Player) -> Result<Option<now_playing::Card>, String> {
+    blocking(player, |session| Ok(now_playing::card(session))).await
+}
+
+async fn blocking<T: Send + 'static>(player: Player, work: impl FnOnce(&Arc<Session>) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let session = player.core()?.clone();
     tauri::async_runtime::spawn_blocking(move || work(&session)).await.map_err(|e| e.to_string())?
 }
@@ -181,7 +188,7 @@ fn enter(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result
         window.set_fullscreen(false).map_err(|e| e.to_string())?;
         platform::wait_for_window(window);
     }
-    let aspect = aspect(session, chosen);
+    let aspect = aspect(session, chosen).unwrap_or(PLAIN);
     let saved = load(session);
     let page = session.clone();
     on_main(window, move |window| {
@@ -228,7 +235,7 @@ fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(),
 }
 
 fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(), String> {
-    let aspect = aspect(session, chosen);
+    let Some(aspect) = aspect(session, chosen) else { return Ok(()) };
     {
         let mut minis = minis();
         let Some(mini) = minis.get_mut(window.label()) else { return Ok(()) };
