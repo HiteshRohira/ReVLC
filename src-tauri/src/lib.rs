@@ -44,6 +44,8 @@ mod surface_windows;
 mod system_windows;
 #[cfg(windows)]
 mod webview_windows;
+mod picture;
+mod shuffle;
 mod updater;
 mod vlc;
 mod webcache;
@@ -300,6 +302,8 @@ struct Session {
     /// Equaliser, stereo mode, video effects and zoom; they stay on from
     /// one item to the next.
     effects: Mutex<Effects>,
+    /// Where the picture is: zoom, pan and crop.
+    picture: picture::SessionPicture,
     /// `--fullscreen`: video goes fullscreen when it starts (first window only).
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
@@ -1004,7 +1008,7 @@ impl Session {
         let item = {
             let mut playlist = self.playlist();
             let item = playlist.items.get(index).ok_or("no such playlist item")?.clone();
-            playlist.current = Some(index);
+            playlist.play(index);
             item
         };
         let (uri, title) = (&item.uri, &item.title);
@@ -2185,6 +2189,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             let effects = core.effects().clone();
             core.engine.on_playing(&settings, &effects);
         }
+        if has(EventKind::Vout) || has(EventKind::EsSelected) {
+            core.picture_changed();
+        }
         if has(EventKind::Opening) {
             volume_due = Some(None);
             audio_track = None;
@@ -2914,7 +2921,7 @@ fn toggle_pause_now(core: &Session) -> Res {
         _ => {
             let index = {
                 let playlist = core.playlist();
-                playlist.current.or(if playlist.items.is_empty() { None } else { Some(0) })
+                playlist.current.or_else(|| playlist.next_index(false))
             };
             if let Some(i) = index {
                 return core.play_index(i);
@@ -3392,18 +3399,6 @@ fn set_subtitle_delay(player: Player, ms: i64) -> Res {
 }
 
 #[tauri::command]
-fn set_aspect_ratio(player: Player, ratio: Option<String>) -> Res {
-    player.core()?.engine.set_aspect_ratio(ratio.as_deref());
-    Ok(())
-}
-
-#[tauri::command]
-fn set_crop(player: Player, geometry: Option<String>) -> Res {
-    player.core()?.engine.set_crop(geometry.as_deref());
-    Ok(())
-}
-
-#[tauri::command]
 fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
     player.core()?.engine.set_deinterlace(mode.as_deref());
     Ok(())
@@ -3529,15 +3524,6 @@ fn set_marquee(player: Player, marquee: Marquee) -> Res {
     let marquee = marquee.normalized();
     core.engine.apply_marquee(&marquee);
     core.update_effects(|e| e.marquee = marquee);
-    Ok(())
-}
-
-#[tauri::command]
-fn set_zoom(player: Player, zoom: f32) -> Res {
-    let core = player.core()?;
-    let zoom = effects::zoom_preset(zoom);
-    core.engine.set_zoom(zoom);
-    core.update_effects(|e| e.zoom = zoom);
     Ok(())
 }
 
@@ -3736,7 +3722,7 @@ fn set_repeat(player: Player, repeat: Repeat) -> Res {
 #[tauri::command]
 fn set_shuffle(player: Player, shuffle: bool) -> Res {
     let core = player.core()?;
-    core.playlist().shuffle = shuffle;
+    core.playlist().set_shuffle(shuffle);
     core.emit_playlist();
     Ok(())
 }
@@ -4199,6 +4185,7 @@ impl Session {
             early: Mutex::new(Some(Early::default())),
             quality: Mutex::default(),
             effects: Mutex::default(),
+            picture: Default::default(),
             start_fullscreen: launch.fullscreen,
             play_and_exit: launch.play_and_exit,
         }
@@ -5786,6 +5773,11 @@ pub fn run() {
             if !is_player {
                 return;
             }
+            if let WindowEvent::Resized(size) = event
+                && let Some(session) = shared.session(window.label())
+            {
+                session.window_resized((size.width, size.height));
+            }
             match event {
                 WindowEvent::Focused(true) => {
                     shared.registry().windows.focus(window.label());
@@ -5872,8 +5864,8 @@ pub fn run() {
             add_subtitle,
             set_audio_delay,
             set_subtitle_delay,
-            set_aspect_ratio,
-            set_crop,
+            picture::set_aspect_ratio,
+            picture::set_crop,
             set_deinterlace,
             set_video_track,
             set_stereo_mode,
@@ -5886,7 +5878,10 @@ pub fn run() {
             set_transform,
             set_logo,
             set_marquee,
-            set_zoom,
+            picture::set_zoom,
+            picture::zoom_picture,
+            picture::pan_picture,
+            picture::menu_pointer,
             set_teletext,
             set_teletext_transparent,
             media_info,

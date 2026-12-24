@@ -54,6 +54,8 @@ const VIDEO: &[(&str, &str)] = &[
     ("-", ""),
     ("cycleVideo", "Next Video Track"),
     ("cycleZoom", "Zoom"),
+    ("zoomIn", "Zoom In"),
+    ("zoomOut", "Zoom Out"),
     ("resetZoom", "Reset Zoom"),
 ];
 const SUBTITLES: &[(&str, &str)] = &[
