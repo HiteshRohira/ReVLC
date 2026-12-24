@@ -1,6 +1,7 @@
+import type { Page } from "@playwright/test";
 import { test, expect, open, calls, isMacProject } from "./fixtures";
 
-const TABS = ["General", "Video", "Audio", "Subtitles", "Input & Codecs", "Shortcuts"];
+const TABS = ["General", "Video", "Audio", "Subtitles", "Input & Codecs", "Shortcuts", "Advanced"];
 
 test.beforeEach(async ({ page }) => {
   await open(page, "home", { settings: true });
@@ -43,4 +44,54 @@ test("shortcuts are written the way this platform writes them", async ({ page },
     expect(text).toContain("Ctrl+");
     expect(text).not.toContain("⌘");
   }
+});
+
+test.describe("advanced", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.getByRole("button", { name: "Advanced", exact: true }).click();
+    await expect(page.getByRole("button", { name: /^Audio/ }).last()).toBeVisible();
+  });
+  const search = (page: Page, text: string) => page.getByRole("searchbox", { name: "Search advanced settings" }).fill(text);
+
+  test("options are found, changed, kept in range and reset", async ({ page }) => {
+    await search(page, "ratio compressor");
+    const ratio = page.getByRole("spinbutton", { name: "Ratio" });
+    await ratio.fill("50");
+    await ratio.press("Enter");
+    await expect.poll(async () => (await calls(page, "advanced_set")).at(-1)).toEqual({ name: "compressor-ratio", value: 50 });
+    await expect(ratio).toHaveValue("20");
+    await expect(page.getByRole("region", { name: "About this setting" })).toContainText("Range: 1 to 20");
+    await expect(page.getByRole("button", { name: "Restart ReVLC" })).toBeVisible();
+
+    await search(page, "");
+    await page.getByRole("button", { name: /^Only changed/ }).click();
+    await expect(page.locator(".option")).toHaveCount(1);
+    await page.getByRole("button", { name: "Reset Ratio" }).click();
+    await expect(page.getByText("Nothing is changed from VLC's defaults.")).toBeVisible();
+  });
+
+  test("the tree opens level by level and draws only what's in view", async ({ page }) => {
+    await expect(page.locator(".option")).toHaveCount(0);
+    await page.getByRole("button", { name: /^Stream output/ }).click();
+    await expect(page.getByText("Encoder option 0", { exact: true })).toBeVisible();
+    expect(await page.locator(".option").count()).toBeLessThan(60);
+    await expect(page.getByRole("button", { name: /^Stream output/ })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  test("a list of modules is ticked together", async ({ page }) => {
+    await search(page, "audio-filter");
+    await page.getByRole("textbox", { name: "Audio filters" }).focus();
+    await page.getByRole("checkbox", { name: "Dynamic range compressor" }).check();
+    await page.getByRole("checkbox", { name: "Simple Karaoke filter" }).check();
+    await expect(page.getByRole("textbox", { name: "Audio filters" })).toHaveValue("compressor:karaoke");
+  });
+
+  test("options ReVLC sets itself lead to its own setting, and blocked ones say why", async ({ page }) => {
+    await search(page, "video output module");
+    await page.getByRole("button", { name: /Video output module/ }).click();
+    await expect(page.getByRole("region", { name: "About this setting" })).toContainText("so it can't be changed");
+    await search(page, "network-caching");
+    await page.getByRole("button", { name: "Settings › Input & Codecs" }).click();
+    await expect(page.getByText("Keep web videos in memory")).toBeVisible();
+  });
 });
