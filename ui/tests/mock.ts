@@ -261,7 +261,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     kept = { ...kept, on: a.on, volume: a.volume, options: a.options };
     void push("player://kept", kept);
   },
-  messages_read: (a) => ({ messages: log.filter((m) => m.id > Number(a.since) && (a.verbosity === 2 || m.level !== "debug")), last: log.at(-1)?.id ?? 0, note: null }),
+  messages_read: (a) => ({ messages: log.filter((m) => Number(m.id) > Number(a.since) && (a.verbosity === 2 || m.level !== "debug")), last: log.at(-1)?.id ?? 0, note: null }),
   messages_clear: () => void (log.length = 0),
   messages_close: () => {},
   messages_save: () => {},
