@@ -1201,11 +1201,15 @@ impl Session {
         }) else {
             return reported;
         };
-        if !playlist::named_by_address(&uri, &reported) {
+        if !container::source::is_http(&uri) {
             return reported;
         }
         let given = |t: &String| !t.trim().is_empty() && !playlist::named_by_address(&uri, t);
-        Some(title).filter(given).or_else(|| self.history().title(&uri).filter(given)).unwrap_or(reported)
+        match Some(title).filter(given).or_else(|| self.history().title(&uri).filter(given)) {
+            // Old tags (ID3v1) cut a title off after 30 characters.
+            Some(name) if playlist::named_by_address(&uri, &reported) || name.starts_with(&reported) => name,
+            _ => reported,
+        }
     }
 
     /// Replaces the current item (a playlist URL) with what it lists, and
