@@ -29,15 +29,25 @@ pub fn hold(app: &AppHandle) -> bool {
 
 /// What quitting would interrupt.
 fn busy(app: &AppHandle) -> Option<String> {
-    let converting = app.state::<crate::convert::Jobs>().active();
-    match converting {
+    let converting = match app.state::<crate::convert::Jobs>().active() {
         0 => None,
-        1 => Some("A file is still being converted. Quitting stops it and deletes what's been made so far.".into()),
+        1 => Some("A file is still being converted. Quitting stops it and deletes what's been made so far.".to_string()),
         n => Some(format!("{n} files are still being converted or waiting. Quitting stops them.")),
-    }
+    };
+    let streaming = (app.state::<crate::stream::Streams>().active() > 0).then(|| "You're still streaming to the network. Quitting ends that for everyone watching.".to_string());
+    let all: Vec<String> = converting.into_iter().chain(streaming).collect();
+    (!all.is_empty()).then(|| all.join("\n\n"))
 }
 
 /// Stops it all as the app quits, leaving no unfinished files behind.
+/// Recordings are finished and saved.
 pub fn end(app: &AppHandle) {
+    if let Some(shared) = crate::shared_of(app) {
+        for session in shared.sessions() {
+            session.engine.record_stop();
+        }
+    }
+    app.state::<crate::stream::Streams>().end();
     app.state::<crate::convert::Jobs>().end();
+    crate::record::wait_saved(std::time::Duration::from_secs(5));
 }

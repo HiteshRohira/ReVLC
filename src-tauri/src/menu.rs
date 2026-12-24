@@ -20,6 +20,7 @@ const PLAYBACK: &[(&str, &str)] = &[
     ("nextFrame", "Next Frame"),
     ("jumpToTime", "Jump to Time…"),
     ("abLoop", "A–B Loop"),
+    ("record", "Record"),
     ("-", ""),
     ("nextChapter", "Next Chapter"),
     ("previousChapter", "Previous Chapter"),

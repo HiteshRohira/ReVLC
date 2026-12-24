@@ -258,7 +258,7 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     let output = profile.container.mux(Module::new("std").chain("access", &[Module::new("file").flag("no-format")])).text("dst", part.0.to_string_lossy());
     let shape = source.and_then(|tracks| tracks.iter().find(|t| t.kind == "video"));
     let fitted = shape.map_or_else(|| profile.clone(), |shape| profile.clone().fitted(shape));
-    let modules: Vec<Module> = fitted.transcode().into_iter().chain([output]).collect();
+    let modules: Vec<Module> = fitted.transcode(false).into_iter().chain([output]).collect();
     let mut options = item.options.clone();
     options.extend(job_options());
     options.extend(direct(&item.uri));
@@ -595,7 +595,7 @@ pub struct Inspected {
     tracks: Vec<TrackInfo>,
 }
 
-fn current_item(player: &Player) -> Option<Item> {
+pub fn current_item(player: &Player) -> Option<Item> {
     let session = player.core().ok()?;
     let playlist = session.playlist();
     playlist.items.get(playlist.current?).cloned()
@@ -670,10 +670,14 @@ pub async fn convert_start(player: Player, jobs: Managed<'_, Jobs>, request: Req
 
 /// The name of an item's file without its extension, or its title.
 pub fn stem(item: &Item) -> String {
-    let name = if item.uri.contains("://") { &item.title } else { &title_for(&item.uri) };
+    if item.uri.contains("://") { stem_of(&item.title).to_string() } else { stem_of(&title_for(&item.uri)).to_string() }
+}
+
+/// `name` without a file extension, if it ends in one.
+pub fn stem_of(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && (1..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) => stem.to_string(),
-        _ => name.clone(),
+        Some((stem, ext)) if !stem.is_empty() && (1..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) => stem,
+        _ => name,
     }
 }
 
