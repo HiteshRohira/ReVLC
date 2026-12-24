@@ -125,6 +125,12 @@ let playlists: Json[] = [
   { id: "p1", name: "Road trip", updated: 1_790_000_000, items: [{ uri: VIDEO, title: "Big Buck Bunny.mp4" }, { uri: SECOND, title: "Sintel.mkv" }] },
 ];
 let nextPlaylist = 2;
+const said = (id: number, level: string, source: string, text: string): Json => ({ id, time: 1_700_000_000_000 + id * 250, level, source, text, count: 1 });
+const log: Json[] = [
+  said(1, "debug", "avcodec decoder", "using ffmpeg Lavc58"),
+  said(2, "warning", "mp4 demux", "STTS table of 1 entries"),
+  said(3, "error", "http access", "cannot open https://me:•••@example.com/a.mp4"),
+];
 let servers: Json[] = [{ url: "ftp://nas.local/films", name: "Films", user: "me" }];
 const station = (id: string, name: string, tags: string[]): Json => ({ id, name, url: `https://radio.example/${id}`, country: "GB", tags, codec: "MP3", bitrate: 128 });
 const directory = [station("s1", "BBC World Service", ["news", "talk"]), station("s2", "Jazz FM", ["jazz"]), station("s3", "Radio Paradise", ["eclectic"])];
@@ -255,6 +261,11 @@ const handlers: Record<string, (args: Json) => unknown> = {
     kept = { ...kept, on: a.on, volume: a.volume, options: a.options };
     void push("player://kept", kept);
   },
+  messages_read: (a) => ({ messages: log.filter((m) => m.id > Number(a.since) && (a.verbosity === 2 || m.level !== "debug")), last: log.at(-1)?.id ?? 0, note: null }),
+  messages_clear: () => void (log.length = 0),
+  messages_close: () => {},
+  messages_save: () => {},
+  "plugin:dialog|save": (a) => `/media/${(a.options as Json).defaultPath}`,
   open_with_options: (a) => {
     if (String(a.options).includes(":sout")) throw "“:sout” can't be used in ReVLC";
   },

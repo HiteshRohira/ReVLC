@@ -21,6 +21,9 @@ use crate::engine::{
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
 use crate::settings::Settings;
 
+#[path = "vlc_log.rs"]
+mod log;
+
 type Inst = c_void;
 type Player = c_void;
 type Media = c_void;
@@ -31,6 +34,7 @@ type LockCb = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void
 type UnlockCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *const *mut c_void);
 type DisplayCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FormatCb = unsafe extern "C" fn(*mut *mut c_void, *mut c_char, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_uint;
+type LogCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *const c_char, *mut c_void);
 type CleanupCb = unsafe extern "C" fn(*mut c_void);
 
 #[repr(C)]
@@ -158,6 +162,9 @@ api! {
     libvlc_set_user_agent: fn(*mut Inst, *const c_char, *const c_char);
     libvlc_set_app_id: fn(*mut Inst, *const c_char, *const c_char, *const c_char);
     libvlc_free: fn(*mut c_void);
+    libvlc_log_set: fn(*mut Inst, LogCb, *mut c_void);
+    libvlc_log_get_context: fn(*const c_void, *mut *const c_char, *mut *const c_char, *mut c_uint);
+    libvlc_log_get_object: fn(*const c_void, *mut *const c_char, *mut *const c_char, *mut usize);
     libvlc_media_new_path: fn(*mut Inst, *const c_char) -> *mut Media;
     libvlc_media_new_location: fn(*mut Inst, *const c_char) -> *mut Media;
     libvlc_media_release: fn(*mut Media);
@@ -875,6 +882,9 @@ impl Instance {
                     "init",
                     format!("libVLC loaded from {location} but couldn't start: {}", errmsg(&api)),
                 ));
+            }
+            if crate::messages::echo(extra_args.iter().chain(user_args.iter().filter(|_| rejected_args.is_empty()))) {
+                log::install(&api, inst);
             }
             let sp_cfg = crate::perf::Span::start("vlc_put_config");
             for (name, value) in config {

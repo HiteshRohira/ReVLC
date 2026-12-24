@@ -669,3 +669,32 @@ fn vlc_it_browses_a_folder_the_way_it_browses_a_server() {
     assert_eq!(vlc.discovered(), []);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// libVLC's messages reach the Messages panel, formatted, and its debug
+/// ones only while the panel asks for them.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_messages_reach_the_panel() {
+    use crate::messages::{messages_close, messages_read};
+    let read = |verbosity| {
+        let messages = tauri::async_runtime::block_on(messages_read(0, verbosity));
+        serde_json::to_value(messages).unwrap()["messages"].as_array().unwrap().clone()
+    };
+    let debug = |messages: &[serde_json::Value]| messages.iter().filter(|m| m["level"] == "debug").count();
+    let vlc = load(&["--no-audio", "--vout=dummy"]);
+    play(&vlc, &pattern());
+    assert_eq!(debug(&read(1)), 0);
+    vlc.stop();
+    read(2);
+    play(&vlc, &pattern());
+    let messages = read(2);
+    assert!(debug(&messages) > 20, "{messages:?}");
+    // One with a formatted string in it.
+    assert!(messages.iter().any(|m| m["text"].as_str().unwrap().contains("pattern.mp4")), "{messages:?}");
+    assert!(messages.iter().all(|m| m["source"].as_str().unwrap().len() > 3));
+    tauri::async_runtime::block_on(messages_close());
+    assert_eq!(debug(&read(1)), 0);
+    // A file that isn't there is an error, which is always kept.
+    let _ = vlc.open("/nowhere/at-all.mp4", &[], true);
+    wait("the error", 10, || read(0).iter().any(|m| m["level"] == "error" && m["text"].as_str().unwrap().contains("at-all.mp4")).then_some(()));
+}

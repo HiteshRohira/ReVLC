@@ -1,3 +1,12 @@
+// Our own errors go to the Messages panel as well as to stderr.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        std::eprintln!("{text}");
+        $crate::messages::own($crate::messages::Level::Error, &text);
+    }};
+}
+
 mod bookmarks;
 mod capture;
 mod cli;
@@ -13,6 +22,7 @@ mod library;
 mod machine;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menu;
+mod messages;
 mod meta;
 mod network;
 mod perf;
@@ -980,6 +990,11 @@ impl Session {
 
     fn notice(&self, kind: &'static str, text: impl Into<String>) {
         let notice = Notice { kind, text: text.into() };
+        match kind {
+            "error" => messages::own(messages::Level::Error, &notice.text),
+            "info" => messages::own(messages::Level::Info, &notice.text),
+            _ => {}
+        }
         match self.early().as_mut() {
             Some(early) => early.notices.push(notice),
             None => self.emit("player://notice", notice),
@@ -5961,6 +5976,10 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            messages::messages_read,
+            messages::messages_close,
+            messages::messages_clear,
+            messages::messages_save,
             kept::open_with_options,
             kept::keep_video_settings,
         ])

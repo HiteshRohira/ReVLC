@@ -500,3 +500,29 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   await expect(menu.getByRole("button", { name: /^Crop & aspect/ })).toContainText("Crop 4:3");
   await expect(menu.getByRole("menuitemcheckbox", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
 });
+
+test("the Messages panel shows, filters, pauses and saves the log", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "messages"));
+  const panel = page.getByRole("region", { name: "Messages" });
+  await expect(panel.getByRole("listitem")).toHaveCount(2);
+  // Everything libVLC says is only asked for when chosen.
+  await panel.getByRole("combobox", { name: "Verbosity" }).click();
+  await page.getByRole("option", { name: "Everything" }).click();
+  await expect(panel.getByRole("listitem")).toHaveCount(3);
+  await panel.getByLabel("Filter messages").fill("error http");
+  await expect(panel.getByRole("listitem")).toHaveText(/error.*http access: cannot open/);
+  await panel.getByRole("button", { name: "Save…" }).click();
+  await expect.poll(async () => (await calls(page, "messages_save")).length).toBe(1);
+  expect((await lastCall(page, "messages_save")) as { text: string }).toMatchObject({ text: expect.stringMatching(/^\S+ error   http access: cannot open .*\n$/) });
+  await panel.getByLabel("Filter messages").fill("");
+  await panel.getByRole("button", { name: "Pause" }).click();
+  await panel.getByRole("button", { name: "Clear" }).click();
+  await expect(panel.getByRole("listitem")).toHaveCount(0);
+  // Arrow keys scroll the log rather than change the volume; Esc closes it.
+  await panel.getByRole("log").focus();
+  await page.keyboard.press("ArrowUp");
+  expect(await calls(page, "set_volume")).toHaveLength(0);
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  expect(await calls(page, "messages_close")).toHaveLength(1);
+});
