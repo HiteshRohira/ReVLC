@@ -2910,6 +2910,17 @@ impl Engine for VlcEngine {
         VlcEngine::set_deinterlace(self, mode)
     }
 
+    fn reset_deinterlace(&self, settings: &Settings) {
+        // libVLC's own call only turns it on or off, not back to automatic.
+        let mode = cstr(&settings.deinterlace_mode);
+        let set = |obj: *mut c_void| {
+            self.set_var(obj, "deinterlace-mode", &Var::Str(&mode));
+            self.set_var(obj, "deinterlace", &Var::Int(settings.deinterlace));
+        };
+        set(self.mp);
+        self.each_child("video output", set);
+    }
+
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String> {
         VlcEngine::snapshot(self, path, width)
     }
