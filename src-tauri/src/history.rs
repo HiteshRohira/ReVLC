@@ -139,7 +139,14 @@ impl History {
     /// Marks `uri` as just opened, moving it to the front.
     pub fn touch(&mut self, uri: &str, title: &str) {
         let entry = match self.entries.iter().position(|e| e.uri == uri) {
-            Some(i) => self.entries.remove(i),
+            Some(i) => {
+                let mut entry = self.entries.remove(i);
+                // First opened by its bare address, and now under a name.
+                if crate::playlist::named_by_address(uri, &entry.title) {
+                    entry.title = title.to_string();
+                }
+                entry
+            }
             None => Entry {
                 uri: uri.to_string(),
                 title: title.to_string(),
@@ -295,6 +302,18 @@ fn thumb_name(uri: &str) -> String {
 mod tests {
     use super::*;
     use crate::engine::Track;
+
+    #[test]
+    fn a_name_replaces_an_address_but_not_another_name() {
+        let dir = std::env::temp_dir().join(format!("revlc-history-names-{}", std::process::id()));
+        let mut h = History::load(dir.clone(), dir.clone());
+        let uri = "https://example.com/ep1.mp3?from=feed";
+        for (title, kept) in [("ep1.mp3", "ep1.mp3"), ("Episode one", "Episode one"), ("ep1.mp3", "Episode one"), ("Another", "Episode one")] {
+            h.touch(uri, title);
+            assert_eq!(h.title(uri).as_deref(), Some(kept));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn picked_tracks_are_remembered_and_found_again() {
