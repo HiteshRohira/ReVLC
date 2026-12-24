@@ -54,6 +54,9 @@ struct VisualState {
     /// The size an OpenGL one was started at, and the window's size when last looked at.
     size: (i32, i32),
     seen: (i32, i32),
+    /// An OpenGL one has painted the window itself. Its last picture stays,
+    /// and would show around a video that doesn't fill the window.
+    painted: bool,
 }
 
 impl VlcEngine {
@@ -148,6 +151,7 @@ impl VlcEngine {
         if want != Visualisation::Off || state.shown != Visualisation::Off {
             self.show(&mut state, want, self.visual_window_size());
         }
+        self.clear_window(&mut state);
     }
 
     /// Whether what's playing has sound and no video; `None` until it plays:
@@ -164,6 +168,10 @@ impl VlcEngine {
     /// takes it away. Called as playback goes on; does nothing when off.
     pub(super) fn follow_visualisation(&self) {
         let mut state = self.visual_state();
+        // Once the one that painted has had the time to go.
+        if self.state() == State::Playing && state.since.is_some_and(|t| t.elapsed() > STARTING / 3) {
+            self.clear_window(&mut state);
+        }
         if state.chosen == Visualisation::Off && state.shown == Visualisation::Off {
             if self.visual.lingering.load(Ordering::Acquire) && !self.visualiser_running() {
                 self.visual.lingering.store(false, Ordering::Release);
@@ -208,6 +216,7 @@ impl VlcEngine {
         state.since = Some(Instant::now());
         state.retried = false;
         state.shown = want;
+        state.painted |= want.uses_opengl();
         state.size = size;
         if want != Visualisation::Off {
             self.visual.lingering.store(true, Ordering::Release);
@@ -231,6 +240,21 @@ impl VlcEngine {
             self.set_var(aout, "audio-visual", &Var::Str(&module));
             self.set_var(aout, "visual", &Var::Str(&name));
         });
+    }
+
+    /// Makes the window black again after an OpenGL visualiser.
+    fn clear_window(&self, state: &mut VisualState) {
+        if !state.painted || state.shown.uses_opengl() {
+            return;
+        }
+        state.painted = false;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+            // SAFETY: only asks for a repaint, by the window's own thread; a
+            // window that has gone just makes the call fail.
+            unsafe { InvalidateRect(self.visual.hwnd.load(Ordering::Relaxed) as _, std::ptr::null(), 1) };
+        }
     }
 
     /// Whether there's a visualiser in the audio output.
