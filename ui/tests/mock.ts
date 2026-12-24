@@ -138,6 +138,22 @@ const folders: Record<string, Json[]> = {
   "ftp://nas.local/films": [{ uri: "ftp://nas.local/films/Trailer.mp4", name: "Trailer.mp4", dir: false }],
 };
 
+const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
+const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
+const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
+const profiles = [
+  { id: "h264-mp4", name: "Video - H.264 + MP3 (MP4)", profile: { container: "mp4", video: videoSettings({}), audio: audioSettings({}) } },
+  { id: "h264-ts", name: "Video - H.264 + MP3 (TS)", profile: { container: "ts", video: videoSettings({ bitrate: 800 }), audio: audioSettings({}) } },
+  { id: "mp3", name: "Audio - MP3", profile: { container: "mp3", video: videoSettings({ mode: "off" }), audio: audioSettings({}) } },
+];
+let savedProfiles: Json[] = [];
+const containers = [
+  { id: "mp4", name: "MP4", video: ["h264", "h265", "mpeg4"], audio: ["aac", "mp3", "ac3"], http: false, network: false },
+  { id: "webm", name: "WebM", video: ["vp8"], audio: ["vorbis", "opus"], http: true, network: false },
+  { id: "ts", name: "MPEG-TS", video: ["h264", "h265", "mpeg4", "mpeg2", "dirac"], audio: ["aac", "mp3", "mp2", "ac3"], http: true, network: true },
+  { id: "mp3", name: "MP3", video: [], audio: ["mp3"], http: true, network: false },
+];
+
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];
 /** Commands the mock doesn't know: a test fails on any. */
@@ -267,6 +283,17 @@ const handlers: Record<string, (args: Json) => unknown> = {
                         decodedVideo: 300, decodedAudio: 500, displayedPictures: 298, lostPictures: 0, playedAbuffers: 500, lostAbuffers: 0 }),
   update_state: () => ({ status: "idle", version: "", progress: null, byUser: false }),
   disc_list: () => [],
+  convert_options: () => ({ containers, profiles, saved: savedProfiles, last: null, folder: "/Users/me/Movies" }),
+  convert_profile_save: (a) => {
+    const saved = { id: `my-${savedProfiles.length}`, name: a.name, profile: a.profile };
+    savedProfiles = [...savedProfiles, saved];
+    return saved;
+  },
+  convert_profile_delete: (a) => {
+    savedProfiles = savedProfiles.filter((p) => p.id !== a.id);
+  },
+  convert_inspect: () => ({ length: 596_000, tracks: [{ kind: "text", language: "en", description: null }, { kind: "text", language: "fr", description: "Forced" }] }),
+  convert_jobs: () => [],
   capture_devices: () => ({ video: [], audio: [] }),
   scrub_prepare: () => (window.__mock.scrubPrepare ? window.__mock.scrubPrepare() : null),
   toggle_pause: () => setState({ state: state.state === "playing" ? "paused" : "playing" }),
@@ -284,7 +311,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
+  "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal", "convert_start", "convert_stop", "hide_cursor",
   "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",

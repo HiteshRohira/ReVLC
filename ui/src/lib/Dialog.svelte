@@ -6,10 +6,22 @@
     title,
     text,
     submitLabel = "Play",
+    closeLabel = "Cancel",
     canSubmit = true,
+    tall = false,
     onsubmit,
     children,
-  }: { title: string; text?: string; submitLabel?: string; canSubmit?: boolean; onsubmit: () => void; children: Snippet } = $props();
+  }: {
+    title: string;
+    text?: string;
+    submitLabel?: string;
+    closeLabel?: string;
+    canSubmit?: boolean;
+    /** Wider, and scrolls when it doesn't fit the window; the buttons stay in view. */
+    tall?: boolean;
+    onsubmit: () => void;
+    children: Snippet;
+  } = $props();
 
   const close = () => (ui.dialog = null);
 
@@ -43,12 +55,12 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="dialog" role="dialog" aria-modal="true" aria-label={title} bind:this={dialog}><form onsubmit={submit}>
+  <div class="dialog" class:tall role="dialog" aria-modal="true" aria-label={title} bind:this={dialog}><form onsubmit={submit}>
     <h2>{title}</h2>
     {#if text}<p>{text}</p>{/if}
     {@render children()}
     <div class="buttons">
-      <button type="button" class="btn" onclick={close}>Cancel</button>
+      <button type="button" class="btn" onclick={close}>{closeLabel}</button>
       <button type="submit" class="btn primary" disabled={!canSubmit}>{submitLabel}</button>
     </div>
   </form></div>
@@ -70,6 +82,22 @@
     background: var(--panel);
     border: 1px solid var(--border);
     box-shadow: 0 20px 60px rgb(0 0 0 / 0.6);
+  }
+  .dialog.tall {
+    width: min(600px, calc(100vw - 48px));
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+    padding-bottom: 0;
+  }
+  .tall h2 {
+    margin-bottom: 14px;
+  }
+  .tall .buttons {
+    position: sticky;
+    bottom: 0;
+    margin: 18px -20px 0;
+    padding: 12px 20px 20px;
+    background: var(--panel);
   }
   h2 {
     margin: 0 0 4px;
