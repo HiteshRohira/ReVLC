@@ -20,7 +20,7 @@ DEST="$ROOT/src-tauri/vlc"
 
 if [[ "$(uname -s)" == Linux ]]; then
   echo "Linux uses system libVLC 3. On Mint/Ubuntu, install:"
-  echo "  sudo apt install libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output"
+  echo "  sudo apt install libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output vlc-plugin-visualization"
   exit 0
 fi
 
