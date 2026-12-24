@@ -19,6 +19,7 @@ const SECOND = "/media/Sintel.mkv";
 
 const settingsDefaults: Json = {
   resume: "ask", stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
+  wheelHorizontal: "seek", gestures: false, gestureButton: "left",
   autoUpdate: false, analytics: false,
   video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false,
@@ -62,6 +63,7 @@ const effects: Json = {
   transform: "none",
   filters: {},
 };
+const picture = { magnify: 1, pannable: false };
 let settings: Json = { ...settingsDefaults };
 const history = [
   { uri: VIDEO, title: "Big Buck Bunny.mp4", position: 120_000, length: 596_000, updated: 1_790_000_000, finished: false, thumb: null },
@@ -275,6 +277,12 @@ const handlers: Record<string, (args: Json) => unknown> = {
   set_volume: (a) => setState({ volume: a.volume }),
   set_muted: (a) => setState({ muted: a.muted }),
   set_rate: (a) => setState({ rate: a.rate }),
+  zoom_picture: (a) => {
+    picture.magnify *= a.factor ? (a.factor as number) : (a.step as number) > 0 ? 1.25 : 0.8;
+    picture.pannable = picture.magnify > 1.001;
+    void push("player://picture", { ...picture });
+    return { ...picture };
+  },
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
 };
 
@@ -285,7 +293,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
-  "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
+  "library_remove", "menu_pointer", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",

@@ -81,6 +81,7 @@
 <div
   class="player"
   class:hidden
+  data-picture
   role="presentation"
   onclick={videoClick}
   ondblclick={(e) => videoDoubleClick(e, onfullscreen)}

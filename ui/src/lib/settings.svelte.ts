@@ -5,6 +5,9 @@ import { getBootData } from "./boot";
 export type Resume = "ask" | "always" | "never";
 
 /** Mirrors src-tauri/src/settings.rs. */
+export type Wheel = "volume" | "seek" | "seekreversed" | "none";
+
+/** Mirrors src-tauri/src/settings.rs. */
 export interface Settings {
   resume: Resume;
   stopAfterEach: boolean;
@@ -13,7 +16,12 @@ export interface Settings {
   seekbarChapters: boolean;
   seekbarPreview: boolean;
   /** What the mouse wheel does over the video. */
-  wheel: "volume" | "seek" | "none";
+  wheel: Wheel;
+  /** The same for scrolling sideways. */
+  wheelHorizontal: Wheel;
+  /** Hold a mouse button over the video and draw a gesture. */
+  gestures: boolean;
+  gestureButton: "left" | "middle" | "right";
   autoUpdate: boolean;
   analytics: boolean;
 

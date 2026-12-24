@@ -1,0 +1,22 @@
+const STOPS = "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])";
+
+/**
+ * Keeps Tab inside a modal dialog: `{@attach focusTrap}` on its element.
+ *
+ * It moves focus itself on every Tab rather than only at the first and last
+ * control. WebKit leaves buttons out of its own Tab order (unless the Mac's
+ * keyboard navigation setting is on), so what it would go to next can be
+ * past the dialog's end while focus is in its middle.
+ */
+export function focusTrap(dialog: HTMLElement) {
+  function onKey(e: KeyboardEvent) {
+    if (e.key !== "Tab" || e.defaultPrevented) return;
+    e.preventDefault();
+    const stops = [...dialog.querySelectorAll<HTMLElement>(STOPS)].filter((el) => !el.matches(":disabled") && el.getClientRects().length > 0);
+    const at = stops.indexOf(document.activeElement as HTMLElement);
+    const to = at < 0 ? (e.shiftKey ? stops.length - 1 : 0) : (at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length;
+    (stops[to] ?? dialog).focus();
+  }
+  window.addEventListener("keydown", onKey);
+  return () => window.removeEventListener("keydown", onKey);
+}

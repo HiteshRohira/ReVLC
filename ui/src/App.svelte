@@ -17,6 +17,8 @@
   import { ui } from "./lib/ui.svelte";
   import { updater } from "./lib/updater.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
+  import { gestureList, videoInput } from "./lib/videoInput";
+  import { focusTrap } from "./lib/focusTrap";
 
   const appWindow = getCurrentWindow();
   const IDLE_HIDE_MS = 2500;
@@ -135,34 +137,6 @@
   // Only for what's playing: an offer for an item since replaced is stale.
   const resumePrompt = $derived(player.resumeOffer && player.resumeOffer.uri === currentUri ? player.resumeOffer.ms : null);
 
-  // The mouse wheel over the video: volume (VLC's default), seeking, or nothing.
-  // A mouse notch is about 40 px; trackpads send many small deltas, which add
-  // up to steps. What's left over is dropped once scrolling pauses.
-  const WHEEL_STEP = 32;
-  let wheelTotal = 0;
-  let wheelAt = 0;
-  function onWheel(e: WheelEvent) {
-    const mode = settings.value?.wheel ?? "volume";
-    const target = e.target as HTMLElement;
-    // Only over the picture, not over menus, panels or lists that scroll.
-    if (mode === "none" || !showPlayer || !target.closest(".stage, .player") || target.closest(".bottom")) return;
-    wake();
-    if (e.timeStamp - wheelAt > 400) wheelTotal = 0;
-    wheelAt = e.timeStamp;
-    const lines = e.deltaMode === 1 ? WHEEL_STEP : e.deltaMode === 2 ? 400 : 1;
-    wheelTotal += e.deltaY * lines;
-    const steps = Math.trunc(wheelTotal / WHEEL_STEP);
-    if (steps === 0) return;
-    wheelTotal -= steps * WHEEL_STEP;
-    // Scrolling up (negative delta) turns it up or jumps forward.
-    if (mode === "volume") {
-      player.setVolume(player.state.volume - steps * 5);
-      player.notify("osd", `Volume ${player.state.volume}%`);
-    } else if (player.state.seekable) {
-      player.seekBy(-steps * 5_000);
-    }
-  }
-
   function wake() {
     idle = false;
     clearTimeout(idleTimer);
@@ -231,7 +205,7 @@
     if (target?.closest(".help") && SCROLL_KEYS.has(e.key)) return;
     const menuKey = MENU_KEYS[e.key];
     const primary = isMac ? e.metaKey : e.ctrlKey;
-    if (player.inMenu && menuKey && !primary && !e.shiftKey) {
+    if (player.inMenu && menuKey && !primary && !e.shiftKey && !e.altKey) {
       // DVD and Blu-ray menus take the arrow keys and Return.
       player.navigate(menuKey);
     } else if (e.key === "Escape") {
@@ -244,8 +218,9 @@
       player.seek((Number(e.key) / 10) * player.state.length);
     } else {
       const binding = eventBinding(e);
-      // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself.
-      if (!binding || (isMac && binding.includes("Cmd"))) return;
+      // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself
+      // (except ⌘ and a + key, which it doesn't take for ⌘=).
+      if (!binding || (isMac && binding.includes("Cmd") && e.key !== "+")) return;
       const action = ACTIONS.find((a) => bindings[a.id] === binding);
       if (action) {
         // Holding a key repeats it: fine for seeking, not for play/pause.
@@ -311,6 +286,7 @@
     const initialized = player.init();
     settings.load(false);
     wake();
+    const stopInput = videoInput(host, wake);
     let cancelled = false;
     // Menu commands chosen before the player is ready (a launch with a file
     // plays before this page loads) wait in the core until it asks for them.
@@ -363,6 +339,7 @@
     });
     return () => {
       cancelled = true;
+      stopInput();
       cancelAnimationFrame(raf);
       clearTimeout(chromeTimer);
       unlisteners.forEach((p) => p.then((off) => off()));
@@ -370,10 +347,10 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} onwheel={onWheel} />
+<svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:fullscreen={ui.fullscreen} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden} class:pannable={player.picture.pannable} class:fullscreen={ui.fullscreen} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
   <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -382,6 +359,7 @@
   {:else if showPlayer}
     <div
       class="stage"
+      data-picture
       role="presentation"
       onclick={videoClick}
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
@@ -444,11 +422,12 @@
 
   {#if ui.helpOpen}
     <div class="backdrop" role="presentation" onpointerdown={() => (ui.helpOpen = false)}>
-      <div class="help" role="dialog" aria-label="Keyboard shortcuts" tabindex="0" {@attach focusHelp}>
+      <div class="help" role="dialog" aria-label="Keyboard shortcuts" tabindex="0" {@attach focusHelp} {@attach focusTrap}>
         <h2>Keyboard shortcuts</h2>
         <dl>
           {#each ACTIONS.filter((a) => bindings[a.id]) as a (a.id)}<dt>{formatBinding(bindings[a.id])}</dt><dd>{a.label}</dd>{/each}
           {#each FIXED_SHORTCUTS as [k, label]}<dt>{formatBinding(k)}</dt><dd>{label}</dd>{/each}
+          {#if settings.value?.gestures}{#each gestureList() as [k, label]}<dt>{k}</dt><dd>{label}</dd>{/each}{/if}
         </dl>
       </div>
     </div>
@@ -467,6 +446,13 @@
   .hide-cursor,
   .hide-cursor :global(*) {
     cursor: none !important;
+  }
+  /* A picture larger than the window can be dragged. */
+  .pannable:not(.hide-cursor) :global([data-picture]) {
+    cursor: grab;
+  }
+  :global([data-panning]) .pannable:not(.hide-cursor) :global(*) {
+    cursor: grabbing;
   }
   .stage {
     position: absolute;

@@ -462,6 +462,13 @@ class Player {
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
+  /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
+  picture = $state({ magnify: 1, pannable: false });
+  zoomText = $derived(
+    Math.abs(this.picture.magnify - 1) < 0.001
+      ? (ZOOMS.find(([z]) => z === this.effects.zoom)?.[1] ?? "Fit to window")
+      : `${Math.round(this.picture.magnify * (this.effects.zoom || 1) * 100)}%`,
+  );
   aspect = $state<string | null>(null);
   crop = $state<string | null>(null);
   /** The player's own deinterlace choice; `null` until it's toggled, while Settings decides. */
@@ -516,6 +523,7 @@ class Player {
         if (this.scrub?.run === e.payload.run) this.scrub = null;
         else if (this.#scrubPreparing) this.#scrubFailed = e.payload.run;
       }),
+      listen<{ magnify: number; pannable: boolean }>("player://picture", (e) => (this.picture = e.payload)),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
       listen<string>("library://thumb", (e) => {
         if (e.payload) {
@@ -851,6 +859,24 @@ class Player {
   cycleZoom() {
     const i = ZOOMS.findIndex(([z]) => z === this.effects.zoom);
     return this.setZoom(ZOOMS[(i + 1) % ZOOMS.length][0]);
+  }
+
+  /** The next step in (1) or out (-1). */
+  zoomStep = (step: number) => this.#zoom({ step, factor: null, x: null, y: null });
+  /** Zooms by `factor`, around a spot of the window (in fractions of it). */
+  zoomBy = (factor: number, x: number, y: number) => this.#zoom({ step: 0, factor, x, y });
+  async #zoom(args: { step: number; factor: number | null; x: number | null; y: number | null }) {
+    if (!this.state.hasVideo) return;
+    try {
+      this.picture = await invoke<{ magnify: number; pannable: boolean }>("zoom_picture", args);
+      this.notify("osd", `Zoom: ${this.zoomText}`);
+    } catch (e) {
+      this.notify("error", String(e));
+    }
+  }
+  /** Moves the view over a picture larger than the window, by a tenth of the window. */
+  look(right: number, down: number) {
+    if (this.picture.pannable) void this.#call("pan_picture", { dx: -right / 10, dy: -down / 10 });
   }
 
   setTeletext = (page: number) => this.#call("set_teletext", { page });
