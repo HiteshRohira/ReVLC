@@ -14,6 +14,7 @@ mod machine;
 mod menu;
 mod meta;
 mod network;
+mod opensubtitles;
 mod perf;
 mod playlist;
 mod playlist_file;
@@ -23,8 +24,10 @@ mod quality;
 mod radio;
 mod roster;
 mod scrub;
+mod secrets;
 mod settings;
 mod store;
+mod subtitle_search;
 mod telemetry;
 #[cfg(test)]
 mod bench;
@@ -668,12 +671,9 @@ impl Session {
                 Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
-            if self.engine.open(&item.uri, &item.options, item.trusted).is_ok() {
-                for uri in self.subtitles().iter() {
-                    let _ = self.engine.add_subtitle(uri, subtitles_on);
-                }
-                self.plan_track_restore(&item.uri, false);
-            }
+            let subtitles = self.subtitles().clone();
+            let shown = subtitles.last().filter(|_| subtitles_on).cloned();
+            let _ = self.open_with_subtitles(&item, &subtitles, shown.as_deref());
             (state, self.engine.generation())
         };
         if state == State::Paused {
@@ -735,22 +735,48 @@ impl Session {
         self.save_history();
     }
 
+    /// Opens `item` with these subtitle `files`, showing `shown`, and gets
+    /// ready to pick its remembered tracks.
+    fn open_with_subtitles(&self, item: &Item, files: &[String], shown: Option<&str>) -> Res {
+        let (autodetect, fuzzy) = {
+            let settings = self.settings();
+            (settings.sub_autodetect, settings.sub_autodetect_fuzzy)
+        };
+        let video = playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone());
+        // libVLC loads the ones beside the video by itself, and adding them
+        // lists them twice. The one to show goes in as an option instead:
+        // libVLC knows that for the same file, and picks it. Options that
+        // came with an untrusted playlist mustn't become trusted with it.
+        let found = |file: &str| {
+            autodetect
+                && (item.trusted || item.options.is_empty())
+                && playlist_file::file_uri_path(file)
+                    .is_some_and(|f| vlc_autodetects(Path::new(&video), Path::new(&f), fuzzy))
+        };
+        let shown_here = shown.filter(|f| found(f)).and_then(playlist_file::file_uri_path);
+        match shown_here {
+            Some(file) => {
+                let mut options = item.options.clone();
+                options.push(format!(":sub-file={file}"));
+                self.engine.open(&item.uri, &options, true)?;
+            }
+            None => self.engine.open(&item.uri, &item.options, item.trusted)?,
+        }
+        for file in files.iter().filter(|f| !found(f)) {
+            let _ = self.engine.add_subtitle(file, shown == Some(file.as_str()));
+        }
+        self.plan_track_restore(&item.uri);
+        Ok(())
+    }
+
     /// Gets ready to pick `uri`'s remembered tracks once the media just
-    /// opened lists them, after adding its subtitle files if `add_files`.
-    fn plan_track_restore(&self, uri: &str, add_files: bool) {
+    /// opened lists them.
+    fn plan_track_restore(&self, uri: &str) {
         if !in_history(uri) {
             *self.track_restore() = None;
             return;
         }
-        let (audio, subtitle, files) = self.history().tracks(uri);
-        if add_files {
-            for file in files {
-                let select = subtitle.as_ref() == Some(&TrackPick::File(file.clone()));
-                if self.engine.add_subtitle(&file, select).is_ok() {
-                    self.subtitles().push(file);
-                }
-            }
-        }
+        let (audio, subtitle, _) = self.history().tracks(uri);
         // A file is picked as it's added.
         let subtitle = subtitle.filter(|p| !matches!(p, TrackPick::File(_)));
         *self.track_restore() = (audio.is_some() || subtitle.is_some()).then(|| TrackRestore {
@@ -1020,12 +1046,16 @@ impl Session {
         }
         self.emit_playlist();
         self.emit_bookmarks();
-        self.subtitles().clear();
-        let result = self.engine.open(uri, &item.options, item.trusted);
+        let (_, picked, files) = if in_history(uri) { self.history().tracks(uri) } else { (None, None, Vec::new()) };
+        let shown = match &picked {
+            Some(TrackPick::File(file)) => Some(file.as_str()),
+            _ => None,
+        };
+        *self.subtitles() = files.clone();
+        let result = self.open_with_subtitles(&item, &files, shown);
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
-            self.plan_track_restore(uri, true);
         } else {
             self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
@@ -5870,6 +5900,14 @@ pub fn run() {
             set_audio_track,
             set_subtitle_track,
             add_subtitle,
+            subtitle_search::subtitle_search_start,
+            subtitle_search::subtitle_search,
+            subtitle_search::subtitle_download,
+            subtitle_search::subtitle_account,
+            subtitle_search::subtitle_sign_in,
+            subtitle_search::subtitle_sign_out,
+            subtitle_search::subtitle_set_key,
+            subtitle_search::subtitle_site,
             set_audio_delay,
             set_subtitle_delay,
             set_aspect_ratio,
@@ -6508,6 +6546,12 @@ mod tests {
         mock.added_subtitles.lock().unwrap().clear();
         core.play_index(0).unwrap();
         assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), false)]);
+        // One beside the film is left to libVLC, which finds it by itself.
+        core.add_subtitle(file_uri(&dir.join("film.fr.srt").to_string_lossy())).unwrap();
+        mock.added_subtitles.lock().unwrap().clear();
+        core.play_index(0).unwrap();
+        assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), false)]);
+        assert_eq!(core.subtitles().len(), 2);
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
