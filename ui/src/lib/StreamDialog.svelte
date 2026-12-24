@@ -124,7 +124,9 @@
   {:else if problem}
     <p class="note" role="status">{problem}</p>
   {/if}
-  <p class="note warn">There's no password: anyone on the same network can watch. Your system's firewall may ask whether to allow it.</p>
+  <p class="note warn">{serves
+      ? "There's no password: anyone on the same network can watch. Your system's firewall may ask whether to allow it."
+      : "The stream isn't encrypted: others on the same network may be able to watch."}</p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </Dialog>
 
