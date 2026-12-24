@@ -1,3 +1,4 @@
+mod advanced;
 mod bookmarks;
 mod capture;
 mod cli;
@@ -4762,7 +4763,7 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
             sp_stores.end();
 
             let sp_vlc = perf::Span::start("preload_vlc");
-            let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+            let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
             let settings = match &engine {
                 Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
                 Err(_) => settings,
@@ -5020,6 +5021,9 @@ fn start_macos_direct_playback(
     if !shared.engine.rejected_args().is_empty() {
         session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
     }
+    if let Some(text) = advanced::take_notice() {
+        session.notice("error", text);
+    }
     let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
     if let Some(d) = &p.settings_damaged {
         session.notice("error", format!("Your settings couldn't be read, so they're back to the defaults, with usage statistics off.{}", kept(d)));
@@ -5214,7 +5218,7 @@ fn setup(
         updater::start(app.handle());
         let languages = preferred_languages();
         let sp_vlc = perf::Span::start("setup_vlc_load");
-        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
         let settings = match &engine {
             Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
@@ -5342,6 +5346,9 @@ fn setup(
         if !shared.engine.rejected_args().is_empty() {
             session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
         }
+        if let Some(text) = advanced::take_notice() {
+            session.notice("error", text);
+        }
         let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
         if let Some(d) = &settings_damaged {
             session.notice("error", format!("Your settings couldn't be read, so they're back to the defaults, with usage statistics off.{}", kept(d)));
@@ -5458,7 +5465,7 @@ fn setup(
             (settings, settings_damaged, history, args, cli, startup_volume)
         };
         let sp_vlc = perf::Span::start("setup_vlc_load");
-        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
         let sp_audio = perf::Span::start("setup_audio_device_carryover");
         let settings = match &engine {
@@ -5566,6 +5573,9 @@ fn setup(
     }
     if !shared.engine.rejected_args().is_empty() {
         session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+    }
+    if let Some(text) = advanced::take_notice() {
+        session.notice("error", text);
     }
     // Files that couldn't be read were moved aside; say so, like the history's.
     let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
@@ -5929,6 +5939,12 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            advanced::advanced_options,
+            advanced::advanced_set,
+            advanced::advanced_reset,
+            advanced::advanced_resume,
+            advanced::advanced_reopen,
+            advanced::advanced_restart,
         ])
         .build(context)
     {
@@ -5982,6 +5998,7 @@ pub fn run() {
                 shared.flush_volume();
             }
             telemetry::flush_on_exit();
+            advanced::started_well();
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
         #[cfg(target_os = "macos")]

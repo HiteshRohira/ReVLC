@@ -669,3 +669,35 @@ fn vlc_it_browses_a_folder_the_way_it_browses_a_server() {
     assert_eq!(vlc.discovered(), []);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
+    use options::{Kind, Value};
+    let (vlc, _frames) = video_player();
+    let list = vlc.instance().options().unwrap();
+    assert!(list.len() > 500, "only {} options", list.len());
+    let find = |name: &str| list.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let caching = find("network-caching");
+    assert_eq!((caching.kind, caching.min, caching.max, &caching.default), (Kind::Int, Some(0.0), Some(60_000.0), &Value::Int(1000)));
+    assert_eq!((caching.module.as_str(), caching.category), ("core", 4));
+    assert!(find("avcodec-skip-frame").choices.iter().any(|(v, _)| *v == Value::Int(0)));
+    assert!(find("demux").choices.iter().any(|(v, _)| *v == Value::Str("mp4".into())), "module options list the plugins");
+
+    // Taken by the next video, and gone again after a reset.
+    let instance = vlc.instance();
+    assert!(!instance.set_option("no-such-option", &Value::Bool(true)));
+    assert!(instance.set_option("start-time", &Value::Float(10.0)));
+    play(&vlc, &pattern());
+    assert!(vlc.time() >= 9_500, "started at {}", vlc.time());
+    assert!(instance.set_option("start-time", &find("start-time").default));
+    play(&vlc, &pattern());
+    assert!(vlc.time() < 5_000, "started at {}", vlc.time());
+
+    // Filters asked for under Advanced stay in front of the Effects panel's.
+    options::set_base_chain("video-filter", "sepia:");
+    assert_eq!(options::with_base_chain("video-filter", "invert"), "sepia:invert");
+    assert_eq!(options::with_base_chain("video-filter", ""), "sepia");
+    options::set_base_chain("video-filter", "");
+    assert_eq!(options::with_base_chain("video-filter", "invert"), "invert");
+}

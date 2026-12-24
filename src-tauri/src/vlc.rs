@@ -21,6 +21,9 @@ use crate::engine::{
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
 use crate::settings::Settings;
 
+#[path = "vlc_options.rs"]
+pub mod options;
+
 type Inst = c_void;
 type Player = c_void;
 type Media = c_void;
@@ -386,6 +389,8 @@ struct CoreApi {
     /// vlc_list_children and vlc_list_release.
     list_children: unsafe extern "C" fn(*mut c_void) -> *mut VlcList,
     list_release: unsafe extern "C" fn(*mut VlcList),
+    /// For the list of every option, if this libVLC can give it.
+    options: Option<options::OptionsApi>,
 }
 
 /// vlc_list_t: `count` held objects, one per 8-byte vlc_value_t.
@@ -826,6 +831,7 @@ impl Instance {
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
+                options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
         sp_dl.end();
@@ -2080,7 +2086,7 @@ impl Vlc {
     /// Sets the "video-filter" chain, like "transform{type=90}:sharpen".
     /// The video on screen rebuilds its filters; new videos inherit it.
     pub fn set_video_filters(&self, chain: &str) {
-        let c = cstr(chain);
+        let c = cstr(&options::with_base_chain("video-filter", chain));
         self.set_var(self.mp, "video-filter", &Var::Str(&c));
         self.each_child("video output", |vout| self.set_var(vout, "video-filter", &Var::Str(&c)));
     }
@@ -2089,7 +2095,7 @@ impl Vlc {
     /// filters follow setting changes as they play; with `restart` the
     /// chain is rebuilt so they all start again from the settings.
     pub fn set_audio_filters(&self, chain: &str, params: &[crate::effects::AudioParam], restart: bool) {
-        let c = cstr(chain);
+        let c = cstr(&options::with_base_chain("audio-filter", chain));
         let empty = cstr("");
         let apply = |obj: *mut c_void| {
             for p in params {
