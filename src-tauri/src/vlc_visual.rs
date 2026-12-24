@@ -7,9 +7,11 @@
 //! filters of what's playing, so changing it needs no reopening.
 //!
 //! It must never run along with video: both would want ReVLC's one video
-//! view, and the one that comes second opens a window of its own. So every
-//! media starts without one, and it's added once the media turns out to have
-//! only sound.
+//! view, and the one that comes second opens a window of its own. So media
+//! starts without one, and it's added once the media turns out to have only
+//! sound. Rebuilding the filters throws away the sound libVLC has ready,
+//! about a second of it, so sound files are recognised beforehand and start
+//! with it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -19,6 +21,10 @@ use super::*;
 
 /// How long a visualiser gets to start before it counts as not working.
 const STARTING: Duration = Duration::from_millis(1500);
+
+/// Files libVLC seeks in exactly. (In an Ogg file or a variable-bitrate MP3
+/// it can end up seconds away.)
+const EXACT_SEEK: &[&str] = &["wav", "aif", "aiff", "flac", "m4a", "m4b"];
 
 /// A player's visualiser.
 #[derive(Default)]
@@ -41,6 +47,10 @@ struct VisualState {
     /// What the audio output has been told to show.
     shown: Visualisation,
     since: Option<Instant>,
+    /// It didn't start, and has been asked for again.
+    retried: bool,
+    /// A file on this computer, of a kind to seek in quickly and exactly.
+    exact_seek: bool,
     /// The size an OpenGL one was started at, and the window's size when last looked at.
     size: (i32, i32),
     seen: (i32, i32),
@@ -81,28 +91,73 @@ impl VlcEngine {
         self.visual.hwnd.store(hwnd as isize, Ordering::Relaxed);
     }
 
-    /// Starts new media without a visualiser. Called once the last media has
-    /// stopped and before the next one starts.
-    pub(super) fn reset_visualisation(&self) {
-        let mut state = self.visual_state();
-        if state.shown == Visualisation::Off {
-            return;
-        }
-        state.shown = Visualisation::Off;
-        self.visual.on.store(false, Ordering::Release);
-        // Not "visual": there are no filters to rebuild.
-        let none = cstr("none");
-        self.each_child("audio output", |aout| self.set_var(aout, "audio-visual", &Var::Str(&none)));
+    /// Whether `location` is a sound file on this computer, about to play
+    /// with a visualisation. Reads the file for it, unless they're off.
+    pub(super) fn wants_visualisation(&self, location: &str) -> bool {
+        let chosen = {
+            let mut state = self.visual_state();
+            state.exact_seek = !location.contains("://") && crate::library::has_ext(Path::new(location), EXACT_SEEK);
+            state.chosen
+        };
+        chosen != Visualisation::Off
+            && self.can_draw(chosen)
+            && crate::library::has_ext(Path::new(location), crate::library::AUDIO_EXTENSIONS)
+            && self.is_sound_file(location)
     }
 
-    /// Whether what's playing has sound and no video. Only told once it
-    /// plays: some streams (HLS, say) list their tracks one by one at first.
-    fn sound_only(&self) -> bool {
-        matches!(self.state(), State::Playing | State::Paused)
-            && self.time() > 0
-            && self
-                .with_tracks(|_, tracks| tracks.iter().any(|t| t.kind == 0) && !tracks.iter().any(|t| t.kind == 1))
-                .unwrap_or(false)
+    /// Whether the file has sound and no video. Gives up soon, as playing
+    /// waits for it; the visualiser then comes in a moment later.
+    fn is_sound_file(&self, path: &str) -> bool {
+        const PARSE_LOCAL: c_int = 0;
+        const PARSED_DONE: c_int = 4;
+        const TIMEOUT_MS: c_int = 400;
+        let c = path_cstr(path);
+        // SAFETY: the media is released once, after its last use.
+        unsafe {
+            let media = (self.api.libvlc_media_new_path)(self.inst, c.as_ptr());
+            if media.is_null() {
+                return false;
+            }
+            let mut status = 0;
+            if (self.api.libvlc_media_parse_with_options)(media, PARSE_LOCAL, TIMEOUT_MS) == 0 {
+                let start = Instant::now();
+                while status == 0 && start.elapsed() < Duration::from_millis(TIMEOUT_MS as u64) {
+                    std::thread::sleep(Duration::from_millis(3));
+                    status = (self.api.libvlc_media_get_parsed_status)(media);
+                }
+            }
+            let sound = status == PARSED_DONE && self.with_tracks_of(media, only_sound);
+            (self.api.libvlc_media_release)(media);
+            sound
+        }
+    }
+
+    /// Starts new media with the chosen visualisation if it's a `sound_file`,
+    /// and otherwise without one. Called once the last media has stopped and
+    /// before the next one starts.
+    pub(super) fn reset_visualisation(&self, sound_file: bool) {
+        let mut state = self.visual_state();
+        // The last video's output may still have the window: then it's added
+        // later, like for anything else.
+        let window_free = || {
+            let free = std::cell::Cell::new(true);
+            self.each_child("video output", |_| free.set(false));
+            free.get()
+        };
+        let want = if sound_file && (state.shown == state.chosen || window_free()) { state.chosen } else { Visualisation::Off };
+        if want != Visualisation::Off || state.shown != Visualisation::Off {
+            self.show(&mut state, want, self.visual_window_size());
+        }
+    }
+
+    /// Whether what's playing has sound and no video; `None` until it plays:
+    /// some streams (HLS, say) list their tracks one by one at first.
+    fn sound_only(&self) -> Option<bool> {
+        if !matches!(self.state(), State::Playing | State::Paused) || self.time() <= 0 {
+            return None;
+        }
+        // With the audio track switched off there's nothing to draw.
+        Some(self.audio_track() >= 0 && self.with_tracks(|_, tracks| only_sound(tracks)).unwrap_or(false))
     }
 
     /// Shows the chosen visualisation if what's playing can have one, or
@@ -115,22 +170,43 @@ impl VlcEngine {
             }
             return;
         }
-        let want = if state.chosen != Visualisation::Off && self.sound_only() && self.can_draw(state.chosen) {
-            state.chosen
-        } else {
+        let want = if state.chosen == Visualisation::Off || !self.can_draw(state.chosen) {
             Visualisation::Off
+        } else {
+            match self.sound_only() {
+                Some(true) => state.chosen,
+                Some(false) => Visualisation::Off,
+                None => return,
+            }
         };
         let size = self.visual_window_size();
         // The OpenGL ones can't follow the window's size, so they're started
         // again once it has settled.
         let resized = want.uses_opengl() && state.size != size && state.seen == size;
         state.seen = size;
-        if want == state.shown && !resized {
+        // One that started with the media can find the window still taken.
+        let failed = want != Visualisation::Off
+            && !state.retried
+            && self.state() == State::Playing
+            && state.since.is_some_and(|t| t.elapsed() > STARTING)
+            && !self.visualiser_running();
+        if want == state.shown && !resized && !failed {
             return;
         }
-        if want != state.shown {
-            state.since = Some(Instant::now());
+        self.show(&mut state, want, size);
+        state.retried = failed;
+        // The filters are rebuilt with the next sound, dropping what was
+        // ready to play. Going back to where it was gets that again.
+        if state.exact_seek && self.state() == State::Playing && self.seekable() {
+            self.set_time(self.time());
         }
+    }
+
+    /// Tells the audio output what to show. What's playing changes at once;
+    /// what hasn't started yet, starts with it.
+    fn show(&self, state: &mut VisualState, want: Visualisation, size: (i32, i32)) {
+        state.since = Some(Instant::now());
+        state.retried = false;
         state.shown = want;
         state.size = size;
         if want != Visualisation::Off {
@@ -191,6 +267,10 @@ impl VlcEngine {
     fn visual_window_size(&self) -> (i32, i32) {
         (0, 0)
     }
+}
+
+fn only_sound(tracks: &[&MediaTrack]) -> bool {
+    tracks.iter().any(|t| t.kind == 0) && !tracks.iter().any(|t| t.kind == 1)
 }
 
 /// projectM's presets, which come with the bundled libVLC (VLC has none of
