@@ -23,6 +23,11 @@ export const SCREENS: Record<string, (page: Page) => Promise<void>> = {
     await page.getByRole("button", { name: /^Media information/ }).click();
     await expect(page.getByRole("dialog", { name: "Media information" })).toBeVisible();
   },
+  "subtitle search": async (page) => {
+    await SCREENS.player(page);
+    await page.keyboard.press("Shift+V");
+    await expect(page.getByRole("listitem").filter({ hasText: "Exact match" })).toBeVisible();
+  },
   "shortcut list": async (page) => {
     await SCREENS.player(page);
     await page.keyboard.press("?");

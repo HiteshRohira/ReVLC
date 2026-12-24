@@ -1,0 +1,101 @@
+import { calls, expect, open, test } from "./fixtures";
+import type { Page } from "@playwright/test";
+
+const dialog = (page: Page) => page.getByRole("dialog", { name: "Find subtitles online" });
+
+test("opening the search looks for the file itself, and one click adds a result", async ({ page }) => {
+  await open(page, "playing");
+  await expect(page.getByRole("button", { name: "Pause" })).toBeVisible();
+  // Nothing is asked before the user opens it.
+  expect(await calls(page, "subtitle_search")).toEqual([]);
+  await page.keyboard.press("Shift+V");
+  const row = dialog(page).getByRole("button", { name: /Big\.Buck\.Bunny\.1080p/ });
+  await expect(row).toContainText("Exact match");
+  await expect(row).toContainText("Trusted");
+  await expect(row).toContainText("Hearing impaired");
+  await expect(row).toContainText("English · Big Buck Bunny (2008) · 22,643 downloads · rated 8.3 of 10");
+  await row.click();
+  await expect(dialog(page)).toBeHidden();
+  await expect(page.getByText("Subtitles added")).toBeVisible();
+  expect(await calls(page, "subtitle_download")).toEqual([{ uri: "/media/Big Buck Bunny.mp4", fileId: 1, language: "en" }]);
+
+  // Opened again on the same video: the same results, without asking again.
+  await page.keyboard.press("Shift+V");
+  await expect(dialog(page).getByRole("button", { name: /Big\.Buck\.Bunny\.1080p/ })).toContainText("Added");
+  await expect(dialog(page)).toContainText("4 left today");
+  expect(await calls(page, "subtitle_search")).toHaveLength(1);
+});
+
+test("the search can be changed: title, languages, more results", async ({ page }) => {
+  await open(page, "playing");
+  await page.keyboard.press("Shift+V");
+  const d = dialog(page);
+  await expect(d.getByText("Made for exactly this file")).toBeVisible();
+  await d.getByRole("textbox", { name: "Title" }).fill("Bunny");
+  await d.getByRole("textbox", { name: "Season" }).fill("1");
+  await d.getByRole("button", { name: "Search" }).click();
+  await expect(d.getByRole("listitem")).toHaveCount(1);
+  await d.getByRole("combobox", { name: "Add a language" }).click();
+  await page.getByRole("option", { name: "French" }).click();
+  await expect(d.getByRole("button", { name: /Le gros lapin/ })).toContainText("Machine translated");
+  expect((await calls(page, "subtitle_search")).at(-1)).toEqual({
+    query: { uri: "/media/Big Buck Bunny.mp4", exact: false, title: "Bunny", season: 1, episode: null, languages: ["en", "fr"], page: 1 },
+  });
+  // The second page repeats two of the first's.
+  await d.getByRole("button", { name: "More results" }).click();
+  await expect(d.getByRole("listitem")).toHaveCount(3);
+  await d.getByRole("textbox", { name: "Title" }).fill("nothing like it");
+  await page.keyboard.press("Enter");
+  await expect(d.getByText("No subtitles found")).toBeVisible();
+});
+
+test("problems are explained, and the daily limit offers signing in", async ({ page }) => {
+  await open(page, "playing");
+  await page.evaluate(() => (window.__mock.failing.subtitle_search = { kind: "offline", text: "Couldn't reach OpenSubtitles. Check your internet connection" }));
+  await page.keyboard.press("Shift+V");
+  const d = dialog(page);
+  await expect(d.getByRole("alert")).toHaveText("Couldn't reach OpenSubtitles. Check your internet connection.");
+  await page.evaluate(() => {
+    delete window.__mock.failing.subtitle_search;
+    window.__mock.failing.subtitle_download = { kind: "limit", text: "You've used all of today's downloads from OpenSubtitles. Try again in 7 hours" };
+  });
+  await d.getByRole("button", { name: "Search" }).click();
+  await d.getByRole("button", { name: /big_buck_bunny/ }).click();
+  await expect(d.getByRole("alert")).toContainText("Try again in 7 hours. Signing in to a free OpenSubtitles account gets you more.");
+  await d.getByRole("button", { name: "Sign in…" }).click();
+  await d.getByRole("textbox", { name: "User name" }).fill("me");
+  await d.getByRole("textbox", { name: "Password" }).fill("wrong");
+  await page.keyboard.press("Enter");
+  await expect(d.getByText("Wrong user name or password")).toBeVisible();
+  await d.getByRole("textbox", { name: "Password" }).fill("secret");
+  await page.keyboard.press("Enter");
+  await expect(d.locator("footer")).toContainText("me");
+});
+
+test("a build without an API key asks for one, then searches", async ({ page }) => {
+  await open(page, "playing", { noKey: true });
+  await page.keyboard.press("Shift+V");
+  const d = dialog(page);
+  await d.getByRole("textbox", { name: "API key" }).fill("abc123");
+  expect(await calls(page, "subtitle_search")).toEqual([]);
+  await page.evaluate(() => (window.__mock.failing.subtitle_search = { kind: "key", text: "OpenSubtitles didn't accept the API key" }));
+  await d.getByRole("button", { name: "Save key" }).click();
+  // Turned down: another can be entered right there.
+  await expect(d.getByRole("alert")).toHaveText("OpenSubtitles didn't accept the API key.");
+  await page.evaluate(() => delete window.__mock.failing.subtitle_search);
+  await d.getByRole("textbox", { name: "API key" }).fill("abc124");
+  await d.getByRole("button", { name: "Save key" }).click();
+  await expect(d.getByRole("listitem")).toHaveCount(1);
+});
+
+test("Settings signs in to OpenSubtitles and out again", async ({ page }) => {
+  await open(page, "home", { settings: true });
+  await page.getByRole("button", { name: "Subtitles" }).click();
+  await page.getByRole("button", { name: "Sign in…" }).click();
+  await page.getByRole("textbox", { name: "User name" }).fill("me");
+  await page.getByRole("textbox", { name: "Password" }).fill("secret");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("Signed in as me")).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("button", { name: "Sign in…" })).toBeVisible();
+});

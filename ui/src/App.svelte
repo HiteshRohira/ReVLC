@@ -429,7 +429,8 @@
   {:else if ui.dialog === "jump"}{#await import("./lib/JumpDialog.svelte") then { default: JumpDialog }}<JumpDialog />{/await}
   {:else if ui.dialog === "disc"}{#await import("./lib/DiscDialog.svelte") then { default: DiscDialog }}<DiscDialog />{/await}
   {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
-  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
+  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}
+  {:else if ui.dialog === "subtitles"}{#await import("./lib/SubtitleSearch.svelte") then { default: SubtitleSearch }}<SubtitleSearch />{/await}{/if}
   </div>
 
   {#if !isMac && !ui.fullscreen}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}

@@ -94,6 +94,10 @@ export const ACTIONS: Action[] = [
       if (typeof file === "string") player.addSubtitle(file);
     },
   },
+  {
+    id: "findSubtitles", label: "Find subtitles online…", group: "Subtitles", keys: "Shift+V",
+    run: () => { if (player.active) ui.dialog = "subtitles"; else player.notify("info", "Nothing is playing"); },
+  },
   { id: "subtitleDelayUp", label: "Increase subtitle delay", group: "Subtitles", keys: "H", run: () => player.setSubtitleDelay(s().subtitleDelay + 50) },
   { id: "subtitleDelayDown", label: "Decrease subtitle delay", group: "Subtitles", keys: "G", run: () => player.setSubtitleDelay(s().subtitleDelay - 50) },
 
