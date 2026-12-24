@@ -2,6 +2,7 @@ mod bookmarks;
 mod capture;
 mod cli;
 mod container;
+mod convert;
 mod disc;
 mod effects;
 mod engine;
@@ -20,6 +21,7 @@ mod playlist_file;
 mod playlists;
 mod preview;
 mod quality;
+mod quit;
 mod radio;
 mod roster;
 mod scrub;
@@ -3139,7 +3141,11 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
                 }
             });
         }
-        "quit" => app.exit(0),
+        "quit" => {
+            if !quit::hold(app) {
+                app.exit(0);
+            }
+        }
         _ => return false,
     }
     true
@@ -5692,7 +5698,7 @@ pub fn run() {
     let mut boot_slot = boot_rx;
     #[cfg(target_os = "macos")]
     let mut boot_slot: Option<mpsc::Receiver<BootData>> = None;
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().manage(convert::Jobs::default());
     // Windows starts a new process for each file opened from Explorer; it
     // hands its files to the running copy and exits. They play where
     // [`open_handed_over`] says.
@@ -5810,6 +5816,7 @@ pub fn run() {
                     api.prevent_close();
                     close_window_gracefully(window.clone(), shared.clone());
                 }
+                WindowEvent::CloseRequested { api, .. } if quit::hold(window.app_handle()) => api.prevent_close(),
                 // The last player window closing quits, even with Settings
                 // open, rather than leaving the app running with nothing to show.
                 WindowEvent::Destroyed if close_player(window.app_handle(), &shared, window.label()) => window.app_handle().exit(0),
@@ -5892,6 +5899,15 @@ pub fn run() {
             media_info,
             media_stats,
             take_snapshot,
+            convert::convert_options,
+            convert::convert_profile_save,
+            convert::convert_profile_delete,
+            convert::convert_inspect,
+            convert::convert_start,
+            convert::convert_jobs,
+            convert::convert_stop,
+            convert::convert_clear,
+            convert::convert_reveal,
             hide_cursor,
             playlist_remove,
             playlist_move,
@@ -5981,6 +5997,7 @@ pub fn run() {
                 let _ = shared.write_history(true);
                 shared.flush_volume();
             }
+            quit::end(handle);
             telemetry::flush_on_exit();
         }
         // Files opened from Finder ("Open With", double-click, dock drop).

@@ -378,6 +378,10 @@ pub trait Engine: Send + Sync {
     fn media_info(&self) -> Option<MediaInfo>;
     fn stats(&self) -> Option<Stats>;
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String>;
+    /// The length in ms (0 when unknown) and tracks of something not playing.
+    fn inspect(&self, _uri: &str, _options: &[String], _timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
+        Err("not supported".into())
+    }
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String>;
     fn thumbnail_at(&self, path: &str, out: &Path, start: i64, width: u32, precise: bool) -> Result<(), String>;
     fn browse(&self, url: &str, timeout_ms: i32) -> Result<Vec<BrowseEntry>, String>;
@@ -887,6 +891,9 @@ impl Engine for LazyEngine {
     }
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
         self.shared.parse(path, timeout_ms)
+    }
+    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
+        self.shared.inspect(uri, options, timeout_ms)
     }
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
         self.shared.thumbnail(path, out, fraction, width)

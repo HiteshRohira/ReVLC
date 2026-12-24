@@ -1916,15 +1916,23 @@ impl Vlc {
             if media.is_null() {
                 return None;
             }
+            let result = self.media_tracks(media, |tracks| f(media, tracks));
+            (self.api.libvlc_media_release)(media);
+            Some(result)
+        }
+    }
+
+    /// Calls `f` with the tracks libVLC knows `media` has.
+    unsafe fn media_tracks<T>(&self, media: *mut Media, f: impl FnOnce(&[&MediaTrack]) -> T) -> T {
+        unsafe {
             let mut list: *mut *mut MediaTrack = std::ptr::null_mut();
             let count = (self.api.libvlc_media_tracks_get)(media, &mut list);
             let tracks: Vec<&MediaTrack> = (0..count as usize).map(|i| &**list.add(i)).collect();
-            let result = f(media, &tracks);
+            let result = f(&tracks);
             if count > 0 {
                 (self.api.libvlc_media_tracks_release)(list, count);
             }
-            (self.api.libvlc_media_release)(media);
-            Some(result)
+            result
         }
     }
 
@@ -1964,47 +1972,85 @@ impl Vlc {
                     (self.api.libvlc_free)(raw as *mut c_void);
                 }
             }
-            for t in tracks {
-                let codec_name = (self.api.libvlc_media_get_codec_description)(t.kind, t.codec);
-                let mut track = TrackInfo {
-                    kind: match t.kind {
-                        0 => "audio",
-                        1 => "video",
-                        2 => "text",
-                        _ => "unknown",
-                    },
-                    id: t.id,
-                    codec: fourcc(t.codec),
-                    codec_name: (!codec_name.is_null()).then(|| CStr::from_ptr(codec_name).to_string_lossy().into_owned()).filter(|s| !s.is_empty()),
-                    language: text(t.language),
-                    description: text(t.description),
-                    bitrate: t.bitrate,
-                    ..Default::default()
-                };
-                if !t.details.is_null() {
-                    match t.kind {
-                        0 => {
-                            let a = &*(t.details as *const AudioTrack);
-                            (track.channels, track.rate) = (a.channels, a.rate);
-                        }
-                        1 => {
-                            let v = &*(t.details as *const VideoTrack);
-                            (track.width, track.height) = (v.width, v.height);
-                            if v.frame_rate_den > 0 {
-                                track.fps = v.frame_rate_num as f32 / v.frame_rate_den as f32;
-                            }
-                            if v.sar_num > 0 && v.sar_den > 0 {
-                                track.sar = Some(format!("{}:{}", v.sar_num, v.sar_den));
-                            }
-                        }
-                        2 => track.encoding = text((*(t.details as *const SubtitleTrack)).encoding),
-                        _ => {}
-                    }
-                }
-                info.tracks.push(track);
-            }
+            info.tracks = tracks.iter().map(|t| self.track_info(t)).collect();
             info
         })
+    }
+
+    fn track_info(&self, t: &MediaTrack) -> TrackInfo {
+        let text = |p: *mut c_char| unsafe {
+            (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
+        };
+        unsafe {
+            let codec_name = (self.api.libvlc_media_get_codec_description)(t.kind, t.codec);
+            let mut track = TrackInfo {
+                kind: match t.kind {
+                    0 => "audio",
+                    1 => "video",
+                    2 => "text",
+                    _ => "unknown",
+                },
+                id: t.id,
+                codec: fourcc(t.codec),
+                codec_name: (!codec_name.is_null()).then(|| CStr::from_ptr(codec_name).to_string_lossy().into_owned()).filter(|s| !s.is_empty()),
+                language: text(t.language),
+                description: text(t.description),
+                bitrate: t.bitrate,
+                ..Default::default()
+            };
+            if !t.details.is_null() {
+                match t.kind {
+                    0 => {
+                        let a = &*(t.details as *const AudioTrack);
+                        (track.channels, track.rate) = (a.channels, a.rate);
+                    }
+                    1 => {
+                        let v = &*(t.details as *const VideoTrack);
+                        (track.width, track.height) = (v.width, v.height);
+                        if v.frame_rate_den > 0 {
+                            track.fps = v.frame_rate_num as f32 / v.frame_rate_den as f32;
+                        }
+                        if v.sar_num > 0 && v.sar_den > 0 {
+                            track.sar = Some(format!("{}:{}", v.sar_num, v.sar_den));
+                        }
+                    }
+                    2 => track.encoding = text((*(t.details as *const SubtitleTrack)).encoding),
+                    _ => {}
+                }
+            }
+            track
+        }
+    }
+
+    /// The length in ms (0 when unknown) and tracks of a file or URL that
+    /// isn't playing. A device or a page is opened to look, so not for those.
+    pub fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
+        // libvlc_media_parse_network, and libvlc_media_parsed_status_done.
+        const NETWORK: c_int = 0x01;
+        const DONE: c_int = 4;
+        let remote = uri.contains("://");
+        let c = if remote { cstr(uri) } else { path_cstr(uri) };
+        unsafe {
+            let media = if remote { (self.api.libvlc_media_new_location)(self.inst, c.as_ptr()) } else { (self.api.libvlc_media_new_path)(self.inst, c.as_ptr()) };
+            if media.is_null() {
+                return Err(format!("could not open {uri}"));
+            }
+            for opt in options {
+                (self.api.libvlc_media_add_option_flag)(media, cstr(opt).as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
+            }
+            let mut status = 0;
+            if (self.api.libvlc_media_parse_with_options)(media, NETWORK, timeout_ms) == 0 {
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64 + 500);
+                while status == 0 && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    status = (self.api.libvlc_media_get_parsed_status)(media);
+                }
+            }
+            let tracks = self.media_tracks(media, |tracks| tracks.iter().map(|t| self.track_info(t)).collect::<Vec<_>>());
+            let length = (self.api.libvlc_media_get_duration)(media).max(0);
+            (self.api.libvlc_media_release)(media);
+            if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {uri}")) }
+        }
     }
 
     /// Playback statistics of what's playing.
@@ -2991,6 +3037,10 @@ impl Engine for VlcEngine {
 
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
         VlcEngine::parse(self, path, timeout_ms)
+    }
+
+    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
+        VlcEngine::inspect(self, uri, options, timeout_ms)
     }
 
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {

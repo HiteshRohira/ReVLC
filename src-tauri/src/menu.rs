@@ -134,7 +134,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>) -> 
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::show_all(app, None)?,
             &sep()?,
-            &PredefinedMenuItem::quit(app, None)?,
+            // Not the system's own item, which quits without asking even
+            // while something is still being converted.
+            &MenuItem::with_id(app, "quit", "Quit ReVLC", true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
     let file = Submenu::with_items(
