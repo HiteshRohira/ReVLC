@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::test_media::{media, work};
+use crate::visualisation::Visualisation;
 use crate::effects::{Effects, Filter, StereoMode, Transform};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,11 @@ fn halves() -> PathBuf {
 /// A 440 Hz tone on the left channel only, silence on the right.
 fn left_tone() -> PathBuf {
     media("left-tone.wav", &["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-af", "pan=stereo|c0=c0", "-t", "20"])
+}
+
+/// A rising tone, so that no two moments of it look alike.
+fn rising_tone() -> PathBuf {
+    media("rising-tone.wav", &["-f", "lavfi", "-i", "aevalsrc=0.6*sin(2*PI*(200+40*t)*t):s=48000", "-t", "20"])
 }
 
 fn load(extra: &[&str]) -> Vlc {
@@ -294,6 +300,57 @@ fn record(path: &Path, setup: impl FnOnce(&Vlc)) -> (Vec<f32>, Vec<f32>) {
     let skip = ((mark + 300) * 48) as usize;
     let (l, r) = samples.as_chunks::<2>().0.iter().skip(skip).map(|&[a, b]| (a as f32 / 32768.0, b as f32 / 32768.0)).unzip();
     (l, r)
+}
+
+/// Runs `follow_visualisation` as the app does, while playback goes on.
+fn follow(vlc: &Vlc, time: Duration) {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        vlc.follow_visualisation();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_visualisations_draw_sound_but_not_over_video() {
+    let wav = format!("--audiofile-file={}", work().join(format!("visual-{}.wav", std::process::id())).display());
+    let vlc = load(&["--aout=afile", &wav, "--audiofile-wav"]);
+    let frames: Frames = Arc::default();
+    vlc.set_gtk_surface(frames.clone());
+    assert!(vlc.available_visualisations().contains(&Visualisation::Spectrum), "{:?}", vlc.available_visualisations());
+
+    // Off, as it starts: no picture at all.
+    play(&vlc, &rising_tone());
+    follow(&vlc, Duration::from_millis(500));
+    assert!(frames.lock().unwrap().is_none() && !vlc.is_visualising());
+
+    // Chosen while playing.
+    vlc.choose_visualisation(Visualisation::Scope);
+    let (first, ..) = frame(&frames, Duration::from_millis(500));
+    let (second, ..) = frame(&frames, Duration::from_millis(300));
+    assert!(vlc.is_visualising() && !vlc.has_video());
+    assert!(first.iter().any(|p| p.iter().any(|&c| c > 100)), "only black");
+    assert!(first != second, "the picture stands still");
+
+    // The next file has video: that shows, and nothing else.
+    play(&vlc, &halves());
+    follow(&vlc, Duration::from_secs(1));
+    let (px, w, h) = frame(&frames, Duration::from_millis(100));
+    let left = mean(&region(&px, w, h, 0.1, 0.4));
+    assert!(left[0] > 200.0 && left[2] < 60.0, "not the video: {left:?}");
+    assert!(vlc.has_video() && !vlc.is_visualising());
+
+    // And sound again, then off.
+    play(&vlc, &rising_tone());
+    follow(&vlc, Duration::from_secs(1));
+    assert!(vlc.is_visualising() && !vlc.has_video());
+    vlc.choose_visualisation(Visualisation::Off);
+    wait("the visualiser to go", 5, || (!vlc.visualiser_running()).then_some(()));
+    follow(&vlc, Duration::from_millis(200));
+    frames.lock().unwrap().take();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(frames.lock().unwrap().is_none() && !vlc.has_video());
 }
 
 fn rms(x: &[f32]) -> f32 {

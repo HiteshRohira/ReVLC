@@ -158,7 +158,7 @@ impl VlcEngine {
     }
 
     /// Whether there's a visualiser in the audio output.
-    fn visualiser_running(&self) -> bool {
+    pub(super) fn visualiser_running(&self) -> bool {
         let running = std::cell::Cell::new(false);
         self.each_child("audio output", |aout| self.each_child_of(aout, "visualization", |_| running.set(true)));
         running.get()
