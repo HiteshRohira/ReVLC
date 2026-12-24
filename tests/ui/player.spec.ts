@@ -46,14 +46,7 @@ test("holding Space toggles once; holding → keeps seeking", async ({ page }) =
   expect(await calls(page, "seek_by")).toHaveLength(3);
 });
 
-test("media information keeps focus inside, and Escape gives it back", async ({ page }, info) => {
-  // MediaInfoDialog only steps in at the first and last button and lets the
-  // browser move focus otherwise; WebKit leaves buttons out of the Tab order
-  // (unless the Mac's keyboard navigation setting is on), so its Shift+Tab
-  // jumps past them to the seek bar behind the dialog.
-  // WebKit takes that behaviour from macOS, so it only shows on a Mac.
-  test.fail(isMacProject(info.project.name) && process.platform === "darwin",
-    "found by this suite: on WebKit, Shift+Tab leaves Media information for the seek bar");
+test("media information keeps focus inside, and Escape gives it back", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: /^Media information/ }).click();
   const dialog = page.getByRole("dialog", { name: "Media information" });
@@ -61,14 +54,12 @@ test("media information keeps focus inside, and Escape gives it back", async ({ 
   for (const key of ["Tab", "Shift+Tab"]) {
     for (let i = 0; i < 15; i++) {
       await page.keyboard.press(key);
-      // Never on a control behind the dialog. (WebKit's Tab skips buttons
-      // unless the Mac's keyboard navigation setting is on, so focus can
-      // rest on the page itself there.)
+      // Never on a control behind the dialog.
       const where = await page.evaluate(() => {
         const el = document.activeElement;
-        return !el || el === document.body ? "page" : el.closest("[role=dialog]") ? "dialog" : el.outerHTML.slice(0, 80);
+        return el?.closest("[role=dialog]") ? "dialog" : el?.outerHTML.slice(0, 80);
       });
-      expect(["dialog", "page"], `${key} #${i + 1} reached ${where}`).toContain(where);
+      expect(where, `${key} #${i + 1}`).toBe("dialog");
     }
   }
   await page.getByRole("tab", { name: "Codec" }).click();

@@ -26,6 +26,9 @@ if (typeof window !== "undefined") {
   );
 }
 
+/** Whether the last press only closed a menu. */
+export const closedMenu = () => closingMenu;
+
 /** On the video itself, or what stands in for it (the audio screen), not a control. */
 function onBackdrop(e: MouseEvent) {
   return e.target === e.currentTarget || !!(e.target as Element | null)?.closest?.("[data-backdrop]");

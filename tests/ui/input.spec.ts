@@ -1,0 +1,130 @@
+import type { Locator, Page } from "@playwright/test";
+import { test, expect, open, calls } from "./fixtures";
+
+// The mouse and trackpad over the picture: scrolling, gestures, zooming,
+// dragging a zoomed picture, and disc menus.
+
+test.beforeEach(async ({ page }) => {
+  await open(page, "playing");
+  await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+});
+
+const last = async (page: Page, cmd: string) => (await calls(page, cmd)).at(-1);
+
+/** Scrolls over the middle of `where`, or over the picture. */
+async function scroll(page: Page, where: Locator | null, dx: number, dy: number, keys: { ctrlKey?: boolean } = {}) {
+  const box = where ? (await where.boundingBox())! : { x: 300, y: 200, width: 0, height: 0 };
+  await page.evaluate(
+    ([x, y, deltaX, deltaY, init]) =>
+      document
+        .elementFromPoint(x as number, y as number)!
+        .dispatchEvent(new WheelEvent("wheel", { deltaX: deltaX as number, deltaY: deltaY as number, clientX: x as number, clientY: y as number, bubbles: true, cancelable: true, ...(init as object) })),
+    [box.x + box.width / 2, box.y + box.height / 2, dx, dy, keys] as const,
+  );
+}
+
+async function drag(page: Page, path: [number, number][], button: "left" | "middle" | "right" = "left") {
+  await page.mouse.move(...path[0]);
+  await page.mouse.down({ button });
+  for (const at of path.slice(1)) await page.mouse.move(...at, { steps: 6 });
+  await page.mouse.up({ button });
+}
+
+/** Long enough that a click on the picture would have paused it. */
+const pauseWait = (page: Page) => page.waitForTimeout(350);
+
+test("the wheel works over the picture, not over panels, menus or controls", async ({ page }) => {
+  await scroll(page, null, 0, -40);
+  await expect.poll(() => last(page, "set_volume")).toEqual({ volume: 105 });
+
+  await page.getByRole("button", { name: "Up next" }).click();
+  await scroll(page, page.getByText("Sintel").first(), 0, -400);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await scroll(page, page.getByRole("menu", { name: "Settings" }), 0, -400);
+  await page.getByRole("button", { name: /^Effects and filters/ }).click();
+  await scroll(page, page.getByRole("heading", { name: /Effects/ }).first(), 0, -400);
+  await scroll(page, page.getByRole("button", { name: "Pause", exact: true }), 0, -400);
+  await page.evaluate(() => window.__mock.emit("menu://action", "mediaInfo"));
+  await scroll(page, page.getByRole("dialog", { name: "Media information" }), 0, -400);
+  expect(await calls(page, "set_volume")).toHaveLength(1);
+});
+
+test("each wheel axis does what its setting says", async ({ page }) => {
+  // VLC's defaults: up and down for the volume, sideways to seek.
+  await scroll(page, null, 40, 6);
+  await expect.poll(() => calls(page, "seek_by")).toEqual([{ deltaMs: 5_000 }]);
+  expect(await calls(page, "set_volume")).toHaveLength(0);
+
+  await page.evaluate(() => window.__mock.setSettings({ wheel: "seekreversed", wheelHorizontal: "none" }));
+  await page.waitForTimeout(450);
+  await scroll(page, null, 0, -40);
+  await expect.poll(() => last(page, "seek_by")).toEqual({ deltaMs: -5_000 });
+  await page.waitForTimeout(450);
+  await scroll(page, null, 200, 0);
+  expect(await calls(page, "seek_by")).toHaveLength(2);
+});
+
+test("mouse gestures are off until turned on, and don't pause", async ({ page }) => {
+  await drag(page, [[600, 300], [400, 300]]);
+  await pauseWait(page);
+  expect(await calls(page, "seek_by")).toHaveLength(0);
+
+  await page.evaluate(() => window.__mock.setSettings({ gestures: true, gestureButton: "right" }));
+  await drag(page, [[600, 300], [400, 300]], "right");
+  await expect.poll(() => calls(page, "seek_by")).toEqual([{ deltaMs: -5_000 }]);
+  const toggled = (await calls(page, "toggle_pause")).length;
+
+  await page.evaluate(() => window.__mock.setSettings({ gestureButton: "left" }));
+  await drag(page, [[400, 300], [600, 300], [600, 450]]);
+  await expect.poll(() => calls(page, "next")).toHaveLength(1);
+  await pauseWait(page);
+  expect(await calls(page, "toggle_pause")).toHaveLength(toggled);
+  // A press that hardly moves is still a click.
+  await drag(page, [[600, 300], [610, 300]]);
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(toggled + 1);
+});
+
+test("zooming in lets the picture be dragged, without pausing it", async ({ page }) => {
+  await scroll(page, null, 0, -40, { ctrlKey: true });
+  await expect.poll(async () => ((await last(page, "zoom_picture")) as { factor: number })?.factor).toBeCloseTo(Math.exp(0.1), 3);
+  expect(await calls(page, "set_volume")).toHaveLength(0);
+  await expect(page.getByText("Zoom: 111%")).toBeVisible();
+
+  await drag(page, [[600, 300], [500, 350]]);
+  await expect
+    .poll(async () => ((await calls(page, "pan_picture")) as { dx: number }[]).reduce((sum, p) => sum + p.dx, 0) * page.viewportSize()!.width)
+    .toBeCloseTo(-100, 0);
+  await page.keyboard.press("Alt+ArrowRight");
+  await expect.poll(() => last(page, "pan_picture")).toEqual({ dx: -0.1, dy: -0 });
+  await pauseWait(page);
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+  // A click still pauses.
+  await page.mouse.click(600, 300);
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+});
+
+test("in a disc's menu the mouse points and clicks, and doesn't pause", async ({ page }) => {
+  await page.evaluate(() => {
+    void window.__mock.emit("player://titles", [{ name: "Menu", duration: 0, menu: true }, { name: "Film", duration: 60_000, menu: false }]);
+    window.__mock.setState({ title: 0 });
+  });
+  const { width, height } = page.viewportSize()!;
+  await expect
+    .poll(async () => {
+      await page.mouse.move(width / 4 + 1, height / 2);
+      await page.mouse.move(width / 4, height / 2);
+      return last(page, "menu_pointer");
+    })
+    .toEqual({ x: 0.25, y: 0.5, click: false });
+  await page.mouse.click(width / 4, height / 2);
+  await expect.poll(async () => ((await calls(page, "menu_pointer")) as { click: boolean }[]).filter((c) => c.click)).toEqual([{ x: 0.25, y: 0.5, click: true }]);
+  await pauseWait(page);
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+
+  // Out of the menu a click pauses again.
+  await page.evaluate(() => window.__mock.setState({ title: 1 }));
+  await page.waitForTimeout(300);
+  await page.mouse.click(width / 4, height / 2);
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+});
