@@ -479,3 +479,16 @@ test("a menu command chosen before the page was ready still runs", async ({ page
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
+
+test("a visualisation chosen in the Audio menu is saved, and takes the audio screen's place", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
+  await expect(page.locator(".audio")).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: /^Audio Track 1/ }).click();
+  await expect(page.getByRole("menuitemradio", { name: "projectM" })).toHaveCount(0); // not in this libVLC
+  await page.getByRole("menuitemradio", { name: "Spectrum", exact: true }).click();
+  await expect(page.getByRole("menuitemradio", { name: "Spectrum", exact: true })).toBeChecked();
+  expect(await lastCall(page, "settings_set")).toMatchObject({ settings: { visualisation: "spectrum" } });
+  await page.evaluate(() => window.__mock.setState({ visualising: true }));
+  await expect(page.locator(".audio")).toHaveCount(0);
+});
