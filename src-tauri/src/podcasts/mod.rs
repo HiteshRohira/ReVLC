@@ -513,10 +513,16 @@ pub(crate) struct Pick {
     title: String,
 }
 
+impl Pick {
+    fn item(self) -> Item {
+        Item { uri: self.url, title: feed::one_line(&self.title, 300), options: Vec::new(), trusted: false }
+    }
+}
+
 /// Plays episodes one after another, under their names rather than their addresses.
 #[tauri::command]
 pub(crate) async fn podcast_play(player: Player, episodes: Vec<Pick>) -> Res {
-    let items: Vec<Item> = episodes.into_iter().filter(|e| radio::playable(&e.url)).map(|e| Item { uri: e.url, title: e.title, options: Vec::new(), trusted: false }).collect();
+    let items: Vec<Item> = episodes.into_iter().filter(|e| radio::playable(&e.url)).map(Pick::item).collect();
     if items.is_empty() {
         return Err("That episode has no address to play".into());
     }
@@ -559,6 +565,10 @@ pub(crate) async fn podcasts_import(player: Player, path: String) -> Result<Vec<
             .into_iter()
             .filter_map(|(url, title)| {
                 let url = feed_address(&url).ok()?.to_string();
+                // One looked at lately says more about itself than the file does.
+                if let Some(cached) = read_cached(cache_dir(core), &url) {
+                    return Some(Subscription::of(&url, &cached.feed));
+                }
                 let title = Some(feed::one_line(&title, 200)).filter(|t| !t.is_empty()).unwrap_or_else(|| url.clone());
                 Some(Subscription { url, title, ..Default::default() })
             })

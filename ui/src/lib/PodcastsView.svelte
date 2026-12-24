@@ -260,7 +260,7 @@
       <div class="search" role="search">{@render searchBox("Search episodes", at.filter, (text) => (at.filter = text), () => (at.filter = ""))}</div>
     {:else}
       <form class="search" role="search" onsubmit={submitSearch}>{@render searchBox("Search podcasts", typed, (text) => (typed = text), clearSearch)}</form>
-      <button class="btn" onclick={askAddress}><Link size={16} />Add by URL</button>
+      <button class="btn add" onclick={askAddress}><Link size={16} />Add by URL</button>
     {/if}
   {/snippet}
 
@@ -283,7 +283,7 @@
         </div>
       </div>
       {#if open?.description}
-        <p class="blurb" class:whole={wholeText}>{open.description}</p>
+        <p class="blurb" class:whole={wholeText}>{wholeText ? open.description : open.description.replace(/\n+/g, "\n")}</p>
         {#if open.description.length > 240 || open.description.split("\n").length > 3}
           <button class="more" aria-expanded={wholeText} onclick={() => (wholeText = !wholeText)}>{wholeText ? "Show less" : "Show more"}</button>
         {/if}
@@ -413,6 +413,9 @@
   .clear:hover {
     background: var(--hover-strong);
     color: var(--text);
+  }
+  .add {
+    flex: none;
   }
   .tile {
     min-width: 0;

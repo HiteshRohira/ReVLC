@@ -56,6 +56,13 @@ pub fn title_for(uri: &str) -> String {
     if last.is_empty() { uri.to_string() } else { percent_decode(last) }
 }
 
+/// Whether `title` is only the last part of the web address `uri`: what
+/// libVLC reports for a file without a title of its own.
+pub fn named_by_address(uri: &str, title: &str) -> bool {
+    let last = uri.rsplit('/').next().unwrap_or(uri);
+    crate::container::source::is_http(uri) && (title == title_for(uri) || title == last || title == percent_decode(last))
+}
+
 pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -252,6 +259,16 @@ mod tests {
         assert_eq!(title_for("/Users/a/Movies/My%20Film.mkv"), "My Film.mkv");
         assert_eq!(title_for("https://example.com/live/stream.m3u8?token=1"), "stream.m3u8");
         assert_eq!(title_for("https://example.com/"), "example.com");
+    }
+
+    #[test]
+    fn a_name_that_is_only_the_address_is_told_apart() {
+        let uri = "https://example.com/show/part%201.mp3?aid=rss%2Ffeed";
+        for title in ["part 1.mp3", "part%201.mp3?aid=rss%2Ffeed", "part 1.mp3?aid=rss/feed"] {
+            assert!(named_by_address(uri, title), "{title}");
+        }
+        assert!(!named_by_address(uri, "Part one"));
+        assert!(!named_by_address("/music/a.mp3", "a.mp3"));
     }
 
     #[test]
