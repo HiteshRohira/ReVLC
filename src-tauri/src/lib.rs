@@ -2190,7 +2190,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             core.engine.on_playing(&settings, &effects);
         }
         if has(EventKind::Vout) || has(EventKind::EsSelected) {
-            core.picture_changed();
+            core.picture_changed(has(EventKind::Vout));
         }
         if has(EventKind::Opening) {
             volume_due = Some(None);
