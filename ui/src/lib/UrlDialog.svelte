@@ -31,6 +31,9 @@
   function address(text: string): string | null {
     const value = text.trim();
     if (value && value === file) return value;
+    // A path, which Windows copies with quotes around it.
+    const path = value.replace(/^"(.*)"$/, "$1");
+    if (more && /^(\/|[a-z]:[\\/]|\\\\)./i.test(path)) return path;
     if (/\s/.test(value)) return null;
     if (/^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(value)) return value;
     const host = value.split(/[/?#]/, 1)[0].replace(/:\d+$/, "");
@@ -58,9 +61,11 @@
     if (caching.trim()) for (const kind of ["file", "live", "disc", "network"]) out.push(`:${kind}-caching=${Math.min(60000, Number(caching))}`);
     if (start.trim()) out.push(`:start-time=${seconds(start)}`);
     if (stop.trim()) out.push(`:stop-time=${seconds(stop)}`);
-    if (slave.trim()) out.push(`:input-slave=${slave.trim()}`);
     return [...out, extra.trim()].filter(Boolean).join(" ");
   });
+
+  // Apart from the options: a path can hold anything.
+  const along = $derived(more ? slave.trim().replace(/^"(.*)"$/, "$1") : "");
 
   async function choose() {
     const picked = await openDialog({ multiple: false, title: "Open file" });
@@ -74,7 +79,7 @@
   async function submit() {
     if (!target || problem) return;
     // Stays open if the options are refused, to correct them.
-    if (options ? await player.openWithOptions([target], options) : (player.open([target]), true)) ui.dialog = null;
+    if (options || along ? await player.openWithOptions([target], options, along || null) : (player.open([target]), true)) ui.dialog = null;
   }
 </script>
 

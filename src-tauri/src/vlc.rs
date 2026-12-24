@@ -1076,11 +1076,13 @@ impl VlcEngine {
     /// Opens a local path or a URL and starts playback. `options` are
     /// per-media libVLC options such as ":network-caching=1000"; unless
     /// `trusted`, libVLC ignores the unsafe ones (use for playlist files).
-    pub fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
+    /// `user_options`, which the user gave, are always trusted, and come
+    /// after the others, so they win.
+    pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
-        let cached = options.iter().all(|o| !crate::webcache::is_http_option(o)).then(|| crate::webcache::wrap(uri)).flatten();
+        let cached = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o)).then(|| crate::webcache::wrap(uri)).flatten();
         let location = cached.as_deref().unwrap_or(uri);
         let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
         unsafe {
@@ -1103,6 +1105,10 @@ impl VlcEngine {
             for opt in options {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), flags);
+            }
+            for opt in user_options {
+                let o = cstr(opt);
+                (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
             let result = self.play_media(media);
             (self.api.libvlc_media_release)(media);
@@ -2679,11 +2685,11 @@ impl Engine for VlcEngine {
         VlcEngine::set_gtk_surface(self, frames)
     }
 
-    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
+    fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         // The option is shared by every player; this one's may have been
         // changed by another window since.
         self.put_teletext_background();
-        VlcEngine::open(self, uri, options, trusted)
+        VlcEngine::open(self, uri, options, trusted, user_options)
     }
 
     fn stop(&self) {
