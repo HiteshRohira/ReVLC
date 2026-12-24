@@ -1084,6 +1084,7 @@ impl VlcEngine {
         let cached = options.iter().all(|o| !crate::webcache::is_http_option(o)).then(|| crate::webcache::wrap(uri)).flatten();
         let location = cached.as_deref().unwrap_or(uri);
         let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
+        let sound_file = self.wants_visualisation(location);
         unsafe {
             let media = if location.contains("://") {
                 (self.api.libvlc_media_new_location)(self.inst, c.as_ptr())
@@ -1105,7 +1106,7 @@ impl VlcEngine {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), flags);
             }
-            let result = self.play_media(media);
+            let result = self.play_media(media, sound_file);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
                 return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
@@ -1114,7 +1115,8 @@ impl VlcEngine {
         Ok(())
     }
 
-    unsafe fn play_media(&self, media: *mut Media) -> c_int {
+    /// `sound_file`: known to have no video, so a visualisation can start with it.
+    unsafe fn play_media(&self, media: *mut Media, sound_file: bool) -> c_int {
         unsafe {
             // Attaching the video view gives the player its own "avcodec-hw",
             // which hides the configured one from decoders. An option on the
@@ -1124,7 +1126,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
             (self.api.libvlc_media_player_set_media)(self.mp, media);
-            self.reset_visualisation();
+            self.reset_visualisation(sound_file);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             let volume = self.start_volume.load(Ordering::Relaxed);
@@ -1192,7 +1194,7 @@ impl VlcEngine {
             let result = match subs.as_slice() {
                 [sub] => {
                     self.buffering.store(0, Ordering::Relaxed);
-                    self.play_media(*sub) == 0
+                    self.play_media(*sub, false) == 0
                 }
                 _ => false,
             };
@@ -1929,15 +1931,22 @@ impl Vlc {
             if media.is_null() {
                 return None;
             }
+            let result = self.with_tracks_of(media, |tracks| f(media, tracks));
+            (self.api.libvlc_media_release)(media);
+            Some(result)
+        }
+    }
+
+    unsafe fn with_tracks_of<T>(&self, media: *mut Media, f: impl FnOnce(&[&MediaTrack]) -> T) -> T {
+        unsafe {
             let mut list: *mut *mut MediaTrack = std::ptr::null_mut();
             let count = (self.api.libvlc_media_tracks_get)(media, &mut list);
             let tracks: Vec<&MediaTrack> = (0..count as usize).map(|i| &**list.add(i)).collect();
-            let result = f(media, &tracks);
+            let result = f(&tracks);
             if count > 0 {
                 (self.api.libvlc_media_tracks_release)(list, count);
             }
-            (self.api.libvlc_media_release)(media);
-            Some(result)
+            result
         }
     }
 

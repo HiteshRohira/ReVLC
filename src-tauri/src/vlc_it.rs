@@ -341,10 +341,14 @@ fn vlc_it_visualisations_draw_sound_but_not_over_video() {
     assert!(left[0] > 200.0 && left[2] < 60.0, "not the video: {left:?}");
     assert!(vlc.has_video() && !vlc.is_visualising());
 
-    // And sound again, then off.
+    // And sound again: it starts with the visualiser in place (the app
+    // hasn't followed up yet), as adding it later drops a second of sound.
     play(&vlc, &rising_tone());
+    assert!(vlc.visualiser_running(), "added late");
     follow(&vlc, Duration::from_secs(1));
     assert!(vlc.is_visualising() && !vlc.has_video());
+
+    // Then off.
     vlc.choose_visualisation(Visualisation::Off);
     wait("the visualiser to go", 5, || (!vlc.visualiser_running()).then_some(()));
     follow(&vlc, Duration::from_millis(200));
