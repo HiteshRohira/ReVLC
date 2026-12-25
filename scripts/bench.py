@@ -20,6 +20,7 @@ import json
 import os
 import platform
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -34,8 +35,10 @@ MEDIA = Path(os.environ.get("QA_MEDIA", Path.home() / "revlc-qa/media")).expandu
 RECORDS = ROOT / "docs/benchmarks" / ("mac.jsonl" if MAC else "windows.jsonl")
 SETTINGS = {"analytics": False, "autoUpdate": False, "resume": "never"}
 
-sys.path.insert(0, str(ROOT / "scripts/qa"))
-import appdata  # noqa: E402
+if MAC:  # a private home folder
+    DATA = [RUN / "home/Library/Application Support/app.revlc", RUN / "home"]
+elif WIN:  # with REVLC_BENCH set the app uses these instead of app.revlc
+    DATA = [Path(os.environ["APPDATA"]) / "app.revlc.bench", Path(os.environ["LOCALAPPDATA"]) / "app.revlc.bench"]
 
 # What's reported: section, key, label, unit. Lower is better for all of them.
 METRICS = [
@@ -89,9 +92,10 @@ if MAC:
     def now_ms():
         return time.time() * 1000
 
-    def app_pids(pid):
+    def app_pids(process):
         """The app and the web view's processes: macOS starts those itself,
         but holds the app responsible for them."""
+        pid = process.pid
         pids = (ctypes.c_int * 8192)()
         n = libc.proc_listallpids(pids, ctypes.sizeof(pids))
         return {p for p in pids[:n] if p == pid or libc.responsibility_get_pid_responsible_for_pid(p) == pid}
@@ -105,18 +109,20 @@ if MAC:
 
     def window_shown(pid):
         def number(entry, key):
-            value = ctypes.c_int64()
-            cf.CFNumberGetValue(cf.CFDictionaryGetValue(entry, P.in_dll(cg, key)), 4, ctypes.byref(value))
+            value, found = ctypes.c_int64(-1), cf.CFDictionaryGetValue(entry, P.in_dll(cg, key))
+            if found:
+                cf.CFNumberGetValue(found, 4, ctypes.byref(value))
             return value.value
 
         windows = P(cg.CGWindowListCopyWindowInfo(1, 0))  # those on screen
+        if not windows:
+            return False
         try:
             for i in range(cf.CFArrayGetCount(windows)):
                 w = cf.CFArrayGetValueAtIndex(windows, i)
                 if number(w, "kCGWindowOwnerPID") == pid and number(w, "kCGWindowLayer") == 0:
-                    rect = (ctypes.c_double * 4)()
-                    cg.CGRectMakeWithDictionaryRepresentation(cf.CFDictionaryGetValue(w, P.in_dll(cg, "kCGWindowBounds")), rect)
-                    if rect[2] > 300:
+                    rect, bounds = (ctypes.c_double * 4)(), cf.CFDictionaryGetValue(w, P.in_dll(cg, "kCGWindowBounds"))
+                    if bounds and cg.CGRectMakeWithDictionaryRepresentation(bounds, rect) and rect[2] > 300:
                         return True
         finally:
             cf.CFRelease(windows)
@@ -130,12 +136,20 @@ if MAC:
 
         def disclaim():
             attr = P()
-            libc.posix_spawnattr_init(ctypes.byref(attr))
-            libc.posix_spawnattr_setflags(ctypes.byref(attr), ctypes.c_short(0x40))  # replace this process
-            libc.responsibility_spawnattrs_setdisclaim(ctypes.byref(attr), 1)
-            libc.posix_spawn(None, args[0], None, ctypes.byref(attr), args, envp)
+            error = (libc.posix_spawnattr_init(ctypes.byref(attr))
+                     or libc.posix_spawnattr_setflags(ctypes.byref(attr), ctypes.c_short(0x40))  # replace this process
+                     or libc.responsibility_spawnattrs_setdisclaim(ctypes.byref(attr), 1)
+                     or libc.posix_spawn(None, args[0], None, ctypes.byref(attr), args, envp))
+            os.write(2, f"couldn't start it: {os.strerror(error)}\n".encode())  # only a failure gets here
+            os._exit(1)
 
         return subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log, preexec_fn=disclaim)
+
+    def end_helpers(process, helpers):
+        """The web view's processes end by themselves, a moment after the app."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(usage(pid) for pid in helpers):
+            time.sleep(0.05)
 
     def busy():
         """How busy all the cores are together, in %."""
@@ -153,14 +167,9 @@ if MAC:
 elif WIN:
     from ctypes import wintypes
     kernel32, user32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
-    kernel32.CreateToolhelp32Snapshot.restype = kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.restype = kernel32.OpenProcess.restype = wintypes.HANDLE
     ENUM_WINDOWS = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     U64 = ctypes.c_ulonglong
-
-    class ProcessEntry(ctypes.Structure):
-        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
-                    ("module", wintypes.DWORD), ("threads", wintypes.DWORD), ("parent", wintypes.DWORD),
-                    ("priority", wintypes.LONG), ("flags", wintypes.DWORD), ("exe", wintypes.WCHAR * 260)]
 
     class MemoryCounters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX2
         _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD), ("counters", ctypes.c_size_t * 9),
@@ -175,21 +184,12 @@ elif WIN:
         kernel32.GetSystemTimePreciseAsFileTime(ctypes.byref(t))
         return t.value / 1e4 - 11644473600000
 
-    def app_pids(pid):
+    def app_pids(process):
         """The app and everything it started, WebView2's processes included."""
-        snapshot = wintypes.HANDLE(kernel32.CreateToolhelp32Snapshot(2, 0))
-        entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
-        parents = {}
-        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-        while more:
-            parents[entry.pid] = entry.parent
-            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        kernel32.CloseHandle(snapshot)
-        found, grew = {pid} & set(parents), True
-        while grew:
-            more = {p for p, parent in parents.items() if parent in found} - found
-            found, grew = found | more, bool(more)
-        return found
+        ids = (ctypes.c_size_t * 1024)()  # two DWORDs, all and those listed, then the list
+        if not kernel32.QueryInformationJobObject(process.job, 3, ids, ctypes.sizeof(ids), None):
+            raise ctypes.WinError()
+        return set(ids[1:1 + (ids[0] >> 32)])
 
     def usage(pid):
         """(seconds of CPU used, memory in bytes as Task Manager shows it)"""
@@ -202,7 +202,7 @@ elif WIN:
             if not kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)) or times[1].value:
                 return None  # it has ended
             if not kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.size):
-                sys.exit("Reading memory needs Windows 11, or Windows 10 22H2 with its updates")
+                return None
             return (times[2].value + times[3].value) / 1e7, memory.private_working_set
         finally:
             kernel32.CloseHandle(handle)
@@ -222,7 +222,27 @@ elif WIN:
         return bool(found)
 
     def start_process(argv, env, log):
-        return subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log)
+        """Popen, in a job: Windows ends all that's in it when this script
+        ends, however that happens."""
+        job = wintypes.HANDLE(kernel32.CreateJobObjectW(None, None))
+        limits = (U64 * 18)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        limits[2] = 0x2000  # KILL_ON_JOB_CLOSE
+        if not job or not kernel32.SetInformationJobObject(job, 9, limits, ctypes.sizeof(limits)):
+            raise ctypes.WinError()
+        process = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log)
+        process.job = job
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(process._handle))):
+            process.kill()
+            raise ctypes.WinError()
+        return process
+
+    def end_helpers(process, helpers):
+        """WebView2's processes end a moment after the app, and hold its
+        folder until then. Any still there after a while are ended."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and app_pids(process):
+            time.sleep(0.05)
+        kernel32.CloseHandle(process.job)
 
     def busy():
         """How busy all the cores are together, in %."""
@@ -237,8 +257,7 @@ elif WIN:
 
     def on_battery():
         status = (ctypes.c_ubyte * 12)()
-        kernel32.GetSystemPowerStatus(status)
-        return status[0] == 0
+        return bool(kernel32.GetSystemPowerStatus(status)) and status[0] == 0
 
     def machine():
         import winreg
@@ -286,13 +305,13 @@ class App:
                 if self.marks[i]["phase"] == phase:
                     return i, self.marks[i]
             if self.process.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"no {phase} from ReVLC; its last words: {(RUN / 'app.log').read_text(errors='replace')[-500:]}")
+                raise RuntimeError(f"no {phase} from ReVLC; {last_words()}")
             time.sleep(0.005)
 
     def wait_window(self):
         while not window_shown(self.process.pid):
             if self.process.poll() is not None or now_ms() - self.started > 30000:
-                raise RuntimeError("ReVLC showed no window")
+                raise RuntimeError(f"no window from ReVLC; {last_words()}")
             time.sleep(0.004)
         return now_ms() - self.started
 
@@ -317,7 +336,7 @@ class App:
     def measure(self, seconds):
         """(CPU in % of a core over `seconds`, memory in MB at their end), all processes added up."""
         def read():
-            return {pid: use for pid in app_pids(self.process.pid) if (use := usage(pid))}
+            return {pid: use for pid in app_pids(self.process) if (use := usage(pid))}
         before, t = read(), time.monotonic()
         time.sleep(seconds)
         after, elapsed = read(), time.monotonic() - t
@@ -326,7 +345,7 @@ class App:
 
     def quit(self):
         """Quits as the menu item does; returns how long the app took to end."""
-        helpers = app_pids(self.process.pid) - {self.process.pid}
+        helpers = app_pids(self.process) - {self.process.pid}
         watchdog = threading.Timer(20, self.process.kill)
         watchdog.start()
         t = time.monotonic()
@@ -336,29 +355,32 @@ class App:
         took = (time.monotonic() - t) * 1000
         watchdog.cancel()
         App.current = None
+        end_helpers(self.process, helpers)
         if code != 0:
             raise RuntimeError(f"ReVLC ended with code {code} instead of quitting")
-        wait_gone(helpers)
         return took
 
 
-def wait_gone(helpers):
-    """The web view's processes end a moment after the app, and hold its folder until then."""
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and any(usage(pid) for pid in helpers):
-        time.sleep(0.05)
+def last_words():
+    return "it said: " + (RUN / "app.log").read_text(errors="replace")[-500:]
+
+
+def remove(*folders):
+    for folder in folders:
+        for _ in range(20):  # a process that just ended can hold files a little longer
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"couldn't delete {folder}, which the benchmark made; delete it yourself")
 
 
 def fresh_data():
-    """Empties the app data the benchmark uses."""
-    if MAC:
-        shutil.rmtree(RUN / "home", ignore_errors=True)
-        data = RUN / "home/Library/Application Support/app.revlc"
-        data.mkdir(parents=True)
-    else:
-        appdata.seed_data(RUN, quiet=True)
-        data = appdata.data_dirs()["roaming"]
-    (data / "settings.json").write_text(json.dumps(SETTINGS))
+    """Empties the benchmark's own app data."""
+    remove(*DATA)
+    DATA[0].mkdir(parents=True)
+    (DATA[0] / "settings.json").write_text(json.dumps(SETTINGS))
 
 
 def copy_app(app, name):
@@ -384,10 +406,7 @@ def run_all(app, quick):
     def start(exe, kind):
         a = App(exe)
         window = a.wait_window()
-        about = a.wait_mark("process_start")[1]["detail"]
-        if "debug" not in about:
-            raise RuntimeError("this ReVLC is from before the benchmark, which needs its timings")
-        if about["debug"]:
+        if a.wait_mark("process_start")[1]["detail"]["debug"]:
             raise RuntimeError("this is a debug build, whose numbers mean nothing. Build a release one")
         paint = a.wait_mark("ui_first_paint")[1]["wall_ms"] - a.started
         add(f"{kind}_window", window)
@@ -488,7 +507,7 @@ def last_record(record):
         return None
     def kind(r):
         return r["machine"]["chip"], r["machine"]["memory_gb"]
-    same = [r for r in map(json.loads, RECORDS.read_text(encoding="utf-8").splitlines()) if kind(r) == kind(record)]
+    same = [r for r in map(json.loads, filter(str.strip, RECORDS.read_text(encoding="utf-8").splitlines())) if kind(r) == kind(record)]
     return next((r for r in reversed(same) if not r["quick"]), same[-1] if same else None)
 
 
@@ -533,31 +552,36 @@ def main():
     exe = app / "Contents/MacOS/revlc" if MAC else app
     if not exe.is_file():
         sys.exit(f"No ReVLC at {app}. Build it (npm run build:app) or pass --app")
+    if b"run by the benchmark, apart from" not in exe.read_bytes():
+        sys.exit("This ReVLC is from before the benchmark: it can't be driven, or kept away from your own data")
     commit = args.commit or "unknown"
     if not args.app and not args.commit:
         code = ("src-tauri", "ui")
         commit = git("rev-parse", "--short", "HEAD") + ("+changes" if git("status", "--porcelain", "--", *code) else "")
         if exe.stat().st_mtime < int(git("log", "-1", "--format=%ct", "--", *code) or 0):
             print("Warning: this build is older than the last commit to the app's code")
-    if WIN and appdata.running():
-        sys.exit("ReVLC is running. Quit it first")
+    if not usage(os.getpid()):
+        sys.exit("Can't read a process's memory; that needs Windows 11, or Windows 10 22H2 with its updates")
     if MAC and "IsLocked\"=Yes" in subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True).stdout.replace(" ", ""):
         sys.exit("The screen is locked, which stops ReVLC's window from drawing")
 
-    # Windows has no private home to give the app, so the user's data is put
-    # aside and back; a run cut short left it in the run folder.
-    if (RUN / "backup/manifest.json").exists() and not appdata.restore_data(RUN):
-        sys.exit(f"Your ReVLC data from before an earlier run is still in {RUN / 'backup'}")
-    shutil.rmtree(RUN, ignore_errors=True)
-    RUN.mkdir(parents=True)
+    # One run at a time. A port is let go of however the script ends.
+    lock = socket.socket()
+    try:
+        lock.bind(("127.0.0.1", 47816))
+    except OSError:
+        sys.exit("Another benchmark is running (or something else has port 47816)")
+
     done = False
     try:
-        subprocess.run([sys.executable, "-I", str(ROOT / "scripts/qa/generate-media.py"), "--bench"], check=True)
+        remove(RUN, *DATA)  # what a run cut short left
+        RUN.mkdir(parents=True)
+        if not MEDIA.exists():
+            subprocess.run([sys.executable, "-I", str(ROOT / "scripts/qa/generate-media.py"), "--bench"], check=True)
         if MAC:
             subprocess.Popen(["caffeinate", "-dw", str(os.getpid())])
         else:
             kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000003))
-            appdata.backup_data(RUN, quiet=True)
         load, battery = busy(), on_battery()
         if load > BUSY:
             print(f"Warning: other apps are using {load:.0f}% of the processor, so the numbers will be off")
@@ -566,17 +590,19 @@ def main():
         print("Leave the computer alone while this runs: about", "a minute" if args.quick else "4 minutes", flush=True)
         version, results = run_all(app, args.quick)
         done = True
-    except (RuntimeError, subprocess.CalledProcessError) as e:
-        print(f"Stopped: {e}", file=sys.stderr)
+    except (RuntimeError, OSError, subprocess.CalledProcessError, KeyboardInterrupt) as e:
+        print(f"Stopped: {str(e) or 'Ctrl+C'}", file=sys.stderr)
     finally:
         if App.current:
-            helpers = app_pids(App.current.process.pid)
-            App.current.process.kill()
-            App.current.process.wait()
-            wait_gone(helpers)
-        if WIN and (RUN / "backup/manifest.json").exists() and not appdata.restore_data(RUN):
-            sys.exit(f"Your ReVLC data couldn't be put back; it's in {RUN / 'backup'}. Run this again to retry")
-        shutil.rmtree(RUN, ignore_errors=True)
+            process = App.current.process
+            helpers = app_pids(process)
+            process.kill()
+            process.wait()
+            end_helpers(process, helpers)
+        try:
+            remove(RUN, *DATA)
+        except RuntimeError as e:
+            print(e, file=sys.stderr)  # the numbers are still good
     if not done:
         sys.exit(1)
 

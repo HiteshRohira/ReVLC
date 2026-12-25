@@ -6104,7 +6104,8 @@ pub fn run() {
         }
     }));
     let sp_ctx = perf::Span::start("tauri_generate_context");
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    remote::set_apart(context.config_mut());
     sp_ctx.end();
     let sp_plug = perf::Span::start("tauri_plugins_init");
     let dialog_plugin = tauri_plugin_dialog::init();
