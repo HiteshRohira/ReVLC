@@ -279,7 +279,11 @@ pub fn list_dir(dir: &Path) -> Result<Vec<BrowseEntry>, String> {
                 return None;
             }
             let path = entry.path();
-            let dir = path.is_dir();
+            let dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_file() => false,
+                _ => path.is_dir(),
+            };
             (dir || is_media(&path)).then(|| BrowseEntry { uri: path.to_string_lossy().into_owned(), name, dir })
         })
         .collect();
