@@ -311,6 +311,8 @@ struct Session {
     /// Subtitle files added to what's playing, to add again when a settings
     /// change reopens it.
     subtitles: Mutex<Vec<String>>,
+    /// A video about to open, and the subtitle files found next to it.
+    beside: Mutex<Option<(String, SubtitleFiles)>>,
     /// The tracks last picked for what's opening, to pick again once it lists them.
     track_restore: Mutex<Option<TrackRestore>>,
     /// What the UI is told before it's listening, handed over with its
@@ -414,6 +416,9 @@ enum SavedSubtitle {
     /// Another video is playing: it's loaded with its own next time.
     Remembered,
 }
+
+/// [`beside::files`].
+type SubtitleFiles = Vec<(i64, PathBuf)>;
 
 /// Where a local item is: its path, also if it was given as a file URI.
 fn item_path(item: &Item) -> String {
@@ -695,6 +700,9 @@ impl Session {
         if self.reloads.load(Ordering::Acquire) != reload {
             return;
         }
+        if let Some(item) = self.current_item() {
+            self.look_beside(&item);
+        }
         let (state, generation) = {
             let _transition = self.transition();
             if self.is_closing() {
@@ -712,7 +720,7 @@ impl Session {
             advanced::opened(&self.label);
             self.kept_reopened();
             let subtitles = self.subtitles().clone();
-            let shown = subtitles.last().filter(|_| subtitles_on).cloned();
+            let shown = if in_history(&item.uri) { self.shown_file(&item.uri) } else { subtitles.last().filter(|_| subtitles_on).cloned() };
             let _ = self.open_with_subtitles(&item, self.user_options(&item), &subtitles, shown.as_deref());
             (state, self.engine.generation())
         };
@@ -822,41 +830,58 @@ impl Session {
         autodetect && beside::autodetects(Path::new(&item_path(item)), file, fuzzy)
     }
 
+    /// The subtitle file remembered as the one `uri` shows, if it's a file.
+    fn shown_file(&self, uri: &str) -> Option<String> {
+        match self.history().tracks(uri).1 {
+            Some(TrackPick::File(file)) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Before `item` is opened: finds the subtitle files next to it, if one
+    /// there may have to be shown. Without the transition lock: a network
+    /// folder can take its time.
+    fn look_beside(&self, item: &Item) {
+        let video = PathBuf::from(item_path(item));
+        let shown = Some(&item.uri).filter(|u| in_history(u)).and_then(|u| self.shown_file(u));
+        let shown = shown.and_then(|f| playlist_file::file_uri_path(&f)).filter(|f| beside::autodetects(&video, Path::new(f), 1));
+        let found = shown.and_then(|_| beside::files(&video)).map(|files| (item.uri.clone(), files));
+        *self.beside.lock().unwrap_or_else(|e| e.into_inner()) = found;
+    }
+
     /// Opens `item` with these subtitle `files`, showing `shown`, and gets
     /// ready to pick its remembered tracks.
     fn open_with_subtitles(&self, item: &Item, mut user_options: Vec<String>, files: &[String], shown: Option<&str>) -> Res {
         let video = PathBuf::from(item_path(item));
         let (autodetect, fuzzy) = self.detection(item, &user_options);
-        let path = |uri: &String| playlist_file::file_uri_path(uri).map(PathBuf::from);
-        let near = |uri: &String| autodetect && path(uri).is_some_and(|f| beside::autodetects(&video, &f, fuzzy));
-        let mut add = files.to_vec();
-        let mut shown = shown.map(str::to_string);
-        // libVLC finds the ones near the video by itself, and adding them too
-        // lists them twice. So with one of those, they're all added here.
-        if files.iter().any(near) {
-            if let Some(mut found) = beside::files(&video, fuzzy) {
-                // One the user's options ask for comes with the video.
-                if let Some(own) = user_options.iter().filter_map(|o| o.strip_prefix(":sub-file=")).next_back() {
-                    found.retain(|f| !beside::same(f, Path::new(own)));
-                }
-                // Not the ones deleted since.
-                let has = |list: &[PathBuf], f: &Path| list.iter().any(|l| beside::same(l, f));
-                add.retain(|uri| !near(uri) || path(uri).is_some_and(|f| has(&found, &f)));
-                // In the order they were first loaded in, which a remembered
-                // track goes by: those already there, then those added.
-                let added: Vec<_> = add.iter().filter_map(path).collect();
-                found.retain(|f| !has(&added, f));
-                add.splice(0..0, found.iter().map(|f| file_uri(&f.to_string_lossy())));
+        let near = |uri: &str| {
+            let file = playlist_file::file_uri_path(uri).filter(|_| autodetect).map(PathBuf::from);
+            file.filter(|f| beside::autodetects(&video, f, fuzzy))
+        };
+        // libVLC finds the ones near the video by itself, and picks what to
+        // show: adding them too lists them twice.
+        let mut add: Vec<(String, bool)> = files.iter().filter(|f| near(f).is_none()).map(|f| (f.clone(), shown == Some(f.as_str()))).collect();
+        // Unless one of them is to be shown, and is still there.
+        let found = self.beside.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(uri, _)| *uri == item.uri);
+        // An option of the video's own that names a track has its way.
+        let own = user_options.iter().any(|o| [":sub-file=", ":sub-track=", ":sub-track-id="].iter().any(|name| o.starts_with(name)));
+        if let Some(shown) = shown.and_then(near).filter(|_| !own)
+            && let Some((_, mut found)) = found
+            && let Some(level) = found.iter().find(|(_, f)| beside::same(f, &shown)).map(|(level, _)| *level)
+        {
+            found.retain(|(level, _)| *level >= fuzzy);
+            if found.iter().all(|(l, f)| *l < level || beside::same(f, &shown)) {
+                // libVLC's first choice, but for the preferred languages: an
+                // empty list of them (not an empty option, which it ignores).
+                user_options.push(":sub-language=,".into());
+            } else {
+                user_options.push(":no-sub-autodetect-file".into());
+                add.splice(0..0, found.iter().map(|(_, f)| (file_uri(&f.to_string_lossy()), beside::same(f, &shown))));
             }
-            // Without one to show the first is, as libVLC does.
-            if !shown.as_ref().is_some_and(|s| add.contains(s)) {
-                shown = add.first().cloned();
-            }
-            user_options.push(":no-sub-autodetect-file".into());
         }
         self.engine.open(&item.uri, &item.options, item.trusted, &user_options)?;
-        for file in &add {
-            let _ = self.engine.add_subtitle(file, shown.as_ref() == Some(file));
+        for (file, show) in &add {
+            let _ = self.engine.add_subtitle(file, *show);
         }
         self.plan_track_restore(&item.uri);
         Ok(())
@@ -1122,8 +1147,17 @@ impl Session {
     }
 
     fn play_index(&self, index: usize) -> Result<(), String> {
+        self.look_beside_index(Some(index));
         let _transition = self.transition();
         self.play_index_locked(index)
+    }
+
+    /// [`Session::look_beside`] for the queue's item `index`.
+    fn look_beside_index(&self, index: Option<usize>) {
+        let item = index.and_then(|i| self.playlist().items.get(i).cloned());
+        if let Some(item) = item {
+            self.look_beside(&item);
+        }
     }
 
     /// [`Core::play_index`], with the transition lock already held.
@@ -1378,12 +1412,14 @@ impl Session {
 
     /// Moves to the next item; `auto` means the current one just finished.
     fn advance(&self, auto: bool) -> Result<(), String> {
-        let _transition = self.transition();
-        self.advance_locked(auto)
-    }
-
-    fn advance_locked(&self, auto: bool) -> Result<(), String> {
         let next = self.playlist().next_index(auto);
+        self.look_beside_index(next);
+        let _transition = self.transition();
+        // Shuffled, asking again would give another.
+        let next = {
+            let playlist = self.playlist();
+            if playlist.shuffle { next.filter(|i| *i < playlist.items.len()) } else { playlist.next_index(auto) }
+        };
         match next {
             Some(i) => self.play_index_locked(i),
             None if auto => Ok(()),
@@ -2209,6 +2245,11 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         {
             signal_direct_first_frame();
         }
+        let mut looked = None;
+        if has(EventKind::EndReached) || has(EventKind::Error) {
+            looked = core.playlist().next_after(&failed);
+            core.look_beside_index(looked);
+        }
         // Ending or failing only counts for what's open now, not for
         // media replaced since (the user picked another item meanwhile).
         let transition = core.transition();
@@ -2295,7 +2336,12 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 let stop_after_each = core.settings().stop_after_each;
                 let sleep_now = std::mem::take(&mut core.sleep().after_item);
                 // Not what just failed again, and not round and round a queue where nothing plays.
-                let next = core.playlist().next_after(&failed);
+                let next = {
+                    let playlist = core.playlist();
+                    // Shuffled, this is another pick: the one before is as good.
+                    let looked = looked.filter(|i| playlist.shuffle && *i < playlist.items.len() && !failed.contains(i));
+                    playlist.next_after(&failed).map(|next| looked.unwrap_or(next))
+                };
                 // Like VLC's --play-and-exit: quit once there's nothing left to play.
                 if core.play_and_exit && next.is_none() {
                     core.ui.exit(0);
@@ -3555,10 +3601,9 @@ fn set_subtitle_track(player: Player, id: i32) -> Res {
 }
 
 #[tauri::command]
-fn add_subtitle(player: Player, uri: String) -> Res {
-    let core = player.core()?;
+async fn add_subtitle(player: Player, uri: String) -> Res {
     let uri = if uri.contains("://") { uri } else { file_uri(&uri) };
-    core.add_subtitle(uri)
+    off_main(player, move |core| core.add_subtitle(uri)).await?
 }
 
 #[tauri::command]
@@ -4150,6 +4195,7 @@ async fn playlists_play(player: Player, id: String, index: usize) -> Res {
             return Err("That playlist is empty".to_string());
         }
         let index = index.min(items.len() - 1);
+        core.look_beside(&items[index]);
         let _transition = core.transition();
         core.stop_locked();
         let first = {
@@ -4355,6 +4401,7 @@ impl Session {
             transition: Mutex::default(),
             reloads: AtomicU64::new(0),
             subtitles: Mutex::new(Vec::new()),
+            beside: Mutex::new(None),
             track_restore: Mutex::new(None),
             early: Mutex::new(Some(Early::default())),
             quality: Mutex::default(),
@@ -6830,27 +6877,33 @@ mod tests {
         mock.added_subtitles.lock().unwrap().clear();
         core.play_index(0).unwrap();
         assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), false)]);
-        // With one beside the film, which libVLC finds by itself, it's told
-        // not to look: every file it would load is added here instead.
+        // One beside the film is left to libVLC, which finds it by itself,
+        // and shows it if it's the best match and no language is preferred.
         let beside = |name: &str| file_uri(&dir.join(name).to_string_lossy());
-        std::fs::write(dir.join("film.de.srt"), "").unwrap();
         std::fs::write(dir.join("film.fr.srt"), "").unwrap();
         core.add_subtitle(beside("film.fr.srt")).unwrap();
         let reopened = || {
             mock.added_subtitles.lock().unwrap().clear();
             core.play_index(0).unwrap();
-            mock.added_subtitles.lock().unwrap().clone()
+            (mock.added_subtitles.lock().unwrap().clone(), mock.user_options.lock().unwrap().concat())
         };
-        let elsewhere = "file:///subs/film.en.srt".to_string();
-        assert_eq!(reopened(), [(beside("film.de.srt"), false), (elsewhere.clone(), false), (beside("film.fr.srt"), true)]);
-        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":no-sub-autodetect-file"]);
-        // Also if the film's own options are what makes libVLC look, or not.
-        core.playlist().items[0].user_options = vec![":no-sub-autodetect-file".into()];
-        assert_eq!(reopened(), [(elsewhere.clone(), false), (beside("film.fr.srt"), true)]);
+        let elsewhere = ("file:///subs/film.en.srt".to_string(), false);
+        let alone = (vec![elsewhere.clone()], String::new());
+        assert_eq!(reopened(), (vec![elsewhere.clone()], ":sub-language=,".into()));
+        // With another as good, libVLC may take either: they're added here.
+        std::fs::write(dir.join("film.de.srt"), "").unwrap();
+        let all = vec![(beside("film.de.srt"), false), (beside("film.fr.srt"), true), elsewhere.clone()];
+        assert_eq!(reopened(), (all, ":no-sub-autodetect-file".into()));
+        // Not if the film's own options say what to show, ...
+        core.playlist().items[0].user_options = vec![":sub-track=1".into()];
+        assert_eq!(reopened(), (vec![elsewhere.clone()], ":sub-track=1".into()));
         core.playlist().items[0].user_options.clear();
-        // Deleted since: the next best is shown.
+        // ... subtitles are off or another track was picked, or it's gone.
+        core.remember_track(TrackKind::Subtitle, -1);
+        assert_eq!(reopened(), alone);
+        core.add_subtitle(beside("film.fr.srt")).unwrap();
         std::fs::remove_file(dir.join("film.fr.srt")).unwrap();
-        assert_eq!(reopened(), [(beside("film.de.srt"), true), (elsewhere, false)]);
+        assert_eq!(reopened(), alone);
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
