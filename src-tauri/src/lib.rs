@@ -29,6 +29,7 @@ mod perf;
 mod playlist;
 mod playlist_file;
 mod playlists;
+mod podcasts;
 mod preview;
 mod quality;
 mod radio;
@@ -1037,8 +1038,9 @@ impl Session {
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let user_options = self.kept_open(&item);
         if in_history(uri) {
-            // A start time from the command line says where to start.
-            if !item.options.iter().chain(&user_options).any(|o| o.starts_with(":start-time=")) {
+            // A start time it's opened with says where to start. One remembered
+            // for it is for when there's nowhere to resume.
+            if !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
             self.history().touch(uri, title);
@@ -1214,6 +1216,27 @@ impl Session {
         }
         if waited {
             self.claimed.store(false, Ordering::Release);
+        }
+    }
+
+    /// The current item's title, given the one libVLC reports. For a web file
+    /// without a title that's the end of its address: the name it was opened
+    /// under (a podcast episode's, say), now or last time, says more.
+    fn better_title(&self, reported: String) -> String {
+        let Some((uri, title)) = ({
+            let playlist = self.playlist();
+            playlist.current.and_then(|i| playlist.items.get(i)).map(|i| (i.uri.clone(), i.title.clone()))
+        }) else {
+            return reported;
+        };
+        if !container::source::is_http(&uri) {
+            return reported;
+        }
+        let given = |t: &String| !t.trim().is_empty() && !playlist::named_by_address(&uri, t);
+        match Some(title).filter(given).or_else(|| self.history().title(&uri).filter(given)) {
+            // Old tags (ID3v1) cut a title off after 30 characters.
+            Some(name) if playlist::named_by_address(&uri, &reported) || name.starts_with(&reported) => name,
+            _ => reported,
         }
     }
 
@@ -2310,6 +2333,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 Some(uri) if uri.contains("://") && uri.ends_with(&title) => playlist::title_for(&uri),
                 _ => title,
             };
+            let title = core.better_title(title);
             let mut playlist = core.playlist();
             let changed = match playlist.current.and_then(|i| playlist.items.get_mut(i)) {
                 Some(item) if item.title != title => {
@@ -5995,6 +6019,16 @@ pub fn run() {
             messages::messages_save,
             kept::open_with_options,
             kept::keep_video_settings,
+            podcasts::podcasts_list,
+            podcasts::podcasts_search,
+            podcasts::podcasts_import,
+            podcasts::podcasts_export,
+            podcasts::podcast_open,
+            podcasts::podcast_refresh,
+            podcasts::podcast_subscribe,
+            podcasts::podcast_add,
+            podcasts::podcast_play,
+            podcasts::podcast_artwork,
         ])
         .build(context)
     {
@@ -6330,6 +6364,33 @@ mod tests {
         assert!(shared.sessions().is_empty());
         assert_eq!(shared.history().resume_point(&uri), Some(52_000));
         assert_eq!(mock.stops.load(Ordering::Acquire), 0, "stopping waits for libVLC, so it's left to another thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_podcast_episode_keeps_its_place_and_its_own_speed() {
+        let (shared, _, _, dir) = test_shared("kept-episode");
+        let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        shared.settings().resume = Resume::Always;
+        let episode = |n: u32| Item { title: format!("Episode {n}"), ..Item::new(format!("https://example.com/show/ep{n}.mp3?from=feed")) };
+        session.add_items(vec![episode(1), episode(2)], true).unwrap();
+        let rate = || *mock.rate.lock().unwrap();
+        let resume = || match *session.resume.lock().unwrap() {
+            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
+            _ => None,
+        };
+        let uri = session.current_uri().unwrap();
+        session.engine.set_rate(1.5);
+        session.adjusted(|look| look.rate = 1.5);
+        session.kept_set(true, false, vec![":start-time=30".into()]).unwrap();
+        // The next episode plays at the usual speed.
+        session.play_index(2).unwrap();
+        assert_eq!((rate(), resume()), (1.0, None));
+        // Back where it was left, though it remembers where to start.
+        shared.history().update(&uri, 600_000, 3_600_000);
+        session.play_index(1).unwrap();
+        assert_eq!((rate(), resume()), (1.5, Some(600_000)));
+        assert_eq!(session.better_title("ep1.mp3".into()), "Episode 1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
