@@ -238,6 +238,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   history_list: () => history,
   // Menu commands chosen before the page was ready: a test sets them with
   // an init script.
+  shortcut_recording: () => {},
   menu_ready: () => ((window as unknown as { __menuWaiting?: string[] }).__menuWaiting ?? []).splice(0),
   history_remove: (a) => {
     const i = history.findIndex((h) => h.uri === a.uri);

@@ -365,8 +365,25 @@
   }
   .drop .row {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
     gap: 10px;
     margin-top: 14px;
+    padding: 0 12px;
+  }
+  .drop .btn {
+    white-space: nowrap;
+  }
+  /* All four on one line at the smallest size too. */
+  @media (max-width: 800px) {
+    .drop .row {
+      gap: 6px;
+    }
+    .drop .btn {
+      gap: 6px;
+      padding: 0 10px;
+      font-size: 12.5px;
+    }
   }
   .hint {
     display: inline-flex;
