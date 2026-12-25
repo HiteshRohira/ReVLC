@@ -191,24 +191,29 @@ pub fn leave(window: &Window) {
 /// Sets whether the window is of the "non-activating" style, the only one
 /// macOS shows over other apps in fullscreen.
 fn set_floats_over_fullscreen(window: &NSWindow, floats: bool) {
-    let (mask, panel) = (window.styleMask(), NSPanel::class());
-    let wanted = if floats { mask | NSWindowStyleMask::NonactivatingPanel } else { mask - NSWindowStyleMask::NonactivatingPanel };
-    let own = AnyObject::class(window);
-    // AppKit takes this style from panels only, but keeps it whatever the
-    // window's class is after. NSPanel adds methods and no storage, so
-    // being one for the length of a call is safe; if that changes, the mini
-    // player just isn't shown over fullscreen apps.
-    if mask == wanted || panel.instance_size() != NSWindow::class().instance_size() {
-        return;
+    let mask = window.styleMask();
+    if floats {
+        allow_panel_styles(window);
+        window.setStyleMask(mask | NSWindowStyleMask::NonactivatingPanel);
+    } else {
+        window.setStyleMask(mask - NSWindowStyleMask::NonactivatingPanel);
     }
-    // SAFETY: as above, on the main thread, with the class put straight
-    // back. (Not `set_class`: it insists on equal sizes, and Tauri's class
-    // has a field more, which stays where it is.)
+}
+
+/// AppKit takes that style from panels only: each class of window says which
+/// styles it can have. Tauri's is given the panels' answer. That method isn't
+/// public: should it go, the mini player just isn't shown over fullscreen apps.
+fn allow_panel_styles(window: &NSWindow) {
+    let valid = sel!(_validateStyleMask:);
+    let Some(method) = NSPanel::class().class_method(valid) else { return };
+    // SAFETY: every object has this. It's the class the window was made as,
+    // not the one that key-value observing may have put in front of it.
+    let class: &AnyClass = unsafe { msg_send![window, class] };
+    // SAFETY: a class method of NSWindow's that takes and returns a style
+    // mask, for a subclass of NSWindow. Nothing's added if it has its own.
     unsafe {
-        let object: *mut AnyObject = std::ptr::from_ref(window).cast_mut().cast();
-        ffi::object_setClass(object, panel);
-        window.setStyleMask(wanted);
-        ffi::object_setClass(object, own);
+        let types = ffi::method_getTypeEncoding(method);
+        let _ = ffi::class_addMethod(std::ptr::from_ref(class.metaclass()).cast_mut(), valid, method.implementation(), types);
     }
 }
 
