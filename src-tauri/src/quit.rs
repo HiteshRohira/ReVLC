@@ -10,7 +10,10 @@ static ASKING: AtomicBool = AtomicBool::new(false);
 /// Whether quitting has to wait for an answer. Then the question is shown
 /// (once), and "Quit" quits.
 pub fn hold(app: &AppHandle) -> bool {
-    let Some(what) = busy(app, "Quitting") else { return false };
+    let what = busy(app, "Quitting");
+    if what.is_empty() {
+        return false;
+    }
     let handle = app.clone();
     ask(app, what, "Quit", move |quit| {
         if quit {
@@ -22,7 +25,15 @@ pub fn hold(app: &AppHandle) -> bool {
 
 /// The same for "Restart ReVLC": whether to go on, once that's answered.
 pub async fn may_restart(app: &AppHandle) -> bool {
-    let Some(what) = busy(app, "Restarting") else { return true };
+    let mut what = busy(app, "Restarting");
+    // Quitting only saves a recording. Here what's recorded carries on
+    // playing, so it's easy to expect the same of the recording.
+    if crate::shared_of(app).is_some_and(|shared| shared.sessions().iter().any(|s| s.recorder.is_on())) {
+        what.push("You're still recording. Restarting ends the recording and saves it.".into());
+    }
+    if what.is_empty() {
+        return true;
+    }
     let (answer, mut answered) = tauri::async_runtime::channel(1);
     ask(app, what, "Restart", move |restart| {
         let _ = answer.try_send(restart);
@@ -31,7 +42,7 @@ pub async fn may_restart(app: &AppHandle) -> bool {
     answered.recv().await.unwrap_or(false)
 }
 
-fn ask(app: &AppHandle, what: String, go: &str, then: impl FnOnce(bool) + Send + 'static) {
+fn ask(app: &AppHandle, what: Vec<String>, go: &str, then: impl FnOnce(bool) + Send + 'static) {
     if ASKING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -43,7 +54,7 @@ fn ask(app: &AppHandle, what: String, go: &str, then: impl FnOnce(bool) + Send +
     let title = format!("{go} ReVLC?");
     let go = go.to_string();
     let shown = app.run_on_main_thread(move || {
-        show(window.as_ref(), title, what, go, move |yes| {
+        show(window.as_ref(), title, what.join("\n\n"), go, move |yes| {
             ASKING.store(false, Ordering::Release);
             then(yes);
         });
@@ -100,16 +111,25 @@ fn show(window: Option<&tauri::Window>, title: String, what: String, go: String,
 }
 
 /// What `leaving` ("Quitting") would interrupt.
-fn busy(app: &AppHandle, leaving: &str) -> Option<String> {
-    let converting = app.state::<crate::convert::Jobs>().active();
-    match converting {
+fn busy(app: &AppHandle, leaving: &str) -> Vec<String> {
+    let converting = match app.state::<crate::convert::Jobs>().active() {
         0 => None,
         1 => Some(format!("A file is still being converted. {leaving} stops it and deletes what's been made so far.")),
         n => Some(format!("{n} files are still being converted or waiting. {leaving} stops them.")),
-    }
+    };
+    let streaming = (app.state::<crate::stream::Streams>().active() > 0).then(|| format!("You're still streaming to the network. {leaving} ends that for everyone watching."));
+    converting.into_iter().chain(streaming).collect()
 }
 
 /// Stops it all as the app quits, leaving no unfinished files behind.
+/// Recordings are finished and saved.
 pub fn end(app: &AppHandle) {
+    if let Some(shared) = crate::shared_of(app) {
+        for session in shared.sessions() {
+            crate::record::stop(&session);
+        }
+    }
+    app.state::<crate::stream::Streams>().end();
     app.state::<crate::convert::Jobs>().end();
+    crate::record::wait_saved();
 }

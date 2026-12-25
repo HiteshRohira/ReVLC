@@ -72,7 +72,7 @@ test("what needs more room leaves the mini player first", async ({ page }, info)
   // On macOS the menu bar takes the keys.
   const mac = isMacProject(info.project.name);
   const pick = (id: string, keys: string) => (mac ? page.evaluate((id) => window.__mock.emit("menu://action", id), id) : page.keyboard.press(keys));
-  await pick("miniPlayer", "Shift+Control+M");
+  await pick("miniPlayer", "Shift+Control+P");
   await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
   await pick("messages", "Control+M");
   await expect(page.getByRole("region", { name: "Messages" })).toBeVisible();
@@ -100,6 +100,36 @@ test("a conversion leaves the mini player alone, and its dialog gets the full wi
   await expect(page.getByRole("dialog", { name: "Convert / save" })).toBeVisible();
   await expect.poll(() => calls(page, "mini_exit")).toEqual([{ fullscreen: false }]);
   await expect(page.getByRole("group", { name: "Mini player" })).toHaveCount(0);
+});
+
+test("a recording and a stream stay in sight in the mini player", async ({ page }) => {
+  await open(page, "playing");
+  await expect.poll(async () => (await calls(page, "stream_list")).length).toBe(1);
+  await page.getByRole("button", { name: "Mini player" }).click();
+  const mini = page.getByRole("group", { name: "Mini player" });
+  await expect(mini).toBeVisible();
+  await page.setViewportSize({ width: 208, height: 117 });
+  await page.evaluate(() => {
+    window.__mock.emit("record://state", { on: true, since: Date.now() - 3_725_000 });
+    window.__mock.emit("stream://changed", [{
+      id: 1, title: "Big Buck Bunny", method: "http", state: "running", url: "http://192.168.1.20:8080/", local: "http://127.0.0.1:8080/", address: null, since: 0, error: null,
+    }]);
+  });
+  // Even with hours on it, the row fits between the top buttons.
+  const recording = page.getByRole("button", { name: /^Recording, 1:02:0\d\. Stop$/ });
+  const streaming = page.getByRole("button", { name: "Streaming" });
+  const box = async (l: typeof mini) => (await l.boundingBox())!;
+  await expect(recording).toBeVisible();
+  const [mute, rec, cast, full] = [await box(mini.getByRole("button", { name: "Mute" })), await box(recording), await box(streaming), await box(mini.getByRole("button", { name: "Back to the full window" }))];
+  expect(mute.x + mute.width).toBeLessThanOrEqual(rec.x);
+  expect(rec.x + rec.width).toBeLessThanOrEqual(cast.x);
+  expect(cast.x + cast.width).toBeLessThanOrEqual(full.x);
+
+  await recording.click();
+  expect(await calls(page, "record_toggle")).toHaveLength(1);
+  await streaming.click();
+  await expect(page.getByRole("dialog", { name: "Streams" })).toBeVisible();
+  expect(await calls(page, "mini_exit")).toEqual([{ fullscreen: false }]);
 });
 
 test("in the mini player the wheel works, and dragging only moves the window", async ({ page }) => {

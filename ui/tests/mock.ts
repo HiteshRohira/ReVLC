@@ -22,7 +22,7 @@ const settingsDefaults: Json = {
   wheelHorizontal: "seek", gestures: false, gestureButton: "left",
   autoUpdate: false, analytics: false,
   video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
-  snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false,
+  snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
   fontColor: 0xffffff, fontOpacity: 255, bold: false, outlineThickness: 4, outlineColor: 0, backgroundOpacity: 0,
@@ -374,6 +374,19 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   convert_inspect: () => ({ length: 596_000, tracks: [{ kind: "text", language: "en", description: null }, { kind: "text", language: "fr", description: "Forced" }] }),
   convert_jobs: () => [],
+  stream_list: () => [],
+  stream_preview: (a) => {
+    const { method, port, path } = a.target as Json;
+    return { sout: `#std{access=${method},mux=ts,dst=':${port}${path}'}`, url: `${method}://192.168.1.20:${port}${path}`, online: true };
+  },
+  stream_start: (a) => {
+    const { target } = a.request as { target: Json };
+    (a.begun as { onmessage: (id: number) => void }).onmessage(1);
+    if (target.path === "/slow") return new Promise(() => {});
+    const stream = { id: 1, title: "Big Buck Bunny", method: target.method, state: "running", url: "http://192.168.1.20:8080/", local: "http://127.0.0.1:8080/", address: null, since: Date.now(), error: null };
+    void push("stream://changed", [stream]);
+    return stream;
+  },
   capture_devices: () => ({ video: [], audio: [] }),
   scrub_prepare: () => (window.__mock.scrubPrepare ? window.__mock.scrubPrepare() : null),
   toggle_pause: () => setState({ state: state.state === "playing" ? "paused" : "playing" }),
@@ -401,12 +414,13 @@ const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
   "convert_start", "convert_stop", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
-  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "resume_at",
+  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
+  "previous", "radio_play", "record_toggle", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
   "set_subtitle_track", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
-  "take_snapshot", "update_check", "update_install", "update_restart"
+  "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");

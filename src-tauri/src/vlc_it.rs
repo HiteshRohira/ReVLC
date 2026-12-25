@@ -901,7 +901,7 @@ fn many_tracks() -> PathBuf {
 /// Decodes all of `path` with FFmpeg, which must find nothing wrong with it.
 fn decodes(path: &Path) {
     let ffmpeg = std::env::var("REVLC_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-    let out = std::process::Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(path).args(["-map", "0:v?", "-map", "0:a", "-f", "null", "-"]).output().unwrap();
+    let out = std::process::Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(path).args(["-map", "0:v?", "-map", "0:a?", "-f", "null", "-"]).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
 }
 
@@ -988,6 +988,39 @@ fn vlc_it_remuxes() {
     let failed = crate::convert::convert(&vlc, &work, &Default::default(), &mut |_| {});
     assert!(matches!(failed, Err(crate::convert::Failure::Error(_))), "{failed:?}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_records_until_a_seek_and_the_end() {
+    // Only what plays is recorded, so the sound goes to a file, not nowhere.
+    let sound = format!("--audiofile-file={}", work().join("record.wav").display());
+    let player = load(&["--no-videotoolbox", "--aout=afile", &sound, "--audiofile-wav"][usize::from(!cfg!(target_os = "macos"))..]);
+    player.set_gtk_surface(Frames::default());
+    let source = media("record-sound.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=440", "-t", "30", "-c:v", "mpeg4", "-g", "12", "-q:v", "3", "-c:a", "aac"]);
+    let dir = odd_folder("record");
+    let files = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+    play(&player, &source);
+    // A seek finishes the file first, and still goes where it was asked to.
+    let recording = player.record_start(&dir).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!recording.over(Duration::ZERO));
+    player.set_time(26_000);
+    assert!(recording.over(Duration::from_secs(5)));
+    wait("the seek", 5, || (player.time() >= 25_000).then_some(()));
+    let made = files();
+    assert_eq!(made.len(), 1, "{made:?}");
+    decodes(&made[0]);
+    let (length, tracks) = kinds(&player, &made[0]);
+    assert!((1500..=4500).contains(&length) && tracks.len() == 2, "{length} ms, {tracks:?}");
+    // Again, to the end of the video.
+    let recording = player.record_start(&dir).unwrap();
+    assert!(recording.over(Duration::from_secs(15)));
+    let made = files();
+    assert_eq!(made.len(), 2, "{made:?}");
+    made.iter().for_each(|file| decodes(file));
+    player.stop();
+    assert!(player.record_start(&dir).is_err());
 }
 
 /// What's changed under Advanced is for watching: a job makes the same file.

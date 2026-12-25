@@ -9,7 +9,7 @@ export const ui = $state({
   /** The open player popover, if any. */
   menu: null as "settings" | "subtitles" | null,
   /** The open modal dialog, if any. */
-  dialog: null as "url" | "jump" | "disc" | "capture" | "info" | "playlist" | "server" | "podcast" | "convert" | "jobs" | null,
+  dialog: null as "url" | "jump" | "disc" | "capture" | "info" | "playlist" | "server" | "podcast" | "convert" | "jobs" | "stream" | "streams" | null,
   /** The media information dialog's tab. */
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
