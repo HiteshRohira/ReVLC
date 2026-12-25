@@ -174,6 +174,20 @@ fn file_client() -> Result<&'static Client, Problem> {
     CLIENT.get_or_init(|| build(policy())).as_ref().ok_or_else(no_client)
 }
 
+/// Sends a request, trying again when the connection is cut while it's being
+/// made: some networks do that to about half of those to OpenSubtitles.
+/// Nothing was sent by then, so a download can't count twice.
+fn connected(make: impl Fn() -> reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, Problem> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match make().send() {
+            Err(e) if e.is_connect() && !e.is_timeout() && tries < 6 => std::thread::sleep(Duration::from_millis(150)),
+            result => return result.map_err(offline),
+        }
+    }
+}
+
 fn no_client() -> Problem {
     Problem::new(Kind::Other, "Couldn't start the connection to OpenSubtitles")
 }
@@ -247,7 +261,7 @@ impl Api {
         let client = api_client()?;
         let mut tries = 0;
         loop {
-            let response = make(client).header("Api-Key", &self.key).header("Accept", "application/json").send().map_err(offline)?;
+            let response = connected(|| make(client).header("Api-Key", &self.key).header("Accept", "application/json"))?;
             let status = response.status().as_u16();
             tries += 1;
             if status == 429 && tries == 1 {
@@ -347,7 +361,8 @@ impl Api {
         if !link.starts_with("https://") && !(self.base != BASE && link.starts_with(&self.base)) {
             return Err(unexpected());
         }
-        let response = file_client()?.get(link).send().map_err(offline)?;
+        let client = file_client()?;
+        let response = connected(|| client.get(link))?;
         if !response.status().is_success() {
             return Err(problem(response.status().as_u16(), &Value::Null));
         }
