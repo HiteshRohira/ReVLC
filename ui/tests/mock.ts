@@ -63,6 +63,26 @@ const effects: Json = {
   filters: {},
 };
 let settings: Json = { ...settingsDefaults };
+/** A few of libVLC's options, one of each kind of place and value. */
+const advancedOption = (name: string, label: string, kind: string, value: unknown, more: Json = {}): Json => ({
+  name, label, kind, default: value, module: "core", moduleName: "core", category: 4, subcategory: 401, help: `Help for ${label}.`,
+  min: null, max: null, choices: [], rule: { is: "editable" }, commandLine: false, ...more,
+});
+const advancedOptions = [
+  advancedOption("gain", "Audio gain", "float", 1, { category: 2, subcategory: 201, min: 0, max: 8 }),
+  advancedOption("audio-filter", "Audio filters", "modules", "", { category: 2, subcategory: 203, choices: [["compressor", "Dynamic range compressor"], ["karaoke", "Simple Karaoke filter"]] }),
+  advancedOption("compressor-ratio", "Ratio", "float", 4, { category: 2, subcategory: 203, module: "compressor", moduleName: "Compressor", min: 1, max: 20 }),
+  advancedOption("http-reconnect", "Auto re-connect", "bool", false, { subcategory: 402, module: "http", moduleName: "HTTP(S)" }),
+  advancedOption("ftp-pwd", "FTP password", "password", "anonymous@example.com", { subcategory: 402, module: "ftp", moduleName: "FTP" }),
+  advancedOption("clock-synchro", "Clock synchronisation", "int", -1, { choices: [[-1, "Default"], [0, "Disable"], [1, "Enable"]] }),
+  advancedOption("network-caching", "Network caching (ms)", "int", 1000, { rule: { is: "elsewhere", why: "input" } }),
+  advancedOption("vout", "Video output module", "module", "", { category: 3, subcategory: 302, rule: { is: "fixed", why: "It would take the picture out of ReVLC's window" } }),
+  // Enough for the list to be drawn a screen at a time.
+  ...Array.from({ length: 200 }, (_, i) => advancedOption(`x264-${i}`, `Encoder option ${i}`, "int", i, { category: 5, subcategory: 501 })),
+];
+let advanced = { values: {} as Json, suspended: false, restart: false, reopen: false };
+/** What's remembered for the video playing. */
+let kept: Json = { available: playing, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null };
 const history = [
   { uri: VIDEO, title: "Big Buck Bunny.mp4", position: 120_000, length: 596_000, updated: 1_790_000_000, finished: false, thumb: null },
 ];
@@ -123,6 +143,12 @@ let playlists: Json[] = [
   { id: "p1", name: "Road trip", updated: 1_790_000_000, items: [{ uri: VIDEO, title: "Big Buck Bunny.mp4" }, { uri: SECOND, title: "Sintel.mkv" }] },
 ];
 let nextPlaylist = 2;
+const said = (id: number, level: string, source: string, text: string): Json => ({ id, time: 1_700_000_000_000 + id * 250, level, source, text, count: 1 });
+const log: Json[] = [
+  said(1, "debug", "avcodec decoder", "using ffmpeg Lavc58"),
+  said(2, "warning", "mp4 demux", "STTS table of 1 entries"),
+  said(3, "error", "http access", "cannot open https://me:•••@example.com/a.mp4"),
+];
 let servers: Json[] = [{ url: "ftp://nas.local/films", name: "Films", user: "me" }];
 const station = (id: string, name: string, tags: string[]): Json => ({ id, name, url: `https://radio.example/${id}`, country: "GB", tags, codec: "MP3", bitrate: 128 });
 const directory = [station("s1", "BBC World Service", ["news", "talk"]), station("s2", "Jazz FM", ["jazz"]), station("s3", "Radio Paradise", ["eclectic"])];
@@ -190,11 +216,11 @@ function setState(patch: Json) {
 const handlers: Record<string, (args: Json) => unknown> = {
   snapshot: () =>
     scenario === "engine-error"
-      ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, startFullscreen: false,
+      ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, kept, startFullscreen: false,
           engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [], resume: null } }
       : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
-          titles: [], bookmarks: [], effects, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
+          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
   settings_get: () => {
     if (scenario === "engine-error" || scenario === "settings-error") throw "the playback engine couldn't start";
     return { settings, defaults: settingsDefaults, systemLanguages: ["en"], audioDevices: [["", "System default"]], fonts: ["Arial", "Helvetica Neue"] };
@@ -274,6 +300,28 @@ const handlers: Record<string, (args: Json) => unknown> = {
     favorites = [...favorites.filter((f) => f.id !== s.id), ...(a.on ? [s] : [])];
     return favorites;
   },
+  advanced_options: () => ({ options: advancedOptions, ...advanced }),
+  advanced_set: (a) => {
+    const { [a.name as string]: _, ...rest } = advanced.values;
+    const o = advancedOptions.find((o) => o.name === a.name)!;
+    const value = typeof a.value === "number" ? Math.min((o.max as number | null) ?? Infinity, a.value) : a.value;
+    return (advanced = { ...advanced, values: value === null || value === o.default ? rest : { ...rest, [a.name as string]: value }, restart: true, reopen: true });
+  },
+  advanced_reset: () => (advanced = { ...advanced, values: {}, suspended: false, restart: false }),
+  advanced_reopen: () => (advanced = { ...advanced, reopen: false }),
+  advanced_resume: () => (advanced = { ...advanced, suspended: false }),
+  keep_video_settings: (a) => {
+    kept = { ...kept, on: a.on, volume: a.volume, options: a.options };
+    void push("player://kept", kept);
+  },
+  messages_read: (a) => ({ messages: log.filter((m) => Number(m.id) > Number(a.since) && (a.verbosity === 2 || m.level !== "debug")), last: log.at(-1)?.id ?? 0, note: null }),
+  messages_clear: () => void (log.length = 0),
+  messages_close: () => {},
+  messages_save: () => {},
+  "plugin:dialog|save": (a) => `/media/${(a.options as Json).defaultPath}`,
+  open_with_options: (a) => {
+    if (String(a.options).includes(":sout")) throw "“:sout” can't be used in ReVLC";
+  },
   podcasts_list: () => subscribed,
   podcasts_search: (a) => shows.filter((s) => String(s.title).toLowerCase().includes(String(a.query).toLowerCase())),
   podcasts_import: () => (subscribed = shows.map((s) => ({ ...s, latest: null, episodes: 0 }))),
@@ -344,6 +392,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   set_volume: (a) => setState({ volume: a.volume }),
   set_muted: (a) => setState({ muted: a.muted }),
   set_rate: (a) => setState({ rate: a.rate }),
+  mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
 };
 
@@ -353,9 +402,10 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal", "convert_start", "convert_stop", "hide_cursor",
-  "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
-  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "record_toggle", "resume_at",
+  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
+  "convert_start", "convert_stop", "hide_cursor", "library_remove", "mini_enter", "mini_exit", "mini_fit", "navigate", "network_leave", "next", "next_frame",
+  "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index", "playlist_clear", "playlist_move", "playlist_remove", "playlist_save",
+  "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "record_toggle", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",

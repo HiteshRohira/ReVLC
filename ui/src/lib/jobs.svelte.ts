@@ -93,6 +93,7 @@ class Jobs {
   streams = $state<Stream[]>([]);
   /** When the recording of what's playing began, in Unix ms. */
   recordingSince = $state<number | null>(null);
+  readonly streaming = $derived(this.streams.filter((s) => s.state === "starting" || s.state === "running"));
   /** Files dropped on the window while the Convert dialog is open. */
   dropped = $state<string[]>([]);
 

@@ -9,12 +9,11 @@
   let { controlsHidden }: { controlsHidden: boolean } = $props();
   const failed = $derived(jobs.unseen.some((j) => j.state === "failed"));
   const percent = $derived(jobs.running?.progress != null ? ` ${Math.floor(jobs.running.progress * 100)}%` : "");
-  const streaming = $derived(jobs.streams.filter((s) => s.state === "starting" || s.state === "running"));
-  const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
+    const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
 </script>
 
-{#if streaming.length}
-  <button class="pill" data-tip="Show streams" onclick={() => (ui.dialog = "streams")}><Cast size={13} />{streaming.length > 1 ? `${streaming.length} streams` : "Streaming"}</button>
+{#if jobs.streaming.length}
+  <button class="pill" data-tip="Show streams" onclick={() => (ui.dialog = "streams")}><Cast size={13} />{jobs.streaming.length > 1 ? `${jobs.streaming.length} streams` : "Streaming"}</button>
 {/if}
 {#if controlsHidden}<!-- Only streams. -->
 {:else if jobs.running || jobs.waiting}
