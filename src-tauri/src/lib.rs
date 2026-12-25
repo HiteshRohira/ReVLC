@@ -2079,8 +2079,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // The last media that got past its start. Some broken files end
     // without an error, having played nothing.
     let mut played = None;
-    // The media whose streams are known, and whether libVLC could use any:
-    // it only selects one it has a decoder for. With none, the media still
+    // The media whose streams are known, and whether libVLC could play any:
+    // it only selects a sound or picture it has a decoder for. With none, the media still
     // ends without an error, and its clock may have moved.
     let mut streams: Option<(u64, bool)> = None;
     // How far the current media got (its generation and time), from the
@@ -2145,7 +2145,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         for e in batch.iter().filter(|e| e.generation == generation) {
             match e.kind {
                 EventKind::EsAdded if streams.is_none_or(|s| s.0 != generation) => streams = Some((generation, false)),
-                EventKind::EsSelected => streams = streams.map(|(g, used)| (g, used || g == generation)),
+                EventKind::EsSelected if e.plays => streams = streams.map(|(g, used)| (g, used || g == generation)),
                 _ => {}
             }
         }
@@ -6939,9 +6939,10 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().len() == 2));
         assert_eq!(notices(), 0);
 
-        // Time passes, but its only stream is never selected.
-        mock.send_event(EventKind::EsSelected, 100.0, -1);
+        // Time passes, but only a subtitle is ever selected.
         mock.send_event(EventKind::EsAdded, 100.0, -1);
+        let subtitle = EngineEvent { kind: EventKind::EsSelected, generation: mock.generation(), at: Instant::now(), cache: 100.0, time: -1, plays: false };
+        mock.tx.lock().unwrap().as_ref().unwrap().send(subtitle).unwrap();
         mock.time.store(40, Ordering::Release);
         mock.send_event(EventKind::TimeChanged, 100.0, 40);
         mock.send_event(EventKind::EndReached, 100.0, -1);

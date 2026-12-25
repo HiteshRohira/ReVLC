@@ -59,6 +59,9 @@ pub struct EngineEvent {
     pub cache: f32,
     /// The new time in ms, for [`EventKind::TimeChanged`]; -1 otherwise.
     pub time: i64,
+    /// For [`EventKind::EsSelected`]: it's a sound or picture track, not a
+    /// subtitle, and wasn't turned off.
+    pub plays: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1052,6 +1055,7 @@ pub mod mock {
                     at: Instant::now(),
                     cache,
                     time,
+                    plays: kind == EventKind::EsSelected,
                 });
             }
         }
