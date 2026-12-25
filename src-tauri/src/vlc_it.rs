@@ -943,6 +943,7 @@ fn vlc_it_jobs_ignore_the_advanced_settings() {
         crate::advanced::load_engine(&dir, None, &["--no-audio".to_string()], &[], &Default::default(), &[]).unwrap()
     };
     let vlc = load(r#"{"start-time":4.0,"stop-time":5.0,"start-paused":true,"rate":3.0,"input-repeat":2,"video-filter":"invert","sout-x264-keyint":1}"#);
+    vlc.set_gtk_surface(Frames::default());
     // They do hold for what's watched, or this shows nothing.
     vlc.open(many_tracks().to_str().unwrap(), &[], true, &[]).unwrap();
     wait("a paused start", 5, || (vlc.state() == State::Paused).then_some(()));
