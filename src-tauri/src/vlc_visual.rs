@@ -228,7 +228,7 @@ impl VlcEngine {
         };
         let size = self.visual_window_size();
         // The OpenGL ones can't follow the window's size, so they're started
-        // again once it has settled. A minimised window has no size.
+        // again once it has settled. A minimised window has none.
         let resized = size.is_some_and(|size| want.uses_opengl() && state.size != size && state.seen == size);
         state.seen = size.unwrap_or(state.seen);
         // One that started with the media can find the window still taken.
@@ -324,14 +324,22 @@ impl VlcEngine {
         self.visual.on.load(Ordering::Acquire) || (self.visual.lingering.load(Ordering::Acquire) && self.visualiser_running())
     }
 
-    /// The window's size, unless it has none: it's minimised.
+    /// The window's size, unless it's minimised: Windows then makes it as
+    /// small as a title bar.
     #[cfg(windows)]
     fn visual_window_size(&self) -> Option<(i32, i32)> {
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetClientRect, IsIconic};
+        let hwnd = self.visual.hwnd.load(Ordering::Relaxed) as HWND;
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: a window that has gone just makes the call fail.
-        unsafe { GetClientRect(self.visual.hwnd.load(Ordering::Relaxed) as _, &mut rect) };
+        unsafe {
+            GetClientRect(hwnd, &mut rect);
+            // Asked last, so a size from while it was being minimised isn't used.
+            if IsIconic(GetAncestor(hwnd, GA_ROOT)) != 0 {
+                return None;
+            }
+        }
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         (width > 0 && height > 0).then_some((width, height))
     }
