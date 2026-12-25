@@ -2,7 +2,7 @@
 //! JSON in the app's data directory.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -135,7 +135,7 @@ impl History {
 
     /// Thumbnail for the library grid (a fixed frame, not the resume point).
     pub fn library_thumb_path(&self, uri: &str) -> PathBuf {
-        self.thumbs.join(format!("lib-{}", thumb_name(uri)))
+        library_thumb_path_in(&self.thumbs, uri)
     }
 
     fn find(&mut self, uri: &str) -> Option<&mut Entry> {
@@ -296,6 +296,10 @@ impl History {
             })
             .collect()
     }
+}
+
+pub fn library_thumb_path_in(thumbs: &Path, uri: &str) -> PathBuf {
+    thumbs.join(format!("lib-{}", thumb_name(uri)))
 }
 
 fn thumb_name(uri: &str) -> String {
