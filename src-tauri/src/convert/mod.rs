@@ -365,7 +365,7 @@ fn expected_size(profile: &Profile, item: &Item, length: i64) -> Option<u64> {
 /// Milliseconds left at the pace so far. Not in the first moments, when
 /// opening the source counts for more than converting it.
 fn time_left(elapsed: Duration, done: f64) -> Option<u64> {
-    (elapsed >= Duration::from_secs(2) && done > 0.005).then(|| (elapsed.as_millis() as f64 * (1.0 - done) / done) as u64)
+    (elapsed >= Duration::from_secs(2) && done > 0.005).then_some((elapsed.as_millis() as f64 * (1.0 - done) / done) as u64)
 }
 
 struct Job {
