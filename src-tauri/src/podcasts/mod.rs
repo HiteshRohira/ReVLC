@@ -467,7 +467,9 @@ pub(crate) async fn podcast_refresh(player: Player, url: String, force: bool) ->
         return Ok(false);
     }
     let core = player.shared()?.clone();
-    let (changed, show) = refresh(cache_dir(&core).to_path_buf(), url.clone()).await?;
+    // The user picked a show here, rather than typing its address.
+    let offline = |e| if e == OFFLINE { "Couldn't reach the podcast's server. Check your internet connection".into() } else { e };
+    let (changed, show) = refresh(cache_dir(&core).to_path_buf(), url.clone()).await.map_err(offline)?;
     checked().insert(url, Instant::now());
     blocking(move || subscriptions(&core).update(&show)).await??;
     Ok(changed)

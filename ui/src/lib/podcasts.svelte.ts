@@ -53,8 +53,10 @@ class Podcasts {
   /** Null until they've been read. */
   shows = $state.raw<Subscription[] | null>(null);
   refreshing = $state(false);
-  /** The shows that couldn't be refreshed, by name. */
-  failed = $state.raw<string[]>([]);
+  /** The feeds the last refresh couldn't fetch. */
+  #failed = $state.raw<string[]>([]);
+  /** Their shows' names, those still subscribed to. */
+  failed = $derived((this.shows ?? []).filter((s) => this.#failed.includes(s.url)).map((s) => s.title));
   /** Episodes picked to play one after another. */
   queue = $state.raw<Episode[]>([]);
 
@@ -77,13 +79,13 @@ class Podcasts {
         try {
           if (await invoke<boolean>("podcast_refresh", { url: show.url, force })) await this.load();
         } catch {
-          failed.push(show.title);
+          failed.push(show.url);
         }
       }
     };
     await Promise.all(Array.from({ length: AT_ONCE }, worker));
     if (run !== this.#run) return;
-    this.failed = failed;
+    this.#failed = failed;
     this.refreshing = false;
   }
 

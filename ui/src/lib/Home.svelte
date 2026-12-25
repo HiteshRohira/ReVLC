@@ -139,7 +139,7 @@
       <button class="nv" class:on={view === "radio"} aria-current={view === "radio" ? "page" : undefined} onclick={() => (ui.homeView = "radio")}>
         <Radio size={17} />Internet radio
       </button>
-      <button class="nv" class:on={view === "podcasts"} aria-current={view === "podcasts" ? "page" : undefined} onclick={() => (ui.homeView = "podcasts")}>
+      <button class="nv" class:on={view === "podcasts"} aria-current={view === "podcasts" ? "page" : undefined} onclick={() => (view === "podcasts" ? ui.podcastsPicked++ : (ui.homeView = "podcasts"))}>
         <Podcast size={17} />Podcasts
       </button>
       <h6>Streams</h6>
@@ -235,6 +235,8 @@
     inset: 0;
     display: grid;
     grid-template-columns: 220px 1fr;
+    /* No taller than the window, whatever is in it. */
+    grid-template-rows: minmax(0, 1fr);
     background: var(--bg);
   }
   aside {
@@ -245,6 +247,14 @@
     background: var(--sidebar);
     border-right: 1px solid var(--border);
   }
+  /* Scrolls in a small window, with Settings staying in view. The padding is
+     room for the focus outline, and for the scrollbar. */
+  nav {
+    min-height: 0;
+    margin: -4px -12px 0;
+    padding: 4px 12px;
+    overflow-y: auto;
+  }
   /* Below the title strip, with no traffic lights to clear. */
   :global([data-platform="windows"]) .home {
     top: 36px;
@@ -253,6 +263,8 @@
     padding-top: 16px;
   }
   .appearance {
+    flex: none;
+    margin-top: 6px;
     display: flex;
     align-items: center;
     gap: 4px;

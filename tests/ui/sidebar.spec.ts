@@ -181,3 +181,29 @@ test("an unreachable radio directory says so and can be tried again", async ({ p
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("list", { name: "Stations", exact: true }).getByRole("listitem")).toHaveCount(3);
 });
+
+test("everything can be reached in a minimum-size window", async ({ page }) => {
+  await page.setViewportSize({ width: 720, height: 450 });
+  await open(page, "home");
+  const bottom = async (of: import("@playwright/test").Locator) => {
+    const box = (await of.boundingBox())!;
+    return box.y + box.height;
+  };
+  expect(await bottom(page.locator("main"))).toBeLessThanOrEqual(450);
+  expect(await bottom(page.locator("aside").getByRole("button", { name: "Settings" }))).toBeLessThanOrEqual(450);
+  // The sidebar's list scrolls to its last entry, clear of Settings below it.
+  const last = section(page, "Capture device…");
+  await last.scrollIntoViewIfNeeded();
+  expect(await bottom(last)).toBeLessThanOrEqual((await page.locator("aside").getByRole("button", { name: "Settings" }).boundingBox())!.y);
+
+  await section(page, "Podcasts").click();
+  await page.getByRole("textbox", { name: "Search podcasts" }).fill("space");
+  await page.getByRole("textbox", { name: "Search podcasts" }).press("Enter");
+  await page.getByRole("button", { name: "Space Hour", exact: true }).click();
+  await page.getByRole("textbox", { name: "Search episodes" }).fill("episode 100");
+  const episode = page.getByRole("button", { name: /^Episode 100 / });
+  await expect(page.getByRole("button", { name: "Play these" })).toBeVisible();
+  await page.locator("main .scroll").evaluate((e) => e.scrollTo(0, e.scrollHeight));
+  await expect(episode).toBeVisible();
+  expect(await bottom(episode)).toBeLessThanOrEqual(450);
+});
