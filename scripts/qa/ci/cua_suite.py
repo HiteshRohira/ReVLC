@@ -306,6 +306,11 @@ def cua(tool, args, shot=None, timeout=60, retry=True):
     except RuntimeError as err:
         message = str(err)
         low = message.lower()
+        # The click or key did arrive; Cua only couldn't give focus back to
+        # the window that had it. The check that follows sees whether it worked.
+        if "the input was sent" in low and "focus could not be restored" in low:
+            print(f"  (Cua couldn't restore focus after {tool})", flush=True)
+            return {}
         if retry and "session has ended" in low:
             try:
                 _cua_client.call_mcp("start_session", {}) if not _cua_client.use_cli else _cua_cli("start_session", {})
