@@ -4,7 +4,7 @@
 
   // Stays while the controls hide: recording is easy to forget. Its place
   // is under the title, where nothing else is.
-  let { since }: { since: number } = $props();
+  let { since, mini = false }: { since: number; mini?: boolean } = $props();
 
   let now = $state(Date.now());
   $effect(() => {
@@ -14,7 +14,7 @@
   const time = $derived(formatTime(Math.max(0, now - since)));
 </script>
 
-<button class="badge tnum" data-tip="Stop recording (Shift+R)" aria-label="Recording, {time}. Stop" onclick={() => jobs.record()}><span></span>REC {time}</button>
+<button class="badge tnum" class:mini data-tip="Stop recording (Shift+R)" aria-label="Recording, {time}. Stop" onclick={() => jobs.record()}><span></span>REC {time}</button>
 
 <style>
   .badge {
@@ -32,6 +32,13 @@
     font-size: 12px;
     font-weight: 600;
     z-index: 3;
+  }
+  /* In the mini player's row of them. */
+  .mini {
+    position: static;
+    height: 22px;
+    padding: 0 8px;
+    font-size: 11px;
   }
   span {
     width: 8px;

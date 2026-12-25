@@ -251,10 +251,9 @@ impl Streams {
     }
 
     fn follow(&self, shared: &Shared, engine: &dyn Engine, id: u64, item: &Item, plan: &Plan, options: &[String]) -> Result<(), String> {
-        let mut all = item.options.clone();
-        all.extend_from_slice(options);
+        let mut all = [options, &item.options].concat();
         all.push(sout::option(&plan.modules()));
-        engine.open(&item.uri, &all, true)?;
+        engine.open(&item.uri, &all, true, &[])?;
         let mut running = false;
         while !self.stopping(id, Duration::from_millis(200)) {
             match engine.state() {

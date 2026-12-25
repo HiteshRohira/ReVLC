@@ -59,7 +59,7 @@ pub async fn record_toggle(app: tauri::AppHandle, player: Player) -> Res {
 }
 
 impl Recorder {
-    fn is_on(&self) -> bool {
+    pub fn is_on(&self) -> bool {
         self.now.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| n.on)
     }
 }
