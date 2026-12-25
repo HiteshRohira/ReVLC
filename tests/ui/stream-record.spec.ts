@@ -1,7 +1,7 @@
 import { calls, expect, open, test } from "./fixtures";
 import type { Page } from "@playwright/test";
 
-const record = (page: Page, since: number | null) => page.evaluate((since) => window.__mock.emit("record://state", { since }), since);
+const record = (page: Page, since: number | null) => page.evaluate((since) => window.__mock.emit("record://state", { on: since !== null, since }), since);
 
 test("records what's playing", async ({ page }) => {
   await open(page, "playing");
@@ -11,6 +11,9 @@ test("records what's playing", async ({ page }) => {
   await page.keyboard.press("Shift+R");
   expect(await calls(page, "record_toggle")).toHaveLength(1);
 
+  // Until it really begins, there's no time.
+  await page.evaluate(() => window.__mock.emit("record://state", { on: true, since: null }));
+  await expect(page.getByRole("button", { name: "Waiting to record. Stop" })).toHaveText("Waiting…");
   await record(page, Date.now() - 65_000);
   await expect(button).toHaveAttribute("aria-pressed", "true");
   // The badge shows the time, and stops the recording.

@@ -128,8 +128,8 @@
         </button>
       </div>
       <div class="grp">
-        <button class="icon record" class:on={jobs.recordingSince !== null} data-tip="{jobs.recordingSince !== null ? 'Stop recording' : 'Record'} (Shift+R)"
-          aria-label="Record" aria-pressed={jobs.recordingSince !== null} onclick={() => jobs.record()}><span></span></button>
+        <button class="icon record" class:on={jobs.recording.on} data-tip="{jobs.recording.on ? 'Stop recording' : 'Record'} (Shift+R)"
+          aria-label="Record" aria-pressed={jobs.recording.on} onclick={() => jobs.record()}><span></span></button>
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>

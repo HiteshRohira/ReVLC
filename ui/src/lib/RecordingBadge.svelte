@@ -3,18 +3,20 @@
   import { formatTime } from "./player.svelte";
 
   // Stays while the controls hide: recording is easy to forget. Its place
-  // is under the title, where nothing else is.
-  let { since, mini = false }: { since: number; mini?: boolean } = $props();
+  // is under the title, where nothing else is. Most videos can only be
+  // recorded from their next keyframe, some seconds on: it waits for that.
+  let { since, mini = false }: { since: number | null; mini?: boolean } = $props();
 
   let now = $state(Date.now());
   $effect(() => {
     const timer = setInterval(() => (now = Date.now()), 500);
     return () => clearInterval(timer);
   });
-  const time = $derived(formatTime(Math.max(0, now - since)));
+  const time = $derived(since === null ? null : formatTime(Math.max(0, now - since)));
 </script>
 
-<button class="badge tnum" class:mini data-tip="Stop recording (Shift+R)" aria-label="Recording, {time}. Stop" onclick={() => jobs.record()}><span></span>REC {time}</button>
+<button class="badge tnum" class:mini class:waiting={time === null} data-tip={time === null ? "Recording begins in a moment, where the video allows it. Click to stop" : "Stop recording (Shift+R)"}
+  aria-label={time === null ? "Waiting to record. Stop" : `Recording, ${time}. Stop`} onclick={() => jobs.record()}><span></span>{time === null ? "Waiting…" : `REC ${time}`}</button>
 
 <style>
   .badge {
@@ -46,6 +48,11 @@
     border-radius: 50%;
     background: #ff453a;
     animation: blink 1.6s ease-in-out infinite;
+  }
+  .waiting span {
+    background: none;
+    border: 2px solid #ff453a;
+    animation: none;
   }
   @keyframes blink {
     50% {

@@ -91,8 +91,8 @@ export const MANY_AUDIO: Container[] = ["mp4", "mov", "mkv", "ts"];
 class Jobs {
   list = $state<Job[]>([]);
   streams = $state<Stream[]>([]);
-  /** When the recording of what's playing began, in Unix ms. */
-  recordingSince = $state<number | null>(null);
+  /** Whether what's playing is being recorded, and since when in Unix ms: `null` until it begins. */
+  recording = $state<{ on: boolean; since: number | null }>({ on: false, since: null });
   readonly streaming = $derived(this.streams.filter((s) => s.state === "starting" || s.state === "running"));
   /** Files dropped on the window while the Convert dialog is open. */
   dropped = $state<string[]>([]);
@@ -108,7 +108,7 @@ class Jobs {
   async start() {
     invoke<Job[]>("convert_jobs").then((list) => (this.list = list ?? [])).catch(() => {});
     invoke<Stream[]>("stream_list").then((list) => (this.streams = list ?? [])).catch(() => {});
-    const offs = await Promise.all([this.#jobs(), this.#streams(), listen<{ since: number | null }>("record://state", (e) => (this.recordingSince = e.payload.since))]);
+    const offs = await Promise.all([this.#jobs(), this.#streams(), listen<typeof this.recording>("record://state", (e) => (this.recording = e.payload))]);
     return () => offs.forEach((off) => off());
   }
 

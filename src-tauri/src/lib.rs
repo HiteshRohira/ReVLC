@@ -4542,6 +4542,7 @@ fn close_player(app: &AppHandle, shared: &Arc<Shared>, label: &str) -> bool {
         // Stopping waits for libVLC, and releasing the player for its video
         // output, which may need the main thread: not from here.
         thread::spawn(move || {
+            record::finish(&session);
             session.leave_network();
             session.shutdown();
             // Only now that nothing draws into it can the video view go.
@@ -4572,6 +4573,11 @@ fn close_player(app: &AppHandle, shared: &Arc<Shared>, label: &str) -> bool {
 /// registry and saves where its player got to. Returns its session, to shut
 /// down, and whether it was the last window.
 fn forget_player(shared: &Shared, label: &str) -> (Option<Arc<Session>>, bool) {
+    // While it's still one of the sessions: the quit, which comes next for
+    // the last window, only sees those.
+    if let Some(session) = shared.session(label) {
+        record::stop(&session);
+    }
     let (session, last) = {
         let mut registry = shared.registry();
         (registry.sessions.remove(label), registry.windows.close(label))
@@ -6465,6 +6471,37 @@ mod tests {
         assert!(shared.sessions().is_empty());
         assert_eq!(shared.history().resume_point(&uri), Some(52_000));
         assert_eq!(mock.stops.load(Ordering::Acquire), 0, "stopping waits for libVLC, so it's left to another thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recordings_are_saved_however_they_end() {
+        let (shared, _, _, dir) = test_shared("recordings");
+        let folder = dir.join("Movies");
+        std::fs::create_dir_all(&folder).unwrap();
+        let begin = |name: &str| {
+            let (session, mock, _) = playing_window(&shared, &dir, name, 1_000);
+            record::start(&session, folder.clone()).unwrap();
+            // Paused for so long that it looks left behind by a crash.
+            let hidden = mock.recording.lock().unwrap().as_ref().unwrap().0.clone();
+            let file = std::fs::File::create(hidden.join("vlc-record.ts")).unwrap();
+            file.set_len(100_000).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+            (session, mock, hidden)
+        };
+        let saved = |name: &str| std::fs::read_dir(&folder).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(&format!("-{name}.ts")));
+        let (one, mock, hidden) = begin("one.mp4");
+        // Another window's recording begins, and leaves the first alone.
+        let (two, other, _) = begin("two.mp4");
+        assert!(hidden.join("vlc-record.ts").exists());
+        // What it recorded goes, and libVLC never says that it's over.
+        mock.generation.fetch_add(1, Ordering::AcqRel);
+        assert!(wait_until(Duration::from_secs(3), || !one.recorder.is_on()) && saved("one"));
+        // Closing its window ends the other, before the app quits.
+        forget_player(&shared, &two.label);
+        assert_eq!(other.record_stops.load(Ordering::Acquire), 1);
+        other.recording.lock().unwrap().as_ref().unwrap().1.report(false);
+        assert!(wait_until(Duration::from_secs(3), || !two.recorder.is_on()) && saved("two"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

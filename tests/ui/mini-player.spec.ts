@@ -72,7 +72,7 @@ test("what needs more room leaves the mini player first", async ({ page }, info)
   // On macOS the menu bar takes the keys.
   const mac = isMacProject(info.project.name);
   const pick = (id: string, keys: string) => (mac ? page.evaluate((id) => window.__mock.emit("menu://action", id), id) : page.keyboard.press(keys));
-  await pick("miniPlayer", "Shift+Control+M");
+  await pick("miniPlayer", "Shift+Control+P");
   await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
   await pick("messages", "Control+M");
   await expect(page.getByRole("region", { name: "Messages" })).toBeVisible();
@@ -110,7 +110,7 @@ test("a recording and a stream stay in sight in the mini player", async ({ page 
   await expect(mini).toBeVisible();
   await page.setViewportSize({ width: 208, height: 117 });
   await page.evaluate(() => {
-    window.__mock.emit("record://state", { since: Date.now() - 3_725_000 });
+    window.__mock.emit("record://state", { on: true, since: Date.now() - 3_725_000 });
     window.__mock.emit("stream://changed", [{
       id: 1, title: "Big Buck Bunny", method: "http", state: "running", url: "http://192.168.1.20:8080/", local: "http://127.0.0.1:8080/", address: null, since: 0, error: null,
     }]);

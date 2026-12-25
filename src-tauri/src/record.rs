@@ -3,10 +3,11 @@
 //! folder next to where it's saved, and gets its name when it's complete.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{TryRecvError, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-
+use crate::container;
 use crate::convert::files;
 use crate::engine::{Recording, State};
 use crate::{Player, Res, Session, off_main, unix_ms};
@@ -17,6 +18,14 @@ const SPARE_SPACE: u64 = 100_000_000;
 /// libVLC holds back the start of a recording, to know all its tracks, for
 /// up to 30 s or 20 MB. No file after this long means it can't be recorded.
 const FILE_WITHIN: Duration = Duration::from_secs(45);
+/// libVLC says when a recording is over, unless it never got to it or what
+/// was playing ended just before. Long enough for it to finish the file.
+const SAID_WITHIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
+/// How far libVLC reads ahead of what's on screen: what it records is that.
+const READ_AHEAD_MS: i64 = 1400;
+/// One without a length is empty. Bigger ones are kept all the same: not
+/// every format says how long it is.
+const EMPTY_BELOW: u64 = 64 * 1024;
 
 /// A window's recording.
 #[derive(Default)]
@@ -31,15 +40,35 @@ struct Now {
     /// Whether it's still going; kept afterwards for `dir`, which has to
     /// stay the same for as long as the media is open.
     on: bool,
+    /// Whether it was asked to end.
+    stopping: bool,
 }
 
-/// How many recordings aren't saved yet, in any window.
-static UNSAVED: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// The folders of recordings that aren't saved yet, in any window.
+static UNSAVED: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
 /// Waits for recordings to be saved, as the app quits.
 pub fn wait_saved(at_most: Duration) {
     let unsaved = UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = UNSAVED.1.wait_timeout_while(unsaved, at_most, |n| *n > 0);
+    let _ = UNSAVED.1.wait_timeout_while(unsaved, at_most, |dirs| !dirs.is_empty());
+}
+
+/// Asks for a window's recording to end, if there is one. Doesn't wait.
+pub fn stop(session: &Session) {
+    if let Some(now) = session.recorder.now().as_mut() {
+        now.stopping = true;
+    }
+    session.engine.record_stop();
+}
+
+/// Ends a window's recording and waits a moment for it to be saved: before
+/// its player is taken down, which can need the main thread, while that
+/// waits for the recording as the app quits.
+pub fn finish(session: &Session) {
+    stop(session);
+    let Some(dir) = session.recorder.now().as_ref().map(|n| n.dir.clone()) else { return };
+    let unsaved = UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = UNSAVED.1.wait_timeout_while(unsaved, Duration::from_secs(3), |dirs| dirs.contains(&dir));
 }
 
 /// Starts recording, or ends the recording there is.
@@ -49,7 +78,7 @@ pub async fn record_toggle(app: tauri::AppHandle, player: Player) -> Res {
     let session = player.core()?.clone();
     off_main(player, move |core| {
         if core.recorder.is_on() {
-            core.engine.record_stop();
+            stop(core);
             return Ok(());
         }
         let folder = Some(core.settings().record_path.clone()).filter(|p| !p.is_empty()).map_or(videos, PathBuf::from);
@@ -59,12 +88,22 @@ pub async fn record_toggle(app: tauri::AppHandle, player: Player) -> Res {
 }
 
 impl Recorder {
+    fn now(&self) -> MutexGuard<'_, Option<Now>> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn is_on(&self) -> bool {
-        self.now.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| n.on)
+        self.now().as_ref().is_some_and(|n| n.on)
     }
 }
 
-fn start(session: &Arc<Session>, folder: PathBuf) -> Res {
+/// Tells the window whether it's recording, and since when: not yet while
+/// `since` is `None`.
+fn show(session: &Session, on: bool, since: Option<u64>) {
+    session.emit("record://state", serde_json::json!({ "on": on, "since": since }));
+}
+
+pub fn start(session: &Arc<Session>, folder: PathBuf) -> Res {
     if !matches!(session.engine.state(), State::Playing | State::Paused | State::Buffering) {
         return Err("Play something to record it".into());
     }
@@ -74,7 +113,7 @@ fn start(session: &Arc<Session>, folder: PathBuf) -> Res {
     }
     recover(&folder);
     let title = files::safe_name(crate::convert::stem_of(&session.current_title()));
-    let mut now = session.recorder.now.lock().unwrap_or_else(|e| e.into_inner());
+    let mut now = session.recorder.now();
     if now.as_ref().is_some_and(|n| n.on) {
         return Ok(());
     }
@@ -83,65 +122,122 @@ fn start(session: &Arc<Session>, folder: PathBuf) -> Res {
         .take()
         .filter(|n| n.generation == generation)
         .map_or_else(|| folder.join(format!("{FOLDER}{}", uuid::Uuid::new_v4().simple())), |n| n.dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Can't record in {}: {e}", folder.display()))?;
-    let recording = session.engine.record_start(&dir).inspect_err(|_| {
-        let _ = std::fs::remove_dir(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Can't record in {}: {e}", dir.parent().unwrap_or(&dir).display()))?;
+    let kept = made(&dir, &[]).into_iter().map(|(_, path)| path).collect();
+    let work = Work { generation, uri: session.current_uri(), from: session.engine.time(), dir, kept, folder, title };
+    UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner()).push(work.dir.clone());
+    let recording = session.engine.record_start(&work.dir).inspect_err(|_| {
+        let _ = std::fs::remove_dir(&work.dir);
+        saved(&work.dir);
     })?;
-    *now = Some(Now { generation, dir: dir.clone(), on: true });
+    *now = Some(Now { generation, dir: work.dir.clone(), on: true, stopping: false });
     drop(now);
-    *UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    session.emit("record://state", serde_json::json!({ "since": unix_ms() }));
+    show(session, true, None);
     let session = session.clone();
     std::thread::spawn(move || {
-        follow(&session, &recording, &dir, &title);
-        *UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        UNSAVED.1.notify_all();
+        follow(&session, &recording, &work);
+        saved(&work.dir);
     });
     Ok(())
 }
 
+/// Takes `dir` off the ones to wait for.
+fn saved(dir: &Path) {
+    UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
+    UNSAVED.1.notify_all();
+}
+
+/// One recording.
+struct Work {
+    generation: u64,
+    uri: Option<String>,
+    /// Where the video was, in ms.
+    from: i64,
+    /// libVLC's hidden folder, and what's in it from before: recordings that
+    /// couldn't be moved.
+    dir: PathBuf,
+    kept: Vec<PathBuf>,
+    /// Where it's to be saved.
+    folder: PathBuf,
+    title: String,
+}
+
+/// Where in the video the recording begins, on screen: libVLC leaves out
+/// what comes before the first keyframe it reads. `None` when that's at
+/// once, or can't be told.
+fn begins(uri: &str, from: i64) -> Option<i64> {
+    let media = container::index_video_uri(uri).ok()?;
+    let keyframes = &media.video_tracks.first()?.keyframes;
+    keyframes.iter().map(|k| k.pts_ms - READ_AHEAD_MS).find(|&at| at >= from)
+}
+
 /// Waits for the recording to end, however it does, then saves it.
-fn follow(session: &Session, recording: &Recording, dir: &Path, title: &str) {
+fn follow(session: &Session, recording: &Recording, work: &Work) {
+    let Work { dir, folder, .. } = work;
     let started = Instant::now();
-    let name = format!("revlc-record-{}-{title}", stamp(&local_time()));
+    let name = format!("revlc-record-{}-{}", stamp(&local_time()), work.title);
     let mut problem = None;
-    while !recording.over(Duration::from_secs(1)) {
-        if problem.is_some() {
+    // Not known yet, or where the video has to be for it to have begun.
+    let (tell, told) = channel();
+    let mut begins_at = None;
+    let mut begun = false;
+    let mut ending: Option<Instant> = None;
+    let (uri, from) = (work.uri.clone(), work.from);
+    std::thread::spawn(move || {
+        let _ = tell.send(begins(&uri?, from));
+        Some(())
+    });
+    while !recording.over(Duration::from_millis(250)) {
+        let state = session.engine.state();
+        let file = !made(dir, &work.kept).is_empty();
+        if !begun {
+            match told.try_recv() {
+                Ok(at) => begins_at = Some(at.unwrap_or(i64::MIN)),
+                Err(TryRecvError::Disconnected) if begins_at.is_none() => begins_at = Some(i64::MIN),
+                Err(_) => {}
+            }
+            begun = file || begins_at.is_some_and(|at| session.engine.time() >= at);
+            if begun {
+                show(session, true, Some(unix_ms()));
+            }
+        }
+        // What was recorded is gone, or it was asked to end: if libVLC
+        // doesn't say it's over, it won't any more.
+        let playing = matches!(state, State::Opening | State::Buffering | State::Playing | State::Paused);
+        let stopping = session.recorder.now().as_ref().is_some_and(|n| n.stopping);
+        if stopping || !playing || session.engine.generation() != work.generation {
+            if ending.get_or_insert_with(Instant::now).elapsed() > SAID_WITHIN {
+                session.engine.record_stop();
+                break;
+            }
             continue;
         }
+        ending = None;
         problem = if files::free_space(dir).is_some_and(|free| free < SPARE_SPACE / 2) {
             Some("The disk is full, so the recording stopped")
-        } else if started.elapsed() > FILE_WITHIN && session.engine.state() == State::Playing && biggest(dir).is_none() {
+        } else if started.elapsed() > FILE_WITHIN && state == State::Playing && !file {
             Some("This can't be recorded")
         } else {
             None
         };
         if problem.is_some() {
-            session.engine.record_stop();
+            stop(session);
         }
     }
-    // Next to the hidden folder, wherever the setting points by now.
-    let folder = dir.parent().unwrap_or(dir);
-    let saved = biggest(dir).map(|file| {
-        let ext = file.extension().map_or_else(|| "ts".into(), |e| e.to_string_lossy().into_owned());
-        files::place(&file, folder, &name, &ext)
-    });
-    // Kept if the file couldn't be moved, so nothing is lost.
-    if !matches!(saved, Some(Err(_))) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    if let Some(now) = session.recorder.now.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    let result = save(work, &name);
+    if let Some(now) = session.recorder.now().as_mut() {
         now.on = false;
     }
-    session.emit("record://state", serde_json::json!({ "since": null }));
+    show(session, false, None);
     if let Some(problem) = problem {
         session.notice("error", problem);
     }
-    match saved {
-        Some(Ok(path)) => session.notice(
-            "info",
-            format!("Recording saved: {} in {}", name_of(&path), name_of(folder)),
-        ),
+    match result {
+        Some(Ok(path)) if is_empty(session, &path) => {
+            let _ = std::fs::remove_file(&path);
+            session.notice("error", "Nothing was recorded: it was stopped before the recording could begin. This video can only be recorded from certain points.");
+        }
+        Some(Ok(path)) => session.notice("info", format!("Recording saved: {} in {}", name_of(&path), name_of(path.parent().unwrap_or(folder)))),
         Some(Err(e)) => session.notice("error", format!("The recording is in {}: {e}", dir.display())),
         None if problem.is_some() => {}
         None if started.elapsed() < Duration::from_secs(5) => session.notice("error", "Nothing was recorded: it was too short"),
@@ -149,35 +245,75 @@ fn follow(session: &Session, recording: &Recording, dir: &Path, title: &str) {
     }
 }
 
+/// Gives the recording its name, in the folder it's for or, if it can't go
+/// there, next to the hidden one. It's left where it is if neither works.
+fn save(work: &Work, name: &str) -> Option<Result<PathBuf, String>> {
+    let Work { dir, kept, folder, .. } = work;
+    let result = made(dir, kept).pop().map(|(_, file)| {
+        let place = |folder: &Path| files::place(&file, folder, name, &extension(&file));
+        place(folder).or_else(|e| dir.parent().filter(|p| p != folder).map_or(Err(e), place))
+    });
+    if !matches!(result, Some(Err(_))) {
+        for (_, file) in list(dir).into_iter().filter(|(_, file)| !kept.contains(file)) {
+            let _ = std::fs::remove_file(file);
+        }
+        // Stays if something from before is in it.
+        let _ = std::fs::remove_dir(dir);
+    }
+    result
+}
+
+/// Whether there's nothing in a recording but the start of a file: it was
+/// stopped before the first keyframe.
+fn is_empty(session: &Session, path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.len() < EMPTY_BELOW) && session.engine.inspect(&path.to_string_lossy(), &[], 3000, &|| false).is_ok_and(|(length, _)| length == 0)
+}
+
+fn extension(file: &Path) -> String {
+    file.extension().map_or_else(|| "ts".into(), |e| e.to_string_lossy().into_owned())
+}
+
 fn name_of(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
-/// The recording in libVLC's folder: the biggest file, since a container
-/// it tried first can leave an empty one.
-fn biggest(dir: &Path) -> Option<PathBuf> {
-    let files = std::fs::read_dir(dir).ok()?.flatten();
-    files.filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file() && m.len() > 0)?.len(), e.path()))).max().map(|(_, path)| path)
+/// The files in `dir` and their sizes, the biggest last.
+fn list(dir: &Path) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    // The path's own size: Windows' folder lists don't have that of a file
+    // that's still being written.
+    let mut files: Vec<_> = entries.flatten().filter_map(|e| Some((e.path().metadata().ok().filter(|m| m.is_file())?.len(), e.path()))).collect();
+    files.sort();
+    files
 }
 
-/// Brings back recordings that a crash or a power cut left hidden. Only old
-/// ones: another copy of ReVLC may be recording.
+/// The recordings in libVLC's folder apart from those `kept` in it, the
+/// biggest last. A container it tried first can leave an empty file.
+fn made(dir: &Path, kept: &[PathBuf]) -> Vec<(u64, PathBuf)> {
+    list(dir).into_iter().filter(|(size, file)| *size > 0 && !kept.contains(file)).collect()
+}
+
+/// Brings back recordings that a crash or a power cut left hidden, or that
+/// couldn't be moved. Only old ones: another copy of ReVLC may be recording.
 fn recover(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for dir in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(FOLDER)).map(|e| e.path()) {
-        let newest = biggest(&dir).unwrap_or_else(|| dir.clone());
-        let old = newest.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(600)));
-        if !old {
+        // One of this copy's, which can be paused for as long as it likes.
+        if UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner()).contains(&dir) {
             continue;
         }
-        if let Some(file) = biggest(&dir) {
-            let ext = file.extension().map_or_else(|| "ts".into(), |e| e.to_string_lossy().into_owned());
-            let stem = file.file_stem().unwrap_or_default().to_string_lossy().replacen("vlc-record", "revlc-record", 1);
-            if files::place(&file, folder, &files::safe_name(stem.trim_end_matches('-')), &ext).is_err() {
-                continue;
-            }
+        let files = made(&dir, &[]);
+        let old = |path: &Path| path.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(600)));
+        if !old(&dir) && files.is_empty() || !files.iter().all(|(_, file)| old(file)) {
+            continue;
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let back = files.iter().all(|(_, file)| {
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy().replacen("vlc-record", "revlc-record", 1);
+            files::place(file, folder, &files::safe_name(stem.trim_end_matches('-')), &extension(file)).is_ok()
+        });
+        if back {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

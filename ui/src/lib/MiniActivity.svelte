@@ -16,7 +16,7 @@
 </script>
 
 <div class="activity">
-  {#if jobs.recordingSince !== null}<RecordingBadge since={jobs.recordingSince} mini />{/if}
+  {#if jobs.recording.on}<RecordingBadge since={jobs.recording.since} mini />{/if}
   {#if jobs.streaming.length}
     <button class="streams" aria-label={label} data-tip={label} onclick={showStreams}><Cast size={13} /></button>
   {/if}
