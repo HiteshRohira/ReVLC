@@ -33,7 +33,7 @@
   import VirtualGrid from "./VirtualGrid.svelte";
   import VirtualList from "./VirtualList.svelte";
   import { player, formatTime, resumable } from "./player.svelte";
-  import { podcasts, type Episode } from "./podcasts.svelte";
+  import { artworkFile, podcasts, type Episode } from "./podcasts.svelte";
   import { ui } from "./ui.svelte";
 
   const OPML = [{ name: "Podcast lists (OPML)", extensions: ["opml", "xml"] }];
@@ -116,6 +116,9 @@
     const read = async () => {
       const cached = await invoke<Feed | null>("podcast_open", { url });
       if (cached && at.show === url) feed = { url, feed: cached };
+      // A show found by searching has Apple's copy here. What shows the
+      // episode while it plays looks for the feed's own.
+      if (cached?.image) void artworkFile(cached.image);
       return cached;
     };
     try {

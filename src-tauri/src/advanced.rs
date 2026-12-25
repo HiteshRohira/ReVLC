@@ -22,7 +22,7 @@ use crate::playlist::Item;
 use crate::settings::Settings;
 use crate::vlc::options::{Value, VlcOption, set_base_chain};
 use crate::vlc::{Instance, VlcEngine, vlc_config};
-use crate::{PendingSeek, Player, Res, Session, cli, effects, roster, store, unix_ms, webcache};
+use crate::{PendingSeek, Player, Res, Session, cli, effects, mini_player, roster, store, unix_ms, webcache};
 
 const FILE: &str = "advanced.json";
 const MARKER: &str = "advanced-starting.json";
@@ -699,7 +699,10 @@ pub async fn advanced_restart(app: AppHandle, player: Player) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
         if let Some(shared) = crate::shared_of(&stopping) {
             if let Some(session) = player.session.or_else(|| shared.sessions().pop()) {
-                let frame = stopping.get_window(&session.label).and_then(|w| Frame::of(&w).ok().flatten());
+                let frame = stopping.get_window(&session.label).and_then(|w| {
+                    mini_player::leave(&w, &session);
+                    Frame::of(&w).ok().flatten()
+                });
                 let dir = state().as_ref().map(|s| s.dir.clone());
                 // Addresses can hold passwords.
                 if let Some(Err(e)) = dir.map(|dir| store::write_json_private(&dir.join(REOPEN), &Reopen::of(&session, frame), false)) {

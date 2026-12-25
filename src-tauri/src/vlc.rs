@@ -3060,6 +3060,23 @@ impl Engine for VlcEngine {
         VlcEngine::stream_info(self)
     }
 
+    fn video_aspect(&self) -> Option<f64> {
+        let current = Engine::video_track(self);
+        self.with_tracks(|_, tracks| {
+            let videos: Vec<_> = tracks.iter().filter(|t| t.kind == 1 && !t.details.is_null()).collect();
+            let track = videos.iter().find(|t| t.id == current).or(videos.first())?;
+            // SAFETY: a video track's details, which last as long as the list does.
+            let video = unsafe { &*(track.details as *const VideoTrack) };
+            if video.width == 0 || video.height == 0 {
+                return None;
+            }
+            let pixel = if video.sar_num > 0 && video.sar_den > 0 { f64::from(video.sar_num) / f64::from(video.sar_den) } else { 1.0 };
+            let aspect = f64::from(video.width) * pixel / f64::from(video.height);
+            Some(if video.orientation >= 4 { 1.0 / aspect } else { aspect })
+        })
+        .flatten()
+    }
+
     fn media_title(&self) -> Option<String> {
         VlcEngine::media_title(self)
     }
