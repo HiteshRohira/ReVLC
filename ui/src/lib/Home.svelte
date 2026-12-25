@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Radio, Settings, Webcam, X } from "@lucide/svelte";
+  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry, type LibraryItem } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
@@ -139,6 +139,9 @@
       <button class="nv" class:on={view === "radio"} aria-current={view === "radio" ? "page" : undefined} onclick={() => (ui.homeView = "radio")}>
         <Radio size={17} />Internet radio
       </button>
+      <button class="nv" class:on={view === "podcasts"} aria-current={view === "podcasts" ? "page" : undefined} onclick={() => (view === "podcasts" ? ui.podcastsPicked++ : (ui.homeView = "podcasts"))}>
+        <Podcast size={17} />Podcasts
+      </button>
       <h6>Streams</h6>
       <button class="nv" onclick={() => (ui.dialog = "url")}><Link size={17} />Open URL…</button>
       <button class="nv" onclick={() => (ui.dialog = "capture")}><Webcam size={17} />Capture device…</button>
@@ -220,6 +223,7 @@
     {:else if view === "music"}{#await import("./MusicView.svelte") then { default: MusicView }}<MusicView {onopenfolder} />{/await}
     {:else if view === "playlists"}{#await import("./PlaylistsView.svelte") then { default: PlaylistsView }}<PlaylistsView />{/await}
     {:else if view === "network"}{#await import("./NetworkView.svelte") then { default: NetworkView }}<NetworkView />{/await}
+    {:else if view === "podcasts"}{#await import("./PodcastsView.svelte") then { default: PodcastsView }}<PodcastsView />{/await}
     {:else}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
     {/if}
   </main>
@@ -231,6 +235,8 @@
     inset: 0;
     display: grid;
     grid-template-columns: 220px 1fr;
+    /* No taller than the window, whatever is in it. */
+    grid-template-rows: minmax(0, 1fr);
     background: var(--bg);
   }
   aside {
@@ -241,6 +247,14 @@
     background: var(--sidebar);
     border-right: 1px solid var(--border);
   }
+  /* Scrolls in a small window, with Settings staying in view. The padding is
+     room for the focus outline, and for the scrollbar. */
+  nav {
+    min-height: 0;
+    margin: -4px -12px 0;
+    padding: 4px 12px;
+    overflow-y: auto;
+  }
   /* Below the title strip, with no traffic lights to clear. */
   :global([data-platform="windows"]) .home {
     top: 36px;
@@ -249,6 +263,8 @@
     padding-top: 16px;
   }
   .appearance {
+    flex: none;
+    margin-top: 6px;
     display: flex;
     align-items: center;
     gap: 4px;
