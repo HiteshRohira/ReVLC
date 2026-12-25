@@ -36,6 +36,8 @@ export const visualisations = new Visualisations();
 export async function cycleVisualisation() {
   await visualisations.load();
   const list = visualisations.available;
+  // Linux without VLC's plugins for them: keep what's saved.
+  if (list.length < 2) return player.notify("osd", "No visualisations available");
   const next = list[(list.indexOf(settings.value?.visualisation ?? "off") + 1) % list.length];
   settings.set({ visualisation: next });
   player.notify("osd", `Visualisation: ${VISUALISATIONS[next].replace(/^Off$/, "off")}`);
