@@ -442,14 +442,15 @@ fn item_path(item: &Item) -> String {
     playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone())
 }
 
-/// Whether to remember `uri` in the history: not devices, and not URLs
-/// with a password in them (history is a plain file).
+/// Whether to remember `uri` in the history: not devices, not what ReVLC
+/// streams itself, and not URLs with a password in them (history is a plain
+/// file).
 fn in_history(uri: &str) -> bool {
     let has_password = uri.split_once("://").is_some_and(|(_, rest)| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
     });
-    !is_capture(uri) && !has_password
+    !is_capture(uri) && !has_password && !stream::plays_here(uri)
 }
 
 #[derive(Clone, Copy)]
@@ -1434,6 +1435,10 @@ impl Session {
         }) else {
             return reported;
         };
+        // A stream of ReVLC's own names itself after its address, or not at all.
+        if let Some(name) = stream::name_here(&uri) {
+            return name;
+        }
         if !container::source::is_http(&uri) {
             return reported;
         }

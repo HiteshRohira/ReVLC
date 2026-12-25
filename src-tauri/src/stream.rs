@@ -2,9 +2,10 @@
 //! discs and what's playing, over HTTP, RTSP, RTP or UDP. Each stream has a
 //! libVLC player of its own, with no window or sound.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::convert::profiles::Profile;
 use crate::convert::sout::{self, Module};
 use crate::convert::{Source, Subtitle, current_item, direct, job_options, job_settings, stem};
 use crate::engine::{Engine, State};
-use crate::playlist::Item;
+use crate::playlist::{Item, percent_decode, title_for};
 use crate::{Player, Res, Shared, unix_ms};
 
 /// How long starting may take before the dialog stops waiting for it.
@@ -61,6 +62,8 @@ struct Plan {
     /// A port on this computer that gets a copy, to play it here too. Only
     /// for what's sent to an address: a served one is played like anyone else.
     copy: Option<u16>,
+    /// It's what's playing, already under the name the player shows.
+    named: bool,
 }
 
 impl Target {
@@ -84,7 +87,7 @@ impl Target {
                 return Err(format!("{address} isn't an address"));
             }
         }
-        Ok(Plan { method: self.method, address, port: self.port, path: url_path(&self.path), profile, copy: None })
+        Ok(Plan { method: self.method, address, port: self.port, path: url_path(&self.path), profile, copy: None, named: false })
     }
 }
 
@@ -154,6 +157,48 @@ fn lan_address() -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
+/// The addresses streams are played at on this computer ("Play it here
+/// too"), with the name of what's streamed while that's running. They stay
+/// after that, so that one still in a queue is known for what it is.
+static HERE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
+
+fn here() -> MutexGuard<'static, HashMap<String, Option<String>>> {
+    HERE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `uri` is a stream of ReVLC's own, which is of no use later.
+pub fn plays_here(uri: &str) -> bool {
+    uri.contains("127.0.0.1") && here().contains_key(uri)
+}
+
+/// What the stream of ReVLC's own at `uri` is called.
+pub fn name_here(uri: &str) -> Option<String> {
+    if uri.contains("127.0.0.1") { here().get(uri).cloned().flatten() } else { None }
+}
+
+/// Takes the stream at `uri` out of every window that has it, as it's over.
+/// Only needed for the copy of one sent by RTP or UDP: nothing tells its
+/// player that no more will come, so it would wait for ever.
+fn close_here(shared: &Shared, uri: &str) {
+    for session in shared.sessions() {
+        let _transition = session.transition();
+        if session.current_uri().as_deref() == Some(uri) {
+            session.stop_locked();
+        }
+        let had = {
+            let mut queue = session.playlist();
+            let had = queue.items.len();
+            while let Some(i) = queue.items.iter().position(|item| item.uri == uri) {
+                queue.remove(i);
+            }
+            had > queue.items.len()
+        };
+        if had {
+            session.emit_playlist();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum StreamState {
@@ -190,6 +235,8 @@ struct Stream {
 #[derive(Clone, Default)]
 pub struct Streams {
     inner: Arc<(Mutex<Vec<Stream>>, Condvar)>,
+    /// The app is quitting, and closes its players itself.
+    quitting: Arc<AtomicBool>,
 }
 
 impl Streams {
@@ -228,6 +275,7 @@ impl Streams {
 
     /// Stops them all as the app quits.
     pub fn end(&self) {
+        self.quitting.store(true, Ordering::Release);
         self.stop(|_| true);
         let _ = self.inner.1.wait_timeout_while(self.list(), Duration::from_secs(3), |list| !list.is_empty());
     }
@@ -244,10 +292,26 @@ impl Streams {
             Err(e) => (view.state, view.error) = (StreamState::Failed, Some(e)),
         });
         // Time for `start` to see how it ended, if it's still waiting.
-        self.stopping(id, Duration::from_millis(500));
+        let stopped = self.stopping(id, Duration::from_millis(500));
         self.list().retain(|s| s.view.id != id);
         self.inner.1.notify_all();
         shared.ui.emit_json("stream://changed", serde_json::json!(self.views()));
+
+        let local = plan.local_url();
+        if plan.copy.is_some() {
+            if !stopped {
+                // What's still buffered here is the end of it.
+                let buffered = shared.settings().network_caching.clamp(0, 10_000) as u64;
+                std::thread::sleep(Duration::from_millis(buffered));
+            }
+            if !self.quitting.load(Ordering::Acquire) {
+                close_here(shared, &local);
+            }
+        }
+        // Something else can be at the same address later.
+        if let Some(name) = here().get_mut(&local) {
+            *name = None;
+        }
     }
 
     fn follow(&self, shared: &Shared, engine: &dyn Engine, id: u64, item: &Item, plan: &Plan, options: &[String]) -> Result<(), String> {
@@ -261,7 +325,16 @@ impl Streams {
                 State::Ended | State::Stopped => return Ok(()),
                 State::Playing if !running && engine.time() > 0 => {
                     running = true;
-                    self.update(shared, id, |view| view.state = StreamState::Running);
+                    // Its own title, as the player shows, not the end of its address.
+                    let end_of = |address: &str, title: &str| address.ends_with(title) || percent_decode(address).ends_with(title);
+                    let title = engine.media_title().filter(|t| !plan.named && !end_of(&item.uri, t));
+                    if let (Some(title), Some(name)) = (&title, here().get_mut(&plan.local_url())) {
+                        *name = Some(title.clone());
+                    }
+                    self.update(shared, id, |view| {
+                        view.state = StreamState::Running;
+                        view.title = title.unwrap_or_else(|| view.title.clone());
+                    });
                 }
                 _ => {}
             }
@@ -312,6 +385,7 @@ pub async fn stream_start(player: Player, streams: Managed<'_, Streams>, request
 fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut plan = request.target.check()?;
+    plan.named = matches!(request.source, Source::Current);
     let items = request.source.items(current)?;
     let item = items.into_iter().next().ok_or("Choose something to stream first")?;
     // libVLC only says the output failed, not why.
@@ -338,9 +412,11 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     options.extend(plan.profile.track_options(false, track));
 
     let host = lan_address().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)).to_string();
+    // Until its own title is known, unless that's from its file name too.
+    let title = if plan.named && item.title != title_for(&item.uri) { item.title.clone() } else { stem(&item) };
     let view = StreamView {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
-        title: stem(&item),
+        title,
         method: plan.method,
         state: StreamState::Starting,
         url: plan.url(&host),
@@ -350,6 +426,9 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
         error: None,
     };
     let id = view.id;
+    if request.also_play {
+        here().insert(view.local.clone(), Some(view.title.clone()));
+    }
     let mut last = view.clone();
     streams.list().push(Stream { view, stop: false });
     let _ = begun.send(id);
@@ -428,6 +507,17 @@ mod tests {
             r"duplicate{dst='std{access=udp,mux=ts,dst=\'[fe80::1]:1234\'}',dst='std{access=udp,mux=ts,dst=\'127.0.0.1:5000\'}'}"
         );
         assert_eq!(udp.local_url(), "udp://@127.0.0.1:5000");
+    }
+
+    #[test]
+    fn its_own_streams_have_a_name_and_no_history() {
+        let uri = "udp://@127.0.0.1:59999";
+        here().insert(uri.into(), Some("Long One".into()));
+        assert_eq!((Item::new(uri).title.as_str(), crate::in_history(uri)), ("Long One", false));
+        // Over, but maybe still in a queue.
+        here().insert(uri.into(), None);
+        assert_eq!((name_here(uri), crate::in_history(uri)), (None, false));
+        assert!(crate::in_history("udp://@127.0.0.1:1234"));
     }
 
     #[test]

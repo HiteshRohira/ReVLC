@@ -318,6 +318,8 @@ impl Reopen {
         let state = session.engine.state();
         let playing = matches!(state, Playback::Opening | Playback::Buffering | Playback::Playing | Playback::Paused);
         let playlist = session.playlist();
+        // The stream it's from ends with this start.
+        let playing = playing && !playlist.current.and_then(|i| playlist.items.get(i)).is_some_and(|item| crate::stream::plays_here(&item.uri));
         let items = playlist.items.iter().filter(|_| playing).cloned().map(Entry::from).collect();
         let current = playlist.current.unwrap_or(0);
         Self { at: unix_ms(), items, current, position: session.engine.time(), paused: state == Playback::Paused, shuffle: playlist.shuffle, repeat: playlist.repeat, frame }

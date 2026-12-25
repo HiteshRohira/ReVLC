@@ -64,6 +64,9 @@ pub struct Playlist {
 /// A readable title for a path or URL until the media reports its own. Never
 /// with an address's password: titles are shown, and name files.
 pub fn title_for(uri: &str) -> String {
+    if let Some(name) = crate::stream::name_here(uri) {
+        return name;
+    }
     let uri = &crate::network::strip_credentials(uri);
     if let Some(name) = crate::disc::name_of(uri) {
         return name;
