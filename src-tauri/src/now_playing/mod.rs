@@ -53,6 +53,8 @@ const CLEAR_AFTER: Duration = Duration::from_millis(400);
 pub enum Press {
     Play,
     Pause,
+    /// The one button of headphones, which Windows reports as Play or Pause.
+    #[cfg_attr(windows, allow(dead_code))]
     Toggle,
     Stop,
     Next,

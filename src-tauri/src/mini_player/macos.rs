@@ -69,6 +69,11 @@ fn to_ns(rect: Rect, flip: f64) -> NSRect {
     NSRect::new(NSPoint::new(rect.x, flip - rect.y - rect.h), NSSize::new(rect.w, rect.h))
 }
 
+/// For Windows, which can snap a mini player to half the screen.
+pub fn unsnap(_: &Window) -> bool {
+    false
+}
+
 /// Waits for a window to have left fullscreen: until the animation is over,
 /// AppKit has the last word on its frame.
 pub fn wait_for_window(window: &Window) {

@@ -5,9 +5,9 @@ use tauri::Window;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GUI_INMOVESIZE, GUITHREADINFO, GetClientRect, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, WM_NCDESTROY, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT,
+    GUI_INMOVESIZE, GUITHREADINFO, GetClientRect, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, IsWindowArranged,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_NCDESTROY, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
 };
 
 use super::geometry::{MIN, Rect, Screen};
@@ -30,6 +30,20 @@ pub fn unmaximize(window: &Window) -> bool {
         let _ = window.unmaximize();
     }
     maximized
+}
+
+/// Win+arrow gives a window half the screen, even one that can't be
+/// maximised. Puts the window back as it was before, if that has happened.
+pub fn unsnap(window: &Window) -> bool {
+    let Some(hwnd) = hwnd(window) else { return false };
+    // SAFETY: a live window of this process, on its own thread.
+    unsafe {
+        let snapped = IsWindowArranged(hwnd) != 0;
+        if snapped {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        snapped
+    }
 }
 
 /// The window's outside, and how much its frame adds to the picture's size.
@@ -91,6 +105,8 @@ pub fn held(window: &Window) -> bool {
 /// WebView2 follows the pointer whichever window is active, so the page
 /// needs no telling about it.
 pub fn enter(window: &Window, aspect: f64, _: impl Fn(bool) + 'static) {
+    // Windows would still count it as snapped, wherever it's put.
+    unsnap(window);
     set_aspect(window, aspect);
 }
 

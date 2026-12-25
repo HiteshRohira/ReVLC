@@ -57,8 +57,7 @@ pub fn show(app: &AppHandle, now: Now) {
         let Some(hwnd) = handle.get_window(&now.status.label).and_then(|w| w.hwnd().ok()) else { return };
         CONTROLS.with(|all| {
             let mut all = all.borrow_mut();
-            // Windows that have closed took their controls with them.
-            all.retain(|label, _| handle.get_window(label).is_some());
+            forget_closed(&mut all, &handle);
             for (label, other) in all.iter_mut() {
                 if *label != now.status.label {
                     other.switch_off();
@@ -80,9 +79,21 @@ pub fn clear(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         CONTROLS.with(|all| {
             let mut all = all.borrow_mut();
-            all.retain(|label, _| handle.get_window(label).is_some());
+            forget_closed(&mut all, &handle);
             all.values_mut().for_each(Controls::switch_off);
         });
+    });
+}
+
+/// Switches off the controls of windows that have closed: Windows would go on
+/// showing them, with what played last, until the app quits.
+fn forget_closed(all: &mut HashMap<String, Controls>, app: &AppHandle) {
+    all.retain(|label, controls| {
+        let open = app.get_window(label).is_some();
+        if !open {
+            controls.switch_off();
+        }
+        open
     });
 }
 
@@ -121,7 +132,7 @@ impl Controls {
             return;
         }
         (self.cover, self.text) = (None, None);
-        // The window may be on its way out, taking the controls with it.
+        // The window may have gone; these work without it.
         let _ = self.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
         let _ = self.controls.DisplayUpdater().and_then(|d| {
             d.ClearAll()?;
