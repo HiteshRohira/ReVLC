@@ -225,7 +225,9 @@ still build and collect a release locally, signed with that file.
 "Find subtitles online…" needs an [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers)
 (free, with "Allow anonymous downloads" on), read from `REVLC_OPENSUBTITLES_KEY`
 when the app is built; the workflows pass the secret of that name. A build
-without one asks each person for a key of their own.
+without one asks each person for a key of their own. OpenSubtitles' [terms](https://opensubtitles.stoplight.io/docs/opensubtitles-api/f43c0749230b3-terms-of-use-for-integrators)
+ask for the credit in the search window and on the site, and releases must have
+the key built in: apps may not make people create one.
 
 ## Privacy
 

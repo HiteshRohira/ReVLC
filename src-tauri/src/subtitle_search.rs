@@ -668,11 +668,13 @@ pub(crate) async fn subtitle_sign_out(player: Player) -> Result<AccountInfo, Pro
     .await?
 }
 
-/// Opens the page for getting an API key, or an account, in the browser.
+/// Opens the page for getting an API key, or an account, or the site itself
+/// (the credit), in the browser.
 #[tauri::command]
 pub(crate) fn subtitle_site(page: String) {
     open_externally(match page.as_str() {
         "key" => "https://www.opensubtitles.com/en/consumers",
+        "home" => "https://opensubtitles.com",
         _ => "https://www.opensubtitles.com/en",
     });
 }
