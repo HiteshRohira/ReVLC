@@ -432,9 +432,9 @@
     <button class="sleep tnum" class:captions={!isMac && !ui.fullscreen} data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 
-  {#if (jobs.list.length || jobs.streams.length) && !controlsHidden}
+  {#if jobs.streams.length || (jobs.list.length && !controlsHidden)}
     {#await import("./lib/ActivityPills.svelte") then { default: ActivityPills }}
-      <div class="pills" class:captions={!isMac && !ui.fullscreen} class:second={sleepLeft && showPlayer}><ActivityPills /></div>
+      <div class="pills" class:captions={!isMac && !ui.fullscreen} class:second={sleepLeft && showPlayer}><ActivityPills {controlsHidden} /></div>
     {/await}
   {/if}
 
