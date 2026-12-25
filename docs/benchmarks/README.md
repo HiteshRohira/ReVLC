@@ -10,9 +10,9 @@ build, then commit the record. It never runs in CI.
 It takes about 4 minutes; `--quick` takes one. `--no-save` keeps no record;
 `--app PATH` (with `--commit SHA`) measures another build, such as an
 installed one, from a copy. Leave the computer alone meanwhile: plugged in,
-unlocked, other apps closed. Your ReVLC data isn't used: macOS gets a private
-home folder, and Windows' data is put aside and back. Test videos are made
-once in `~/revlc-qa/media/bench-1`; their sound is too quiet to hear.
+unlocked, other apps closed. Your ReVLC data is never touched: the app under
+test has its own, deleted afterwards. Test videos are made once in
+`~/revlc-qa/media/bench-1` (needs ffmpeg); their sound is too quiet to hear.
 
 ## What the numbers mean
 
