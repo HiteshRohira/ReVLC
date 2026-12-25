@@ -5,7 +5,8 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { Captions, Cpu, Keyboard, ListTree, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
   import { ACTIONS, FIXED_SHORTCUTS, effectiveBindings, eventBinding, formatBinding } from "./actions";
-  import { settings, type Settings } from "./settings.svelte";
+  import { focusTrap } from "./focusTrap";
+  import { settings, type Settings, type Wheel } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
   import Row from "./Row.svelte";
   import Select from "./Select.svelte";
@@ -50,7 +51,7 @@
 
   // Keys reset by each tab's "Restore defaults".
   const TAB_KEYS: Record<Exclude<Tab, "shortcuts" | "advanced">, (keyof Settings)[]> = {
-    general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "autoUpdate", "analytics"],
+    general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
     video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
     subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
@@ -73,6 +74,8 @@
   const TITLE_POSITIONS: [number, string][] = [[4, "Top"], [8, "Bottom"], [0, "Center"], [9, "Bottom left"], [10, "Bottom right"], [5, "Top left"], [6, "Top right"]];
   const DEINTERLACE_MODES = ["auto", "discard", "blend", "mean", "bob", "linear", "x", "yadif", "yadif2x", "phosphor", "ivtc"];
   const LOOP_FILTER: [number, string][] = [[0, "None"], [1, "Non-reference frames"], [2, "Bidirectional frames"], [3, "Non-key frames"], [4, "All frames"]];
+
+  const WHEEL: [Wheel, string][] = [["volume", "Changes the volume"], ["seek", "Seeks"], ["seekreversed", "Seeks, reversed"], ["none", "Does nothing"]];
 
   const v = $derived(settings.value);
   const info = $derived(settings.info);
@@ -173,7 +176,7 @@
     onchange={(e) => settings.set({ [key]: e.currentTarget.value.trim() } as Partial<Settings>)} />
 {/snippet}
 
-<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined}>
+<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined} {@attach modal && focusTrap}>
   {#if !isMac && !modal}<WindowControls />{/if}
   <header data-tauri-drag-region={modal ? undefined : ""}>
     <nav data-tauri-drag-region={modal ? undefined : ""}>
@@ -219,9 +222,21 @@
             onchange={(val) => settings.set({ stopAfterEach: val === "stop" })} />
         </Row>
         <Row label="Pause when minimised">{@render toggle("pauseWhenMinimized")}</Row>
-        <Row label="Mouse wheel over the video" help="Scrolling up turns the volume up or jumps forward 5 seconds.">
-          {@render choice("wheel", [["volume", "Changes the volume"], ["seek", "Seeks"], ["none", "Does nothing"]])}
+      </div>
+      <h3>Mouse and trackpad</h3>
+      <div class="group">
+        <Row label="Scrolling over the video" help="Scrolling up turns the volume up or jumps forward 5 seconds.">{@render choice("wheel", WHEEL)}</Row>
+        <Row label="Scrolling sideways over the video" help="On a trackpad or a tilting wheel. Scrolling right turns the volume up or jumps forward 5 seconds.">
+          {@render choice("wheelHorizontal", WHEEL)}
         </Row>
+        <Row label="Mouse gestures" help="Hold a mouse button and draw over the video: left or right to jump, up or down for the volume, and more, all in the shortcut list (press ?).">
+          {@render toggle("gestures")}
+        </Row>
+        {#if v.gestures}
+          <Row label="Gesture button" help="While a video is zoomed in, dragging with the left button moves the picture instead.">
+            {@render choice("gestureButton", [["left", "Left"], ["middle", "Middle"], ["right", "Right"]])}
+          </Row>
+        {/if}
       </div>
       <h3>Updates</h3>
       <div class="group">

@@ -2,6 +2,8 @@
 //! VLC's options are handled by ReVLC; other `--options` go to libVLC,
 //! except ones that would take over or break ReVLC's window. See the README.
 
+use crate::playlist::Repeat;
+
 /// Options that would replace ReVLC's interface or video window, send the
 /// video elsewhere, change where libVLC finds its plugins and settings, or
 /// print something and quit.
@@ -24,6 +26,10 @@ pub struct Cli {
     pub media_options: Vec<String>,
     /// Quit once the queue has played to its end.
     pub play_and_exit: bool,
+    /// `--random`.
+    pub shuffle: bool,
+    /// `--loop` for the whole queue, `--repeat` for one file.
+    pub repeat: Repeat,
     /// Options passed on to libVLC when it starts.
     pub vlc_args: Vec<String>,
     /// Options left out: unsafe ones, and values that aren't valid.
@@ -79,6 +85,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Cli {
         match name {
             "fullscreen" => cli.fullscreen = !negated,
             "play-and-exit" => cli.play_and_exit = !negated,
+            "random" => cli.shuffle = !negated,
+            "loop" | "repeat" => {
+                let mode = if name == "loop" { Repeat::All } else { Repeat::One };
+                if !negated {
+                    cli.repeat = mode;
+                } else if cli.repeat == mode {
+                    cli.repeat = Repeat::Off;
+                }
+            }
             "start-time" | "stop-time" | "run-time" => {
                 // VLC takes "--start-time 30" as well as "--start-time=30".
                 let separate = if inline.is_none() { args.next_if(|next| is_number(next)) } else { None };
@@ -141,6 +156,16 @@ mod tests {
     }
 
     #[test]
+    fn queue_options_are_revlcs_own() {
+        let cli = p(&["--random", "--loop", "a.mkv", "b.mkv"]);
+        assert_eq!((cli.shuffle, cli.repeat, cli.files.len()), (true, Repeat::All, 2));
+        assert!(cli.vlc_args.is_empty());
+        assert_eq!(p(&["--repeat"]).repeat, Repeat::One);
+        assert_eq!(p(&["--repeat", "--no-loop"]).repeat, Repeat::One);
+        assert_eq!(p(&["--loop", "--no-loop", "--random", "--no-random"]), Cli::default());
+    }
+
+    #[test]
     fn times_take_separate_values() {
         let cli = p(&["--start-time", "12.5", "--stop-time", "60", "a.mkv"]);
         assert_eq!(cli.media_options, [":start-time=12.5", ":stop-time=60"]);
@@ -159,8 +184,8 @@ mod tests {
         assert_eq!(cli.vlc_args, ["--no-audio", "--network-caching=3000", "--deinterlace-mode=yadif", "--no-video-title-show"]);
         assert_eq!(cli.files, ["a.mkv"]);
         // A flag followed by a file keeps the file.
-        let cli = p(&["--loop", "b.mkv"]);
-        assert_eq!((cli.vlc_args, cli.files), (vec!["--loop".to_string()], vec!["b.mkv".to_string()]));
+        let cli = p(&["--no-spu", "b.mkv"]);
+        assert_eq!((cli.vlc_args, cli.files), (vec!["--no-spu".to_string()], vec!["b.mkv".to_string()]));
     }
 
     #[test]

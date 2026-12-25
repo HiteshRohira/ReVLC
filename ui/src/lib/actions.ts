@@ -27,6 +27,7 @@ export interface Action {
 export const REPEATABLE = new Set([
   "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "faster", "slower",
   "volumeUp", "volumeDown", "audioDelayUp", "audioDelayDown", "subtitleDelayUp", "subtitleDelayDown",
+  "zoomIn", "zoomOut", "panLeft", "panRight", "panUp", "panDown",
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
@@ -95,6 +96,12 @@ export const ACTIONS: Action[] = [
   { id: "cycleVideo", label: "Next video track", group: "Video", keys: "", run: () => player.cycle("video") },
   { id: "cycleZoom", label: "Zoom", group: "Video", keys: "Z", run: () => player.cycleZoom() },
   { id: "resetZoom", label: "Reset zoom", group: "Video", keys: "Shift+Z", run: () => player.setZoom(0) },
+  { id: "zoomIn", label: "Zoom in", group: "Video", keys: "Cmd+=", run: () => player.zoomStep(1) },
+  { id: "zoomOut", label: "Zoom out", group: "Video", keys: "Cmd+-", run: () => player.zoomStep(-1) },
+  { id: "panLeft", label: "Pan left when zoomed in", group: "Video", keys: "Alt+ArrowLeft", run: () => player.look(-1, 0) },
+  { id: "panRight", label: "Pan right when zoomed in", group: "Video", keys: "Alt+ArrowRight", run: () => player.look(1, 0) },
+  { id: "panUp", label: "Pan up when zoomed in", group: "Video", keys: "Alt+ArrowUp", run: () => player.look(0, -1) },
+  { id: "panDown", label: "Pan down when zoomed in", group: "Video", keys: "Alt+ArrowDown", run: () => player.look(0, 1) },
   { id: "effects", label: "Effects and filters", group: "Video", keys: "Cmd+E", run: () => (ui.effectsOpen = !ui.effectsOpen) },
 
   { id: "toggleSubtitles", label: "Subtitles on / off", group: "Subtitles", keys: "V", run: () => player.toggleSubtitles() },
@@ -177,6 +184,8 @@ export function eventBinding(e: KeyboardEvent): string | null {
   else if (digit && !e.shiftKey) key = e.code.slice(5);
   else if (e.key === " ") key = "Space";
   else key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+  // Zoom in is "Cmd+=": the same key with Shift, or a + key of its own.
+  if (key === "+" && (isMac ? e.metaKey : e.ctrlKey)) key = "=";
   const mods: string[] = [];
   if (e.ctrlKey && isMac) mods.push("Ctrl");
   if (e.altKey) mods.push("Alt");
