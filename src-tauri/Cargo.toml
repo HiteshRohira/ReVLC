@@ -30,6 +30,11 @@ tauri-plugin-updater = "2"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "json", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }
+# Podcast feeds: XML in any encoding, sent compressed. quick-xml and flate2
+# come with Tauri and its updater anyway.
+quick-xml = { version = "0.42", features = ["escape-html"] }
+encoding_rs = "0.8"
+flate2 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
