@@ -1919,14 +1919,13 @@ impl Vlc {
             if media.is_null() {
                 return None;
             }
-            let result = self.media_tracks(media, |tracks| f(media, tracks));
+            let result = self.with_tracks_of(media, |tracks| f(media, tracks));
             (self.api.libvlc_media_release)(media);
             Some(result)
         }
     }
 
-    /// Calls `f` with the tracks libVLC knows `media` has.
-    unsafe fn media_tracks<T>(&self, media: *mut Media, f: impl FnOnce(&[&MediaTrack]) -> T) -> T {
+    unsafe fn with_tracks_of<T>(&self, media: *mut Media, f: impl FnOnce(&[&MediaTrack]) -> T) -> T {
         unsafe {
             let mut list: *mut *mut MediaTrack = std::ptr::null_mut();
             let count = (self.api.libvlc_media_tracks_get)(media, &mut list);
@@ -2049,7 +2048,7 @@ impl Vlc {
                     status = (self.api.libvlc_media_get_parsed_status)(media);
                 }
             }
-            let tracks = self.media_tracks(media, |tracks| tracks.iter().map(|t| self.track_info(t)).collect::<Vec<_>>());
+            let tracks = self.with_tracks_of(media, |tracks| tracks.iter().map(|t| self.track_info(t)).collect::<Vec<_>>());
             let length = (self.api.libvlc_media_get_duration)(media).max(0);
             (self.api.libvlc_media_release)(media);
             if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {uri}")) }
