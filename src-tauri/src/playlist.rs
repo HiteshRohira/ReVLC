@@ -244,11 +244,18 @@ impl Playlist {
             return self.next_index(true);
         }
         self.round.failed();
-        if self.repeat == Repeat::One || (0..self.items.len()).all(|i| failed.contains(&i)) {
+        let len = self.items.len();
+        if self.repeat == Repeat::One || len == 0 {
             return None;
         }
+        if failed.len() >= len {
+            let set: std::collections::HashSet<usize> = failed.iter().copied().collect();
+            if (0..len).all(|i| set.contains(&i)) {
+                return None;
+            }
+        }
         if self.shuffle {
-            return self.round.next(self.items.len(), self.current, self.repeat == Repeat::All, failed);
+            return self.round.next(len, self.current, self.repeat == Repeat::All, failed);
         }
         self.next_index(true)
     }
