@@ -79,7 +79,8 @@
     bottom: 0;
     margin: 18px -20px 0;
     padding: 12px 20px 20px;
-    background: var(--panel);
+    /* Solid: --panel alone lets what scrolls under it show through. */
+    background: linear-gradient(var(--panel), var(--panel)) var(--bg);
   }
   h2 {
     margin: 0 0 4px;

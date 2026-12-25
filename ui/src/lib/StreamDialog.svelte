@@ -50,6 +50,12 @@
     return () => (old = true);
   });
 
+  // Why it couldn't start is about what was set then.
+  $effect(() => {
+    void JSON.stringify([target, sources]);
+    error = null;
+  });
+
   // Closing the dialog while the stream starts cancels it, whether or not
   // it has an id yet. Not $state: teardown would read the value from before
   // the change that closed the dialog, and stop a stream that did start.
@@ -76,7 +82,7 @@
       if (closed) return;
       begun = true;
       ui.dialog = "streams";
-      if (alsoPlay) player.open([stream.local]);
+      if (alsoPlay) player.playStream(stream.id);
     } catch (e) {
       error = String(e);
     }

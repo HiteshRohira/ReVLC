@@ -57,7 +57,7 @@ test("streams to the network and stops", async ({ page }) => {
   const { request } = (await calls(page, "stream_start")).at(-1) as { request: Record<string, any> };
   expect(request).toMatchObject({ source: { kind: "current" }, alsoPlay: true, target: { method: "http", port: 9000, path: "/film", profile: { container: "ts" } } });
   // Played from the stream itself.
-  expect(await calls(page, "open")).toMatchObject([{ uris: ["http://127.0.0.1:8080/"] }]);
+  expect(await calls(page, "stream_play")).toEqual([{ id: 1 }]);
   await list.getByRole("button", { name: "Stop streaming Big Buck Bunny by HTTP" }).click();
   expect(await calls(page, "stream_stop")).toEqual([{ id: 1 }]);
   await list.getByRole("button", { name: "Close" }).click();

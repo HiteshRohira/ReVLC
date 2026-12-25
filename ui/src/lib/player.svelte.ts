@@ -740,6 +740,8 @@ class Player {
     }
   }
 
+  /** ReVLC's own stream, by its id. */
+  playStream = (id: number) => this.#call("stream_play", { id });
   playStation = (station: Station) => this.#call("radio_play", { station: $state.snapshot(station) });
 
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
