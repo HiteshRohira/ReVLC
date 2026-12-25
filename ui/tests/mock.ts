@@ -330,6 +330,8 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   stream_start: (a) => {
     const { target } = a.request as { target: Json };
+    (a.begun as { onmessage: (id: number) => void }).onmessage(1);
+    if (target.path === "/slow") return new Promise(() => {});
     const stream = { id: 1, title: "Big Buck Bunny", method: target.method, state: "running", url: "http://192.168.1.20:8080/", local: "http://127.0.0.1:8080/", address: null, since: Date.now(), error: null };
     void push("stream://changed", [stream]);
     return stream;

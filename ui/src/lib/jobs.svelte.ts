@@ -123,7 +123,8 @@ class Jobs {
         const was = this.streams.find((o) => o.id === s.id)?.state;
         // The dialog that starts one says itself why it couldn't.
         if (!was || was === s.state || (was === "starting" && ui.dialog === "stream")) continue;
-        if (s.state === "ended") player.notify("info", `Stream ended: ${s.title}`);
+        // One that ends while starting was cancelled.
+        if (s.state === "ended" && was === "running") player.notify("info", `Stream ended: ${s.title}`);
         else if (s.state === "failed") player.notify("error", `The stream of ${s.title} stopped: ${s.error}`);
       }
       this.streams = payload;

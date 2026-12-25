@@ -58,7 +58,23 @@ test("streams to the network and stops", async ({ page }) => {
   await list.getByRole("button", { name: "Stop streaming Big Buck Bunny by HTTP" }).click();
   expect(await calls(page, "stream_stop")).toEqual([{ id: 1 }]);
   await list.getByRole("button", { name: "Close" }).click();
+  // Others can still watch, so it stays when the controls hide.
+  await expect(page.locator(".app")).toHaveClass(/hide-cursor/);
   await expect(page.getByRole("button", { name: "Streaming" })).toBeVisible();
   await page.evaluate(() => window.__mock.emit("stream://changed", []));
   await expect(page.getByRole("button", { name: "Streaming" })).toHaveCount(0);
+});
+
+test("closing the dialog cancels a stream that's starting", async ({ page }) => {
+  await open(page, "playing");
+  await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
+  await page.evaluate(() => window.__mock.emit("menu://action", "stream"));
+  const dialog = page.getByRole("dialog", { name: "Stream to the network" });
+  await dialog.getByRole("textbox", { name: "Path" }).fill("/slow");
+  await dialog.getByRole("button", { name: "Stream", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Starting…" })).toBeDisabled();
+  expect(await calls(page, "stream_stop")).toEqual([]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await calls(page, "stream_stop")).toEqual([{ id: 1 }]);
 });

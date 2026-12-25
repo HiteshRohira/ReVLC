@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::State as Managed;
+use tauri::ipc::Channel;
 
 use crate::convert::profiles::Profile;
 use crate::convert::sout::{self, Module};
@@ -299,16 +300,17 @@ pub struct Request {
 }
 
 /// Starts a stream, and answers once it runs (or still hasn't after a
-/// while, for a source that's slow to open).
+/// while, for a source that's slow to open). `begun` gets its id before
+/// that, so a start can be cancelled.
 #[tauri::command]
-pub async fn stream_start(player: Player, streams: Managed<'_, Streams>, request: Request) -> Result<StreamView, String> {
+pub async fn stream_start(player: Player, streams: Managed<'_, Streams>, request: Request, begun: Channel<u64>) -> Result<StreamView, String> {
     let shared = player.shared()?.clone();
     let current = current_item(&player);
     let streams = streams.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || start(&shared, &streams, request, current)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || start(&shared, &streams, request, current, &begun)).await.map_err(|e| e.to_string())?
 }
 
-fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>) -> Result<StreamView, String> {
+fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut plan = request.target.check()?;
     let items = request.source.items(current)?;
@@ -351,6 +353,8 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     let id = view.id;
     let mut last = view.clone();
     streams.list().push(Stream { view, stop: false });
+    let _ = begun.send(id);
+    shared.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
     {
         let (streams, shared) = (streams.clone(), shared.clone());
         std::thread::spawn(move || streams.run(&shared, id, &item, &plan, &options));

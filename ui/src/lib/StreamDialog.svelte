@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
+  import { onDestroy, onMount } from "svelte";
+  import { Channel, invoke } from "@tauri-apps/api/core";
   import Dialog from "./Dialog.svelte";
   import ProfilePicker from "./ProfilePicker.svelte";
   import SourcePicker from "./SourcePicker.svelte";
@@ -10,8 +10,8 @@
 
   // VLC's default ports. None needs an administrator.
   const METHODS: { id: StreamMethod; label: string; port: number; text: string }[] = [
-    { id: "http", label: "HTTP", port: 8080, text: "Anyone on your network can open the address below in ReVLC, VLC or a browser that knows the format." },
-    { id: "rtsp", label: "RTSP", port: 8554, text: "Anyone on your network can open the address below in ReVLC, VLC and other players." },
+    { id: "http", label: "HTTP", port: 8080, text: "Anyone who can reach this computer can open the address below in ReVLC, VLC or a browser that knows the format." },
+    { id: "rtsp", label: "RTSP", port: 8554, text: "Anyone who can reach this computer can open the address below in ReVLC, VLC and other players." },
     { id: "rtp", label: "RTP", port: 5004, text: "Sent to one computer, or to everyone who listens to a group address like 239.0.0.1." },
     { id: "udp", label: "UDP", port: 1234, text: "Sent to one computer, or to everyone who listens to a group address like 239.0.0.1." },
   ];
@@ -50,12 +50,31 @@
     return () => (old = true);
   });
 
+  // Closing the dialog while the stream starts cancels it, whether or not
+  // it has an id yet. Not $state: teardown would read the value from before
+  // the change that closed the dialog, and stop a stream that did start.
+  let id: number | null = null;
+  let begun = false;
+  let closed = false;
+  const cancel = () => id !== null && invoke("stream_stop", { id }).catch(() => {});
+  onDestroy(() => {
+    closed = true;
+    if (!begun) cancel();
+  });
+
   async function submit() {
     if (!target || starting) return;
     starting = true;
     error = null;
+    id = null;
+    const onid = new Channel<number>((n) => {
+      id = n;
+      if (closed) cancel();
+    });
     try {
-      const stream = await invoke<Stream>("stream_start", { request: { source: sources[0], target, subtitle: null, alsoPlay } });
+      const stream = await invoke<Stream>("stream_start", { request: { source: sources[0], target, subtitle: null, alsoPlay }, begun: onid });
+      if (closed) return;
+      begun = true;
       ui.dialog = "streams";
       if (alsoPlay) player.open([stream.local]);
     } catch (e) {
@@ -125,7 +144,7 @@
     <p class="note" role="status">{problem}</p>
   {/if}
   <p class="note warn">{serves
-      ? "There's no password: anyone on the same network can watch. Your system's firewall may ask whether to allow it."
+      ? "There's no password: anyone who can reach this computer can watch, usually the devices on your network. Your system's firewall may ask whether to allow it."
       : "The stream isn't encrypted: others on the same network may be able to watch."}</p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </Dialog>
