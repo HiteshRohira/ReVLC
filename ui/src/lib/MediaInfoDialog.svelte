@@ -4,7 +4,7 @@
   import { X } from "@lucide/svelte";
   import { player, type MediaInfo, type Stats, type TrackInfo } from "./player.svelte";
   import { focusTrap } from "./focusTrap";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
   import { shownLocation } from "./location";
   import { isWindows } from "./platform";
 
@@ -27,7 +27,7 @@
     return () => before?.focus();
   });
 
-  const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+  const onKey = (e: KeyboardEvent) => e.key === "Escape" && !covered(e) && close();
 
   // Reread when the item changes, or when its tracks do (they appear as it opens).
   const uri = $derived(player.current?.uri);

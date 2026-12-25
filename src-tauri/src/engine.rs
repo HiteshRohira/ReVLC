@@ -375,6 +375,9 @@ pub trait Engine: Send + Sync {
     fn subtitle_track(&self) -> i32;
     fn set_subtitle_track(&self, id: i32);
     fn add_subtitle(&self, uri: &str, select: bool) -> Result<(), String>;
+    /// The subtitle files loaded with what's playing, as URIs: those added,
+    /// and those libVLC found by itself.
+    fn subtitle_files(&self) -> Vec<String>;
     fn audio_delay(&self) -> i64;
     fn set_audio_delay(&self, ms: i64);
     fn subtitle_delay(&self) -> i64;
@@ -804,6 +807,9 @@ impl Engine for LazyEngine {
             None => Err("nothing is playing".into()),
         }
     }
+    fn subtitle_files(&self) -> Vec<String> {
+        self.live.get().map(|e| e.subtitle_files()).unwrap_or_default()
+    }
     fn audio_delay(&self) -> i64 {
         self.live.get().map_or(0, |e| e.audio_delay())
     }
@@ -1062,6 +1068,8 @@ pub mod mock {
         pub stops: AtomicU64,
         pub pauses: Mutex<Vec<bool>>,
         pub added_subtitles: Mutex<Vec<(String, bool)>>,
+        /// What's loaded with the video now.
+        pub subtitle_files: Mutex<Vec<String>>,
         pub teletext_transparent_calls: Mutex<Vec<bool>>,
         pub thumbnail_bytes: Mutex<Option<Vec<u8>>>,
         pub thumbnail_calls: Mutex<Vec<(String, i64, u32, bool)>>,
@@ -1113,6 +1121,7 @@ pub mod mock {
                 stops: AtomicU64::new(0),
                 pauses: Mutex::new(Vec::new()),
                 added_subtitles: Mutex::new(Vec::new()),
+                subtitle_files: Mutex::new(Vec::new()),
                 teletext_transparent_calls: Mutex::new(Vec::new()),
                 thumbnail_bytes: Mutex::new(None),
                 thumbnail_calls: Mutex::new(Vec::new()),
@@ -1177,6 +1186,7 @@ pub mod mock {
 
         fn open(&self, uri: &str, _options: &[String], _trusted: bool, user_options: &[String]) -> Result<(), String> {
             self.opened_uris.lock().unwrap().push(uri.to_string());
+            self.subtitle_files.lock().unwrap().clear();
             *self.user_options.lock().unwrap() = user_options.to_vec();
             if let Some(err) = self.open_error.lock().unwrap().clone() {
                 return Err(err);
@@ -1268,7 +1278,11 @@ pub mod mock {
         }
         fn add_subtitle(&self, uri: &str, select: bool) -> Result<(), String> {
             self.added_subtitles.lock().unwrap().push((uri.to_string(), select));
+            self.subtitle_files.lock().unwrap().push(uri.to_string());
             Ok(())
+        }
+        fn subtitle_files(&self) -> Vec<String> {
+            self.subtitle_files.lock().unwrap().clone()
         }
         fn audio_delay(&self) -> i64 {
             0

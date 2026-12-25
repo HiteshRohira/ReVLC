@@ -68,6 +68,12 @@ test("what needs more room leaves the mini player first", async ({ page }, info)
   await expect(page.getByRole("dialog")).toBeVisible();
   expect(await calls(page, "mini_exit")).toHaveLength(1);
   await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Mini player" }).click();
+  await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
+  await page.evaluate(() => window.__mock.emit("menu://action", "findSubtitles"));
+  await expect(page.getByRole("dialog", { name: "Find subtitles online" })).toBeVisible();
+  expect(await calls(page, "mini_exit")).toHaveLength(2);
+  await page.keyboard.press("Escape");
 
   // On macOS the menu bar takes the keys.
   const mac = isMacProject(info.project.name);
@@ -76,7 +82,7 @@ test("what needs more room leaves the mini player first", async ({ page }, info)
   await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
   await pick("messages", "Control+M");
   await expect(page.getByRole("region", { name: "Messages" })).toBeVisible();
-  expect(await calls(page, "mini_exit")).toHaveLength(2);
+  expect(await calls(page, "mini_exit")).toHaveLength(3);
   if (mac) {
     const sent = (await calls(page, "set_menu_shortcuts")).at(-1) as { keys: Record<string, string> };
     const keys = Object.values(sent.keys).filter(Boolean);

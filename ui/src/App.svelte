@@ -211,7 +211,15 @@
       }
       return;
     }
-    if (!theme.onboarded || ui.dialog) return;
+    if (!theme.onboarded) return;
+    if (ui.dialog) {
+      // The dialog has the keys, unless the shortcut list is over it.
+      if (ui.helpOpen && e.key === "Escape") {
+        ui.helpOpen = false;
+        e.preventDefault();
+      }
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, select, textarea")) return;
     // Space and Return press the button the keyboard is on (a favourite's
@@ -376,7 +384,7 @@
 <svelte:document onvisibilitychange={onVisibility} />
 
 <div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
-  <div class="stage" inert={ui.settingsOpen}>
+  <div class="stage" inert={ui.settingsOpen || ui.helpOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
   {:else if ui.mini}
@@ -453,6 +461,7 @@
   {:else if ui.dialog === "disc"}{#await import("./lib/DiscDialog.svelte") then { default: DiscDialog }}<DiscDialog />{/await}
   {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
   {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}
+  {:else if ui.dialog === "subtitles"}{#await import("./lib/SubtitleSearch.svelte") then { default: SubtitleSearch }}<SubtitleSearch />{/await}
   {:else if ui.dialog === "convert"}{#await import("./lib/ConvertDialog.svelte") then { default: ConvertDialog }}<ConvertDialog />{/await}
   {:else if ui.dialog === "stream"}{#await import("./lib/StreamDialog.svelte") then { default: StreamDialog }}<StreamDialog />{/await}
   {:else if ui.dialog === "streams"}{#await import("./lib/StreamsDialog.svelte") then { default: StreamsDialog }}<StreamsDialog />{/await}

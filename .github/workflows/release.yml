@@ -138,6 +138,8 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          # For finding subtitles online; without it, people enter their own.
+          REVLC_OPENSUBTITLES_KEY: ${{ secrets.REVLC_OPENSUBTITLES_KEY }}
         run: bash scripts/build-app.sh
 
       - name: Collect release files
