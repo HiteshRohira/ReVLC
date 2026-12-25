@@ -34,7 +34,11 @@ pub fn init() {
             "wall_ms": unix_ms(),
             "pid": pid,
             "phase": "process_start",
-            "detail": { "args": std::env::args().skip(1).collect::<Vec<_>>() }
+            "detail": {
+                "args": std::env::args().skip(1).collect::<Vec<_>>(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "debug": cfg!(debug_assertions),
+            }
         });
         if let Ok(mut f) = logger.file.lock() {
             let _ = writeln!(f, "{line}");
