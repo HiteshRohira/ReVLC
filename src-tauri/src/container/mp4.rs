@@ -44,6 +44,20 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
         return Err("MP4 file too small".into());
     }
     let mut reader = BufReader::new(source);
+    let mut cur_pos: u64 = 0;
+
+    fn seek_to(reader: &mut BufReader<Source>, cur_pos: &mut u64, target: u64) -> Result<(), String> {
+        if *cur_pos == target {
+            return Ok(());
+        }
+        if target > *cur_pos && target - *cur_pos <= i64::MAX as u64 {
+            reader.seek_relative((target - *cur_pos) as i64).map_err(|e| e.to_string())?;
+        } else {
+            reader.seek(SeekFrom::Start(target)).map_err(|e| e.to_string())?;
+        }
+        *cur_pos = target;
+        Ok(())
+    }
 
     // Locate the top-level `moov` box by walking box headers only.
     let mut pos: u64 = 0;
@@ -53,11 +67,12 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
 
     while pos + 8 <= file_len && boxes_seen < 4096 {
         boxes_seen += 1;
-        reader.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        seek_to(&mut reader, &mut cur_pos, pos)?;
         let mut hdr = [0u8; 8];
         if reader.read_exact(&mut hdr).is_err() {
             break;
         }
+        cur_pos += 8;
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
         let (header_len, box_size) = if size32 == 1 {
@@ -66,6 +81,7 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
             }
             let mut ext = [0u8; 8];
             reader.read_exact(&mut ext).map_err(|e| e.to_string())?;
+            cur_pos += 8;
             let sz = u64::from_be_bytes(ext);
             if sz < 16 {
                 return Err("corrupt MP4 64-bit box size".into());
@@ -108,9 +124,6 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
         return Err("not an ISO BMFF/MP4 file".into());
     }
     let (moov_start, moov_len) = moov_range.ok_or("MP4 moov box not found")?;
-    reader.seek(SeekFrom::Start(moov_start)).map_err(|e| e.to_string())?;
-    let mut moov = vec![0u8; moov_len as usize];
-    reader.read_exact(&mut moov).map_err(|e| e.to_string())?;
 
     let mut out = IndexedMedia::default();
     let mut movie_timescale: u32 = 1000;
@@ -118,27 +131,92 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
     let mut remaining_entries = MAX_TOTAL_TABLE_ENTRIES;
     let mut saw_unparsed_mdta = false;
 
-    for (kind, payload) in BoxIter::new(&moov) {
-        match &kind {
-            b"mvhd" => {
-                if let Some((ts, dur_ms)) = parse_mvhd(payload) {
-                    movie_timescale = ts;
-                    out.meta.duration = dur_ms;
+    if !build_keyframes {
+        // Metadata-only fast path: walk direct children of `moov` using headers
+        // and seek past `trak` sample tables without reading multi-MB payloads.
+        let moov_end = moov_start + moov_len;
+        let mut cpos = moov_start;
+        let mut child_boxes = 0usize;
+        let mut buf = Vec::new();
+        while cpos + 8 <= moov_end && child_boxes < 4096 {
+            child_boxes += 1;
+            seek_to(&mut reader, &mut cur_pos, cpos)?;
+            let mut hdr = [0u8; 8];
+            reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            cur_pos += 8;
+            let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+            let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+            let (hdr_len, box_size) = if size32 == 1 {
+                if cpos + 16 > moov_end {
+                    break;
+                }
+                let mut ext = [0u8; 8];
+                reader.read_exact(&mut ext).map_err(|e| e.to_string())?;
+                cur_pos += 8;
+                let sz = u64::from_be_bytes(ext);
+                if sz < 16 {
+                    break;
+                }
+                (16u64, sz)
+            } else if size32 == 0 {
+                (8u64, moov_end - cpos)
+            } else if size32 < 8 {
+                break;
+            } else {
+                (8u64, size32)
+            };
+            let Some(child_end) = cpos.checked_add(box_size) else { break };
+            if child_end > moov_end || child_end <= cpos {
+                break;
+            }
+            if matches!(&kind, b"mvhd" | b"udta" | b"meta") {
+                let plen = (child_end - (cpos + hdr_len)) as usize;
+                buf.resize(plen, 0);
+                reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                cur_pos += plen as u64;
+                match &kind {
+                    b"mvhd" => {
+                        if let Some((_, dur_ms)) = parse_mvhd(&buf) {
+                            out.meta.duration = dur_ms;
+                        }
+                    }
+                    b"udta" => {
+                        parse_udta(&buf, &mut out.meta, &mut out.chapters, art_dir, &mut saw_unparsed_mdta);
+                    }
+                    _ => {
+                        parse_meta_box(&buf, &mut out.meta, art_dir, &mut saw_unparsed_mdta);
+                    }
                 }
             }
-            b"udta" => {
-                parse_udta(payload, &mut out.meta, &mut out.chapters, art_dir, &mut saw_unparsed_mdta);
-            }
-            b"meta" => {
-                parse_meta_box(payload, &mut out.meta, art_dir, &mut saw_unparsed_mdta);
-            }
-            b"trak" if build_keyframes && out.video_tracks.len() < MAX_VIDEO_TRACKS => {
-                if let Some(track) = parse_video_trak(payload, movie_timescale, file_len, video_track_ordinal, &mut remaining_entries) {
-                    video_track_ordinal += 1;
-                    out.video_tracks.push(track);
+            cpos = child_end;
+        }
+    } else {
+        seek_to(&mut reader, &mut cur_pos, moov_start)?;
+        let mut moov = vec![0u8; moov_len as usize];
+        reader.read_exact(&mut moov).map_err(|e| e.to_string())?;
+
+        for (kind, payload) in BoxIter::new(&moov) {
+            match &kind {
+                b"mvhd" => {
+                    if let Some((ts, dur_ms)) = parse_mvhd(payload) {
+                        movie_timescale = ts;
+                        out.meta.duration = dur_ms;
+                    }
                 }
+                b"udta" => {
+                    parse_udta(payload, &mut out.meta, &mut out.chapters, art_dir, &mut saw_unparsed_mdta);
+                }
+                b"meta" => {
+                    parse_meta_box(payload, &mut out.meta, art_dir, &mut saw_unparsed_mdta);
+                }
+                b"trak" if out.video_tracks.len() < MAX_VIDEO_TRACKS => {
+                    if let Some(track) = parse_video_trak(payload, movie_timescale, file_len, video_track_ordinal, &mut remaining_entries) {
+                        video_track_ordinal += 1;
+                        out.video_tracks.push(track);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
