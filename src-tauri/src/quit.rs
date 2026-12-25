@@ -12,17 +12,24 @@ pub fn hold(app: &AppHandle) -> bool {
     let Some(what) = busy(app) else { return false };
     if !ASKING.swap(true, Ordering::AcqRel) {
         let handle = app.clone();
-        app.dialog()
+        let mut dialog = app
+            .dialog()
             .message(what)
             .title("Quit ReVLC?")
             .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Keep Going".into()))
-            .show(move |quit| {
-                ASKING.store(false, Ordering::Release);
-                if quit {
-                    handle.exit(0);
-                }
-            });
+            .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Keep Going".into()));
+        // On the window in front. Without one macOS shows it apart from the
+        // app, as if the system asked.
+        let windows = app.webview_windows();
+        if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(crate::roster::MAIN)).or_else(|| windows.values().next()) {
+            dialog = dialog.parent(window);
+        }
+        dialog.show(move |quit| {
+            ASKING.store(false, Ordering::Release);
+            if quit {
+                handle.exit(0);
+            }
+        });
     }
     true
 }

@@ -233,7 +233,7 @@ impl Streams {
 
     /// Runs a stream until its source ends or it's stopped.
     fn run(&self, shared: &Shared, id: u64, item: &Item, plan: &Plan, options: &[String]) {
-        let result = shared.engine.new_player(&job_settings(shared.settings().clone())).map_err(|e| e.message).and_then(|engine| {
+        let result = shared.engine.new_player(&job_settings(shared)).map_err(|e| e.message).and_then(|engine| {
             let result = self.follow(shared, &*engine, id, item, plan, options);
             engine.shutdown();
             result
