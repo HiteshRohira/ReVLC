@@ -13,6 +13,8 @@ export const ui = $state({
   /** The media information dialog's tab. */
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
+  /** The log, VLC's Messages window. */
+  messagesOpen: false,
   helpOpen: false,
   settingsOpen: false,
   fullscreen: false,

@@ -265,11 +265,33 @@ pub fn load_engine(
 pub struct Reopen {
     /// When, in Unix ms: only for the start that follows at once.
     at: u64,
-    /// The queue: address, title, libVLC options, and whether they're trusted.
-    items: Vec<(String, String, Vec<String>, bool)>,
+    items: Vec<Entry>,
     current: usize,
     position: i64,
+    paused: bool,
     frame: Option<Frame>,
+}
+
+/// An [`Item`] with all it's opened with, some of which the UI never gets.
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    uri: String,
+    title: String,
+    options: Vec<String>,
+    trusted: bool,
+    user_options: Vec<String>,
+}
+
+impl From<Item> for Entry {
+    fn from(Item { uri, title, options, trusted, user_options }: Item) -> Self {
+        Self { uri, title, options, trusted, user_options }
+    }
+}
+
+impl From<Entry> for Item {
+    fn from(Entry { uri, title, options, trusted, user_options }: Entry) -> Self {
+        Self { uri, title, options, trusted, user_options }
+    }
 }
 
 /// In pixels, with the scale they were read at.
@@ -290,10 +312,12 @@ impl Reopen {
     }
 
     pub fn of(session: &Session, frame: Option<Frame>) -> Self {
-        let playing = matches!(session.engine.state(), Playback::Opening | Playback::Buffering | Playback::Playing | Playback::Paused);
+        let state = session.engine.state();
+        let playing = matches!(state, Playback::Opening | Playback::Buffering | Playback::Playing | Playback::Paused);
         let playlist = session.playlist();
-        let items = playlist.items.iter().filter(|_| playing).map(|i| (i.uri.clone(), i.title.clone(), i.options.clone(), i.trusted)).collect();
-        Self { at: unix_ms(), items, current: playlist.current.unwrap_or(0), position: session.engine.time(), frame }
+        let items = playlist.items.iter().filter(|_| playing).cloned().map(Entry::from).collect();
+        let current = playlist.current.unwrap_or(0);
+        Self { at: unix_ms(), items, current, position: session.engine.time(), paused: state == Playback::Paused, frame }
     }
 }
 
@@ -340,10 +364,18 @@ impl Session {
         if was.items.is_empty() {
             return Ok(());
         }
-        let items = was.items.into_iter().map(|(uri, title, options, trusted)| Item { uri, title, options, trusted }).collect();
         let _transition = self.transition();
-        let first = self.playlist().add(items);
-        self.play_index_locked(first + was.current)?;
+        let current = self.playlist().add(was.items.into_iter().map(Item::from).collect()) + was.current;
+        let options = |change: fn(&mut Vec<String>)| {
+            if let Some(item) = self.playlist().items.get_mut(current).filter(|_| was.paused) {
+                change(&mut item.user_options);
+            }
+        };
+        // libVLC pauses it itself, before any sound; only this once.
+        options(|o| o.push(":start-paused".into()));
+        let result = self.play_index_locked(current);
+        options(|o| drop(o.pop()));
+        result?;
         // Whatever Settings says about resuming: it never really stopped.
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = (was.position > 0).then_some(PendingSeek::Seek { ms: was.position, announce: false });
         Ok(())

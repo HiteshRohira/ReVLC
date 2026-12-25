@@ -106,9 +106,9 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 ## Settings and extras
 - [x] Simple preferences, with VLC's defaults (General, Video, Audio, Subtitles, Input & Codecs, Shortcuts)
 - [x] Advanced preferences (every libVLC option)
-- [ ] Per-file settings
+- [x] Per-file settings
 - [x] Media information and codec details
-- [ ] Statistics and log viewer
+- [x] Statistics and log viewer
 - [ ] Lua extensions
 
 ## Platforms
