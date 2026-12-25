@@ -120,7 +120,9 @@ prepare_windows() {
   local sum
   sum="$(curl -fsSL "$url.sha256" | cut -d' ' -f1)"
   echo "$sum *$tmp/vlc.zip" | sha256sum -c -
-  unzip -q "$tmp/vlc.zip" -d "$tmp"
+  # Windows' own tar, which reads zips: Git Bash may have no unzip (GitHub's
+  # runners don't), and its tar can't.
+  "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$tmp/vlc.zip")" -C "$(cygpath -w "$tmp")"
   local src="$tmp/vlc-$VLC_VERSION"
 
   # VLC's own layout: libVLC finds plugins/ and lua/ next to libvlccore.dll.
