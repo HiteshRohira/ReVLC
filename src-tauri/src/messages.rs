@@ -187,6 +187,10 @@ pub fn mask(text: &str) -> String {
 }
 
 fn mask_line(line: &str) -> String {
+    // Fast path: plain log lines with no URL/key-value/login delimiters cannot contain secrets.
+    if !line.as_bytes().iter().any(|&b| matches!(b, b':' | b'=' | b'@' | b'?' | b'#')) {
+        return line.to_string();
+    }
     let lower = line.to_ascii_lowercase();
     if let Some(end) = HEADERS.iter().filter_map(|h| lower.find(h).map(|at| at + h.len())).min() {
         return format!("{} {HIDDEN}{}", mask_words(&line[..end]), if line.ends_with('\n') { "\n" } else { "" });

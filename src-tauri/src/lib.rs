@@ -363,6 +363,7 @@ struct LibraryScan {
     folders: Vec<String>,
     at: Instant,
     found: library::Scan,
+    images: meta::Images,
 }
 
 /// How long a library scan is reused. Refreshes come every couple of
@@ -489,28 +490,65 @@ struct MetaScanner {
     pending_emit: AtomicBool,
 }
 
+/// Separate deques for video frames and artwork so workers serving artwork
+/// during playback never scan thousands of paused video-frame jobs.
+#[derive(Default)]
+struct ThumbQueues {
+    art: VecDeque<ThumbJob>,
+    frames: VecDeque<ThumbJob>,
+}
+
+impl ThumbQueues {
+    fn is_empty(&self) -> bool {
+        self.art.is_empty() && self.frames.is_empty()
+    }
+
+    fn push_back(&mut self, job: ThumbJob) {
+        match job.kind {
+            JobKind::Art(_) => self.art.push_back(job),
+            JobKind::Frame(_) => self.frames.push_back(job),
+        }
+    }
+
+    fn push_front(&mut self, job: ThumbJob) {
+        match job.kind {
+            JobKind::Art(_) => self.art.push_front(job),
+            JobKind::Frame(_) => self.frames.push_front(job),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ThumbJob> {
+        self.frames.iter().chain(self.art.iter())
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&ThumbJob) -> bool) {
+        self.frames.retain(&mut f);
+        self.art.retain(f);
+    }
+}
+
 /// Thumbnails and artwork waiting to be made, handled by a small pool of
 /// low-priority background workers (paused while video plays).
 #[derive(Default)]
 struct Thumbnails {
-    queue: Mutex<VecDeque<ThumbJob>>,
+    queue: Mutex<ThumbQueues>,
     wake: Condvar,
     /// Jobs already attempted this session, so failures aren't retried forever.
     tried: Mutex<HashSet<String>>,
     /// Output paths currently being rendered by a worker, so two workers never
     /// race on the same destination file.
-    in_flight: Mutex<HashSet<String>>,
+    in_flight: Mutex<HashSet<PathBuf>>,
     /// Throttles `library://thumb` notifications for newly created library thumbnails.
     last_emit: Mutex<Option<Instant>>,
     pending_emit: AtomicBool,
     /// Serializes fallback libVLC `vmem` thumbnail calls for exotic formats so
     /// parallel workers never spin up multiple heavy software decoders at once.
     fallback_lock: Mutex<()>,
-    /// Jobs (by key) the native extractor couldn't read, waiting for libVLC.
+    /// Jobs (by output path) the native extractor couldn't read, waiting for libVLC.
     /// They go back in the queue, and only one worker at a time takes them
     /// (`fallback_busy`), so the others keep making the quick ones instead of
     /// queueing behind the slow software decoder.
-    needs_fallback: Mutex<HashSet<String>>,
+    needs_fallback: Mutex<HashSet<PathBuf>>,
     fallback_busy: AtomicBool,
 }
 
@@ -537,6 +575,31 @@ enum JobKind {
 impl ThumbJob {
     fn key(&self) -> String {
         self.out.to_string_lossy().into_owned()
+    }
+}
+
+impl Thumbnails {
+    /// Takes the next job a worker can start, marking its output as in flight.
+    fn pop_next(&self, queue: &mut ThumbQueues, playing: bool) -> Option<(ThumbJob, PathBuf)> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_fallback = self.needs_fallback.lock().unwrap_or_else(|e| e.into_inner());
+        let fallback_busy = self.fallback_busy.load(Ordering::Acquire);
+        let eligible = |j: &ThumbJob| {
+            !in_flight.contains(&j.out) && !(fallback_busy && needs_fallback.contains(&j.out))
+        };
+        let pick_from = |deque: &mut VecDeque<ThumbJob>| -> Option<ThumbJob> {
+            let idx = deque.iter().position(eligible)?;
+            deque.remove(idx)
+        };
+        // Only artwork while a video plays; otherwise video frames first.
+        let frame = if playing { None } else { pick_from(&mut queue.frames) };
+        let job = frame.or_else(|| pick_from(&mut queue.art))?;
+        let out = job.out.clone();
+        if needs_fallback.contains(&out) {
+            self.fallback_busy.store(true, Ordering::Release);
+        }
+        in_flight.insert(out.clone());
+        Some((job, out))
     }
 }
 
@@ -1693,16 +1756,22 @@ impl Shared {
     fn library_list(&self) -> LibraryList {
         let sp_total = perf::Span::start("library_list");
         let folders = self.library().folders.clone();
-        let (library::Scan { videos: mut items, mut music }, scanned) = {
+        let (library::Scan { videos: mut items, mut music }, mut images, scanned_at, scanned) = {
             let mut cache = self.library_scan.lock().unwrap_or_else(|e| e.into_inner());
-            match cache.as_ref().filter(|c| c.folders == folders && c.at.elapsed() < LIBRARY_SCAN_TTL) {
-                Some(c) => (c.found.clone(), false),
+            match cache.as_mut().filter(|c| c.folders == folders && c.at.elapsed() < LIBRARY_SCAN_TTL) {
+                Some(c) => (c.found.clone(), std::mem::take(&mut c.images), c.at, false),
                 None => {
                     let sp_walk = perf::Span::start("library_scan_folders");
                     let found = library::scan_folders(&folders);
                     sp_walk.end_with(serde_json::json!({ "videos": found.videos.len(), "music": found.music.len(), "folders": folders.len() }));
-                    *cache = Some(LibraryScan { folders: folders.clone(), at: Instant::now(), found: found.clone() });
-                    (found, true)
+                    let at = Instant::now();
+                    *cache = Some(LibraryScan {
+                        folders: folders.clone(),
+                        at,
+                        found: found.clone(),
+                        images: meta::Images::default(),
+                    });
+                    (found, meta::Images::default(), at, true)
                 }
             }
         };
@@ -1712,23 +1781,24 @@ impl Shared {
         // metadata cache noticed counts too.
         let changed: HashSet<String> = if scanned {
             let cache = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            items.iter().filter(|item| cache.is_stale(&item.uri)).map(|item| item.uri.clone()).collect()
+            items.iter().filter(|item| cache.is_stale_with_mtime(&item.uri, item.modified)).map(|item| item.uri.clone()).collect()
         } else {
             HashSet::new()
         };
         let mut jobs = Vec::new();
         let mut meta_jobs = Vec::new();
-        let mut retry_thumbs = Vec::new();
-        let mut retry_meta = Vec::new();
+        let mut retry_thumbs: HashSet<String> = HashSet::new();
+        let mut retry_meta: HashSet<String> = HashSet::new();
+        let mut art_cache = meta::ArtCache::new(self.thumbs_dir.clone());
         for item in &mut items {
             let thumb = self.library_thumb_path(&item.uri);
             let made = meta::modified(&thumb);
             if made > 0 {
                 item.thumb = Some(thumb.to_string_lossy().into_owned());
             }
-            if made == 0 || (scanned && (made < meta::modified(Path::new(&item.uri)) || changed.contains(&item.uri))) {
+            if made == 0 || (scanned && (made < item.modified || changed.contains(&item.uri))) {
                 if made > 0 {
-                    retry_thumbs.push(thumb.to_string_lossy().into_owned());
+                    retry_thumbs.insert(thumb.to_string_lossy().into_owned());
                 }
                 jobs.push(ThumbJob {
                     uri: item.uri.clone(),
@@ -1739,11 +1809,22 @@ impl Shared {
                 });
             }
         }
-        retry_meta.extend(self.add_metadata(&mut items, &mut jobs, &mut meta_jobs));
-        retry_meta.extend(self.add_music_metadata(&mut music, &mut jobs, &mut meta_jobs));
+        retry_meta.extend(self.add_metadata(&mut items, &mut jobs, &mut meta_jobs, &mut images, &mut art_cache));
+        retry_meta.extend(self.add_music_metadata(&mut music, &mut jobs, &mut meta_jobs, &mut images, &mut art_cache));
+        // Kept for the next refresh, unless there has been another scan since.
+        {
+            let mut cache = self.library_scan.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = cache.as_mut().filter(|c| c.folders == folders && c.at == scanned_at) {
+                c.images = images;
+            }
+        }
         // Changed files are worth another try even if they were tried this session.
-        self.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !retry_thumbs.contains(key));
-        self.meta_scanner.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !retry_meta.contains(key));
+        if !retry_thumbs.is_empty() {
+            self.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !retry_thumbs.contains(key));
+        }
+        if !retry_meta.is_empty() {
+            self.meta_scanner.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !retry_meta.contains(key));
+        }
         // Only when every folder is there: files on an unplugged drive keep their thumbnails.
         if scanned && folders.iter().all(|f| Path::new(f).is_dir()) {
             self.prune_library_cache(&items, &music, &jobs);
@@ -1801,23 +1882,37 @@ impl Shared {
     /// Fills in song titles, artists, albums and covers, queueing jobs for
     /// whatever hasn't been read or cached yet. Returns the URIs of files
     /// read before that have changed since.
-    fn add_music_metadata(&self, tracks: &mut [Song], jobs: &mut Vec<ThumbJob>, meta_jobs: &mut Vec<String>) -> Vec<String> {
+    fn add_music_metadata(
+        &self,
+        tracks: &mut [Song],
+        jobs: &mut Vec<ThumbJob>,
+        meta_jobs: &mut Vec<String>,
+        images: &mut meta::Images,
+        art_cache: &mut meta::ArtCache,
+    ) -> Vec<String> {
         let mut changed = Vec::new();
-        let cache = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let mut images = meta::Images::default();
-        for track in tracks {
+        let cached: Vec<Option<engine::MediaMeta>> = {
+            let cache = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            tracks
+                .iter()
+                .map(|track| match cache.lookup_with_mtime(&track.uri, track.modified) {
+                    meta::CacheLookup::Hit(m) => Some(m.clone()),
+                    meta::CacheLookup::Stale => {
+                        changed.push(track.uri.clone());
+                        meta_jobs.push(track.uri.clone());
+                        None
+                    }
+                    meta::CacheLookup::Miss => {
+                        meta_jobs.push(track.uri.clone());
+                        None
+                    }
+                })
+                .collect()
+        };
+        for (track, tags) in tracks.iter_mut().zip(cached) {
             let path = Path::new(&track.uri);
             let (number, title) = meta::parse_track_name(&track.name);
-            let tags = match cache.get(&track.uri) {
-                Some(m) => m.clone(),
-                None => {
-                    if cache.is_stale(&track.uri) {
-                        changed.push(track.uri.clone());
-                    }
-                    meta_jobs.push(track.uri.clone());
-                    Default::default()
-                }
-            };
+            let tags = tags.unwrap_or_default();
             // libVLC reports the file name as the title when there's no tag
             // (and the scanner drops it, but older caches can have it). A tag
             // that matches the name without its extension is a real title.
@@ -1832,14 +1927,14 @@ impl Shared {
             track.year = tags.date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok());
             track.duration = tags.duration;
             // The cover inside the file, or a cover file next to the songs.
-            track.art = tags.artwork.map(PathBuf::from).or_else(|| images.album_cover(path)).and_then(|src| {
-                let out = meta::art_cache_path(&self.thumbs_dir, &src);
-                if out.exists() {
+            track.art = tags.artwork.map(PathBuf::from).or_else(|| images.album_cover(path)).and_then(|src: PathBuf| {
+                let (out, exists) = art_cache.resolve_with_images(&src, images);
+                if *exists {
                     return Some(out.to_string_lossy().into_owned());
                 }
                 jobs.push(ThumbJob {
                     uri: src.to_string_lossy().into_owned(),
-                    out,
+                    out: out.clone(),
                     kind: JobKind::Art(src),
                     replaced: false,
                     is_resume: false,
@@ -1851,7 +1946,7 @@ impl Shared {
     }
 
     fn library_thumb_path(&self, uri: &str) -> PathBuf {
-        self.history().library_thumb_path(uri)
+        history::library_thumb_path_in(&self.thumbs_dir, uri)
     }
 
     /// Deletes cached thumbnails, artwork and metadata of files no longer
@@ -1906,38 +2001,52 @@ impl Shared {
     /// Fills in titles, episode numbers, durations and artwork, queueing
     /// jobs for whatever hasn't been read or cached yet. Returns the URIs of
     /// files read before that have changed since.
-    fn add_metadata(&self, items: &mut [LibraryItem], jobs: &mut Vec<ThumbJob>, meta_jobs: &mut Vec<String>) -> Vec<String> {
+    fn add_metadata(
+        &self,
+        items: &mut [LibraryItem],
+        jobs: &mut Vec<ThumbJob>,
+        meta_jobs: &mut Vec<String>,
+        images: &mut meta::Images,
+        art_cache: &mut meta::ArtCache,
+    ) -> Vec<String> {
         let mut changed = Vec::new();
-        let cache = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let mut images = meta::Images::default();
-        let art = |src: Option<PathBuf>, jobs: &mut Vec<ThumbJob>| {
+        let cached: Vec<Option<engine::MediaMeta>> = {
+            let cache = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            items
+                .iter()
+                .map(|item| match cache.lookup_with_mtime(&item.uri, item.modified) {
+                    meta::CacheLookup::Hit(m) => Some(m.clone()),
+                    meta::CacheLookup::Stale => {
+                        changed.push(item.uri.clone());
+                        meta_jobs.push(item.uri.clone());
+                        None
+                    }
+                    meta::CacheLookup::Miss => {
+                        meta_jobs.push(item.uri.clone());
+                        None
+                    }
+                })
+                .collect()
+        };
+        let art = |src: Option<PathBuf>, jobs: &mut Vec<ThumbJob>, images: &mut meta::Images, art_cache: &mut meta::ArtCache| {
             let src = src?;
-            let out = meta::art_cache_path(&self.thumbs_dir, &src);
-            if out.exists() {
+            let (out, exists) = art_cache.resolve_with_images(&src, images);
+            if *exists {
                 return Some(out.to_string_lossy().into_owned());
             }
             jobs.push(ThumbJob {
                 uri: src.to_string_lossy().into_owned(),
-                out,
+                out: out.clone(),
                 kind: JobKind::Art(src),
                 replaced: false,
                 is_resume: false,
             });
             None
         };
-        for item in items {
+        for (item, tags) in items.iter_mut().zip(cached) {
             let path = Path::new(&item.uri);
             let name = meta::parse_path(path);
-            let tags = match cache.get(&item.uri) {
-                Some(m) => m.clone(),
-                None => {
-                    if cache.is_stale(&item.uri) {
-                        changed.push(item.uri.clone());
-                    }
-                    meta_jobs.push(item.uri.clone());
-                    Default::default()
-                }
-            };
+            let tags = tags.unwrap_or_default();
             // libVLC reports the file name as the title when there's no tag.
             let tag_title = tags.title.filter(|t| {
                 let file = path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default();
@@ -1949,8 +2058,10 @@ impl Shared {
             item.name = tag_title.unwrap_or(name.title);
             item.year = name.year.or_else(|| tags.date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()));
             item.duration = tags.duration;
-            item.art = art(images.file_poster(path).or(tags.artwork.map(PathBuf::from)), jobs);
-            item.group_art = art(images.group_poster(path), jobs);
+            let file_art = images.file_poster(path).or(tags.artwork.map(PathBuf::from));
+            item.art = art(file_art, jobs, images, art_cache);
+            let group_art = images.group_poster(path);
+            item.group_art = art(group_art, jobs, images, art_cache);
         }
         changed
     }
@@ -2159,7 +2270,7 @@ fn make_thumbnails(core: Arc<Shared>) {
     const EMIT_INTERVAL: Duration = Duration::from_millis(1500);
     struct InFlightGuard {
         core: Arc<Shared>,
-        key: String,
+        key: PathBuf,
     }
     impl Drop for InFlightGuard {
         fn drop(&mut self) {
@@ -2175,28 +2286,10 @@ fn make_thumbnails(core: Arc<Shared>) {
             let mut queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let playing = core.any_playing();
-                let mut in_flight = core.thumbs.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                let needs_fallback = core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner());
-                let fallback_busy = core.thumbs.fallback_busy.load(Ordering::Acquire);
-                let next = queue.iter().position(|j| {
-                    let key = j.key();
-                    (!playing || !matches!(j.kind, JobKind::Frame(_)))
-                        && !in_flight.contains(&key)
-                        && !(fallback_busy && needs_fallback.contains(&key))
-                });
-                if let Some(job) = next.and_then(|i| queue.remove(i)) {
-                    let key = job.key();
-                    if needs_fallback.contains(&key) {
-                        core.thumbs.fallback_busy.store(true, Ordering::Release);
-                    }
-                    drop(needs_fallback);
-                    in_flight.insert(key.clone());
-                    drop(in_flight);
+                if let Some((job, key)) = core.thumbs.pop_next(&mut queue, playing) {
                     let guard = InFlightGuard { core: Arc::clone(&core), key };
                     break (job, guard);
                 }
-                drop(needs_fallback);
-                drop(in_flight);
                 // Flush any coalesced library thumbnail notification once idle.
                 if core.thumbs.pending_emit.swap(false, Ordering::AcqRel) {
                     *core.thumbs.last_emit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -2219,15 +2312,14 @@ fn make_thumbnails(core: Arc<Shared>) {
             JobKind::Frame(at) => {
                 #[cfg(any(target_os = "macos", windows))]
                 {
-                    let key = job.key();
-                    let fallback = core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
+                    let fallback = core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).contains(&job.out);
                     if fallback {
                         let result = {
                             let _guard = core.thumbs.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
                             core.engine.thumbnail(&job.uri, &job.out, at, 480)
                         };
                         let _queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                        core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.out);
                         core.thumbs.fallback_busy.store(false, Ordering::Release);
                         core.thumbs.wake.notify_all();
                         result
@@ -2237,7 +2329,7 @@ fn make_thumbnails(core: Arc<Shared>) {
                         // Back in the queue for the one libVLC worker; this
                         // worker goes on to the next job.
                         let mut queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+                        core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).insert(job.out.clone());
                         queue.push_back(job);
                         continue;
                     }
@@ -7766,7 +7858,9 @@ mod tests {
         core.meta.lock().unwrap().insert(&songs[1].uri, engine::MediaMeta::default());
         // libVLC's file-name title, cached by an older version.
         core.meta.lock().unwrap().insert(&songs[2].uri, title("02 Old cache.mp3"));
-        core.add_music_metadata(&mut songs, &mut Vec::new(), &mut Vec::new());
+        let mut images = meta::Images::default();
+        let mut art_cache = meta::ArtCache::new(core.thumbs_dir.clone());
+        core.add_music_metadata(&mut songs, &mut Vec::new(), &mut Vec::new(), &mut images, &mut art_cache);
         let names: Vec<_> = songs.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["31-id3v23", "Untagged", "Old cache"]);
 

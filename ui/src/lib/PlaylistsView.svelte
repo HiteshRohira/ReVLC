@@ -9,6 +9,7 @@
   import { ChevronLeft, FileDown, ListMusic, Pencil, Play, Plus, Trash2, X } from "@lucide/svelte";
   import Dialog from "./Dialog.svelte";
   import Page from "./Page.svelte";
+  import VirtualList from "./VirtualList.svelte";
   import { player, cleanTitle, PLAYLIST_EXTENSIONS } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
@@ -94,17 +95,18 @@
         </div>
       </div>
       {#if open.items.length}
-        <ol class="rows" aria-label="Items in {open.name}">
-          {#each open.items as item, i (i + item.uri)}
+        <VirtualList items={open.items} keyOf={(item, i) => `${i}\u0000${item.uri}`} ariaLabel="Items in {open.name}">
+          {#snippet children(item, i)}
+            {@const label = cleanTitle(item.title)}
             <li class="row">
               <button class="main" data-tip={item.uri} onclick={() => player.playPlaylist(open.id, i)}>
                 <span class="num tnum">{i + 1}</span>
-                <span class="t">{cleanTitle(item.title)}</span>
+                <span class="t">{label}</span>
               </button>
-              <button class="act" aria-label="Remove {cleanTitle(item.title)} from the playlist" data-tip="Remove" onclick={() => player.removeFromPlaylist(open.id, i, item.uri)}><X size={15} /></button>
+              <button class="act" aria-label="Remove {label} from the playlist" data-tip="Remove" onclick={() => player.removeFromPlaylist(open.id, i, item.uri)}><X size={15} /></button>
             </li>
-          {/each}
-        </ol>
+          {/snippet}
+        </VirtualList>
       {:else}
         <p class="note">This playlist is empty. Add files to it, or make one from what's playing.</p>
       {/if}

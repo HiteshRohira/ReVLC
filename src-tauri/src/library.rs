@@ -52,46 +52,62 @@ pub fn is_media(path: &Path) -> bool {
 
 /// Compares names so "Episode 2" sorts before "Episode 10".
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, _) => return Ordering::Less,
-            (_, None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut n = String::new();
-                    while let Some(c) = it.peek().filter(|c| c.is_ascii_digit()) {
-                        n.push(*c);
-                        it.next();
-                    }
-                    n
-                };
-                let (na, nb) = (take(&mut a), take(&mut b));
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < ab.len() && ib < bb.len() {
+        let (ba, bb_cur) = (ab[ia], bb[ib]);
+        if ba.is_ascii_digit() && bb_cur.is_ascii_digit() {
+            let sa = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
             }
-            (Some(x), Some(y)) => {
-                let ord = x.to_lowercase().cmp(y.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                a.next();
-                b.next();
+            let sb = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
             }
+            let mut ta = sa;
+            while ta < ia && ab[ta] == b'0' {
+                ta += 1;
+            }
+            let mut tb = sb;
+            while tb < ib && bb[tb] == b'0' {
+                tb += 1;
+            }
+            let ord = (ia - ta).cmp(&(ib - tb)).then_with(|| ab[ta..ia].cmp(&bb[tb..ib]));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else if ba < 0x80 && bb_cur < 0x80 {
+            let ord = ba.to_ascii_lowercase().cmp(&bb_cur.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        } else {
+            let ca = a[ia..].chars().next().unwrap();
+            let cb = b[ib..].chars().next().unwrap();
+            let ord = ca.to_lowercase().cmp(cb.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ia += ca.len_utf8();
+            ib += cb.len_utf8();
         }
     }
+    (ab.len() - ia).cmp(&(bb.len() - ib))
 }
 
 /// All files under `dir` accepted by `keep`, in natural order. Folders
 /// reached more than once through links are only listed the first time.
 pub fn scan(dir: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
+    scan_with_mtime(dir, keep).into_iter().map(|(p, _)| p).collect()
+}
+
+fn scan_with_mtime(dir: &Path, keep: fn(&Path) -> bool) -> Vec<(PathBuf, u64)> {
     struct Walk {
         keep: fn(&Path) -> bool,
-        out: Vec<PathBuf>,
+        out: Vec<(PathBuf, u64)>,
         seen: HashSet<PathBuf>,
         entries: usize,
     }
@@ -100,22 +116,44 @@ pub fn scan(dir: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = entries.flatten().take(MAX_ENTRIES.saturating_sub(w.entries)).collect();
-        w.entries += entries.len();
-        entries.retain(|e| !e.file_name().to_string_lossy().starts_with('.'));
-        entries.sort_by(|a, b| natural_cmp(&a.file_name().to_string_lossy(), &b.file_name().to_string_lossy()));
-        for entry in entries {
+        let budget = MAX_ENTRIES.saturating_sub(w.entries);
+        let mut kept: Vec<(String, PathBuf, bool, std::fs::DirEntry)> = Vec::new();
+        for entry in entries.flatten().take(budget) {
+            w.entries += 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_file() => false,
+                _ => path.is_dir(),
+            };
+            if is_dir || (w.keep)(&path) {
+                kept.push((name, path, is_dir, entry));
+            }
+        }
+        kept.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+        for (_, path, is_dir, entry) in kept {
             if w.out.len() >= MAX_FILES {
                 return;
             }
-            let path = entry.path();
-            if path.is_dir() {
+            if is_dir {
                 if depth < MAX_DEPTH {
                     walk(&path, depth + 1, w);
                 }
             // Empty files (a failed download or copy) can't play.
-            } else if (w.keep)(&path) && entry.metadata().is_ok_and(|m| m.len() > 0) {
-                w.out.push(path);
+            } else if let Ok(meta) = entry.metadata()
+                && meta.len() > 0
+            {
+                // A link's own time isn't the file's.
+                let modified = if meta.is_symlink() {
+                    crate::meta::modified(&path)
+                } else {
+                    crate::meta::modified_in(&meta)
+                };
+                w.out.push((path, modified));
             }
         }
     }
@@ -264,7 +302,7 @@ pub fn scan_folders(folders: &[String]) -> Scan {
     for root in folders {
         let root_path = Path::new(root);
         let inner: Vec<&Path> = folders.iter().map(Path::new).filter(|f| *f != root_path && f.starts_with(root_path)).collect();
-        for path in scan(root_path, is_media) {
+        for (path, modified) in scan_with_mtime(root_path, is_media) {
             if inner.iter().any(|f| path.starts_with(f)) {
                 continue;
             }
@@ -275,7 +313,6 @@ pub fn scan_folders(folders: &[String]) -> Scan {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let modified = crate::meta::modified(&path);
             if is_video(&path) {
                 found.videos.push(LibraryItem {
                     name: title.clone(),
