@@ -3436,6 +3436,7 @@ fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
         }
         let menu = menu::build(&app, &keys, chosen_visualisation(&app)).map_err(|e| e.to_string())?;
         app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())?;
+        shortcut_recording::menu_replaced();
         *LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
         MENU_INSTALLED.store(true, Ordering::Release);
         Ok(())
@@ -5240,6 +5241,7 @@ fn schedule_macos_menu_fallback(app_handle: AppHandle) {
             .collect();
             if let Ok(menu) = menu::build(&app_inner, &keys, chosen_visualisation(&app_inner)) {
                 let _ = app_inner.set_menu(menu);
+                shortcut_recording::menu_replaced();
                 MENU_INSTALLED.store(true, Ordering::Release);
             }
         });
