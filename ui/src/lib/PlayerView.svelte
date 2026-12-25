@@ -8,7 +8,7 @@
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
   import { enterMini } from "./mini.svelte";
-  import { isMac, modKey } from "./platform";
+  import { withKey } from "./actions";
   import { videoClick, videoDoubleClick } from "./videoClick";
 
   // `menusWidth`: room to leave after the back button for the Windows and Linux menus.
@@ -116,22 +116,22 @@
     {#if !player.inMenu}<SeekBar />{/if}
     <div class="row">
       <div class="grp">
-        <button class="icon" data-tip="Previous (P)" aria-label="Previous" onclick={player.previous}><SkipBack size={19} /></button>
-        <button class="icon play" data-tip="{player.playing ? 'Pause' : 'Play'} (Space)" aria-label={player.playing ? "Pause" : "Play"} onclick={player.togglePause}>
+        <button class="icon" data-tip={withKey("Previous", "previous")} aria-label="Previous" onclick={player.previous}><SkipBack size={19} /></button>
+        <button class="icon play" data-tip={withKey(player.playing ? "Pause" : "Play", "playPause")} aria-label={player.playing ? "Pause" : "Play"} onclick={player.togglePause}>
           <Transport playing={player.playing} size={26} />
         </button>
-        <button class="icon" data-tip="Next (N)" aria-label="Next" onclick={player.next}><SkipForward size={19} /></button>
+        <button class="icon" data-tip={withKey("Next", "next")} aria-label="Next" onclick={player.next}><SkipForward size={19} /></button>
         <div class="volume">
-          <button class="icon" data-tip="Mute (M)" aria-label={s.muted ? "Unmute" : "Mute"} onclick={() => player.setMuted(!s.muted)}><VolumeIcon size={20} /></button>
+          <button class="icon" data-tip={withKey("Mute", "mute")} aria-label={s.muted ? "Unmute" : "Mute"} onclick={() => player.setMuted(!s.muted)}><VolumeIcon size={20} /></button>
           <input type="range" min="0" max="150" value={s.muted ? 0 : s.volume} style="--progress: {((s.muted ? 0 : s.volume) / 150) * 100}%"
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
-        <button class="time tnum" data-tip="Jump to time ({modKey}T)" disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
+        <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
           {formatTime(s.time)}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>
         </button>
       </div>
       <div class="grp">
-        <button class="icon record" class:on={jobs.recording.on} data-tip="{jobs.recording.on ? 'Stop recording' : 'Record'} (Shift+R)"
+        <button class="icon record" class:on={jobs.recording.on} data-tip={withKey(jobs.recording.on ? "Stop recording" : "Record", "record")}
           aria-label="Record" aria-pressed={jobs.recording.on} onclick={() => jobs.record()}><span></span></button>
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
@@ -145,11 +145,11 @@
             {#key ui.menu}{#await import("./SettingsMenu.svelte") then { default: SettingsMenu }}<div class="pop"><SettingsMenu kind={ui.menu} onclose={() => (ui.menu = null)} /></div>{/await}{/key}
           {/if}
         </div>
-        <button class="icon" class:active={ui.playlistOpen} data-tip="Up next ({modKey}L)" aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
+        <button class="icon" class:active={ui.playlistOpen} data-tip={withKey("Up next", "queue")} aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
           <ListVideo size={21} />
         </button>
-        <button class="icon" data-tip="Mini player ({isMac ? '⇧⌘P' : 'Ctrl+Shift+P'})" aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
-        <button class="icon" data-tip="Fullscreen (F)" aria-label={ui.fullscreen ? "Exit fullscreen" : "Fullscreen"} onclick={onfullscreen}>
+        <button class="icon" data-tip={withKey("Mini player", "miniPlayer")} aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
+        <button class="icon" data-tip={withKey("Fullscreen", "fullscreen")} aria-label={ui.fullscreen ? "Exit fullscreen" : "Fullscreen"} onclick={onfullscreen}>
           {#if ui.fullscreen}<Minimize size={19} />{:else}<Maximize size={19} />{/if}
         </button>
       </div>
