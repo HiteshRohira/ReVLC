@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Runtime};
 
+use crate::visualisation::{Visualisation, menu_bar};
+
 /// (id, label) per menu; "-" is a separator.
 const PLAYBACK: &[(&str, &str)] = &[
     ("playPause", "Play / Pause"),
@@ -42,6 +44,7 @@ const AUDIO: &[(&str, &str)] = &[
     ("-", ""),
     ("cycleAudio", "Next Audio Track"),
     ("cycleStereo", "Next Stereo Mode"),
+    ("cycleVisualisation", "Next Visualisation"),
     ("audioDelayUp", "Increase Audio Delay"),
     ("audioDelayDown", "Decrease Audio Delay"),
 ];
@@ -112,8 +115,9 @@ fn items<R: Runtime>(
     Ok(menu)
 }
 
-/// Builds the menu bar. `keys` maps action ids to their current bindings.
-pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>) -> tauri::Result<Menu<R>> {
+/// Builds the menu bar. `keys` maps action ids to their current bindings;
+/// `visualisation` is the one to check.
+pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, visualisation: Visualisation) -> tauri::Result<Menu<R>> {
     let sep = || PredefinedMenuItem::separator(app);
     let item = |id: &str, label: &str| {
         let accel = keys.get(id).and_then(|b| accelerator(b));
@@ -201,6 +205,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>) -> 
         ],
     )?;
 
+    let audio = items(app, "Audio", AUDIO, keys)?;
+    audio.append(&sep()?)?;
+    audio.append(&menu_bar::build(app, visualisation)?)?;
+
     Menu::with_items(
         app,
         &[
@@ -208,7 +216,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>) -> 
             &file,
             &edit,
             &items(app, "Playback", PLAYBACK, keys)?,
-            &items(app, "Audio", AUDIO, keys)?,
+            &audio,
             &items(app, "Video", VIDEO, keys)?,
             &items(app, "Subtitles", SUBTITLES, keys)?,
             &window,
