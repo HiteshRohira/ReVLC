@@ -16,7 +16,9 @@ few plugins ReVLC doesn't need left out.
   License, version 2.1 or later: `vlc/COPYING.LIB`.
 - The plugins are under the GNU General Public License, version 2 or later,
   or the LGPL, version 2.1 or later: `vlc/COPYING`. Some contain third-party
-  libraries under their own compatible licences.
+  libraries under their own compatible licences. Those that encode video and
+  audio when converting or streaming include x264 and x265 (GPL, version 2
+  or later) and TwoLAME (LGPL, version 2.1 or later).
 
 Their complete source code, including the build recipes and patches for the
 third-party libraries (`contrib/` in the tarball), is available from

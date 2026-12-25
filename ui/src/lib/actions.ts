@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { player, ASPECT_RATIOS, CROPS, PLAYLIST_EXTENSIONS, SUBTITLE_EXTENSIONS } from "./player.svelte";
+import { jobs } from "./jobs.svelte";
 import { ui } from "./ui.svelte";
 import { isMac, isWindows } from "./platform";
 import { toggleMini } from "./mini.svelte";
@@ -30,7 +31,7 @@ export const REPEATABLE = new Set([
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
-export const NEEDS_ROOM = new Set(["jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "findSubtitles", "help"]);
+export const NEEDS_ROOM = new Set(["convert", "conversions", "stream", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "findSubtitles", "help"]);
 
 function cycle<T>(list: T[], current: T): T {
   return list[(list.indexOf(current) + 1) % list.length];
@@ -54,6 +55,7 @@ export const ACTIONS: Action[] = [
   { id: "nextFrame", label: "Next frame", group: "Playback", keys: "E", run: () => player.nextFrame() },
   { id: "jumpToTime", label: "Jump to time…", group: "Playback", keys: "Cmd+T", run: () => player.active && (ui.dialog = "jump") },
   { id: "abLoop", label: "A–B loop", group: "Playback", keys: "Shift+L", run: () => player.abLoopStep() },
+  { id: "record", label: "Record", group: "Playback", keys: "Shift+R", run: () => jobs.record() },
   { id: "nextChapter", label: "Next chapter", group: "Playback", keys: "Shift+N", run: () => player.stepChapter(1) },
   { id: "previousChapter", label: "Previous chapter", group: "Playback", keys: "Shift+P", run: () => player.stepChapter(-1) },
   { id: "nextTitle", label: "Next title", group: "Playback", keys: "", run: () => player.stepTitle(1) },
@@ -84,8 +86,9 @@ export const ACTIONS: Action[] = [
   { id: "audioDelayDown", label: "Decrease audio delay", group: "Audio", keys: "J", run: () => player.setAudioDelay(s().audioDelay - 50) },
 
   { id: "fullscreen", label: "Toggle fullscreen", group: "Video", keys: "F", run: (h) => h.toggleFullscreen() },
-  // On macOS ⇧⌘M is for messages.
-  { id: "miniPlayer", label: "Mini player", group: "Video", keys: isMac ? "Shift+Cmd+P" : "Shift+Cmd+M", run: () => toggleMini() },
+  // Not Ctrl+Shift+M: AMD's Radeon software takes that system-wide, with
+  // Ctrl+Shift and E, G, I, J, O or S.
+  { id: "miniPlayer", label: "Mini player", group: "Video", keys: "Shift+Cmd+P", run: () => toggleMini() },
   { id: "snapshot", label: "Take snapshot", group: "Video", keys: "Shift+S", run: () => player.snapshot() },
   { id: "cycleAspect", label: "Next aspect ratio", group: "Video", keys: "A", run: () => player.setAspect(cycle(ASPECT_RATIOS, player.aspect)) },
   { id: "cycleCrop", label: "Next crop", group: "Video", keys: "C", run: () => player.setCrop(cycle(CROPS, player.crop)) },
@@ -122,6 +125,9 @@ export const ACTIONS: Action[] = [
   { id: "openUrl", label: "Open network stream", group: "App", keys: "Cmd+N", run: () => (ui.dialog = "url") },
   { id: "openDisc", label: "Open disc", group: "App", keys: "Cmd+D", run: () => (ui.dialog = "disc") },
   { id: "openCapture", label: "Open capture device", group: "App", keys: "", run: () => (ui.dialog = "capture") },
+  { id: "convert", label: "Convert or save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },
+  { id: "conversions", label: "Conversions", group: "App", keys: "", run: () => (ui.dialog = "jobs") },
+  { id: "stream", label: "Stream to the network", group: "App", keys: isMac ? "Shift+Cmd+S" : "Cmd+U", run: () => (ui.dialog = "stream") },
   { id: "savePlaylist", label: "Save playlist", group: "App", keys: "Cmd+S", run: () => savePlaylist() },
   { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => (ui.playlistOpen = !ui.playlistOpen) },
   { id: "mediaInfo", label: "Media information", group: "App", keys: "Cmd+I", run: () => openInfo("general") },
