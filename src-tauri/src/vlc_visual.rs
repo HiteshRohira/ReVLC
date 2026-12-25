@@ -35,9 +35,21 @@ pub(super) struct Visual {
     /// One may still be running after being turned off: libVLC only rebuilds
     /// the filters with the next sound, so not while paused.
     lingering: AtomicBool,
+    /// The player was stopped to start the next media: until that opens,
+    /// it hasn't really stopped (see [`VlcEngine::free_visual_window`]).
+    pub(super) switching: AtomicBool,
     /// The window libVLC draws in.
     #[cfg(windows)]
     hwnd: std::sync::atomic::AtomicIsize,
+}
+
+/// How the visualiser goes with media about to play.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Start {
+    /// Known to have sound and no video, so the chosen one can start with it.
+    with_it: bool,
+    /// See [`VisualState::exact_seek`].
+    exact_seek: bool,
 }
 
 #[derive(Default)]
@@ -51,7 +63,8 @@ struct VisualState {
     retried: bool,
     /// A file on this computer, of a kind to seek in quickly and exactly.
     exact_seek: bool,
-    /// The size an OpenGL one was started at, and the window's size when last looked at.
+    /// The size an OpenGL one was started at (0 before the first), and the
+    /// window's size when last looked at.
     size: (i32, i32),
     seen: (i32, i32),
     /// An OpenGL one has painted the window itself. Its last picture stays,
@@ -94,18 +107,21 @@ impl VlcEngine {
         self.visual.hwnd.store(hwnd as isize, Ordering::Relaxed);
     }
 
-    /// Whether `location` is a sound file on this computer, about to play
-    /// with a visualisation. Reads the file for it, unless they're off.
-    pub(super) fn wants_visualisation(&self, location: &str) -> bool {
-        let chosen = {
-            let mut state = self.visual_state();
-            state.exact_seek = !location.contains("://") && crate::library::has_ext(Path::new(location), EXACT_SEEK);
-            state.chosen
-        };
-        chosen != Visualisation::Off
-            && self.can_draw(chosen)
-            && crate::library::has_ext(Path::new(location), crate::library::AUDIO_EXTENSIONS)
-            && self.is_sound_file(location)
+    /// Looks at what's about to play. Reads a sound file on this computer
+    /// for it, unless visualisations are off.
+    pub(super) fn visual_start(&self, location: &str) -> Start {
+        if location.contains("://") {
+            return Start::default();
+        }
+        let path = Path::new(location);
+        let chosen = self.visual_state().chosen;
+        Start {
+            with_it: chosen != Visualisation::Off
+                && self.can_draw(chosen)
+                && crate::library::has_ext(path, crate::library::AUDIO_EXTENSIONS)
+                && self.is_sound_file(location),
+            exact_seek: crate::library::has_ext(path, EXACT_SEEK),
+        }
     }
 
     /// Whether the file has sound and no video. Gives up soon, as playing
@@ -135,20 +151,28 @@ impl VlcEngine {
         }
     }
 
-    /// Before a sound file starts with a visualisation: takes away the last
-    /// video's output, which keeps the window until something without video
-    /// is playing. The visualiser would have to be added after that, dropping
-    /// a second of the song. Only stopping libVLC's player closes it.
-    pub(super) fn free_visual_window(&self) {
+    /// Before a sound file starts with a visualisation, and before the player
+    /// gets it: takes away the last video's output, which keeps the window
+    /// until something without video is playing. The visualiser would have to
+    /// be added after that, dropping a second of the song. Only stopping
+    /// libVLC's player closes it.
+    pub(super) fn free_visual_window(&self, start: Start) {
+        self.visual.switching.store(false, Ordering::Release);
+        if !start.with_it {
+            return;
+        }
         {
             let state = self.visual_state();
-            if state.shown == state.chosen {
-                return; // Any output is the visualiser's own.
+            // Any output is the visualiser's own, except that the OpenGL ones
+            // have none: then it's from the one before, changed while paused.
+            if state.shown == state.chosen && !state.chosen.uses_opengl() {
+                return;
             }
         }
         let taken = std::cell::Cell::new(false);
         self.each_child("video output", |_| taken.set(true));
         if taken.get() {
+            self.visual.switching.store(true, Ordering::Release);
             // Not with the lock held: closing the output can wait for the
             // main thread, which may be asking whether one is showing.
             // SAFETY: the player lives as long as the engine.
@@ -156,12 +180,13 @@ impl VlcEngine {
         }
     }
 
-    /// Starts new media with the chosen visualisation if it's a `sound_file`,
-    /// and otherwise without one. Called once the last media has stopped and
+    /// Starts new media with the chosen visualisation if it can, and
+    /// otherwise without one. Called once the last media has stopped and
     /// before the next one starts.
-    pub(super) fn reset_visualisation(&self, sound_file: bool) {
+    pub(super) fn reset_visualisation(&self, start: Start) {
         let mut state = self.visual_state();
-        let want = if sound_file { state.chosen } else { Visualisation::Off };
+        state.exact_seek = start.exact_seek;
+        let want = if start.with_it { state.chosen } else { Visualisation::Off };
         if want != Visualisation::Off || state.shown != Visualisation::Off {
             self.show(&mut state, want, self.visual_window_size());
         }
@@ -203,9 +228,9 @@ impl VlcEngine {
         };
         let size = self.visual_window_size();
         // The OpenGL ones can't follow the window's size, so they're started
-        // again once it has settled.
-        let resized = want.uses_opengl() && state.size != size && state.seen == size;
-        state.seen = size;
+        // again once it has settled. A minimised window has no size.
+        let resized = size.is_some_and(|size| want.uses_opengl() && state.size != size && state.seen == size);
+        state.seen = size.unwrap_or(state.seen);
         // One that started with the media can find the window still taken.
         let failed = want != Visualisation::Off
             && !state.retried
@@ -226,12 +251,14 @@ impl VlcEngine {
 
     /// Tells the audio output what to show. What's playing changes at once;
     /// what hasn't started yet, starts with it.
-    fn show(&self, state: &mut VisualState, want: Visualisation, size: (i32, i32)) {
+    fn show(&self, state: &mut VisualState, want: Visualisation, size: Option<(i32, i32)>) {
         state.since = Some(Instant::now());
         state.retried = false;
         state.shown = want;
         state.painted |= want.uses_opengl();
-        state.size = size;
+        // Without a size (minimised), the last one is the best guess.
+        state.size = size.unwrap_or(state.size);
+        let size = state.size;
         if want != Visualisation::Off {
             self.visual.lingering.store(true, Ordering::Release);
         }
@@ -239,7 +266,7 @@ impl VlcEngine {
         let name = cstr(want.vlc_name());
         let module = cstr(if want == Visualisation::Off { "none" } else { want.module() });
         let prepare = |object: *mut c_void| {
-            if want.uses_opengl() {
+            if want.uses_opengl() && size != (0, 0) {
                 self.set_var(object, &format!("{}-width", want.module()), &Var::Int(size.0.into()));
                 self.set_var(object, &format!("{}-height", want.module()), &Var::Int(size.1.into()));
             }
@@ -297,19 +324,22 @@ impl VlcEngine {
         self.visual.on.load(Ordering::Acquire) || (self.visual.lingering.load(Ordering::Acquire) && self.visualiser_running())
     }
 
+    /// The window's size, unless it has none: it's minimised.
     #[cfg(windows)]
-    fn visual_window_size(&self) -> (i32, i32) {
+    fn visual_window_size(&self) -> Option<(i32, i32)> {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: a window that has gone just makes the call fail.
         unsafe { GetClientRect(self.visual.hwnd.load(Ordering::Relaxed) as _, &mut rect) };
-        ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1))
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        (width > 0 && height > 0).then_some((width, height))
     }
 
+    /// Only the OpenGL ones need it.
     #[cfg(not(windows))]
-    fn visual_window_size(&self) -> (i32, i32) {
-        (0, 0)
+    fn visual_window_size(&self) -> Option<(i32, i32)> {
+        None
     }
 }
 

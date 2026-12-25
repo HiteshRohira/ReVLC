@@ -342,8 +342,20 @@ fn vlc_it_visualisations_draw_sound_but_not_over_video() {
     assert!(vlc.has_video() && !vlc.is_visualising());
 
     // And sound again, starting with the visualiser in place (the app hasn't
-    // followed up yet), as adding it later drops a second of sound.
-    play(&vlc, &rising_tone());
+    // followed up yet), as adding it later drops a second of sound. The video
+    // makes way for it, which mustn't look like playback has stopped.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < end {
+                let state = vlc.state();
+                assert!(!matches!(state, State::Stopped | State::Idle), "{state:?} between a video and a song");
+            }
+        });
+        play(&vlc, &rising_tone());
+        done.store(true, std::sync::atomic::Ordering::Release);
+    });
     assert!(vlc.visualiser_running(), "added late after a video");
     follow(&vlc, Duration::from_millis(500));
     assert!(vlc.is_visualising() && !vlc.has_video());

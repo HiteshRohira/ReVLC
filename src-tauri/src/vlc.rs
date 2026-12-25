@@ -1119,7 +1119,7 @@ impl VlcEngine {
         let followed = (plain && cached.is_none()).then(|| crate::webcache::follow(uri)).flatten();
         let location = cached.as_deref().or(followed.as_deref()).unwrap_or(uri);
         let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
-        let sound_file = self.wants_visualisation(location);
+        let visual = self.visual_start(location);
         unsafe {
             let media = if location.contains("://") {
                 (self.api.libvlc_media_new_location)(self.inst, c.as_ptr())
@@ -1145,7 +1145,7 @@ impl VlcEngine {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
-            let result = self.play_media(media, sound_file);
+            let result = self.play_media(media, visual);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
                 return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
@@ -1154,8 +1154,7 @@ impl VlcEngine {
         Ok(())
     }
 
-    /// `sound_file`: known to have no video, so a visualisation can start with it.
-    unsafe fn play_media(&self, media: *mut Media, sound_file: bool) -> c_int {
+    unsafe fn play_media(&self, media: *mut Media, visual: vlc_visual::Start) -> c_int {
         unsafe {
             // Attaching the video view gives the player its own "avcodec-hw",
             // which hides the configured one from decoders. An option on the
@@ -1164,19 +1163,21 @@ impl VlcEngine {
                 let o = cstr(":avcodec-hw=none");
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
+            self.free_visual_window(visual);
             self.refresh_chains();
             (self.api.libvlc_media_player_set_media)(self.mp, media);
-            if sound_file {
-                self.free_visual_window();
-            }
-            self.reset_visualisation(sound_file);
+            self.reset_visualisation(visual);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             let volume = self.start_volume.load(Ordering::Relaxed);
             if volume >= 0 {
                 (self.api.libvlc_audio_set_volume)(self.mp, volume.clamp(0, 200));
             }
-            (self.api.libvlc_media_player_play)(self.mp)
+            let result = (self.api.libvlc_media_player_play)(self.mp);
+            if result != 0 {
+                self.visual.switching.store(false, Ordering::Release);
+            }
+            result
         }
     }
 
@@ -1237,7 +1238,7 @@ impl VlcEngine {
             let result = match subs.as_slice() {
                 [sub] => {
                     self.buffering.store(0, Ordering::Relaxed);
-                    self.play_media(*sub, false) == 0
+                    self.play_media(*sub, Default::default()) == 0
                 }
                 _ => false,
             };
@@ -1254,6 +1255,7 @@ impl VlcEngine {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.visual.switching.store(false, Ordering::Release);
         unsafe {
             (self.api.libvlc_media_player_stop)(self.mp);
             // Release the stopped player's reference to the last media object immediately.
@@ -1275,6 +1277,8 @@ impl VlcEngine {
             2 => State::Buffering,
             3 => State::Playing,
             4 => State::Paused,
+            // Between a video and a song: neither stopped nor idle.
+            0 | 5 if self.visual.switching.load(Ordering::Acquire) => State::Opening,
             5 => State::Stopped,
             6 => State::Ended,
             7 => State::Error,
