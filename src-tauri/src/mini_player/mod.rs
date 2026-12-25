@@ -338,6 +338,10 @@ fn settle(window: &Window) {
     }
     let placed = on_main(window, |window| {
         let aspect = minis().get(window.label())?.aspect;
+        // Put back, it moves, and that is followed in its turn.
+        if platform::unsnap(window) {
+            return None;
+        }
         let screens = platform::screens(window);
         let mut frame = visible_frame(window)?;
         let screen = geometry::screen_of(&frame, &screens)?;

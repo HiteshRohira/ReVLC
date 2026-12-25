@@ -8,6 +8,11 @@ use super::geometry::{Rect, Screen};
 /// Not while the window manager may still be moving it: there's no telling.
 pub const PULLS: bool = false;
 
+/// For Windows, which can snap a mini player to half the screen.
+pub fn unsnap(_: &Window) -> bool {
+    false
+}
+
 pub fn wait_for_window(_: &Window) {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
