@@ -286,14 +286,14 @@ struct Entry {
 }
 
 impl From<Item> for Entry {
-    fn from(Item { uri, title, options, trusted, user_options }: Item) -> Self {
+    fn from(Item { uri, title, options, trusted, user_options, stream: _ }: Item) -> Self {
         Self { uri, title, options, trusted, user_options }
     }
 }
 
 impl From<Entry> for Item {
     fn from(Entry { uri, title, options, trusted, user_options }: Entry) -> Self {
-        Self { uri, title, options, trusted, user_options }
+        Self { uri, title, options, trusted, user_options, stream: None }
     }
 }
 
@@ -318,10 +318,12 @@ impl Reopen {
         let state = session.engine.state();
         let playing = matches!(state, Playback::Opening | Playback::Buffering | Playback::Playing | Playback::Paused);
         let playlist = session.playlist();
-        // The stream it's from ends with this start.
-        let playing = playing && !playlist.current.and_then(|i| playlist.items.get(i)).is_some_and(|item| crate::stream::plays_here(&item.uri));
-        let items = playlist.items.iter().filter(|_| playing).cloned().map(Entry::from).collect();
         let current = playlist.current.unwrap_or(0);
+        // ReVLC's own streams end with this start.
+        let lasts = |item: &&Item| item.stream.is_none();
+        let playing = playing && playlist.items.get(current).as_ref().is_some_and(lasts);
+        let items = playlist.items.iter().filter(|_| playing).filter(lasts).cloned().map(Entry::from).collect();
+        let current = playlist.items.iter().take(current).filter(lasts).count();
         Self { at: unix_ms(), items, current, position: session.engine.time(), paused: state == Playback::Paused, shuffle: playlist.shuffle, repeat: playlist.repeat, frame }
     }
 }

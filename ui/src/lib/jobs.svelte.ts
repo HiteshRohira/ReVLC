@@ -70,9 +70,8 @@ export interface Stream {
   title: string;
   method: StreamMethod;
   state: "starting" | "running" | "ended" | "failed";
-  /** Where others open it, and where this computer does. */
+  /** Where others open it. */
   url: string;
-  local: string;
   address: string | null;
   since: number;
   error: string | null;
