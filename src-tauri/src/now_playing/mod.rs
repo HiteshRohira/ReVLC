@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 use crate::engine::{MediaMeta, State};
-use crate::{PlayerState, Session, Shared, container, library, meta, previous_now, shared_of, toggle_pause_now};
+use crate::{PlayerState, Session, Shared, container, library, meta, podcasts, previous_now, shared_of, toggle_pause_now};
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -388,6 +388,10 @@ impl Details {
         let Some(shared) = shared_of(app) else {
             return Details { uri: status.uri.clone(), title: None, artist: None, album: None, cover: None, video, complete: false };
         };
+        if let Some(episode) = episode(&shared, &status.uri) {
+            let cover = episode.artwork.and_then(|file| load_cover(&file));
+            return Details { uri: status.uri.clone(), title: given(episode.title), artist: given(episode.show), album: None, cover, video, complete: true };
+        }
         let tags = path.and_then(|p| file_tags(&shared, p));
         let (tags, complete) = match tags {
             Some(tags) => (tags, true),
@@ -415,6 +419,9 @@ pub(crate) fn card(session: &Session) -> Option<Card> {
         let playlist = session.playlist();
         playlist.current.and_then(|i| playlist.items.get(i)).cloned()?
     };
+    if let Some(episode) = episode(session, &item.uri) {
+        return Some(Card { title: episode.title, artist: given(episode.show), cover: episode.artwork });
+    }
     let path = (!item.uri.contains("://")).then(|| Path::new(&item.uri)).filter(|p| p.is_file());
     let video = path.is_some_and(library::is_video);
     let tags = path.and_then(|p| file_tags(session, p)).unwrap_or_else(|| engine_tags(session));
@@ -430,6 +437,16 @@ pub(crate) fn card(session: &Session) -> Option<Card> {
         })
     });
     Some(Card { title: title.unwrap_or_default(), artist, cover })
+}
+
+/// A podcast's episode goes by what its feed says: the file's own tags often
+/// have other names, or none.
+fn episode(shared: &Shared, uri: &str) -> Option<podcasts::Playing> {
+    container::source::is_http(uri).then(|| podcasts::episode(shared, uri)).flatten()
+}
+
+fn given(text: String) -> Option<String> {
+    Some(text).filter(|t| !t.trim().is_empty())
 }
 
 fn small_enough(picture: &Path) -> bool {
