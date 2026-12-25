@@ -23,8 +23,7 @@ const FILE_WITHIN: Duration = Duration::from_secs(45);
 const SAID_WITHIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
 /// How far libVLC reads ahead of what's on screen: what it records is that.
 const READ_AHEAD_MS: i64 = 1400;
-/// One without a length is empty. Bigger ones are kept all the same: not
-/// every format says how long it is.
+/// A video without a length is empty. Bigger ones are kept all the same.
 const EMPTY_BELOW: u64 = 64 * 1024;
 
 /// A window's recording.
@@ -141,9 +140,14 @@ pub fn start(session: &Arc<Session>, folder: PathBuf) -> Res {
     Ok(())
 }
 
-/// Takes `dir` off the ones to wait for.
+/// Takes `dir` off the ones to wait for: once, as the same media's next
+/// recording may already be there.
 fn saved(dir: &Path) {
-    UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
+    let mut unsaved = UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = unsaved.iter().position(|d| d == dir) {
+        unsaved.remove(n);
+    }
+    drop(unsaved);
     UNSAVED.1.notify_all();
 }
 
@@ -264,9 +268,10 @@ fn save(work: &Work, name: &str) -> Option<Result<PathBuf, String>> {
 }
 
 /// Whether there's nothing in a recording but the start of a file: it was
-/// stopped before the first keyframe.
+/// stopped before the first keyframe. Sound begins at once, and not every
+/// format of it says how long it is.
 fn is_empty(session: &Session, path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.len() < EMPTY_BELOW) && session.engine.inspect(&path.to_string_lossy(), &[], 3000, &|| false).is_ok_and(|(length, _)| length == 0)
+    path.metadata().is_ok_and(|m| m.len() < EMPTY_BELOW) && session.engine.inspect(&path.to_string_lossy(), &[], 3000, &|| false).is_ok_and(|(length, tracks)| length == 0 && tracks.iter().any(|t| t.kind == "video"))
 }
 
 fn extension(file: &Path) -> String {
