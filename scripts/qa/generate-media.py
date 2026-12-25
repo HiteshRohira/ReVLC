@@ -2,10 +2,11 @@
 """Makes the macOS QA fixture set; existing files are kept, so re-running only
 adds what's missing. See docs/audit-playbook.md (Windows: windows/generate-media.ps1).
 
-    python3 -I scripts/qa/generate-media.py [--entry-cap]
+    python3 -I scripts/qa/generate-media.py [--entry-cap | --bench]
 
 Fixtures go to $QA_MEDIA (default ~/revlc-qa/media). --entry-cap also makes
 the 200k-entry scan-cap folder (slow; only when the scan cap is under test).
+--bench makes only what scripts/bench.py plays, on macOS or Windows.
 """
 import os
 import shutil
@@ -28,6 +29,38 @@ def ff(out, args):
 
 
 media.mkdir(parents=True, exist_ok=True)
+
+if "--bench" in sys.argv:
+    # Records are only comparable on the same files: change one, rename the
+    # folder here and in bench.py. The sound is noise at -80 dB, so a run
+    # goes through the real audio output without being heard.
+    if not (media / "bench-1").exists():
+        # Made aside, so a run cut short doesn't leave half a file behind.
+        shutil.rmtree(media / "bench-1.part", ignore_errors=True)
+
+        def make(out, seconds, inputs, *codec):
+            ff(f"bench-1.part/{out}", [*inputs, "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.0001:sample_rate=48000",
+                                       "-t", str(seconds), *codec])
+
+        def picture(size):
+            return ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30"]
+
+        h264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p", "-g", "60", "-c:a", "aac", "-b:a", "128k"]
+        make("h264-1080p.mp4", 60, picture("1920x1080"), *h264)
+        make("h264-4k.mp4", 10, picture("3840x2160"), *h264)
+        part = media / "bench-1.part"
+        (part / "subs.srt").write_text("".join(f"{i + 1}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\nBenchmark subtitle {i + 1}\n\n" for i in range(15)))
+        make("hevc-subs.mkv", 15, [*picture("1920x1080"), "-i", str(part / "subs.srt")], "-map", "0:v", "-map", "2:a", "-map", "1",
+             "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "srt")
+        make("audio.flac", 60, [], "-ac", "2", "-c:a", "flac")
+        ff("bench-1.part/cover.jpg", [*picture("1000x1000"), "-frames:v", "1"])
+        make("cover.mp3", 60, ["-i", str(part / "cover.jpg")], "-map", "1:a", "-map", "0:v", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k",
+             "-c:v", "copy", "-disposition:v", "attached_pic", "-metadata", "title=Benchmark", "-metadata", "artist=ReVLC")
+        ff("bench-1.part/hls/stream.m3u8", ["-i", str(part / "h264-1080p.mp4"), "-t", "20", "-c", "copy", "-hls_time", "4", "-hls_list_size", "0",
+                                            "-hls_segment_filename", "seg%03d.ts"])
+        part.rename(media / "bench-1")
+    sys.exit()
+
 src = str(media / "long-h264.mp4")
 ff("long-h264.mp4", ["-f", "lavfi", "-i", "testsrc2=size=960x540:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
                      "-t", "180", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "48", "-c:a", "aac",

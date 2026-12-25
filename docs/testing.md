@@ -13,6 +13,8 @@ when the layer below can't see the problem.
 | Cua suite (`scripts/qa/ci/cua_suite.py`) | The built app through its real window: launch, OS file opening, relaunch, real playback, pixels, app data, stalled streams, several windows | CI on Linux (two shards side by side); on demand on the Mac, the PC and clean installs, and first in every audit (`--quick`) |
 | Hands-on audit (`docs/audit-playbook.md`) | Whatever the layers above can't reach | Before releases |
 
+Speed, memory and size aren't tested but recorded, by hand before a release: see `docs/benchmarks/README.md`.
+
 Releases ship only from a main commit whose checks, browser tests, engine
 tests and Linux Cua run passed (`release.yml` confirms them rather than
 running them again, and builds meanwhile). Coverage (pushes to main) is a
