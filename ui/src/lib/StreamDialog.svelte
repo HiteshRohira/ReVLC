@@ -82,7 +82,7 @@
       if (closed) return;
       begun = true;
       ui.dialog = "streams";
-      if (alsoPlay) player.open([stream.local]);
+      if (alsoPlay) player.playStream(stream.id);
     } catch (e) {
       error = String(e);
     }

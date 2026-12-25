@@ -926,7 +926,7 @@ fn vlc_it_a_reopened_video_shows_the_subtitles_it_had() {
         let engine = Arc::new(load(&["--no-audio", "--vout=dummy", languages]));
         let core = crate::tests::test_window(&shared, engine.clone());
         core.playlist().add(vec![crate::playlist::Item {
-            uri: film.to_string_lossy().into_owned(), title: "Film".into(), options: Vec::new(), trusted: false, user_options: Vec::new(),
+            uri: film.to_string_lossy().into_owned(), title: "Film".into(), options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None,
         }]);
         // Opens it, for the languages listed and the one shown.
         let open = |options: &[&str], listed: &str, shown: &str| {

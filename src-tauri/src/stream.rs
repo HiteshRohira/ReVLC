@@ -2,14 +2,13 @@
 //! discs and what's playing, over HTTP, RTSP, RTP or UDP. Each stream has a
 //! libVLC player of its own, with no window or sound.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::State as Managed;
+use tauri::{AppHandle, State as Managed};
 use tauri::ipc::Channel;
 
 use crate::convert::profiles::Profile;
@@ -157,45 +156,27 @@ fn lan_address() -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
-/// The addresses streams are played at on this computer ("Play it here
-/// too"), with the name of what's streamed while that's running. They stay
-/// after that, so that one still in a queue is known for what it is.
-static HERE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
-
-fn here() -> MutexGuard<'static, HashMap<String, Option<String>>> {
-    HERE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Whether `uri` is a stream of ReVLC's own, which is of no use later.
-pub fn plays_here(uri: &str) -> bool {
-    uri.contains("127.0.0.1") && here().contains_key(uri)
-}
-
-/// What the stream of ReVLC's own at `uri` is called.
-pub fn name_here(uri: &str) -> Option<String> {
-    if uri.contains("127.0.0.1") { here().get(uri).cloned().flatten() } else { None }
-}
-
-/// Takes the stream at `uri` out of every window that has it, as it's over.
+/// Takes the stream `id` out of every window that has it, as it's over.
 /// Only needed for the copy of one sent by RTP or UDP: nothing tells its
 /// player that no more will come, so it would wait for ever.
-fn close_here(shared: &Shared, uri: &str) {
+fn close_here(shared: &Shared, id: u64) {
+    let its = |item: &Item| item.stream == Some(id);
     for session in shared.sessions() {
+        // Without the transition lock, which a window can hold for a while.
+        if session.is_closing() || !session.playlist().items.iter().any(its) {
+            continue;
+        }
         let _transition = session.transition();
-        if session.current_uri().as_deref() == Some(uri) {
+        if session.current_item().as_ref().is_some_and(its) {
             session.stop_locked();
         }
-        let had = {
+        {
             let mut queue = session.playlist();
-            let had = queue.items.len();
-            while let Some(i) = queue.items.iter().position(|item| item.uri == uri) {
+            while let Some(i) = queue.items.iter().position(its) {
                 queue.remove(i);
             }
-            had > queue.items.len()
-        };
-        if had {
-            session.emit_playlist();
         }
+        session.emit_playlist();
     }
 }
 
@@ -216,9 +197,8 @@ pub struct StreamView {
     title: String,
     method: Method,
     state: StreamState,
-    /// Where others open it, and where this computer does.
+    /// Where others open it.
     url: String,
-    local: String,
     /// Who it's sent to, for RTP and UDP.
     address: Option<String>,
     /// When it started, in Unix ms.
@@ -228,6 +208,8 @@ pub struct StreamView {
 
 struct Stream {
     view: StreamView,
+    /// Where this computer opens it.
+    local: String,
     stop: bool,
 }
 
@@ -297,7 +279,6 @@ impl Streams {
         self.inner.1.notify_all();
         shared.ui.emit_json("stream://changed", serde_json::json!(self.views()));
 
-        let local = plan.local_url();
         if plan.copy.is_some() {
             if !stopped {
                 // What's still buffered here is the end of it.
@@ -305,12 +286,8 @@ impl Streams {
                 std::thread::sleep(Duration::from_millis(buffered));
             }
             if !self.quitting.load(Ordering::Acquire) {
-                close_here(shared, &local);
+                close_here(shared, id);
             }
-        }
-        // Something else can be at the same address later.
-        if let Some(name) = here().get_mut(&local) {
-            *name = None;
         }
     }
 
@@ -328,9 +305,6 @@ impl Streams {
                     // Its own title, as the player shows, not the end of its address.
                     let end_of = |address: &str, title: &str| address.ends_with(title) || percent_decode(address).ends_with(title);
                     let title = engine.media_title().filter(|t| !plan.named && !end_of(&item.uri, t));
-                    if let (Some(title), Some(name)) = (&title, here().get_mut(&plan.local_url())) {
-                        *name = Some(title.clone());
-                    }
                     self.update(shared, id, |view| {
                         view.state = StreamState::Running;
                         view.title = title.unwrap_or_else(|| view.title.clone());
@@ -420,17 +394,13 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
         method: plan.method,
         state: StreamState::Starting,
         url: plan.url(&host),
-        local: plan.local_url(),
         address: (!plan.method.serves()).then(|| plan.address.clone()),
         since: unix_ms(),
         error: None,
     };
     let id = view.id;
-    if request.also_play {
-        here().insert(view.local.clone(), Some(view.title.clone()));
-    }
     let mut last = view.clone();
-    streams.list().push(Stream { view, stop: false });
+    streams.list().push(Stream { view, local: plan.local_url(), stop: false });
     let _ = begun.send(id);
     shared.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
     {
@@ -458,6 +428,26 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
         }
         list = streams.inner.1.wait_timeout(list, left).unwrap_or_else(|e| e.into_inner()).0;
     }
+}
+
+/// Plays the stream `id` here, under its name. Where opened media plays,
+/// like [`crate::open_routed`].
+#[tauri::command]
+pub async fn stream_play(app: AppHandle, player: Player, streams: Managed<'_, Streams>, id: u64) -> Res {
+    let found = streams.list().iter().find(|s| s.view.id == id).map(|s| (s.local.clone(), s.view.title.clone()));
+    // Over already, which the list of streams shows.
+    let Some((uri, title)) = found else { return Ok(()) };
+    let item = Item { uri, title, options: Vec::new(), trusted: false, user_options: Vec::new(), stream: Some(id) };
+    let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
+    let open = move || match crate::route_open(&shared, Some(here), std::slice::from_ref(&item.uri)) {
+        Some(session) => {
+            let result = session.add_items(vec![item], true);
+            session.claimed.store(false, Ordering::Release);
+            result
+        }
+        None => crate::open_player(&app, &shared, crate::Launch::default())?.add_items(vec![item], true),
+    };
+    tauri::async_runtime::spawn_blocking(open).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -507,17 +497,6 @@ mod tests {
             r"duplicate{dst='std{access=udp,mux=ts,dst=\'[fe80::1]:1234\'}',dst='std{access=udp,mux=ts,dst=\'127.0.0.1:5000\'}'}"
         );
         assert_eq!(udp.local_url(), "udp://@127.0.0.1:5000");
-    }
-
-    #[test]
-    fn its_own_streams_have_a_name_and_no_history() {
-        let uri = "udp://@127.0.0.1:59999";
-        here().insert(uri.into(), Some("Long One".into()));
-        assert_eq!((Item::new(uri).title.as_str(), crate::in_history(uri)), ("Long One", false));
-        // Over, but maybe still in a queue.
-        here().insert(uri.into(), None);
-        assert_eq!((name_here(uri), crate::in_history(uri)), (None, false));
-        assert!(crate::in_history("udp://@127.0.0.1:1234"));
     }
 
     #[test]

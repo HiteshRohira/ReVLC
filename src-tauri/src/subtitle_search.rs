@@ -613,7 +613,7 @@ pub(crate) async fn subtitle_download(player: Player, uri: String, file_id: u64,
     run(player, move |core| {
         // The item searched for, even if another has started since.
         let item = core.playlist().items.iter().find(|i| i.uri == uri).cloned();
-        let item = item.unwrap_or_else(|| Item { title: title_for(&uri), uri, options: Vec::new(), trusted: false, user_options: Vec::new() });
+        let item = item.unwrap_or_else(|| Item { title: title_for(&uri), uri, options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None });
         let api = account(&core.data_dir).api()?;
         let (text, format, remaining) = download(the_account(&core.data_dir), &api, file_id)?;
         Ok(Added { remaining, ..add(core, &item, &language, format, &text)? })
@@ -709,7 +709,7 @@ mod tests {
     }
 
     fn item(uri: &str, title: &str) -> Item {
-        Item { uri: uri.into(), title: title.into(), options: Vec::new(), trusted: false, user_options: Vec::new() }
+        Item { uri: uri.into(), title: title.into(), options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None }
     }
 
     #[test]

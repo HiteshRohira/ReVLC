@@ -442,15 +442,15 @@ fn item_path(item: &Item) -> String {
     playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone())
 }
 
-/// Whether to remember `uri` in the history: not devices, not what ReVLC
-/// streams itself, and not URLs with a password in them (history is a plain
-/// file).
+/// Whether to remember `uri` in the history: not devices, and not URLs
+/// with a password in them (history is a plain file). An item says it for
+/// itself: [`Item::in_history`].
 fn in_history(uri: &str) -> bool {
     let has_password = uri.split_once("://").is_some_and(|(_, rest)| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
     });
-    !is_capture(uri) && !has_password && !stream::plays_here(uri)
+    !is_capture(uri) && !has_password
 }
 
 #[derive(Clone, Copy)]
@@ -755,7 +755,7 @@ impl Session {
             advanced::opened(&self.label);
             self.kept_reopened();
             let subtitles = self.subtitles().clone();
-            let shown = if in_history(&item.uri) { self.shown_file(&item.uri) } else { subtitles.last().filter(|_| subtitles_on).cloned() };
+            let shown = if item.in_history() { self.shown_file(&item.uri) } else { subtitles.last().filter(|_| subtitles_on).cloned() };
             let _ = self.open_with_subtitles(&item, self.user_options(&item), &subtitles, shown.as_deref(), beside);
             (state, self.engine.generation())
         };
@@ -811,7 +811,7 @@ impl Session {
         if let Some(r) = self.track_restore().as_mut() {
             r.subtitle = None;
         }
-        if let Some(media) = self.current_uri().filter(|u| in_history(u)) {
+        if let Some(media) = self.current_in_history() {
             self.history().add_subtitle_file(&media, &uri);
             self.save_history();
         }
@@ -833,7 +833,7 @@ impl Session {
                 TrackKind::Subtitle => r.subtitle = None,
             }
         }
-        let Some(uri) = self.current_uri().filter(|u| in_history(u)) else { return };
+        let Some(uri) = self.current_in_history() else { return };
         let pick = if id < 0 {
             TrackPick::Off
         } else {
@@ -878,7 +878,7 @@ impl Session {
     /// folder can take its time.
     fn look_beside(&self, item: &Item) -> Beside {
         let video = PathBuf::from(item_path(item));
-        let shown = Some(&item.uri).filter(|u| in_history(u)).and_then(|u| self.shown_file(u));
+        let shown = Some(item).filter(|i| i.in_history()).and_then(|i| self.shown_file(&i.uri));
         let shown = shown.and_then(|f| playlist_file::file_uri_path(&f)).filter(|f| beside::autodetects(&video, Path::new(f), 1));
         shown.and_then(|_| beside::files(&video)).map(|files| (item.uri.clone(), files))
     }
@@ -917,18 +917,18 @@ impl Session {
         for (file, show) in &add {
             let _ = self.engine.add_subtitle(file, *show);
         }
-        self.plan_track_restore(&item.uri);
+        self.plan_track_restore(item);
         Ok(())
     }
 
-    /// Gets ready to pick `uri`'s remembered tracks once the media just
+    /// Gets ready to pick `item`'s remembered tracks once the media just
     /// opened lists them.
-    fn plan_track_restore(&self, uri: &str) {
-        if !in_history(uri) {
+    fn plan_track_restore(&self, item: &Item) {
+        if !item.in_history() {
             *self.track_restore() = None;
             return;
         }
-        let (audio, subtitle, _) = self.history().tracks(uri);
+        let (audio, subtitle, _) = self.history().tracks(&item.uri);
         // A file is picked as it's added.
         let subtitle = subtitle.filter(|p| !matches!(p, TrackPick::File(_)));
         *self.track_restore() = (audio.is_some() || subtitle.is_some()).then(|| TrackRestore {
@@ -995,6 +995,11 @@ impl Session {
         self.current_item().map(|it| it.uri)
     }
 
+    /// The current item's address, if the history is for it.
+    fn current_in_history(&self) -> Option<String> {
+        self.current_item().filter(Item::in_history).map(|it| it.uri)
+    }
+
     /// The current item's title, for messages.
     fn current_title(&self) -> String {
         self.current_item().map_or_else(|| "this media".into(), |it| it.title)
@@ -1003,14 +1008,14 @@ impl Session {
     /// Records the current position, and grabs a thumbnail if there's video.
     fn save_progress(&self, thumbnail: bool) {
         self.kept_save();
-        let Some(uri) = self.current_uri() else { return };
+        let Some(uri) = self.current_in_history() else { return };
         let started = match self.engine.state() {
             State::Playing | State::Paused => true,
             // Still loading, or buffering after a seek: only once it has a position.
             State::Opening | State::Buffering => self.engine.time() > 0,
             _ => false,
         };
-        if !started || !in_history(&uri) {
+        if !started {
             return;
         }
         if thumbnail {
@@ -1211,7 +1216,7 @@ impl Session {
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.picture_gone();
         let user_options = self.kept_open(&item);
-        if in_history(uri) {
+        if item.in_history() {
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
@@ -1222,7 +1227,7 @@ impl Session {
         }
         self.emit_playlist();
         self.emit_bookmarks();
-        let (_, picked, files) = if in_history(uri) { self.history().tracks(uri) } else { (None, None, Vec::new()) };
+        let (_, picked, files) = if item.in_history() { self.history().tracks(uri) } else { (None, None, Vec::new()) };
         let shown = match &picked {
             Some(TrackPick::File(file)) => Some(file.as_str()),
             _ => None,
@@ -1429,15 +1434,10 @@ impl Session {
     /// without a title that's the end of its address: the name it was opened
     /// under (a podcast episode's, say), now or last time, says more.
     fn better_title(&self, reported: String) -> String {
-        let Some((uri, title)) = ({
-            let playlist = self.playlist();
-            playlist.current.and_then(|i| playlist.items.get(i)).map(|i| (i.uri.clone(), i.title.clone()))
-        }) else {
-            return reported;
-        };
+        let Some(Item { uri, title, stream, .. }) = self.current_item() else { return reported };
         // A stream of ReVLC's own names itself after its address, or not at all.
-        if let Some(name) = stream::name_here(&uri) {
-            return name;
+        if stream.is_some() {
+            return title;
         }
         if !container::source::is_http(&uri) {
             return reported;
@@ -2388,7 +2388,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
                     let length = core.engine.length();
-                    if let Some(uri) = core.current_uri()
+                    if let Some(uri) = core.current_in_history()
                         && history::reached_the_end(reached, length)
                     {
                         core.history().finish(&uri, length);
@@ -2398,7 +2398,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     // An error part-way keeps its place in the history, to resume from.
                     core.notice("error", format!("Could not play {}", core.current_title()));
                     // One that never played at all doesn't belong there.
-                    if !did_play && let Some(uri) = core.current_uri() {
+                    if !did_play && let Some(uri) = core.current_in_history() {
                         let forgotten = core.history().forget_unplayed(&uri);
                         if forgotten {
                             core.save_history();
@@ -2553,7 +2553,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         if has(EventKind::TimeChanged) && !moved_on && last_progress.elapsed() >= PROGRESS_INTERVAL {
             last_progress = Instant::now();
             core.kept_save();
-            if let Some(uri) = core.current_uri() {
+            if let Some(uri) = core.current_in_history() {
                 core.history().update(&uri, core.engine.time(), core.engine.length());
                 core.save_history();
             }
@@ -2589,7 +2589,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             };
             drop(playlist);
             if changed {
-                if let Some(uri) = core.current_uri() {
+                if let Some(uri) = core.current_in_history() {
                     core.history().set_title(&uri, &title);
                 }
                 core.emit_playlist();
@@ -4377,7 +4377,7 @@ async fn radio_play(player: Player, station: Station) -> Res {
     if !radio::playable(&station.url) {
         return Err("That station has no address to play".into());
     }
-    let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false, user_options: Vec::new() };
+    let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None };
     off_main(player, move |core| core.add_items(vec![item], true)).await?
 }
 
@@ -6248,6 +6248,7 @@ pub fn run() {
             record::record_toggle,
             stream::stream_preview,
             stream::stream_start,
+            stream::stream_play,
             stream::stream_list,
             stream::stream_stop,
             convert::convert_options,
@@ -6462,6 +6463,10 @@ mod tests {
         assert!(!in_history("rtsp://user:secret@cam.local/stream"));
         assert!(!in_history("dshow://"));
         assert!(!in_history("avcapture://"));
+        // ReVLC's own stream, but not what else is at its address later.
+        let item = Item::new("http://127.0.0.1:8080/");
+        assert!(item.in_history());
+        assert!(!Item { stream: Some(1), ..item }.in_history());
     }
 
     // As WebView2 reports a profile folder another process still holds.
@@ -6661,6 +6666,12 @@ mod tests {
         std::fs::write(dir.join("film.en.srt"), "").unwrap();
         session.add_subtitle(file_uri(&dir.join("film.en.srt").to_string_lossy())).unwrap();
         session.engine.set_pause(true);
+        // One of ReVLC's own streams ends with it.
+        {
+            let mut playlist = session.playlist();
+            playlist.items.insert(0, Item { stream: Some(1), ..Item::new("http://127.0.0.1:8080/") });
+            playlist.current = Some(1);
+        }
         let was = advanced::Reopen::of(&session, None);
         // As it is read back after the restart.
         let was: advanced::Reopen = serde_json::from_value(serde_json::to_value(was).unwrap()).unwrap();
