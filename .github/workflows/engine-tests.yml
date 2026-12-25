@@ -51,7 +51,7 @@ jobs:
         with:
           packages: >-
             libwebkit2gtk-4.1-dev build-essential libssl-dev librsvg2-dev libx11-dev patchelf
-            libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output ffmpeg
+            libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output vlc-plugin-visualization ffmpeg
       - uses: actions/setup-node@v4
         with:
           node-version: 22
