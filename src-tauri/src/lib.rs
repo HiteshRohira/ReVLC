@@ -1756,21 +1756,22 @@ impl Shared {
     fn library_list(&self) -> LibraryList {
         let sp_total = perf::Span::start("library_list");
         let folders = self.library().folders.clone();
-        let (library::Scan { videos: mut items, mut music }, mut images, scanned) = {
+        let (library::Scan { videos: mut items, mut music }, mut images, scanned_at, scanned) = {
             let mut cache = self.library_scan.lock().unwrap_or_else(|e| e.into_inner());
             match cache.as_mut().filter(|c| c.folders == folders && c.at.elapsed() < LIBRARY_SCAN_TTL) {
-                Some(c) => (c.found.clone(), std::mem::take(&mut c.images), false),
+                Some(c) => (c.found.clone(), std::mem::take(&mut c.images), c.at, false),
                 None => {
                     let sp_walk = perf::Span::start("library_scan_folders");
                     let found = library::scan_folders(&folders);
                     sp_walk.end_with(serde_json::json!({ "videos": found.videos.len(), "music": found.music.len(), "folders": folders.len() }));
+                    let at = Instant::now();
                     *cache = Some(LibraryScan {
                         folders: folders.clone(),
-                        at: Instant::now(),
+                        at,
                         found: found.clone(),
                         images: meta::Images::default(),
                     });
-                    (found, meta::Images::default(), true)
+                    (found, meta::Images::default(), at, true)
                 }
             }
         };
@@ -1810,10 +1811,10 @@ impl Shared {
         }
         retry_meta.extend(self.add_metadata(&mut items, &mut jobs, &mut meta_jobs, &mut images, &mut art_cache));
         retry_meta.extend(self.add_music_metadata(&mut music, &mut jobs, &mut meta_jobs, &mut images, &mut art_cache));
-        // Store the populated `Images` index + art mtimes back into `LibraryScan` for fast refreshes.
+        // Kept for the next refresh, unless there has been another scan since.
         {
             let mut cache = self.library_scan.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = cache.as_mut().filter(|c| c.folders == folders) {
+            if let Some(c) = cache.as_mut().filter(|c| c.folders == folders && c.at == scanned_at) {
                 c.images = images;
             }
         }

@@ -57,9 +57,11 @@
 
   const totalCount = $derived(visible ? visible.length : player.playlist.items.length);
   const virtual = $derived(totalCount > VIRTUAL_THRESHOLD);
-  const startRow = $derived(virtual ? Math.min(totalCount, Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)) : 0);
+  // A shorter list (a search) scrolls up only once it's laid out, after this.
+  const top = $derived(Math.min(scrollTop, Math.max(0, totalCount * ROW_HEIGHT + 2 * PADDING - viewportHeight)));
+  const startRow = $derived(virtual ? Math.min(totalCount, Math.max(0, Math.floor(top / ROW_HEIGHT) - OVERSCAN)) : 0);
   const endRow = $derived(
-    virtual ? Math.min(totalCount, Math.max(startRow, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN)) : totalCount,
+    virtual ? Math.min(totalCount, Math.max(startRow, Math.ceil((top + viewportHeight) / ROW_HEIGHT) + OVERSCAN)) : totalCount,
   );
   const padTop = $derived(virtual ? startRow * ROW_HEIGHT : 0);
   const padBottom = $derived(virtual ? Math.max(0, (totalCount - endRow) * ROW_HEIGHT) : 0);
@@ -191,9 +193,10 @@
           </button>
           <button class="rm" aria-label="Remove {item.title}" data-tip="Remove" onclick={() => player.remove(i)}><X size={14} /></button>
         </li>
-      {:else}
-        <p class="empty">{query ? "Nothing matches your search." : "Drop files or playlists here, or click Add."}</p>
       {/each}
+      {#if !totalCount}
+        <p class="empty">{query ? "Nothing matches your search." : "Drop files or playlists here, or click Add."}</p>
+      {/if}
     </ol>
   </div>
 </aside>

@@ -92,14 +92,13 @@
 
     const measure = () => {
       raf = 0;
-      if (!virtual) return;
       const w = el.clientWidth;
-      const resized = w > 0 && width > 0 && w !== width;
-      if (!resized && !restoring && w > 0) readCaption();
-      if (w > 0) {
-        width = w;
-        lastWidth = w;
-      }
+      // Hidden, it has no place to measure; what it showed stays.
+      if (!virtual || !w) return;
+      const resized = width > 0 && w !== width;
+      if (!resized && !restoring) readCaption();
+      width = w;
+      lastWidth = w;
       if (!scrollEl) return;
       const hostRect = el.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
