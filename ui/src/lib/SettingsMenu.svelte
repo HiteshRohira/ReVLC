@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Moon, Repeat, Rows3, Save, Settings2, SlidersVertical, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Repeat, Rows3, Save, Settings2, SlidersVertical, X } from "@lucide/svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import { effectiveBindings, formatBinding } from "./actions";
@@ -24,8 +24,8 @@
   const t = $derived(player.tracks);
   const name = (list: Track[], id: number) => trackName(list.find((x) => x.id === id)?.name ?? "Off");
   const speedLabel = $derived(Math.abs(s.rate - 1) < 0.01 ? "Normal" : `${Math.round(s.rate * 100) / 100}×`);
-  const zoomLabel = $derived(ZOOMS.find(([z]) => z === player.effects.zoom)?.[1] ?? "Fit to window");
-  const videoLabel = $derived(t.video.length > 2 ? name(t.video, t.videoCurrent) : player.effects.zoom ? zoomLabel : "Fit to window");
+  const magnified = $derived(Math.abs(player.picture.magnify - 1) > 0.001);
+  const videoLabel = $derived(t.video.length > 2 ? name(t.video, t.videoCurrent) : player.zoomText);
   // The teletext page being typed.
   let pageText = $state("");
   function goToPage() {
@@ -157,8 +157,14 @@
     {/if}
     <h6>Zoom</h6>
     {#each ZOOMS as [zoom, label]}
-      {@render choice(label, player.effects.zoom === zoom, () => player.setZoom(zoom), zoom === 0 ? key("resetZoom") : undefined)}
+      {@render choice(label, !magnified && player.effects.zoom === zoom, () => player.setZoom(zoom), zoom === 0 ? key("resetZoom") : undefined)}
     {/each}
+    <div class="zoom">
+      <span class="lab">Zoom in or out</span>
+      <button class="mini" aria-label="Zoom out" data-tip={key("zoomOut")} onclick={() => player.zoomStep(-1)}><Minus size={14} /></button>
+      <span class="tnum">{magnified ? player.zoomText : "–"}</span>
+      <button class="mini" aria-label="Zoom in" data-tip={key("zoomIn")} onclick={() => player.zoomStep(1)}><Plus size={14} /></button>
+    </div>
   {:else if page === "subtitles"}
     <h5>Subtitles</h5>
     <hr />
@@ -424,6 +430,17 @@
   }
   .mini:hover:not(:disabled) {
     background: rgb(255 255 255 / 0.18);
+  }
+  .zoom {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 16px 6px 44px;
+  }
+  .zoom .tnum {
+    min-width: 40px;
+    text-align: center;
+    color: var(--muted);
   }
   .bm {
     position: relative;

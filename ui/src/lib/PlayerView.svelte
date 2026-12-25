@@ -3,6 +3,7 @@
   import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
+  import { jobs } from "./jobs.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
@@ -39,7 +40,8 @@
   $effect(() => {
     time;
     stalled = false;
-    if (playState !== "playing") return;
+    // A still disc menu isn't waiting for anything.
+    if (playState !== "playing" || player.inMenu) return;
     const timer = setTimeout(() => (stalled = true), 700);
     return () => clearTimeout(timer);
   });
@@ -82,6 +84,7 @@
 <div
   class="player"
   class:hidden
+  data-picture
   role="presentation"
   onclick={videoClick}
   ondblclick={(e) => videoDoubleClick(e, onfullscreen)}
@@ -109,7 +112,8 @@
   </div>
 
   <div class="bottom" role="presentation" onpointerenter={() => (ui.overControls = true)} onpointerleave={() => (ui.overControls = false)}>
-    <SeekBar />
+    <!-- A disc's menu has nothing to seek in, and buttons of its own down here. -->
+    {#if !player.inMenu}<SeekBar />{/if}
     <div class="row">
       <div class="grp">
         <button class="icon" data-tip="Previous (P)" aria-label="Previous" onclick={player.previous}><SkipBack size={19} /></button>
@@ -127,6 +131,8 @@
         </button>
       </div>
       <div class="grp">
+        <button class="icon record" class:on={jobs.recording.on} data-tip="{jobs.recording.on ? 'Stop recording' : 'Record'} (Shift+R)"
+          aria-label="Record" aria-pressed={jobs.recording.on} onclick={() => jobs.record()}><span></span></button>
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
@@ -142,7 +148,7 @@
         <button class="icon" class:active={ui.playlistOpen} data-tip="Up next ({modKey}L)" aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
           <ListVideo size={21} />
         </button>
-        <button class="icon" data-tip="Mini player ({isMac ? '⇧⌘P' : 'Ctrl+Shift+M'})" aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
+        <button class="icon" data-tip="Mini player ({isMac ? '⇧⌘P' : 'Ctrl+Shift+P'})" aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
         <button class="icon" data-tip="Fullscreen (F)" aria-label={ui.fullscreen ? "Exit fullscreen" : "Fullscreen"} onclick={onfullscreen}>
           {#if ui.fullscreen}<Minimize size={19} />{:else}<Maximize size={19} />{/if}
         </button>
@@ -246,6 +252,16 @@
   }
   .play {
     width: 40px;
+  }
+  .record span {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #ff453a;
+    transition: border-radius 0.15s;
+  }
+  .record.on span {
+    border-radius: 3px;
   }
   .cc {
     position: relative;

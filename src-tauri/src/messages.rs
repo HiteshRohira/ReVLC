@@ -381,6 +381,7 @@ mod tests {
             ("access `http' path `me:hunter2@host:9/a?token=x'", "access `http' path `me:•••@host:9/a?token=•••'"),
             ("location='me:hunter2@host/a' file='(null)'", "location='me:•••@host/a' file='(null)'"),
             ("ftp://a:b@c:d@host/x é", "ftp://a:•••@host/x é"),
+            ("sout chain=`std{access=http,dst=me:hunter2@host:80/a}'", "sout chain=`std{access=http,dst=me:•••@host:80/a}'"),
         ] {
             assert_eq!(mask(text), masked);
             assert_eq!(mask(masked), masked, "masking twice changes nothing");

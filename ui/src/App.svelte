@@ -12,12 +12,15 @@
   import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, formatBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { formatTime } from "./lib/player.svelte";
   import { Moon } from "@lucide/svelte";
+  import { jobs } from "./lib/jobs.svelte";
   import { leaveMini } from "./lib/mini.svelte";
   import { settings } from "./lib/settings.svelte";
   import { theme } from "./lib/theme.svelte";
   import { ui } from "./lib/ui.svelte";
   import { updater } from "./lib/updater.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
+  import { gestureList, videoInput } from "./lib/videoInput";
+  import { focusTrap } from "./lib/focusTrap";
 
   const appWindow = getCurrentWindow();
   const IDLE_HIDE_MS = 2500;
@@ -36,8 +39,9 @@
   const playerMenus = $derived(!isMac && !ui.fullscreen && settings.value?.playerMenus !== false);
   let menusWidth = $state(0);
   // Hide the controls and cursor while a picture plays and the mouse is still.
+  // In a disc's menu also with the mouse on them: its buttons can be underneath.
   const controlsHidden = $derived(
-    idle && player.playing && player.showsVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.messagesOpen && !ui.settingsOpen,
+    idle && player.playing && player.showsVideo && (!ui.overControls || player.inMenu) && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.messagesOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
@@ -139,34 +143,6 @@
   // Only for what's playing: an offer for an item since replaced is stale.
   const resumePrompt = $derived(player.resumeOffer && player.resumeOffer.uri === currentUri ? player.resumeOffer.ms : null);
 
-  // The mouse wheel over the video: volume (VLC's default), seeking, or nothing.
-  // A mouse notch is about 40 px; trackpads send many small deltas, which add
-  // up to steps. What's left over is dropped once scrolling pauses.
-  const WHEEL_STEP = 32;
-  let wheelTotal = 0;
-  let wheelAt = 0;
-  function onWheel(e: WheelEvent) {
-    const mode = settings.value?.wheel ?? "volume";
-    const target = e.target as HTMLElement;
-    // Only over the picture, not over menus, panels or lists that scroll.
-    if (mode === "none" || !showPlayer || !target.closest(".stage, .player") || target.closest(".bottom")) return;
-    wake();
-    if (e.timeStamp - wheelAt > 400) wheelTotal = 0;
-    wheelAt = e.timeStamp;
-    const lines = e.deltaMode === 1 ? WHEEL_STEP : e.deltaMode === 2 ? 400 : 1;
-    wheelTotal += e.deltaY * lines;
-    const steps = Math.trunc(wheelTotal / WHEEL_STEP);
-    if (steps === 0) return;
-    wheelTotal -= steps * WHEEL_STEP;
-    // Scrolling up (negative delta) turns it up or jumps forward.
-    if (mode === "volume") {
-      player.setVolume(player.state.volume - steps * 5);
-      player.notify("osd", `Volume ${player.state.volume}%`);
-    } else if (player.state.seekable) {
-      player.seekBy(-steps * 5_000);
-    }
-  }
-
   function wake() {
     idle = false;
     clearTimeout(idleTimer);
@@ -246,7 +222,7 @@
     if (target?.closest(".help, .messages [role=log]") && SCROLL_KEYS.has(e.key)) return;
     const menuKey = MENU_KEYS[e.key];
     const primary = isMac ? e.metaKey : e.ctrlKey;
-    if (player.inMenu && menuKey && !primary && !e.shiftKey) {
+    if (player.inMenu && menuKey && !primary && !e.shiftKey && !e.altKey) {
       // DVD and Blu-ray menus take the arrow keys and Return.
       player.navigate(menuKey);
     } else if (e.key === "Escape") {
@@ -261,8 +237,9 @@
       player.seek((Number(e.key) / 10) * player.state.length);
     } else {
       const binding = eventBinding(e);
-      // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself.
-      if (!binding || (isMac && binding.includes("Cmd"))) return;
+      // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself
+      // (except ⌘ and a + key, which it doesn't take for ⌘=).
+      if (!binding || (isMac && binding.includes("Cmd") && e.key !== "+")) return;
       const action = ACTIONS.find((a) => bindings[a.id] === binding);
       if (action) {
         // Holding a key repeats it: fine for seeking, not for play/pause.
@@ -328,6 +305,7 @@
     const initialized = player.init();
     settings.load(false);
     wake();
+    const stopInput = videoInput(host, wake);
     let cancelled = false;
     // Menu commands chosen before the player is ready (a launch with a file
     // plays before this page loads) wait in the core until it asks for them.
@@ -356,11 +334,17 @@
         readyForChrome = true;
         updater.start();
         unlisteners.push(
+          jobs.start(),
           getCurrentWebview().onDragDropEvent(({ payload }) => {
             if (payload.type === "enter" || payload.type === "over") dropping = true;
             else if (payload.type === "leave") dropping = false;
             else if (payload.type === "drop") {
               dropping = false;
+              // Files to convert or stream, not to play.
+              if (ui.dialog === "convert" || ui.dialog === "stream") {
+                jobs.dropped = payload.paths;
+                return;
+              }
               if (!theme.onboarded) theme.finishOnboarding();
               // Together, so subtitles go with the video dropped along with them.
               const media = payload.paths.some((p) => !isSubtitle(p));
@@ -380,6 +364,7 @@
     });
     return () => {
       cancelled = true;
+      stopInput();
       cancelAnimationFrame(raf);
       clearTimeout(chromeTimer);
       unlisteners.forEach((p) => p.then((off) => off()));
@@ -387,10 +372,10 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} onwheel={onWheel} />
+<svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
   <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -401,6 +386,7 @@
   {:else if showPlayer}
     <div
       class="stage"
+      data-picture
       role="presentation"
       onclick={videoClick}
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
@@ -441,18 +427,36 @@
   </div>
 
   {#if dropping}
-    <div class="drop"><div>Drop to play{#if player.active} · subtitle files are added to this video{/if}</div></div>
+    <div class="drop"><div>{#if ui.dialog === "convert"}Drop to convert{:else if ui.dialog === "stream"}Drop to stream{:else}Drop to play{#if player.active} · subtitle files are added to this video{/if}{/if}</div></div>
   {/if}
 
   {#if sleepLeft && showPlayer && !controlsHidden && !ui.mini}
     <button class="sleep tnum" class:captions={!isMac && !ui.fullscreen} data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 
+  {#if !ui.mini && (jobs.streams.length || (jobs.list.length && !controlsHidden))}
+    {#await import("./lib/ActivityPills.svelte") then { default: ActivityPills }}
+      <div class="pills" class:captions={!isMac && !ui.fullscreen} class:second={sleepLeft && showPlayer}><ActivityPills {controlsHidden} /></div>
+    {/await}
+  {/if}
+
+  {#if jobs.recording.on && showPlayer && !ui.mini}
+    {#await import("./lib/RecordingBadge.svelte") then { default: RecordingBadge }}<RecordingBadge since={jobs.recording.since} />{/await}
+  {/if}
+
+  {#if ui.mini && (jobs.streams.length || jobs.recording.on)}
+    {#await import("./lib/MiniActivity.svelte") then { default: MiniActivity }}<MiniActivity />{/await}
+  {/if}
+
   {#if ui.dialog === "url"}{#await import("./lib/UrlDialog.svelte") then { default: UrlDialog }}<UrlDialog />{/await}
   {:else if ui.dialog === "jump"}{#await import("./lib/JumpDialog.svelte") then { default: JumpDialog }}<JumpDialog />{/await}
   {:else if ui.dialog === "disc"}{#await import("./lib/DiscDialog.svelte") then { default: DiscDialog }}<DiscDialog />{/await}
   {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
-  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
+  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}
+  {:else if ui.dialog === "convert"}{#await import("./lib/ConvertDialog.svelte") then { default: ConvertDialog }}<ConvertDialog />{/await}
+  {:else if ui.dialog === "stream"}{#await import("./lib/StreamDialog.svelte") then { default: StreamDialog }}<StreamDialog />{/await}
+  {:else if ui.dialog === "streams"}{#await import("./lib/StreamsDialog.svelte") then { default: StreamsDialog }}<StreamsDialog />{/await}
+  {:else if ui.dialog === "jobs"}{#await import("./lib/JobsDialog.svelte") then { default: JobsDialog }}<JobsDialog />{/await}{/if}
   </div>
 
   {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
@@ -467,11 +471,12 @@
 
   {#if ui.helpOpen}
     <div class="backdrop" role="presentation" onpointerdown={() => (ui.helpOpen = false)}>
-      <div class="help" role="dialog" aria-label="Keyboard shortcuts" tabindex="0" {@attach focusHelp}>
+      <div class="help" role="dialog" aria-label="Keyboard shortcuts" tabindex="0" {@attach focusHelp} {@attach focusTrap}>
         <h2>Keyboard shortcuts</h2>
         <dl>
           {#each ACTIONS.filter((a) => bindings[a.id]) as a (a.id)}<dt>{formatBinding(bindings[a.id])}</dt><dd>{a.label}</dd>{/each}
           {#each FIXED_SHORTCUTS as [k, label]}<dt>{formatBinding(k)}</dt><dd>{label}</dd>{/each}
+          {#if settings.value?.gestures}{#each gestureList() as [k, label]}<dt>{k}</dt><dd>{label}</dd>{/each}{/if}
         </dl>
       </div>
     </div>
@@ -490,6 +495,13 @@
   .hide-cursor,
   .hide-cursor :global(*) {
     cursor: none !important;
+  }
+  /* A picture larger than the window can be dragged. */
+  .pannable:not(.hide-cursor) :global([data-picture]) {
+    cursor: grab;
+  }
+  :global([data-panning]) .pannable:not(.hide-cursor) :global(*) {
+    cursor: grabbing;
   }
   .stage {
     position: absolute;
@@ -553,6 +565,28 @@
   .sleep.captions {
     top: 7px;
     right: 152px;
+  }
+  /* The corner the sleep timer uses, or below it when that's on. */
+  .pills {
+    position: absolute;
+    top: 6px;
+    right: 14px;
+    display: flex;
+    gap: 6px;
+    z-index: 3;
+  }
+  .pills.captions {
+    top: 7px;
+    right: 152px;
+  }
+  .pills.second {
+    top: 34px;
+  }
+  /* The library's own buttons are at the top. */
+  .app.home .pills {
+    top: auto;
+    bottom: 16px;
+    right: 20px;
   }
   .notices {
     position: absolute;

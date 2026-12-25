@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { player, ASPECT_RATIOS, CROPS, PLAYLIST_EXTENSIONS, SUBTITLE_EXTENSIONS } from "./player.svelte";
+import { jobs } from "./jobs.svelte";
 import { ui } from "./ui.svelte";
 import { isMac, isWindows } from "./platform";
 import { toggleMini } from "./mini.svelte";
@@ -26,10 +27,11 @@ export interface Action {
 export const REPEATABLE = new Set([
   "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "faster", "slower",
   "volumeUp", "volumeDown", "audioDelayUp", "audioDelayDown", "subtitleDelayUp", "subtitleDelayDown",
+  "zoomIn", "zoomOut", "panLeft", "panRight", "panUp", "panDown",
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
-export const NEEDS_ROOM = new Set(["jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
+export const NEEDS_ROOM = new Set(["convert", "conversions", "stream", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
 
 function cycle<T>(list: T[], current: T): T {
   return list[(list.indexOf(current) + 1) % list.length];
@@ -53,6 +55,7 @@ export const ACTIONS: Action[] = [
   { id: "nextFrame", label: "Next frame", group: "Playback", keys: "E", run: () => player.nextFrame() },
   { id: "jumpToTime", label: "Jump to time…", group: "Playback", keys: "Cmd+T", run: () => player.active && (ui.dialog = "jump") },
   { id: "abLoop", label: "A–B loop", group: "Playback", keys: "Shift+L", run: () => player.abLoopStep() },
+  { id: "record", label: "Record", group: "Playback", keys: "Shift+R", run: () => jobs.record() },
   { id: "nextChapter", label: "Next chapter", group: "Playback", keys: "Shift+N", run: () => player.stepChapter(1) },
   { id: "previousChapter", label: "Previous chapter", group: "Playback", keys: "Shift+P", run: () => player.stepChapter(-1) },
   { id: "nextTitle", label: "Next title", group: "Playback", keys: "", run: () => player.stepTitle(1) },
@@ -83,8 +86,9 @@ export const ACTIONS: Action[] = [
   { id: "audioDelayDown", label: "Decrease audio delay", group: "Audio", keys: "J", run: () => player.setAudioDelay(s().audioDelay - 50) },
 
   { id: "fullscreen", label: "Toggle fullscreen", group: "Video", keys: "F", run: (h) => h.toggleFullscreen() },
-  // On macOS ⇧⌘M is for messages.
-  { id: "miniPlayer", label: "Mini player", group: "Video", keys: isMac ? "Shift+Cmd+P" : "Shift+Cmd+M", run: () => toggleMini() },
+  // Not Ctrl+Shift+M: AMD's Radeon software takes that system-wide, with
+  // Ctrl+Shift and E, G, I, J, O or S.
+  { id: "miniPlayer", label: "Mini player", group: "Video", keys: "Shift+Cmd+P", run: () => toggleMini() },
   { id: "snapshot", label: "Take snapshot", group: "Video", keys: "Shift+S", run: () => player.snapshot() },
   { id: "cycleAspect", label: "Next aspect ratio", group: "Video", keys: "A", run: () => player.setAspect(cycle(ASPECT_RATIOS, player.aspect)) },
   { id: "cycleCrop", label: "Next crop", group: "Video", keys: "C", run: () => player.setCrop(cycle(CROPS, player.crop)) },
@@ -92,6 +96,12 @@ export const ACTIONS: Action[] = [
   { id: "cycleVideo", label: "Next video track", group: "Video", keys: "", run: () => player.cycle("video") },
   { id: "cycleZoom", label: "Zoom", group: "Video", keys: "Z", run: () => player.cycleZoom() },
   { id: "resetZoom", label: "Reset zoom", group: "Video", keys: "Shift+Z", run: () => player.setZoom(0) },
+  { id: "zoomIn", label: "Zoom in", group: "Video", keys: "Cmd+=", run: () => player.zoomStep(1) },
+  { id: "zoomOut", label: "Zoom out", group: "Video", keys: "Cmd+-", run: () => player.zoomStep(-1) },
+  { id: "panLeft", label: "Pan left when zoomed in", group: "Video", keys: "Alt+ArrowLeft", run: () => player.look(-1, 0) },
+  { id: "panRight", label: "Pan right when zoomed in", group: "Video", keys: "Alt+ArrowRight", run: () => player.look(1, 0) },
+  { id: "panUp", label: "Pan up when zoomed in", group: "Video", keys: "Alt+ArrowUp", run: () => player.look(0, -1) },
+  { id: "panDown", label: "Pan down when zoomed in", group: "Video", keys: "Alt+ArrowDown", run: () => player.look(0, 1) },
   { id: "effects", label: "Effects and filters", group: "Video", keys: "Cmd+E", run: () => (ui.effectsOpen = !ui.effectsOpen) },
 
   { id: "toggleSubtitles", label: "Subtitles on / off", group: "Subtitles", keys: "V", run: () => player.toggleSubtitles() },
@@ -111,6 +121,9 @@ export const ACTIONS: Action[] = [
   { id: "openUrl", label: "Open network stream", group: "App", keys: "Cmd+N", run: () => (ui.dialog = "url") },
   { id: "openDisc", label: "Open disc", group: "App", keys: "Cmd+D", run: () => (ui.dialog = "disc") },
   { id: "openCapture", label: "Open capture device", group: "App", keys: "", run: () => (ui.dialog = "capture") },
+  { id: "convert", label: "Convert or save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },
+  { id: "conversions", label: "Conversions", group: "App", keys: "", run: () => (ui.dialog = "jobs") },
+  { id: "stream", label: "Stream to the network", group: "App", keys: isMac ? "Shift+Cmd+S" : "Cmd+U", run: () => (ui.dialog = "stream") },
   { id: "savePlaylist", label: "Save playlist", group: "App", keys: "Cmd+S", run: () => savePlaylist() },
   { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => (ui.playlistOpen = !ui.playlistOpen) },
   { id: "mediaInfo", label: "Media information", group: "App", keys: "Cmd+I", run: () => openInfo("general") },
@@ -171,6 +184,8 @@ export function eventBinding(e: KeyboardEvent): string | null {
   else if (digit && !e.shiftKey) key = e.code.slice(5);
   else if (e.key === " ") key = "Space";
   else key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+  // Zoom in is "Cmd+=": the same key with Shift, or a + key of its own.
+  if (key === "+" && (isMac ? e.metaKey : e.ctrlKey)) key = "=";
   const mods: string[] = [];
   if (e.ctrlKey && isMac) mods.push("Ctrl");
   if (e.altKey) mods.push("Alt");

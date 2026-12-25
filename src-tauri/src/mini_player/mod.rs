@@ -27,7 +27,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{LogicalSize, Manager, Window, WindowEvent};
 
-use crate::effects::Transform;
 use crate::{Player, Session, Shared, now_playing, roster, shared_of, store};
 use geometry::{Corner, Rect, Screen};
 
@@ -144,10 +143,7 @@ fn aspect(session: &Session, chosen: Option<f64>) -> Option<f64> {
     if !session.engine.has_video() {
         return Some(PLAIN);
     }
-    let turned = matches!(
-        session.effects().transform,
-        Transform::Rotate90 | Transform::Rotate270 | Transform::Transpose | Transform::AntiTranspose
-    );
+    let turned = session.effects().transform.sideways();
     let own = || session.engine.video_aspect().map(|a| if turned { 1.0 / a } else { a });
     chosen.or_else(own).map(geometry::clamp_aspect)
 }
