@@ -352,6 +352,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   set_volume: (a) => setState({ volume: a.volume }),
   set_muted: (a) => setState({ muted: a.muted }),
   set_rate: (a) => setState({ rate: a.rate }),
+  mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
 };
 
@@ -362,7 +363,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
-  "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
+  "library_remove", "mini_enter", "mini_exit", "mini_fit", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
