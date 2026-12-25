@@ -2063,6 +2063,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // The last media that got past its start. Some broken files end
     // without an error, having played nothing.
     let mut played = None;
+    // The media whose streams are known, and whether libVLC could use any:
+    // it only selects one it has a decoder for. With none, the media still
+    // ends without an error, and its clock may have moved.
+    let mut streams: Option<(u64, bool)> = None;
     // How far the current media got (its generation and time), from the
     // times its updates carry: a seek into data a truncated file lacks ends
     // it early, which isn't watching it to the end.
@@ -2122,6 +2126,13 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
             played = Some(generation);
         }
+        for e in batch.iter().filter(|e| e.generation == generation) {
+            match e.kind {
+                EventKind::EsAdded if streams.is_none_or(|s| s.0 != generation) => streams = Some((generation, false)),
+                EventKind::EsSelected => streams = streams.map(|(g, used)| (g, used || g == generation)),
+                _ => {}
+            }
+        }
         if let Some(time) = batch
             .iter()
             .filter(|e| e.kind == EventKind::TimeChanged && e.generation == generation && e.time >= 0)
@@ -2169,7 +2180,12 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             SubitemExpansion::None if (current(EventKind::EndReached) || current(EventKind::Error)) && over != Some(generation) => {
                 over = Some(generation);
                 advanced::closed(&core.label);
-                let did_play = played == Some(generation);
+                let did_play = match streams.filter(|s| s.0 == generation) {
+                    Some((_, false)) => false,
+                    // Over before a time update, as short as it is.
+                    Some(_) if (1..500).contains(&core.engine.length()) => true,
+                    _ => played == Some(generation),
+                };
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
                     let length = core.engine.length();
@@ -6857,6 +6873,38 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || {
             core.history().list().iter().any(|e| e.entry.uri == clip && e.entry.finished && e.entry.length == 2_000)
         }));
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_libvlc_has_no_decoder_for_is_reported_and_short_clips_are_not() {
+        let (core, mock, ui, dir) = test_core("no-decoder");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let notices = || ui.events().iter().filter(|(e, _)| e == "player://notice").count();
+        let files = ["short.wav", "picture.webp"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        core.add(files.to_vec(), true).unwrap();
+
+        // Over before any time update, but played.
+        mock.length.store(50, Ordering::Release);
+        mock.send_event(EventKind::EsAdded, 100.0, -1);
+        mock.send_event(EventKind::EsSelected, 100.0, -1);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
+        assert!(wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().len() == 2));
+        assert_eq!(notices(), 0);
+
+        // Time passes, but its only stream is never selected.
+        mock.send_event(EventKind::EsSelected, 100.0, -1);
+        mock.send_event(EventKind::EsAdded, 100.0, -1);
+        mock.time.store(40, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 100.0, 40);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
+        assert!(wait_until(Duration::from_secs(2), || notices() == 1));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
