@@ -70,15 +70,21 @@ test.describe("advanced", () => {
     await expect(page.getByText("Nothing is changed from VLC's defaults.")).toBeVisible();
   });
 
-  test("resetting the last change withdraws the question about all of them", async ({ page }) => {
+  test("reopening and resetting: what is still to do stays offered", async ({ page }) => {
     await search(page, "ratio compressor");
     const ratio = page.getByRole("spinbutton", { name: "Ratio" });
     await ratio.fill("5");
+    await ratio.press("Enter");
+    await page.getByRole("button", { name: "Reopen video" }).click();
+    await expect(page.getByRole("button", { name: "Reopen video" })).toHaveCount(0);
+    await ratio.fill("6");
     await ratio.press("Enter");
     await page.getByRole("button", { name: "Reset all…" }).click();
     await expect(page.getByRole("button", { name: "Reset 1 setting" })).toBeVisible();
     await page.getByRole("button", { name: "Reset Ratio" }).click();
     await expect(page.getByRole("button", { name: "Reset all…" })).toBeDisabled();
+    // The open video still has the old value.
+    await expect(page.getByRole("button", { name: "Reopen video" })).toBeVisible();
   });
 
   test("the tree opens level by level and draws only what's in view", async ({ page }) => {

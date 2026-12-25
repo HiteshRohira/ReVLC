@@ -670,6 +670,7 @@ impl Session {
                 Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
+            advanced::opened(&self.label);
             if self.engine.open(&item.uri, &item.options, item.trusted).is_ok() {
                 for uri in self.subtitles().iter() {
                     let _ = self.engine.add_subtitle(uri, subtitles_on);
@@ -1023,6 +1024,7 @@ impl Session {
         self.emit_playlist();
         self.emit_bookmarks();
         self.subtitles().clear();
+        advanced::opened(&self.label);
         let result = self.engine.open(uri, &item.options, item.trusted);
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
@@ -1073,6 +1075,7 @@ impl Session {
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
+        advanced::closed(&self.label);
         self.thumbs.wake.notify_all();
         self.emit_state();
         self.ui.set_window_memory_low(&self.label, true);
@@ -1174,17 +1177,23 @@ impl Session {
         if let Some(aside) = damaged {
             self.notice("error", format!("Your history couldn't be read, so it starts empty. The old file is kept at {}", aside.display()));
         }
+        // Restarted from Settings: what was playing then, not the command line's.
+        let was = (self.label == roster::MAIN).then(advanced::take_reopen).flatten();
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             self.ready.store(true, Ordering::Release);
             // Busy while its files go from waiting to playing, too.
-            if !pending.items.is_empty() {
+            if !pending.items.is_empty() || was.is_some() {
                 self.claimed.store(true, Ordering::Release);
             }
             std::mem::take(&mut *pending)
         };
-        let waited = !pending.items.is_empty();
-        if let Err(e) = self.add_with_subtitles(pending.items, pending.subtitles, true) {
+        let waited = !pending.items.is_empty() || was.is_some();
+        let result = match was {
+            Some(was) => self.reopen(was),
+            None => self.add_with_subtitles(pending.items, pending.subtitles, true),
+        };
+        if let Err(e) = result {
             self.notice("error", e);
         }
         if waited {
@@ -2120,6 +2129,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             SubitemExpansion::None if (current(EventKind::EndReached) || current(EventKind::Error)) && over != Some(generation) => {
                 over = Some(generation);
+                advanced::closed(&core.label);
                 let did_play = played == Some(generation);
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
@@ -4327,6 +4337,9 @@ fn open_player_as(
     };
     #[cfg(windows)]
     quiet_webview(&window);
+    if label == roster::MAIN {
+        advanced::restore_window(app);
+    }
     // Files passed on the command line; they wait until the video view exists.
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
@@ -5035,6 +5048,7 @@ fn start_macos_direct_playback(
     let pump = session.clone();
     thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
 
+    advanced::restore_window(app.handle());
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
     }
@@ -5350,6 +5364,7 @@ fn setup(
         let pump = session.clone();
         thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
         session.engine.set_hwnd(video_hwnd);
+        advanced::restore_window(app.handle());
         if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
             session.notice("error", e);
         }
@@ -6300,6 +6315,25 @@ mod tests {
         session.add(vec![uri.clone()], true).unwrap();
         mock.time.store(ms, Ordering::Release);
         (session, mock, uri)
+    }
+
+    #[test]
+    fn a_restart_goes_back_to_what_was_playing() {
+        let (shared, _, _, dir) = test_shared("reopen");
+        shared.settings().resume = Resume::Never;
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
+        session.add(vec![dir.join("next.mp4").to_string_lossy().into_owned()], false).unwrap();
+        let was = advanced::Reopen::of(&session, None);
+        session.stop();
+        let idle = advanced::Reopen::of(&session, None);
+
+        let after = test_window(&shared, mock.clone());
+        after.reopen(idle).unwrap();
+        assert_eq!(after.current_uri(), None, "nothing was playing");
+        after.reopen(was).unwrap();
+        assert_eq!((after.current_uri(), after.playlist().items.len()), (Some(film), 2));
+        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -15,7 +15,7 @@
   let { ontab }: { ontab: (tab: Exclude<Place, "effects" | "player">) => void } = $props();
 
   let options = $state.raw<{ option: Option; text: string }[] | null>(null);
-  let now = $state.raw<Values>({ values: {}, suspended: false, restart: false });
+  let now = $state.raw<Values>({ values: {}, suspended: false, restart: false, reopen: false });
   let unavailable = $state<string | null>(null);
   let error = $state<string | null>(null);
   let query = $state("");
@@ -170,11 +170,11 @@
         <span>ReVLC didn't start properly with these settings, so they're turned off. Reset the one you changed last, or turn them back on.</span>
         <button class="btn" onclick={() => change(() => invoke("advanced_resume"))}>Turn back on</button>
       </div>
-    {:else if now.restart}
+    {:else if now.restart || now.reopen}
       <div class="note" role="status">
-        <span>Changes apply to the next video you open. A few need ReVLC to restart.</span>
-        <button class="btn" onclick={() => invoke("advanced_reopen")}>Reopen video</button>
-        <button class="btn" onclick={() => invoke("advanced_restart")}>Restart ReVLC</button>
+        <span>Changes apply to the next video you open.{now.restart ? " A few need ReVLC to restart." : ""}</span>
+        {#if now.reopen}<button class="btn" onclick={() => change(() => invoke("advanced_reopen"))}>Reopen video</button>{/if}
+        {#if now.restart}<button class="btn" onclick={() => invoke("advanced_restart")}>Restart ReVLC</button>{/if}
       </div>
     {/if}
   </div>
