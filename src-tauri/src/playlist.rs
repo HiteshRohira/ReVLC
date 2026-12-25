@@ -65,6 +65,18 @@ pub fn title_for(uri: &str) -> String {
     if last.is_empty() { uri.to_string() } else { percent_decode(last) }
 }
 
+/// Whether `title` is only the web address `uri` or the last part of it: what
+/// libVLC reports for a file without a title of its own.
+pub fn named_by_address(uri: &str, title: &str) -> bool {
+    if !crate::container::source::is_http(uri) {
+        return false;
+    }
+    // With what follows the path, and without: `webcache` leaves that out.
+    let last = |address: &str| address.rsplit('/').next().map(str::to_string).unwrap_or_default();
+    let names = [last(uri), last(uri.split(['?', '#']).next().unwrap_or(uri))];
+    title == uri || title == title_for(uri) || names.iter().any(|name| title == name || title == percent_decode(name))
+}
+
 pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -261,6 +273,23 @@ mod tests {
         assert_eq!(title_for("/Users/a/Movies/My%20Film.mkv"), "My Film.mkv");
         assert_eq!(title_for("https://example.com/live/stream.m3u8?token=1"), "stream.m3u8");
         assert_eq!(title_for("https://example.com/"), "example.com");
+    }
+
+    #[test]
+    fn a_name_that_is_only_the_address_is_told_apart() {
+        let uri = "https://example.com/show/part%201.mp3?aid=rss%2Ffeed";
+        for title in ["part 1.mp3", "part%201.mp3?aid=rss%2Ffeed", "part 1.mp3?aid=rss/feed"] {
+            assert!(named_by_address(uri, title), "{title}");
+        }
+        assert!(!named_by_address(uri, "Part one"));
+        // As the local address in `webcache` ends, which has no query.
+        assert!(named_by_address(uri, "part%201.mp3"));
+        let nested = "https://example.com/ep%201.mp3?from=https://example.org/feed";
+        for title in ["ep%201.mp3", "ep 1.mp3", "feed", nested] {
+            assert!(named_by_address(nested, title), "{title}");
+        }
+        assert!(named_by_address("https://example.com/live/", "https://example.com/live/"));
+        assert!(!named_by_address("/music/a.mp3", "a.mp3"));
     }
 
     #[test]
