@@ -8,6 +8,7 @@ macro_rules! eprintln {
 }
 
 mod advanced;
+mod beside;
 mod bookmarks;
 mod capture;
 mod cli;
@@ -404,6 +405,21 @@ struct TrackRestore {
     until: Option<Instant>,
 }
 
+/// What became of a subtitle file saved for a video.
+#[derive(Clone, Copy, PartialEq)]
+enum SavedSubtitle {
+    Added,
+    /// The player has it.
+    Already,
+    /// Another video is playing: it's loaded with its own next time.
+    Remembered,
+}
+
+/// Where a local item is: its path, also if it was given as a file URI.
+fn item_path(item: &Item) -> String {
+    playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone())
+}
+
 /// Whether to remember `uri` in the history: not devices, and not URLs
 /// with a password in them (history is a plain file).
 fn in_history(uri: &str) -> bool {
@@ -719,6 +735,35 @@ impl Session {
     fn add_subtitle(&self, uri: String) -> Res {
         // So it can't land on an item that's being replaced.
         let _transition = self.transition();
+        self.add_subtitle_locked(uri)
+    }
+
+    /// Adds a subtitle file saved for `video`, `new` if it wasn't there
+    /// before. If something else has started meanwhile, it's only remembered
+    /// for the next time `video` is opened.
+    fn add_saved_subtitle(&self, video: &str, file: &Path, new: bool) -> Result<SavedSubtitle, String> {
+        // Held throughout, so it's still the same video when it's added.
+        let _transition = self.transition();
+        let uri = file_uri(&file.to_string_lossy());
+        if self.current_uri().as_deref() != Some(video) {
+            if in_history(video) {
+                self.history().add_subtitle_file(video, &uri);
+                self.save_history();
+            }
+            return Ok(SavedSubtitle::Remembered);
+        }
+        // Adding it again would list it twice. The player says what it has:
+        // a file on disk may be from another window, or put there since.
+        let has = |uri: &String| playlist_file::file_uri_path(uri).is_some_and(|f| beside::same(Path::new(&f), file));
+        if !new && self.engine.subtitle_files().iter().any(has) {
+            return Ok(SavedSubtitle::Already);
+        }
+        self.add_subtitle_locked(uri)?;
+        Ok(SavedSubtitle::Added)
+    }
+
+    /// Only with the transition lock held.
+    fn add_subtitle_locked(&self, uri: String) -> Res {
         self.engine.add_subtitle(&uri, true)?;
         if let Some(r) = self.track_restore().as_mut() {
             r.subtitle = None;
@@ -727,7 +772,9 @@ impl Session {
             self.history().add_subtitle_file(&media, &uri);
             self.save_history();
         }
-        self.subtitles().push(uri);
+        let mut subtitles = self.subtitles();
+        subtitles.retain(|s| *s != uri);
+        subtitles.push(uri);
         Ok(())
     }
 
@@ -759,32 +806,57 @@ impl Session {
         self.save_history();
     }
 
-    /// Whether libVLC loads this subtitle file by itself when it opens `item`.
-    fn vlc_finds(&self, item: &Item, user_options: &[String], file: &Path) -> bool {
-        let (autodetect, fuzzy) = {
+    /// Whether libVLC looks for the subtitle files next to `item`, and how
+    /// loosely it matches their names.
+    fn detection(&self, item: &Item, user_options: &[String]) -> (bool, i64) {
+        let set = {
             let settings = self.settings();
             (settings.sub_autodetect, settings.sub_autodetect_fuzzy)
         };
-        // Options of its own can change what libVLC looks for.
-        let as_set = !item.options.iter().chain(user_options).any(|o| o.starts_with(":sub-") || o.starts_with(":no-sub-"));
-        let video = playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone());
-        autodetect && as_set && vlc_autodetects(Path::new(&video), file, fuzzy)
+        beside::detection(set, item.options.iter().chain(user_options))
+    }
+
+    /// Whether this subtitle file is loaded with `item` without being asked for.
+    fn loads_with(&self, item: &Item, file: &Path) -> bool {
+        let (autodetect, fuzzy) = self.detection(item, &self.user_options(item));
+        autodetect && beside::autodetects(Path::new(&item_path(item)), file, fuzzy)
     }
 
     /// Opens `item` with these subtitle `files`, showing `shown`, and gets
     /// ready to pick its remembered tracks.
     fn open_with_subtitles(&self, item: &Item, mut user_options: Vec<String>, files: &[String], shown: Option<&str>) -> Res {
-        // libVLC loads the ones beside the video by itself, and adding them
-        // lists them twice. The one to show goes in as an option instead:
-        // libVLC knows that for the same file, and picks it.
-        let options = user_options.clone();
-        let found = |file: &str| playlist_file::file_uri_path(file).is_some_and(|f| self.vlc_finds(item, &options, Path::new(&f)));
-        if let Some(file) = shown.filter(|f| found(f)).and_then(playlist_file::file_uri_path) {
-            user_options.push(format!(":sub-file={file}"));
+        let video = PathBuf::from(item_path(item));
+        let (autodetect, fuzzy) = self.detection(item, &user_options);
+        let path = |uri: &String| playlist_file::file_uri_path(uri).map(PathBuf::from);
+        let near = |uri: &String| autodetect && path(uri).is_some_and(|f| beside::autodetects(&video, &f, fuzzy));
+        let mut add = files.to_vec();
+        let mut shown = shown.map(str::to_string);
+        // libVLC finds the ones near the video by itself, and adding them too
+        // lists them twice. So with one of those, they're all added here.
+        if files.iter().any(near) {
+            if let Some(mut found) = beside::files(&video, fuzzy) {
+                // One the user's options ask for comes with the video.
+                if let Some(own) = user_options.iter().filter_map(|o| o.strip_prefix(":sub-file=")).next_back() {
+                    found.retain(|f| !beside::same(f, Path::new(own)));
+                }
+                // Not the ones deleted since.
+                let has = |list: &[PathBuf], f: &Path| list.iter().any(|l| beside::same(l, f));
+                add.retain(|uri| !near(uri) || path(uri).is_some_and(|f| has(&found, &f)));
+                // In the order they were first loaded in, which a remembered
+                // track goes by: those already there, then those added.
+                let added: Vec<_> = add.iter().filter_map(path).collect();
+                found.retain(|f| !has(&added, f));
+                add.splice(0..0, found.iter().map(|f| file_uri(&f.to_string_lossy())));
+            }
+            // Without one to show the first is, as libVLC does.
+            if !shown.as_ref().is_some_and(|s| add.contains(s)) {
+                shown = add.first().cloned();
+            }
+            user_options.push(":no-sub-autodetect-file".into());
         }
         self.engine.open(&item.uri, &item.options, item.trusted, &user_options)?;
-        for file in files.iter().filter(|f| !found(f)) {
-            let _ = self.engine.add_subtitle(file, shown == Some(file.as_str()));
+        for file in &add {
+            let _ = self.engine.add_subtitle(file, shown.as_ref() == Some(file));
         }
         self.plan_track_restore(&item.uri);
         Ok(())
@@ -1215,17 +1287,13 @@ impl Session {
                 self.play_index(first)?;
             }
         }
-        let (autodetect, fuzzy) = {
-            let settings = self.settings();
-            (settings.sub_autodetect, settings.sub_autodetect_fuzzy)
-        };
         for uri in subtitles {
-            let Some(video) = self.current_uri() else {
+            let Some(video) = self.current_item() else {
                 self.notice("error", "Open a video first, then its subtitles");
                 break;
             };
             // libVLC loads it with the video already; adding it lists it twice.
-            if !(opened_now && autodetect && vlc_autodetects(Path::new(&video), Path::new(&uri), fuzzy)) {
+            if !(opened_now && self.loads_with(&video, Path::new(&uri))) {
                 self.add_subtitle(file_uri(&uri))?;
             }
             self.notice("osd", "Subtitles added");
@@ -3980,41 +4048,6 @@ async fn open_capture(player: Player, capture: Capture) -> Res {
     off_main(player, move |core| core.add_items(vec![capture::item(&capture)], true)).await?
 }
 
-/// Whether libVLC's subtitle autodetection loads `subtitle` with `video` by
-/// itself, by its rules for files in the video's folder: `fuzzy` 1 takes any
-/// subtitle file, 2 one whose name contains the video's, 3 one that starts
-/// with it, 4 only the same name. Names are compared ignoring case and
-/// punctuation, without extensions.
-fn vlc_autodetects(video: &Path, subtitle: &Path, fuzzy: i64) -> bool {
-    // libVLC 3's SLAVE_SPU_EXTENSIONS: the files it looks for (not .mks).
-    const AUTODETECTED: &[&str] = &[
-        "aqt", "ass", "cdg", "dks", "idx", "jss", "mpl2", "mpsub", "pjs", "psb", "rt", "sami", "sbv", "scc", "smi", "srt",
-        "ssa", "stl", "sub", "tt", "ttml", "usf", "vtt", "webvtt",
-    ];
-    let ext = subtitle.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if fuzzy <= 0 || video.parent() != subtitle.parent() || !AUTODETECTED.contains(&ext.as_str()) {
-        return false;
-    }
-    let name = |p: &Path| {
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        stem.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
-    };
-    let (video, subtitle) = (name(video), name(subtitle));
-    if video.is_empty() {
-        return false;
-    }
-    let level = if subtitle == video {
-        4
-    } else if subtitle.starts_with(&video) {
-        3
-    } else if subtitle.contains(&video) {
-        2
-    } else {
-        1
-    };
-    level >= fuzzy
-}
-
 /// Paths and URLs as queue items: folders give their media, playlist files
 /// their entries. Subtitle files are left out.
 fn media_items(uris: Vec<String>) -> Result<Vec<Item>, String> {
@@ -6352,7 +6385,7 @@ mod tests {
     }
 
     /// App-wide state on a mock engine, in a fresh folder.
-    fn test_shared(name: &str) -> (Arc<Shared>, Arc<engine::mock::MockEngine>, Arc<TestUi>, PathBuf) {
+    pub(crate) fn test_shared(name: &str) -> (Arc<Shared>, Arc<engine::mock::MockEngine>, Arc<TestUi>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("revlc-core-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6400,7 +6433,7 @@ mod tests {
     }
 
     /// A ready player window on `shared`, playing with `engine`.
-    fn test_window(shared: &Arc<Shared>, engine: Arc<dyn Engine>) -> Arc<Session> {
+    pub(crate) fn test_window(shared: &Arc<Shared>, engine: Arc<dyn Engine>) -> Arc<Session> {
         let label = shared.registry().windows.open();
         let session = Arc::new(Session::new(shared.clone(), label.clone(), engine, &Launch::default()));
         session.ready.store(true, Ordering::Release);
@@ -6797,20 +6830,27 @@ mod tests {
         mock.added_subtitles.lock().unwrap().clear();
         core.play_index(0).unwrap();
         assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), false)]);
-        // One beside the film is left to libVLC, which finds it by itself.
-        core.add_subtitle(file_uri(&dir.join("film.fr.srt").to_string_lossy())).unwrap();
-        mock.added_subtitles.lock().unwrap().clear();
-        core.play_index(0).unwrap();
-        assert_eq!(mock.added_subtitles.lock().unwrap().as_slice(), [("file:///subs/film.en.srt".to_string(), false)]);
-        assert_eq!(core.subtitles().len(), 2);
-        let sub_file = format!(":sub-file={}", dir.join("film.fr.srt").display());
-        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [sub_file]);
-        // Unless the film's own options may keep libVLC from finding it.
-        core.playlist().items[0].user_options = vec![":no-sub-autodetect-file".into()];
-        mock.added_subtitles.lock().unwrap().clear();
-        core.play_index(0).unwrap();
-        assert_eq!(mock.added_subtitles.lock().unwrap().len(), 2);
+        // With one beside the film, which libVLC finds by itself, it's told
+        // not to look: every file it would load is added here instead.
+        let beside = |name: &str| file_uri(&dir.join(name).to_string_lossy());
+        std::fs::write(dir.join("film.de.srt"), "").unwrap();
+        std::fs::write(dir.join("film.fr.srt"), "").unwrap();
+        core.add_subtitle(beside("film.fr.srt")).unwrap();
+        let reopened = || {
+            mock.added_subtitles.lock().unwrap().clear();
+            core.play_index(0).unwrap();
+            mock.added_subtitles.lock().unwrap().clone()
+        };
+        let elsewhere = "file:///subs/film.en.srt".to_string();
+        assert_eq!(reopened(), [(beside("film.de.srt"), false), (elsewhere.clone(), false), (beside("film.fr.srt"), true)]);
         assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":no-sub-autodetect-file"]);
+        // Also if the film's own options are what makes libVLC look, or not.
+        core.playlist().items[0].user_options = vec![":no-sub-autodetect-file".into()];
+        assert_eq!(reopened(), [(elsewhere.clone(), false), (beside("film.fr.srt"), true)]);
+        core.playlist().items[0].user_options.clear();
+        // Deleted since: the next best is shown.
+        std::fs::remove_file(dir.join("film.fr.srt")).unwrap();
+        assert_eq!(reopened(), [(beside("film.de.srt"), true), (elsewhere, false)]);
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
@@ -7255,7 +7295,7 @@ mod tests {
     fn subtitles_libvlc_autodetects_are_not_added_again() {
         let dir = Path::new("/films");
         let video = dir.join("The Film (2020).mkv");
-        let at = |name: &str, fuzzy| vlc_autodetects(&video, &dir.join(name), fuzzy);
+        let at = |name: &str, fuzzy| beside::autodetects(&video, &dir.join(name), fuzzy);
         assert!(at("The Film (2020).srt", 3));
         assert!(at("the.film.2020.en.srt", 3), "case and punctuation don't matter");
         assert!(!at("Extras - The Film 2020.srt", 3));
@@ -7263,9 +7303,9 @@ mod tests {
         assert!(at("Other.srt", 1) && !at("Other.srt", 2));
         assert!(!at("The Film (2020).en.srt", 4) && at("The Film (2020).srt", 4));
         assert!(!at("The Film (2020).srt", 0), "autodetection off");
-        assert!(!vlc_autodetects(&video, Path::new("/elsewhere/The Film (2020).srt"), 3), "another folder");
+        assert!(!beside::autodetects(&video, Path::new("/elsewhere/The Film (2020).srt"), 3), "another folder");
         assert!(!at("The Film (2020).mks", 3), "libVLC doesn't look for .mks files");
-        assert!(!vlc_autodetects(&dir.join("---.mkv"), &dir.join("Other.srt"), 3), "a name of only punctuation matches nothing");
+        assert!(!beside::autodetects(&dir.join("---.mkv"), &dir.join("Other.srt"), 3), "a name of only punctuation matches nothing");
     }
 
     #[test]
