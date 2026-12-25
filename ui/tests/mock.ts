@@ -275,7 +275,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     const all = [subtitles(2, "en", "big_buck_bunny"), subtitles(3, "fr", "Le gros lapin", { machine: true })].filter((i) => q.languages.includes(i.language as string));
     return { items: q.page > 1 ? [...all, subtitles(4, "en", "Another page")] : all, pages: 2, exact: false };
   },
-  subtitle_download: () => ({ name: "Big Buck Bunny.en.srt", besideVideo: true, loaded: true, remaining: 4 }),
+  subtitle_download: () => ({ name: "Big Buck Bunny.en.srt", besideVideo: true, loaded: true, already: false, remaining: 4 }),
   subtitle_account: () => subtitleAccount,
   subtitle_sign_in: (a) => {
     if (a.password !== "secret") throw { kind: "login", text: "Wrong user name or password" };

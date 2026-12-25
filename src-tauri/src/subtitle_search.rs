@@ -16,7 +16,7 @@ use crate::container::{Source, source::is_http};
 use crate::opensubtitles::{self, Api, BUILT_IN_KEY, Found, Kind, Login, Page, Problem, Refused, Search};
 use crate::playlist::{Item, title_for};
 use crate::playlist_file::{file_uri, file_uri_path};
-use crate::{Player, Session, in_history, off_main, off_shared, open_externally, secrets};
+use crate::{Player, Session, in_history, off_main, off_shared, open_externally, secrets, vlc_autodetects};
 
 /// The languages OpenSubtitles has: its code, the name, and the other codes
 /// settings and systems use for it (ISO 639).
@@ -219,16 +219,18 @@ fn safe_name(title: &str) -> String {
     }
 }
 
-/// Writes `<stem>.<language>.<format>` in `dir`, with a number before the
-/// format if there's a different file by that name: never over one.
-fn write_new(dir: &Path, stem: &OsStr, language: &str, format: &str, text: &[u8]) -> std::io::Result<PathBuf> {
+/// Writes `<stem>.<language>.<format>` in `dir`, or `<stem>.v2.<language>…`
+/// if there's a different file by that name: never over one. Returns the
+/// file, and whether it's new. libVLC reads the language right before the
+/// format, and with a plain number would load it with a "<stem> 2" as well.
+fn write_new(dir: &Path, stem: &OsStr, language: &str, format: &str, text: &[u8]) -> std::io::Result<(PathBuf, bool)> {
     for n in 1..100 {
         let mut name = OsString::from(stem);
+        if n > 1 {
+            name.push(format!(".v{n}"));
+        }
         if !language.is_empty() {
             name.push(format!(".{language}"));
-        }
-        if n > 1 {
-            name.push(format!(".{n}"));
         }
         name.push(format!(".{format}"));
         let path = dir.join(name);
@@ -236,7 +238,7 @@ fn write_new(dir: &Path, stem: &OsStr, language: &str, format: &str, text: &[u8]
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 return match file.write_all(text) {
-                    Ok(()) => Ok(path),
+                    Ok(()) => Ok((path, true)),
                     Err(e) => {
                         drop(file);
                         let _ = std::fs::remove_file(&path);
@@ -248,7 +250,7 @@ fn write_new(dir: &Path, stem: &OsStr, language: &str, format: &str, text: &[u8]
                 // The same subtitles downloaded before.
                 let same = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == text.len() as u64) && std::fs::read(&path).is_ok_and(|old| old == text);
                 if same {
-                    return Ok(path);
+                    return Ok((path, false));
                 }
             }
             Err(e) => return Err(e),
@@ -257,22 +259,30 @@ fn write_new(dir: &Path, stem: &OsStr, language: &str, format: &str, text: &[u8]
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// Where subtitles were saved.
+struct Kept {
+    path: PathBuf,
+    /// Next to the video.
+    beside: bool,
+    /// Not there before.
+    new: bool,
+}
+
 /// Saves subtitles next to a local video, or in the app's data folder for a
-/// stream or a folder that can't be written to. Returns the file, and
-/// whether it's next to the video.
-fn save(data_dir: &Path, item: &Item, language: &str, format: &str, text: &[u8]) -> Result<(PathBuf, bool), String> {
+/// stream or a folder that can't be written to.
+fn save(data_dir: &Path, item: &Item, language: &str, format: &str, text: &[u8]) -> Result<Kept, String> {
     let video = local_path(&item.uri).filter(|p| p.is_file());
     if let Some(video) = &video
         && let (Some(dir), Some(stem)) = (video.parent(), video.file_stem())
-        && let Ok(path) = write_new(dir, stem, language, format, text)
+        && let Ok((path, new)) = write_new(dir, stem, language, format, text)
     {
-        return Ok((path, true));
+        return Ok(Kept { path, beside: true, new });
     }
     let dir = data_dir.join("subtitles");
     let name = safe_name(&video.map_or_else(|| item.title.clone(), |v| title_for(&v.to_string_lossy())));
     std::fs::create_dir_all(&dir)
         .and_then(|()| write_new(&dir, OsStr::new(&name), language, format, text))
-        .map(|path| (path, false))
+        .map(|(path, new)| Kept { path, beside: false, new })
         .map_err(|e| format!("Couldn't save the subtitles: {e}"))
 }
 
@@ -511,6 +521,8 @@ pub(crate) struct Added {
     beside_video: bool,
     /// Whether the video is still the one playing, so it was loaded.
     loaded: bool,
+    /// It had these subtitles before.
+    already: bool,
     /// Downloads left today, if the service said.
     remaining: Option<i64>,
 }
@@ -571,18 +583,28 @@ fn search(api: &Api, query: Query) -> Result<Results, Problem> {
 /// Saves and loads downloaded subtitles for `item`.
 fn add(core: &Session, item: &Item, language: &str, format: &str, text: &[u8]) -> Result<Added, Problem> {
     let language = if LANGUAGES.iter().any(|(code, ..)| *code == language) { language } else { "" };
-    let (path, beside_video) = save(&core.data_dir, item, language, format, text)?;
+    let Kept { path, beside: beside_video, new } = save(&core.data_dir, item, language, format, text)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let uri = file_uri(&path.to_string_lossy());
     let loaded = core.current_uri().as_ref() == Some(&item.uri);
+    // The same subtitles picked again: loading the file again lists it twice.
+    // One beside the video from before was loaded with it by libVLC.
+    let (autodetect, fuzzy) = {
+        let settings = core.settings();
+        (settings.sub_autodetect, settings.sub_autodetect_fuzzy)
+    };
+    let found = !new && autodetect && local_path(&item.uri).is_some_and(|video| vlc_autodetects(&video, &path, fuzzy));
+    let already = loaded && (found || core.subtitles().contains(&uri));
     if loaded {
-        core.add_subtitle(uri).map_err(|e| format!("Saved as {name}, but it couldn't be loaded: {e}"))?;
+        if !already {
+            core.add_subtitle(uri).map_err(|e| format!("Saved as {name}, but it couldn't be loaded: {e}"))?;
+        }
     } else if in_history(&item.uri) {
         // Another video started meanwhile: it's there when this one is opened again.
         core.history().add_subtitle_file(&item.uri, &uri);
         core.save_history();
     }
-    Ok(Added { name, beside_video, loaded, remaining: None })
+    Ok(Added { name, beside_video, loaded, already, remaining: None })
 }
 
 #[tauri::command]
@@ -734,23 +756,44 @@ mod tests {
         let item = item(video.to_str().unwrap(), "My Film.mkv");
         let data = dir.join("data");
         let name = |text: &[u8]| {
-            let (path, beside) = save(&data, &item, "en", "srt", text).unwrap();
+            let Kept { path, beside, .. } = save(&data, &item, "en", "srt", text).unwrap();
             assert!(beside);
             path.file_name().unwrap().to_string_lossy().into_owned()
         };
         std::fs::write(dir.join("My Film.en.srt"), b"mine").unwrap();
-        assert_eq!(name(b"one"), "My Film.en.2.srt");
-        assert_eq!(name(b"two"), "My Film.en.3.srt");
+        assert_eq!(name(b"one"), "My Film.v2.en.srt");
+        assert_eq!(name(b"two"), "My Film.v3.en.srt");
         // The same subtitles again are the same file.
-        assert_eq!(name(b"one"), "My Film.en.2.srt");
+        assert_eq!(name(b"one"), "My Film.v2.en.srt");
+        // libVLC finds it with this film, not with the next.
+        let loads_with = |film: &str| vlc_autodetects(&dir.join(film), &dir.join("My Film.v2.en.srt"), 3);
+        assert!(loads_with("My Film.mkv") && !loads_with("My Film 2.mkv"));
         assert_eq!(std::fs::read(dir.join("My Film.en.srt")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_subtitles_are_loaded_once() {
+        let (core, mock, _, dir) = crate::tests::test_core("subtitles-once");
+        let film = dir.join("Film.mkv");
+        std::fs::write(&film, b"x").unwrap();
+        std::fs::write(dir.join("Film.fr.srt"), b"un").unwrap();
+        core.add(vec![film.to_string_lossy().into_owned()], true).unwrap();
+        let item = item(&core.current_uri().unwrap(), "Film.mkv");
+        let already = |language, text| add(&core, &item, language, "srt", text).unwrap().already;
+        assert!(!already("en", b"one"));
+        assert!(already("en", b"one"));
+        assert!(!already("en", b"two"));
+        // There when the film opened, so libVLC has it.
+        assert!(already("fr", b"un"));
+        assert_eq!(mock.added_subtitles.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn saves_in_the_data_folder_for_a_stream() {
         let dir = dir("stream");
-        let (path, beside) = save(&dir, &item("https://example.org/x", "../Live: one.mp4"), "", "srt", b"one").unwrap();
+        let Kept { path, beside, .. } = save(&dir, &item("https://example.org/x", "../Live: one.mp4"), "", "srt", b"one").unwrap();
         assert!(!beside);
         assert_eq!(path, dir.join("subtitles").join("_Live_ one.srt"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -767,7 +810,7 @@ mod tests {
         std::fs::set_permissions(&films, std::fs::Permissions::from_mode(0o555)).unwrap();
         // Root can write anywhere; nothing to see then.
         if std::fs::write(films.join("probe"), b"").is_err() {
-            let (path, beside) = save(&dir, &item(films.join("Film.mkv").to_str().unwrap(), "Film.mkv"), "en", "srt", b"one").unwrap();
+            let Kept { path, beside, .. } = save(&dir, &item(films.join("Film.mkv").to_str().unwrap(), "Film.mkv"), "en", "srt", b"one").unwrap();
             assert_eq!((path, beside), (dir.join("subtitles").join("Film.en.srt"), false));
         }
         std::fs::set_permissions(&films, std::fs::Permissions::from_mode(0o755)).unwrap();

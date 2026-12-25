@@ -6207,7 +6207,7 @@ mod tests {
         assert!(!webview_busy("failed to create webview: HRESULT(0x80070002)"));
     }
 
-    struct TestUi {
+    pub(crate) struct TestUi {
         events: Mutex<Vec<(String, serde_json::Value)>>,
         /// The window each targeted event went to, and the event.
         targets: Mutex<Vec<(String, String)>>,
@@ -6296,7 +6296,7 @@ mod tests {
         session
     }
 
-    fn test_core(name: &str) -> (Arc<Session>, Arc<engine::mock::MockEngine>, Arc<TestUi>, PathBuf) {
+    pub(crate) fn test_core(name: &str) -> (Arc<Session>, Arc<engine::mock::MockEngine>, Arc<TestUi>, PathBuf) {
         let (shared, mock, ui, dir) = test_shared(name);
         let core = test_window(&shared, mock.clone());
         (core, mock, ui, dir)
