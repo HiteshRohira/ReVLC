@@ -67,8 +67,66 @@ fn ask(app: &AppHandle, what: Vec<String>, go: &str, then: impl FnOnce(bool) + S
 /// Shows the question on `window`, on the main thread, without waiting for
 /// the answer. Only the button `go` says yes; Return, Escape and closing the
 /// box keep going.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn show(window: Option<&tauri::Window>, title: String, what: String, go: String, then: impl FnOnce(bool) + Send + 'static) {
+    use std::cell::Cell;
+    use std::ptr::{NonNull, null_mut};
+
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSEvent, NSEventMask, NSModalResponse, NSWindow};
+    use objc2_foundation::NSString;
+
+    const ESCAPE: u16 = 53;
+
+    let parent = window.and_then(|w| w.ns_window().ok()).filter(|w| !w.is_null());
+    let (Some(parent), Some(mtm)) = (parent, MainThreadMarker::new()) else {
+        return message_box(window, title, what, go, then);
+    };
+    // SAFETY: Tauri's pointer to its window, which is alive: it was just asked for.
+    let parent = unsafe { &*parent.cast::<NSWindow>() };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(&title));
+    alert.setInformativeText(&NSString::from_str(&what));
+    // The first button is the one Return presses.
+    let keep = alert.addButtonWithTitle(&NSString::from_str("Keep Going"));
+    alert.addButtonWithTitle(&NSString::from_str(&go));
+    // macOS gives Escape only to a button called "Cancel", and a button has
+    // one key, so the other one is pressed from here.
+    let sheet = alert.window();
+    let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit hands the monitor a live event.
+        let key = unsafe { event.as_ref() };
+        if key.keyCode() != ESCAPE || key.window(mtm).as_deref() != Some(&*sheet) {
+            return event.as_ptr();
+        }
+        // SAFETY: any sender will do, and there is none.
+        unsafe { keep.performClick(None) };
+        null_mut()
+    });
+    // SAFETY: the handler returns the event it was given, or null to drop it.
+    let monitor = Cell::new(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
+    let then = Cell::new(Some(then));
+    let answered = RcBlock::new(move |answer: NSModalResponse| {
+        if let Some(monitor) = monitor.take() {
+            // SAFETY: the monitor made above, removed once.
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+        if let Some(then) = then.take() {
+            // Off the main thread, as on the other systems.
+            std::thread::spawn(move || then(answer == NSAlertSecondButtonReturn));
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(parent, Some(&answered));
+}
+
+#[cfg(windows)]
+use message_box as show;
+
+/// The system's own message box, on Windows and for macOS without a window.
+#[cfg(not(target_os = "linux"))]
+fn message_box(window: Option<&tauri::Window>, title: String, what: String, go: String, then: impl FnOnce(bool) + Send + 'static) {
     // The first button is the one Return presses.
     let mut dialog = rfd::AsyncMessageDialog::new()
         .set_level(rfd::MessageLevel::Warning)
