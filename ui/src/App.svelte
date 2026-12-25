@@ -27,13 +27,14 @@
 
   let dropping = $state(false);
   let dropTimer: ReturnType<typeof setTimeout> | undefined;
-  // A drag over the window says so many times a second, even held still. When
-  // another window comes in front of this one it only stops saying so, with
-  // no word that it left, so silence ends it too.
+  // On macOS a drag over the window says so many times a second, even held
+  // still. When another window comes in front of this one it only stops
+  // saying so, with no word that it left, so silence ends it too. Elsewhere
+  // silence can also mean it's held still.
   function dragOver() {
     dropping = true;
     clearTimeout(dropTimer);
-    dropTimer = setTimeout(() => (dropping = false), 1000);
+    if (isMac) dropTimer = setTimeout(() => (dropping = false), 1000);
   }
   function dragEnd() {
     dropping = false;
@@ -388,6 +389,7 @@
       stopInput();
       cancelAnimationFrame(raf);
       clearTimeout(chromeTimer);
+      clearTimeout(dropTimer);
       unlisteners.forEach((p) => p.then((off) => off()));
     };
   });

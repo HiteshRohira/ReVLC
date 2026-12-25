@@ -37,18 +37,18 @@ pub fn shortcut_recording(window: Window, on: bool) {
         if !on {
             return give_back(window.label());
         }
-        let Some(mtm) = MainThreadMarker::new() else { return };
+        // It can arrive after the window lost focus or closed, which has
+        // ended the recording: nothing more would give the keys back.
+        if !window.is_focused().unwrap_or(false) {
+            return;
+        }
         HELD.with_borrow_mut(|held| {
             // Another window's, if its end is still on the way: its keys are these.
             if let Some(held) = held {
                 held.window = window.label().to_string();
                 return;
             }
-            let mut keys = Vec::new();
-            if let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu() {
-                take_keys(&menu, &mut keys);
-            }
-            *held = Some(Held { window: window.label().to_string(), keys });
+            *held = Some(Held { window: window.label().to_string(), keys: menu_bar_keys() });
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -64,6 +64,27 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (window, event);
+}
+
+/// The menu bar was built again. During a recording the new one gives up its
+/// keys too, and it's these that come back. Main thread only.
+#[cfg(target_os = "macos")]
+pub fn menu_replaced() {
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.keys = menu_bar_keys();
+        }
+    });
+}
+
+/// Takes the menu bar's keys.
+#[cfg(target_os = "macos")]
+fn menu_bar_keys() -> Vec<(Retained<NSMenuItem>, Retained<NSString>)> {
+    let mut keys = Vec::new();
+    if let Some(menu) = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).mainMenu()) {
+        take_keys(&menu, &mut keys);
+    }
+    keys
 }
 
 #[cfg(target_os = "macos")]

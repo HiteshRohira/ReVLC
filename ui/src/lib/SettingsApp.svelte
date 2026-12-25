@@ -120,6 +120,11 @@
     settings.set({ shortcuts: overrides });
   }
 
+  function restoreShortcuts() {
+    recording = conflict = null;
+    settings.set({ shortcuts: {} });
+  }
+
   function onKey(e: KeyboardEvent) {
     if (!recording) return;
     e.preventDefault();
@@ -419,7 +424,7 @@
 
     {#if tabChanged}
       <footer>
-        <button class="btn" onclick={() => (tab === "shortcuts" ? settings.set({ shortcuts: {} }) : settings.reset(TAB_KEYS[tab as keyof typeof TAB_KEYS]))}>
+        <button class="btn" onclick={() => (tab === "shortcuts" ? restoreShortcuts() : settings.reset(TAB_KEYS[tab as keyof typeof TAB_KEYS]))}>
           <RotateCcw size={14} /> Restore {tabLabel} defaults
         </button>
       </footer>
