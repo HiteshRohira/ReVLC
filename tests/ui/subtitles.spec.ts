@@ -142,10 +142,16 @@ test("Settings and the shortcut list over the search have the keys to themselves
     const over = page.getByRole("dialog", { name });
     await expect(over).toBeVisible();
     await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
     expect(await d.evaluate((el) => el.contains(document.activeElement))).toBe(false);
     await page.keyboard.press("Escape");
     await expect(over).toBeHidden();
     await expect(d).toBeVisible();
+    // Tab is the search's again, and stays in it.
+    for (const key of ["Shift+Tab", "Tab", "Tab"]) {
+      await page.keyboard.press(key);
+      expect(await d.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+    }
   }
   await page.keyboard.press("Escape");
   await expect(d).toBeHidden();

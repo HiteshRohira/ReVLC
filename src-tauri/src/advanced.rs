@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize};
 
 use crate::engine::{LoadError, State as Playback};
-use crate::playlist::Item;
+use crate::playlist::{Item, Repeat};
 use crate::settings::Settings;
 use crate::vlc::options::{Value, VlcOption, set_base_chain};
 use crate::vlc::{Instance, VlcEngine, vlc_config};
@@ -269,6 +269,9 @@ pub struct Reopen {
     current: usize,
     position: i64,
     paused: bool,
+    /// As they are now: the command line, which is given again, may say otherwise.
+    shuffle: bool,
+    repeat: Repeat,
     frame: Option<Frame>,
 }
 
@@ -317,7 +320,7 @@ impl Reopen {
         let playlist = session.playlist();
         let items = playlist.items.iter().filter(|_| playing).cloned().map(Entry::from).collect();
         let current = playlist.current.unwrap_or(0);
-        Self { at: unix_ms(), items, current, position: session.engine.time(), paused: state == Playback::Paused, frame }
+        Self { at: unix_ms(), items, current, position: session.engine.time(), paused: state == Playback::Paused, shuffle: playlist.shuffle, repeat: playlist.repeat, frame }
     }
 }
 
@@ -361,7 +364,13 @@ pub fn take_reopen() -> Option<Reopen> {
 
 impl Session {
     pub fn reopen(&self, was: Reopen) -> Res {
+        {
+            let mut playlist = self.playlist();
+            playlist.repeat = was.repeat;
+            playlist.set_shuffle(was.shuffle);
+        }
         if was.items.is_empty() {
+            self.emit_playlist();
             return Ok(());
         }
         let items: Vec<Item> = was.items.into_iter().map(Item::from).collect();

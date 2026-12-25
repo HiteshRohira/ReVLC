@@ -18,14 +18,28 @@ pub enum Resume {
     Never,
 }
 
-/// What the mouse wheel does over the video (VLC's "Mouse wheel vertical axis control").
+/// What the mouse wheel does over the video (VLC's "Mouse wheel vertical axis
+/// control", and the horizontal one).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Wheel {
     #[default]
     Volume,
     Seek,
+    /// Up jumps back, and right too (VLC's "Position control reversed").
+    SeekReversed,
+    /// VLC's "Ignore".
     None,
+}
+
+/// The mouse button held to draw a gesture (VLC's "Trigger button").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GestureButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +58,12 @@ pub struct Settings {
     /// Show a frame from the video above the seek bar while hovering or dragging.
     pub seekbar_preview: bool,
     pub wheel: Wheel,
+    /// The same for scrolling sideways, on a trackpad or a tilting wheel.
+    pub wheel_horizontal: Wheel,
+    /// Hold a mouse button over the video and draw a gesture, as with VLC's
+    /// "Mouse gestures control interface". Off by default.
+    pub gestures: bool,
+    pub gesture_button: GestureButton,
     /// Download and install new versions in the background.
     pub auto_update: bool,
     /// Send anonymous usage and playback-quality statistics.
@@ -122,6 +142,9 @@ impl Default for Settings {
             seekbar_chapters: true,
             seekbar_preview: true,
             wheel: Wheel::Volume,
+            wheel_horizontal: Wheel::Seek,
+            gestures: false,
+            gesture_button: GestureButton::Left,
             auto_update: true,
             analytics: true,
 
@@ -249,5 +272,9 @@ mod tests {
         assert_eq!(s.wheel, Wheel::Volume);
         let s: Settings = serde_json::from_str(r#"{"wheel": "seek"}"#).unwrap();
         assert_eq!(s.wheel, Wheel::Seek);
+        // Added later: a file without them gets VLC's defaults.
+        assert_eq!((s.wheel_horizontal, s.gestures, s.gesture_button), (Wheel::Seek, false, GestureButton::Left));
+        let s: Settings = serde_json::from_str(r#"{"wheelHorizontal": "seekreversed", "gestureButton": "right"}"#).unwrap();
+        assert_eq!((s.wheel_horizontal, s.gesture_button), (Wheel::SeekReversed, GestureButton::Right));
     }
 }

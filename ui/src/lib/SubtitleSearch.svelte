@@ -28,6 +28,7 @@
   import Select from "./Select.svelte";
   import SubtitleForm from "./SubtitleForm.svelte";
   import { player } from "./player.svelte";
+  import { focusTrap } from "./focusTrap";
   import { covered, ui } from "./ui.svelte";
   import { hasKey, problem, type Account, type Added, type Problem, type Results } from "./opensubtitles";
 
@@ -48,7 +49,6 @@
 
   const close = () => (ui.dialog = null);
 
-  let dialog: HTMLElement;
   let closeButton: HTMLButtonElement;
   let titleInput = $state<HTMLInputElement>();
 
@@ -64,19 +64,7 @@
     };
   });
 
-  // Escape closes; Tab stays inside the dialog, not on the player behind it.
-  function onKey(e: KeyboardEvent) {
-    if (covered(e)) return;
-    if (e.key === "Escape") return close();
-    if (e.key !== "Tab") return;
-    const stops = [...dialog.querySelectorAll<HTMLElement>("button, input")].filter((el) => !el.matches(":disabled"));
-    const [first, last] = [stops[0], stops[stops.length - 1]];
-    const now = document.activeElement;
-    if (!dialog.contains(now) || (e.shiftKey && now === first) || (!e.shiftKey && now === last)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first).focus();
-    }
-  }
+  const onKey = (e: KeyboardEvent) => e.key === "Escape" && !covered(e) && close();
 
   function fail(e: unknown) {
     failed = problem(e);
@@ -190,7 +178,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="dialog" role="dialog" aria-modal="true" aria-label="Find subtitles online" bind:this={dialog}>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="Find subtitles online" {@attach focusTrap}>
     <header>
       <h2>Find subtitles online</h2>
       <button class="icon" data-tip="Close" aria-label="Close" onclick={close} bind:this={closeButton}><X size={18} /></button>

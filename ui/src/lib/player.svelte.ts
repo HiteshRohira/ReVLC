@@ -358,6 +358,7 @@ interface Snapshot {
   bookmarks: Bookmark[];
   effects: Effects;
   kept: Kept | null;
+  picture?: { magnify: number; pannable: boolean } | null;
   /** `--fullscreen` was given on the command line. */
   startFullscreen: boolean;
   engine: { Ok: string } | { Err: string };
@@ -453,7 +454,7 @@ class Player {
   /** `--fullscreen` was given on the command line. */
   startFullscreen = $state(false);
   playlist = $state<Playlist>({ items: [], current: null, repeat: "off", shuffle: false });
-  chapters = $state<Chapter[]>([]);
+  #chapters = $state<Chapter[]>([]);
   titles = $state<Title[]>([]);
   bookmarks = $state<Bookmark[]>([]);
   history = $state<HistoryEntry[]>(getBootData()?.history ?? []);
@@ -486,6 +487,15 @@ class Player {
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
+  /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
+  picture = $state({ magnify: 1, pannable: false });
+  /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
+  pannable = $derived(this.hasPicture && this.picture.pannable);
+  zoomText = $derived(
+    Math.abs(this.picture.magnify - 1) < 0.001
+      ? (ZOOMS.find(([z]) => z === this.effects.zoom)?.[1] ?? "Fit to window")
+      : `${Math.round(this.picture.magnify * (this.effects.zoom || 1) * 100)}%`,
+  );
   aspect = $state<string | null>(null);
   crop = $state<string | null>(null);
   /** The player's own deinterlace choice; `null` until it's toggled, while Settings decides. */
@@ -501,9 +511,11 @@ class Player {
       (this.state.state === "playing" && this.state.buffering < 100),
   );
   current = $derived(this.playlist.current != null ? (this.playlist.items[this.playlist.current] ?? null) : null);
-  chapter = $derived(chapterAt(this.chapters, this.state.time));
   /** In a DVD or Blu-ray menu: arrow keys and Enter move around it. */
   inMenu = $derived(this.titles[this.state.title]?.menu ?? false);
+  /** None in a disc's menu: libVLC lists its menus there (Root, Angle and so on). */
+  chapters = $derived(this.inMenu ? [] : this.#chapters);
+  chapter = $derived(chapterAt(this.chapters, this.state.time));
 
   #noticeId = 0;
   /** A resume point waiting for the user's answer; it lapses after a while. */
@@ -518,7 +530,7 @@ class Player {
       listen<PlayerState>("player://state", (e) => (this.state = e.payload)),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
       listen<Playlist>("player://playlist", (e) => (this.playlist = e.payload)),
-      listen<Chapter[]>("player://chapters", (e) => (this.chapters = e.payload)),
+      listen<Chapter[]>("player://chapters", (e) => (this.#chapters = e.payload)),
       listen<Title[]>("player://titles", (e) => (this.titles = e.payload)),
       listen<Bookmark[]>("player://bookmarks", (e) => (this.bookmarks = e.payload)),
       listen<{ run: number; k: number }>("player://scrub", (e) => {
@@ -540,6 +552,7 @@ class Player {
         if (this.scrub?.run === e.payload.run) this.scrub = null;
         else if (this.#scrubPreparing) this.#scrubFailed = e.payload.run;
       }),
+      listen<{ magnify: number; pannable: boolean }>("player://picture", (e) => (this.picture = e.payload)),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
       listen<Kept>("player://kept", (e) => this.#setKept(e.payload)),
       listen<string>("library://thumb", (e) => {
@@ -566,11 +579,12 @@ class Player {
     if (snap.state) this.state = snap.state;
     if (snap.tracks) this.tracks = snap.tracks;
     if (snap.playlist) this.playlist = snap.playlist;
-    this.chapters = snap.chapters;
+    this.#chapters = snap.chapters;
     this.titles = snap.titles;
     this.bookmarks = snap.bookmarks;
     this.effects = snap.effects;
     if (snap.kept) this.#setKept(snap.kept);
+    if (snap.picture) this.picture = snap.picture;
     this.startFullscreen = snap.startFullscreen;
     for (const n of snap.early.notices) this.notify(n.kind, n.text);
     if (snap.early.resume) this.offerResume(snap.early.resume);
@@ -707,7 +721,8 @@ class Player {
   addToPlaylist = (id: string, uris: string[]) => this.#playlists("playlists_add", { id, uris });
   removeFromPlaylist = (id: string, index: number, uri: string) => this.#playlists("playlists_remove_item", { id, index, uri });
   /** Plays a saved playlist from one of its items; it takes the queue's place. */
-  playPlaylist = (id: string, index = 0) => this.#call("playlists_play", { id, index });
+  /** Plays a saved playlist from the item picked, or all of it: with shuffle on that starts anywhere. */
+  playPlaylist = (id: string, index?: number) => this.#call("playlists_play", { id, index });
 
   async loadStations() {
     try {
@@ -791,6 +806,8 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
+  /** Plays the first, which was picked, then the rest: shuffle only mixes those. */
+  playFrom = (uris: string[]) => this.#call("open", { uris, play: true, chosen: true });
   /** Opens with libVLC options for just this time, written ":name=value", and perhaps another file to play along. */
   openWithOptions = (uris: string[], options: string, slave: string | null) => this.#call("open_with_options", { uris, options, slave });
   /** Remembers this video's settings as they are and change, or forgets them. */
@@ -889,6 +906,24 @@ class Player {
   cycleZoom() {
     const i = ZOOMS.findIndex(([z]) => z === this.effects.zoom);
     return this.setZoom(ZOOMS[(i + 1) % ZOOMS.length][0]);
+  }
+
+  /** The next step in (1) or out (-1). */
+  zoomStep = (step: number) => this.#zoom({ step, factor: null, x: null, y: null });
+  /** Zooms by `factor`, around a spot of the window (in fractions of it). */
+  zoomBy = (factor: number, x: number, y: number) => this.#zoom({ step: 0, factor, x, y });
+  async #zoom(args: { step: number; factor: number | null; x: number | null; y: number | null }) {
+    if (!this.state.hasVideo) return;
+    try {
+      this.picture = await invoke<{ magnify: number; pannable: boolean }>("zoom_picture", args);
+      this.notify("osd", `Zoom: ${this.zoomText}`);
+    } catch (e) {
+      this.notify("error", String(e));
+    }
+  }
+  /** Moves the view over a picture larger than the window, by a tenth of the window. */
+  look(right: number, down: number) {
+    if (this.pannable) void this.#call("pan_picture", { dx: -right / 10, dy: -down / 10 });
   }
 
   setTeletext = (page: number) => this.#call("set_teletext", { page });
