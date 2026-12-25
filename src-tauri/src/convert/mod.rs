@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State as Managed};
+use tauri::State as Managed;
 
 use crate::disc::{self, DiscKind};
 use crate::engine::{Engine, State, TrackInfo};
@@ -209,8 +209,10 @@ pub fn job_options() -> Vec<String> {
     options
 }
 
-/// The settings a job's player starts with.
-pub fn job_settings(settings: Settings) -> Settings {
+/// The settings a job's player starts with. Copied here, not by the caller:
+/// a lock taken in the expression that runs the job is held until it ends.
+pub fn job_settings(shared: &Shared) -> Settings {
+    let settings = shared.settings().clone();
     Settings { hardware_decoding: false, show_title: false, ..settings }
 }
 
@@ -446,7 +448,7 @@ impl Jobs {
             self.changed(shared);
             let started = Instant::now();
             let mut sent = Instant::now();
-            let result = shared.engine.new_player(&job_settings(shared.settings().clone())).map_err(|e| Failure::Error(e.message)).and_then(|engine| {
+            let result = shared.engine.new_player(&job_settings(shared)).map_err(|e| Failure::Error(e.message)).and_then(|engine| {
                 let result = convert(&*engine, &work, &control, &mut |p| {
                     let done = (p.length > 0).then(|| (p.time as f64 / p.length as f64).clamp(0.0, 1.0));
                     self.update(id, |view| {
@@ -545,7 +547,7 @@ pub struct Options {
 
 #[tauri::command]
 pub async fn convert_options(app: tauri::AppHandle, player: Player) -> Result<Options, String> {
-    let videos = app.path().video_dir().or_else(|_| app.path().home_dir()).map_err(|e| e.to_string())?;
+    let videos = files::videos(&app)?;
     crate::off_shared(player, move |shared| {
         let _lock = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
         let Remembered { profiles: saved, last, folder } = remembered(shared);
