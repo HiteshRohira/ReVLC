@@ -59,6 +59,9 @@ struct Mini {
     maximized: bool,
     fullscreen: bool,
     aspect: f64,
+    /// Where it was put when it opened, which isn't the user's choice, until
+    /// they move it.
+    placed: Option<Rect>,
     /// Counts moves and resizes, to tell when they've stopped.
     moves: u64,
     /// Set while a thread waits for that.
@@ -196,13 +199,17 @@ fn enter(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result
         let frame = platform::frame(window).ok_or("the window has no frame")?;
         let screens = platform::screens(window);
         let screen = geometry::screen_of(&frame, &screens).ok_or("there is no screen")?;
-        minis().insert(label, Mini { frame, maximized, fullscreen, aspect, moves: 0, waiting: false });
+        let labels: Vec<String> = minis().keys().cloned().collect();
+        let others: Vec<Rect> = labels.iter().filter_map(|l| visible_frame(&window.get_window(l)?)).collect();
+        let spot = geometry::in_corner(saved.corner, geometry::size(saved.side, aspect, &screen), &screen);
+        let placed = geometry::beside(spot, saved.corner, &others, &screen);
+        minis().insert(label, Mini { frame, maximized, fullscreen, aspect, placed: Some(placed), moves: 0, waiting: false });
         let _ = window.set_always_on_top(true);
         let (min_w, min_h) = geometry::min_size(aspect);
         let _ = window.set_min_size(Some(LogicalSize::new(min_w, min_h)));
         let _ = window.set_maximizable(false);
         platform::enter(window, aspect, move |over| page.emit("mini://hover", over));
-        platform::set_frame(window, geometry::in_corner(saved.corner, geometry::size(saved.side, aspect, &screen), &screen));
+        platform::set_frame(window, placed);
         focus_page(window);
         Ok(())
     })?
@@ -279,7 +286,12 @@ fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(
         // Minimised, it gets the shape once it's back (see `settle`).
         let Some(frame) = visible_frame(window) else { return };
         if let Some(screen) = geometry::screen_of(&frame, &platform::screens(window)) {
-            reshape(window, &frame, aspect, &screen);
+            let to = reshape(window, &frame, aspect, &screen);
+            if let Some(mini) = minis().get_mut(window.label())
+                && mini.placed.is_some_and(|p| p.is_near(&frame))
+            {
+                mini.placed = Some(to);
+            }
         }
     })
 }
@@ -369,6 +381,12 @@ fn settle(window: &Window) {
             frame = spot;
             platform::glide(window, spot);
         }
+        // Only what the user chose: not where it opened, nor a size another
+        // program gave it.
+        if minis().get(window.label())?.placed.is_some_and(|p| p.is_near(&frame)) || !geometry::chosen(&frame, &screen) {
+            return None;
+        }
+        minis().get_mut(window.label())?.placed = None;
         Some(Saved { side: (frame.w * frame.h).sqrt() / screen.unit, corner: geometry::corner_of(&frame, &screen) })
     });
     if let Ok(Some(saved)) = placed
