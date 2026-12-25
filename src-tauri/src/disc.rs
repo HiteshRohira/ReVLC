@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::natural_cmp;
 use crate::playlist::{Item, title_for};
-use crate::playlist_file::file_uri;
+use crate::playlist_file::uri_path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,7 +154,7 @@ pub fn items(kind: DiscKind, path: &str, menus: bool) -> Result<Vec<Item>, Strin
         return Err(format!("{path} doesn't exist"));
     }
     // libVLC decodes the location like a file URI, so encode the path the same way.
-    let location = file_uri(path).trim_start_matches("file://").to_string();
+    let location = uri_path(path);
     let name = disc_name(p);
     let items = match kind {
         DiscKind::Dvd => {
