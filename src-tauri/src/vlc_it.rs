@@ -805,3 +805,71 @@ fn vlc_it_only_the_users_options_are_trusted() {
     let before = played();
     wait("the other file's sound", 5, || (played() > before + 20).then_some(()));
 }
+
+/// Every subtitle file next to a video is listed once when it's opened again,
+/// and the remembered one is shown. libVLC finds them by itself and drops the
+/// ones it's told about, so the name rules alone don't say how it turns out.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_a_reopened_video_shows_the_subtitles_it_had() {
+    let made = media("silent.mkv", &["-f", "lavfi", "-i", "color=c=red:size=320x180:rate=24", "-t", "20", "-c:v", "mpeg4"]);
+    let (shared, _, _, dir) = crate::tests::test_shared("subtitles-it");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(dir.join("Subs")).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let film = dir.join("Film.mkv");
+    std::fs::copy(made, &film).unwrap();
+    // libVLC names a track after the language in the file's name.
+    let file = |path: PathBuf| {
+        std::fs::write(&path, "1\n00:00:00,000 --> 00:01:00,000\nSUBTITLE\n").unwrap();
+        path
+    };
+    file(dir.join("Film.en.srt"));
+    let near = file(dir.join("Film.v2.fr.srt"));
+    let other_name = file(dir.join("Something.de.srt"));
+    file(dir.join("Subs").join("Film.es.srt"));
+    let far = file(elsewhere.join("Film.it.srt"));
+
+    let engine = Arc::new(load(&["--no-audio", "--vout=dummy"]));
+    let core = crate::tests::test_window(&shared, engine.clone());
+    core.playlist().add(vec![crate::playlist::Item {
+        uri: film.to_string_lossy().into_owned(), title: "Film".into(), options: Vec::new(), trusted: false, user_options: Vec::new(),
+    }]);
+    // The languages listed, and the one shown.
+    let open = |count: usize, options: &[&str]| {
+        core.playlist().items[0].user_options = options.iter().map(|o| o.to_string()).collect();
+        core.play_index(0).unwrap();
+        let language = |name: &str| name.rsplit('[').next().unwrap().trim_end_matches(']').to_string();
+        let tracks = || engine.subtitle_tracks().into_iter().filter(|t| t.id >= 0).collect::<Vec<_>>();
+        wait("the subtitle tracks", 15, || (engine.state() == State::Playing && tracks().len() >= count && engine.subtitle_track() >= 0).then_some(()));
+        // Any listed twice would follow.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut listed: Vec<_> = tracks().iter().map(|t| language(&t.name)).collect();
+        listed.sort();
+        assert_eq!(engine.subtitle_files().len(), listed.len());
+        (listed.join(" "), tracks().iter().find(|t| t.id == engine.subtitle_track()).map(|t| language(&t.name)).unwrap_or_default())
+    };
+    let is = |got: (String, String), listed: &str, shown: &str| assert_eq!((got.0.as_str(), got.1.as_str()), (listed, shown));
+
+    // Nothing remembered: libVLC's own doing. (On most Macs and PCs it looks
+    // in Subs twice, as "Subs" and as "subs".)
+    let (listed, _) = open(3, &[]);
+    assert!(listed.starts_with("English French Spanish"), "{listed}");
+    // The second of two next to the film.
+    let uri = core.current_uri().unwrap();
+    let add = |path: &Path| core.add_saved_subtitle(&uri, path, false).unwrap();
+    assert!(add(&near) == crate::SavedSubtitle::Already);
+    core.history().add_subtitle_file(&uri, &crate::playlist_file::file_uri(&near.to_string_lossy()));
+    is(open(3, &[]), "English French Spanish", "French");
+    // One in the folder with a name libVLC doesn't match.
+    assert!(add(&other_name) == crate::SavedSubtitle::Added);
+    is(open(4, &[]), "English French German Spanish", "German");
+    // And one from another folder.
+    assert!(add(&far) == crate::SavedSubtitle::Added);
+    is(open(5, &[]), "English French German Italian Spanish", "Italian");
+    // With options of the film's own that change what libVLC looks for.
+    is(open(3, &[":no-sub-autodetect-file"]), "French German Italian", "Italian");
+    is(open(5, &[":sub-autodetect-fuzzy=1"]), "English French German Italian Spanish", "Italian");
+    engine.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -97,6 +97,15 @@ struct TrackDescription {
     next: *mut TrackDescription,
 }
 
+/// libvlc_media_slave_t: a file played along with another.
+#[repr(C)]
+struct MediaSlave {
+    uri: *mut c_char,
+    /// libvlc_media_slave_type_t: 0 for subtitles.
+    kind: c_int,
+    priority: c_uint,
+}
+
 /// libvlc_media_stats_t.
 #[repr(C)]
 #[derive(Default)]
@@ -173,6 +182,8 @@ api! {
     libvlc_media_release: fn(*mut Media);
     libvlc_media_add_option_flag: fn(*mut Media, *const c_char, c_uint);
     libvlc_media_subitems: fn(*mut Media) -> *mut MediaList;
+    libvlc_media_slaves_get: fn(*mut Media, *mut *mut *mut MediaSlave) -> c_uint;
+    libvlc_media_slaves_release: fn(*mut *mut MediaSlave, c_uint);
     libvlc_media_get_mrl: fn(*mut Media) -> *mut c_char;
     libvlc_media_list_lock: fn(*mut MediaList);
     libvlc_media_list_unlock: fn(*mut MediaList);
@@ -1409,6 +1420,31 @@ impl VlcEngine {
             0 => Ok(()),
             _ => Err(format!("could not load subtitles from {uri}")),
         }
+    }
+
+    /// The subtitle files loaded with what's playing, as URIs: libVLC lists
+    /// those it found and those added, without the ones it couldn't load.
+    pub fn subtitle_files(&self) -> Vec<String> {
+        let mut files = Vec::new();
+        unsafe {
+            let media = (self.api.libvlc_media_player_get_media)(self.mp);
+            if media.is_null() {
+                return files;
+            }
+            let mut slaves: *mut *mut MediaSlave = std::ptr::null_mut();
+            let count = (self.api.libvlc_media_slaves_get)(media, &mut slaves);
+            for i in 0..count as usize {
+                let slave = &**slaves.add(i);
+                if slave.kind == 0 && !slave.uri.is_null() {
+                    files.push(CStr::from_ptr(slave.uri).to_string_lossy().into_owned());
+                }
+            }
+            if count > 0 {
+                (self.api.libvlc_media_slaves_release)(slaves, count);
+            }
+            (self.api.libvlc_media_release)(media);
+        }
+        files
     }
 
     /// Audio delay in milliseconds.
@@ -2867,6 +2903,10 @@ impl Engine for VlcEngine {
 
     fn add_subtitle(&self, uri: &str, select: bool) -> Result<(), String> {
         VlcEngine::add_subtitle(self, uri, select)
+    }
+
+    fn subtitle_files(&self) -> Vec<String> {
+        VlcEngine::subtitle_files(self)
     }
 
     fn audio_delay(&self) -> i64 {

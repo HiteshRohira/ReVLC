@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::container::{Source, source::is_http};
 use crate::opensubtitles::{self, Api, BUILT_IN_KEY, Found, Kind, Login, Page, Problem, Refused, Search};
 use crate::playlist::{Item, title_for};
-use crate::playlist_file::{file_uri, file_uri_path};
-use crate::{Player, Session, in_history, off_main, off_shared, open_externally, secrets};
+use crate::playlist_file::file_uri_path;
+use crate::{Player, SavedSubtitle, Session, off_main, off_shared, open_externally, secrets};
 
 /// The languages OpenSubtitles has: its code, the name, and the other codes
 /// settings and systems use for it (ISO 639).
@@ -387,7 +387,12 @@ impl Account {
     }
 
     fn api(&mut self) -> Result<Api, Problem> {
-        let own = if self.saved.own_key { self.secrets()?.key } else { None };
+        let own = match self.saved.own_key.then(|| self.secrets()) {
+            Some(Ok(secrets)) => secrets.key,
+            // Entering the key again helps, signing in doesn't.
+            Some(Err(e)) if BUILT_IN_KEY.is_empty() => return Err(Problem::new(Kind::Key, e.text)),
+            _ => None,
+        };
         match own.as_deref().unwrap_or(BUILT_IN_KEY) {
             "" => Err(Problem::new(Kind::Key, "Searching needs an OpenSubtitles API key")),
             key => Ok(Api::new(key)),
@@ -585,22 +590,8 @@ fn add(core: &Session, item: &Item, language: &str, format: &str, text: &[u8]) -
     let language = if LANGUAGES.iter().any(|(code, ..)| *code == language) { language } else { "" };
     let Kept { path, beside: beside_video, new } = save(&core.data_dir, item, language, format, text)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let uri = file_uri(&path.to_string_lossy());
-    let loaded = core.current_uri().as_ref() == Some(&item.uri);
-    // The same subtitles picked again: loading the file again lists it twice.
-    // One beside the video from before was loaded with it by libVLC.
-    let found = !new && core.vlc_finds(item, &core.user_options(item), &path);
-    let already = loaded && (found || core.subtitles().contains(&uri));
-    if loaded {
-        if !already {
-            core.add_subtitle(uri).map_err(|e| format!("Saved as {name}, but it couldn't be loaded: {e}"))?;
-        }
-    } else if in_history(&item.uri) {
-        // Another video started meanwhile: it's there when this one is opened again.
-        core.history().add_subtitle_file(&item.uri, &uri);
-        core.save_history();
-    }
-    Ok(Added { name, beside_video, loaded, already, remaining: None })
+    let done = core.add_saved_subtitle(&item.uri, &path, new).map_err(|e| format!("Saved as {name}, but it couldn't be loaded: {e}"))?;
+    Ok(Added { name, beside_video, loaded: done != SavedSubtitle::Remembered, already: done == SavedSubtitle::Already, remaining: None })
 }
 
 #[tauri::command]
@@ -642,14 +633,16 @@ pub(crate) async fn subtitle_sign_in(player: Player, user: String, password: Str
         let api = account(&core.data_dir).api()?;
         let login = api.login(&user, &password)?;
         let mut account = account(&core.data_dir);
+        // Signing in again is the way out if the saved login can't be read.
+        let key = account.secrets().unwrap_or_default().key;
+        let saved = Saved { user: Some(user), own_key: key.is_some() };
         let secrets = Secrets {
             password: secrets::KEEPS_PASSWORD.then_some(password),
             token: Some(login.token),
             token_until: now() + TOKEN_SECONDS,
             host: login.host,
-            key: account.secrets()?.key,
+            key,
         };
-        let saved = Saved { user: Some(user), ..account.saved.clone() };
         account.set(saved, secrets)?;
         Ok(account.info())
     })
@@ -663,7 +656,7 @@ pub(crate) async fn subtitle_sign_out(player: Player) -> Result<AccountInfo, Pro
         // Signing out works even if the saved login can't be read.
         let secrets = account.secrets().unwrap_or_default();
         let api = account.api();
-        let saved = Saved { user: None, ..account.saved.clone() };
+        let saved = Saved { user: None, own_key: secrets.key.is_some() };
         account.set(saved, Secrets { key: secrets.key, ..Default::default() })?;
         let info = account.info();
         drop(account);
@@ -704,8 +697,9 @@ pub(crate) async fn subtitle_set_key(player: Player, key: String) -> Result<Acco
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vlc_autodetects;
+    use crate::beside::autodetects;
     use crate::opensubtitles::tests::{Stub, answer};
+    use crate::playlist_file::file_uri;
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("revlc-subs-{name}-{}", std::process::id()));
@@ -763,7 +757,7 @@ mod tests {
         // The same subtitles again are the same file.
         assert_eq!(name(b"one"), "My Film.v2.en.srt");
         // libVLC finds it with this film, not with the next.
-        let loads_with = |film: &str| vlc_autodetects(&dir.join(film), &dir.join("My Film.v2.en.srt"), 3);
+        let loads_with = |film: &str| autodetects(&dir.join(film), &dir.join("My Film.v2.en.srt"), 3);
         assert!(loads_with("My Film.mkv") && !loads_with("My Film 2.mkv"));
         assert_eq!(std::fs::read(dir.join("My Film.en.srt")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&dir);
@@ -782,8 +776,15 @@ mod tests {
         assert!(already("en", b"one"));
         assert!(!already("en", b"two"));
         // There when the film opened, so libVLC has it.
+        mock.subtitle_files.lock().unwrap().push(file_uri(&dir.join("Film.fr.srt").to_string_lossy()));
         assert!(already("fr", b"un"));
-        assert_eq!(mock.added_subtitles.lock().unwrap().len(), 2);
+        // There now, but not when it opened: from another window, say.
+        std::fs::write(dir.join("Film.de.srt"), b"eins").unwrap();
+        assert!(!already("de", b"eins"));
+        // Deleted and downloaded again, it isn't the file libVLC loaded.
+        std::fs::remove_file(dir.join("Film.en.srt")).unwrap();
+        assert!(!already("en", b"one"));
+        assert_eq!(mock.added_subtitles.lock().unwrap().len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
