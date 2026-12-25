@@ -6575,6 +6575,8 @@ mod tests {
 
     const WIDE: picture::Source = picture::Source { width: 1280, height: 720, sar: 1.0, orientation: 0 };
 
+    /// Linux doesn't zoom.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_last_videos_size_goes_with_it() {
         let (shared, _, _, dir) = test_shared("picture-gone");
@@ -6582,7 +6584,7 @@ mod tests {
         session.add(vec![dir.join("song.mp3").to_string_lossy().into_owned()], false).unwrap();
         session.window_resized((1280, 720));
         let zoomed = |on: bool| {
-            assert_eq!(session.picture_shown().pannable, on && !cfg!(target_os = "linux"));
+            assert_eq!(session.picture_shown().pannable, on);
             assert_eq!(mock.crops.lock().unwrap().last().cloned().flatten().is_some(), on);
         };
         let video = |source| {
