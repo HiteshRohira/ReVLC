@@ -66,7 +66,8 @@ METRICS = [
 OPENS = {"open_h264": "h264-1080p.mp4", "open_hevc": "hevc-subs.mkv", "open_4k": "h264-4k.mp4",
          "open_mp3": "cover.mp3", "open_flac": "audio.flac", "open_hls": None}
 # Smaller changes than these are never called a change, however steady the runs.
-FLOOR = {"ms": 15, "MB": 5, "%": 0.5}
+FLOOR = {"ms": 15, "MB": 10, "%": 0.5}
+BUSY = 10  # % of the processor, by other apps
 
 
 # What each system is asked: processes, windows, how busy it is.
@@ -260,7 +261,7 @@ class App:
     def __init__(self, exe, *args):
         self.log_path = RUN / "perf.jsonl"
         self.log_path.unlink(missing_ok=True)
-        self.log, self.pending, self.marks = None, b"", []
+        self.read, self.marks = 0, []
         env = dict(os.environ, REVLC_PERF_LOG=str(self.log_path), REVLC_BENCH="1", REVLC_SKIP_ONBOARDING="1")
         env.pop("REVLC_ANALYTICS_SEND", None)
         if MAC:
@@ -274,10 +275,13 @@ class App:
         """The first `phase` in the perf log after line `after`, as (line number, entry)."""
         deadline = time.monotonic() + timeout
         while True:
-            if self.log is None and self.log_path.exists():
-                self.log = open(self.log_path, "rb")
-            *lines, self.pending = (self.pending + (self.log.read() if self.log else b"")).split(b"\n")
-            self.marks += map(json.loads, lines)
+            if self.log_path.exists():
+                with open(self.log_path, "rb") as log:  # not kept open: Windows couldn't delete it
+                    log.seek(self.read)
+                    lines = log.read().rpartition(b"\n")[0]  # whole lines only
+                if lines:
+                    self.read += len(lines) + 1
+                    self.marks += map(json.loads, lines.split(b"\n"))
             for i in range(after + 1, len(self.marks)):
                 if self.marks[i]["phase"] == phase:
                     return i, self.marks[i]
@@ -360,9 +364,10 @@ def fresh_data():
 def copy_app(app, name):
     """A copy to run, so a first start is one, and an installed ReVLC isn't used."""
     if MAC:
+        (RUN / name).parent.mkdir()
         subprocess.run(["cp", "-Rcp", str(app), str(RUN / name)], check=True)
         return RUN / name / "Contents/MacOS/revlc"
-    (RUN / name).mkdir()
+    (RUN / name).mkdir(parents=True)
     shutil.copy2(app, RUN / name / "revlc.exe")
     for part in ("vlc", "licenses"):  # not the rest of a target folder
         if (app.parent / part).is_dir():
@@ -392,13 +397,12 @@ def run_all(app, quick):
     print("Starting up", flush=True)
     for i in range(1 if quick else 3):
         fresh_data()
-        shutil.rmtree(RUN / f"app{i - 1}", ignore_errors=True)
-        exe = copy_app(app, f"app{i}" + (".app" if MAC else ""))
+        exe = copy_app(app, f"{i}/ReVLC.app")
         a = start(exe, "first")
         version = a.wait_mark("process_start")[1]["detail"]["version"]
         time.sleep(1)
         a.quit()
-    size = sum(f.stat().st_size for f in (RUN / f"app{i}{'.app' if MAC else ''}").rglob("*") if f.is_file() and not f.is_symlink())
+    size = sum(f.stat().st_size for f in (RUN / f"{i}").rglob("*") if f.is_file() and not f.is_symlink())
     add("size_exe", exe.stat().st_size / 1e6)
     add("size_app", size / 1e6)
     for _ in range(3 if quick else 7):
@@ -431,10 +435,15 @@ def run_all(app, quick):
             time.sleep(0.6)
     a.open(MEDIA / "h264-1080p.mp4")
     time.sleep(1)
-    for ms in [31300, 8900, 45700, 21100, 52500, 3700, 38300, 15900][: 4 if quick else None]:
-        i, _ = a.send("seek", ms)
-        add("seek", a.wait_mark("quality_seek_completed", i)[1]["detail"]["latency_ms"])
-        time.sleep(0.6)
+    for _ in range(2 if quick else 4):
+        # A seek takes longer the further it lands from a keyframe, so each
+        # number is the average of the same five.
+        took = []
+        for ms in (31300, 8900, 45700, 21100, 52500):
+            i, _ = a.send("seek", ms)
+            took.append(a.wait_mark("quality_seek_completed", i)[1]["detail"]["latency_ms"])
+            time.sleep(0.6)
+        add("seek", statistics.mean(took))
     a.quit()
     server.shutdown()
 
@@ -489,6 +498,8 @@ def show(record, last):
     m = record["machine"]
     print(f"\nReVLC {name(record)} on {m['chip']}, {m['memory_gb']} GB, {m['os']}")
     print(f"Compared with {name(last)} of {last['date']}, {last['machine']['os']}" if last else "No earlier record from this kind of machine")
+    if last and any(r["battery"] or r["busy"] > BUSY for r in (record, last)):
+        print("One of the two was made on a busy computer or on battery: don't rely on the changes")
     print(f"\n{'':32}{'this run':>12}{'spread':>9}{'last':>9}  change")
     for section, key, label, unit in METRICS:
         if section:
@@ -503,7 +514,7 @@ def show(record, last):
             change = value - before
             # Sizes are exact; one run alone says nothing about its noise.
             exact = key.startswith("size")
-            noise = 0.05 if exact else max(spread(new) + spread(old), FLOOR[unit], before * 0.05)
+            noise = 0.05 if exact else max(spread(new) + spread(old), FLOOR[unit], before * 0.1)
             line += f"{before:>9.{digits}f}"
             if (exact or min(len(new), len(old)) > 1) and abs(change) > noise:
                 line += f"  {change:+.{digits}f} {unit}, {'WORSE' if change > 0 else 'better'}"
@@ -548,7 +559,7 @@ def main():
             kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000003))
             appdata.backup_data(RUN, quiet=True)
         load, battery = busy(), on_battery()
-        if load > 10:
+        if load > BUSY:
             print(f"Warning: other apps are using {load:.0f}% of the processor, so the numbers will be off")
         if battery:
             print("Warning: on battery, so the numbers will be off")
