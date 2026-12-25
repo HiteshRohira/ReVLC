@@ -240,6 +240,7 @@ api! {
     libvlc_media_player_navigate: fn(*mut Player, c_uint);
     libvlc_media_parse_with_options: fn(*mut Media, c_int, c_int) -> c_int;
     libvlc_media_get_parsed_status: fn(*mut Media) -> c_int;
+    libvlc_media_parse_stop: fn(*mut Media);
     libvlc_media_get_duration: fn(*mut Media) -> i64;
     libvlc_media_tracks_get: fn(*mut Media, *mut *mut *mut MediaTrack) -> c_uint;
     libvlc_media_tracks_release: fn(*mut *mut MediaTrack, c_uint);
@@ -2069,7 +2070,8 @@ impl Vlc {
 
     /// The length in ms (0 when unknown) and tracks of a file or URL that
     /// isn't playing. A device or a page is opened to look, so not for those.
-    pub fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
+    /// Gives up as soon as `stop` says so.
+    pub fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
         // libvlc_media_parse_network, and libvlc_media_parsed_status_done.
         const NETWORK: c_int = 0x01;
         const DONE: c_int = 4;
@@ -2087,6 +2089,10 @@ impl Vlc {
             if (self.api.libvlc_media_parse_with_options)(media, NETWORK, timeout_ms) == 0 {
                 let end = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64 + 500);
                 while status == 0 && std::time::Instant::now() < end {
+                    if stop() {
+                        (self.api.libvlc_media_parse_stop)(media);
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     status = (self.api.libvlc_media_get_parsed_status)(media);
                 }
@@ -3139,8 +3145,8 @@ impl Engine for VlcEngine {
         VlcEngine::parse(self, path, timeout_ms)
     }
 
-    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
-        VlcEngine::inspect(self, uri, options, timeout_ms)
+    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
+        VlcEngine::inspect(self, uri, options, timeout_ms, stop)
     }
 
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
