@@ -5,7 +5,7 @@ use tauri::Window;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GUI_INMOVESIZE, GUITHREADINFO, GetClientRect, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, IsWindowArranged,
+    GUI_INMOVESIZE, GUITHREADINFO, GetClientRect, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, IsWindowArranged, IsZoomed,
     SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_NCDESTROY, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
     WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
 };
@@ -33,12 +33,13 @@ pub fn unmaximize(window: &Window) -> bool {
 }
 
 /// Win+arrow gives a window half the screen, even one that can't be
-/// maximised. Puts the window back as it was before, if that has happened.
+/// maximised, and another program can still maximise it. Puts the window back
+/// as it was before, if that has happened.
 pub fn unsnap(window: &Window) -> bool {
     let Some(hwnd) = hwnd(window) else { return false };
     // SAFETY: a live window of this process, on its own thread.
     unsafe {
-        let snapped = IsWindowArranged(hwnd) != 0;
+        let snapped = IsWindowArranged(hwnd) != 0 || IsZoomed(hwnd) != 0;
         if snapped {
             ShowWindow(hwnd, SW_RESTORE);
         }

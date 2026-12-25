@@ -433,7 +433,7 @@ mod tests {
     }
 
     fn ev(kind: EventKind, generation: u64, at: Instant, cache: f32, time: i64) -> EngineEvent {
-        EngineEvent { kind, generation, at, cache, time }
+        EngineEvent { kind, generation, at, cache, time, plays: false }
     }
 
     #[test]
