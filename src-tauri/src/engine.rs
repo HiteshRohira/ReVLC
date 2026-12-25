@@ -300,8 +300,12 @@ pub trait Engine: Send + Sync {
     #[cfg(target_os = "linux")]
     fn set_gtk_surface(&self, frames: std::sync::Arc<std::sync::Mutex<Option<PresentedFrame>>>);
 
+    /// Makes the player now rather than when something is first opened, so
+    /// it can be set up beforehand.
+    fn prepare(&self) {}
     /// Opens a local path or URL and starts playback.
-    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String>;
+    /// `user_options` are trusted even when `options` aren't.
+    fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String>;
     fn stop(&self);
     fn set_pause(&self, pause: bool);
     fn state(&self) -> State;
@@ -356,6 +360,8 @@ pub trait Engine: Send + Sync {
     fn set_aspect_ratio(&self, ratio: Option<&str>);
     fn set_crop(&self, geometry: Option<&str>);
     fn set_deinterlace(&self, mode: Option<&str>);
+    /// Leaves deinterlacing to the settings again, after [`Engine::set_deinterlace`].
+    fn reset_deinterlace(&self, _settings: &crate::settings::Settings) {}
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String>;
 
     // Effects (engine handles backend-specific filter-chain & quirk details).
@@ -374,6 +380,11 @@ pub trait Engine: Send + Sync {
 
     // Info, stats, metadata parsing, thumbnails & network.
     fn stream_info(&self) -> StreamInfo;
+    /// Width over height of the selected video track as it's meant to be
+    /// seen: with its pixel shape and rotation, but not the user's effects.
+    fn video_aspect(&self) -> Option<f64> {
+        None
+    }
     fn media_title(&self) -> Option<String>;
     fn media_info(&self) -> Option<MediaInfo>;
     fn stats(&self) -> Option<Stats>;
@@ -583,8 +594,12 @@ impl Engine for LazyEngine {
             pending.gtk_surface = Some(frames);
         }
     }
-    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
-        self.materialize()?.open(uri, options, trusted)
+    fn prepare(&self) {
+        // An error comes up again, and is shown, when something is opened.
+        let _ = self.materialize();
+    }
+    fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
+        self.materialize()?.open(uri, options, trusted, user_options)
     }
     fn stop(&self) {
         if let Some(e) = self.live.get() {
@@ -813,6 +828,11 @@ impl Engine for LazyEngine {
             e.set_deinterlace(mode);
         }
     }
+    fn reset_deinterlace(&self, settings: &Settings) {
+        if let Some(e) = self.live.get() {
+            e.reset_deinterlace(settings);
+        }
+    }
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String> {
         match self.live.get() {
             Some(e) => e.snapshot(path, width),
@@ -880,6 +900,9 @@ impl Engine for LazyEngine {
     fn stream_info(&self) -> StreamInfo {
         self.live.get().map_or_else(StreamInfo::default, |e| e.stream_info())
     }
+    fn video_aspect(&self) -> Option<f64> {
+        self.live.get().and_then(|e| e.video_aspect())
+    }
     fn media_title(&self) -> Option<String> {
         self.live.get().and_then(|e| e.media_title())
     }
@@ -944,6 +967,8 @@ pub mod mock {
         pub open_error: Mutex<Option<String>>,
         pub settings_reload: AtomicBool,
         pub opened_uris: Mutex<Vec<String>>,
+        /// The last one's.
+        pub user_options: Mutex<Vec<String>>,
         pub seeks: Mutex<Vec<i64>>,
         pub stops: AtomicU64,
         pub pauses: Mutex<Vec<bool>>,
@@ -989,6 +1014,7 @@ pub mod mock {
                 open_error: Mutex::new(None),
                 settings_reload: AtomicBool::new(false),
                 opened_uris: Mutex::new(Vec::new()),
+                user_options: Mutex::new(Vec::new()),
                 seeks: Mutex::new(Vec::new()),
                 stops: AtomicU64::new(0),
                 pauses: Mutex::new(Vec::new()),
@@ -1051,8 +1077,9 @@ pub mod mock {
         #[cfg(target_os = "linux")]
         fn set_gtk_surface(&self, _frames: std::sync::Arc<std::sync::Mutex<Option<PresentedFrame>>>) {}
 
-        fn open(&self, uri: &str, _options: &[String], _trusted: bool) -> Result<(), String> {
+        fn open(&self, uri: &str, _options: &[String], _trusted: bool, user_options: &[String]) -> Result<(), String> {
             self.opened_uris.lock().unwrap().push(uri.to_string());
+            *self.user_options.lock().unwrap() = user_options.to_vec();
             if let Some(err) = self.open_error.lock().unwrap().clone() {
                 return Err(err);
             }
@@ -1265,7 +1292,7 @@ pub mod mock {
         assert!(lazy.muted());
         assert_eq!(lazy.rate(), 1.5);
 
-        lazy.open("/movies/sample.mp4", &[], true).unwrap();
+        lazy.open("/movies/sample.mp4", &[], true, &[]).unwrap();
         let players = shared.players.lock().unwrap();
         assert_eq!(players.len(), 1);
         let p = &players[0];
@@ -1288,7 +1315,7 @@ pub mod mock {
         // Channel closed so pump_events exits cleanly.
         assert!(rx.recv().is_err());
         // Opening after shutdown is rejected without creating a player.
-        assert!(lazy.open("/movies/sample.mp4", &[], true).is_err());
+        assert!(lazy.open("/movies/sample.mp4", &[], true, &[]).is_err());
         assert_eq!(shared.players.lock().unwrap().len(), 0);
     }
 }

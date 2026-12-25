@@ -68,7 +68,7 @@ pub fn item(capture: &Capture) -> Item {
             ("screen://".to_string(), "Screen")
         }
     };
-    Item { uri, title: title.to_string(), options, trusted: true }
+    Item { uri, title: title.to_string(), options, trusted: true, user_options: Vec::new() }
 }
 
 /// The playlist item that opens `capture`.
@@ -91,7 +91,7 @@ pub fn item(capture: &Capture) -> Item {
     {
         options.push(format!(":input-slave=avaudiocapture://{audio}"));
     }
-    Item { uri, title: title.to_string(), options, trusted: true }
+    Item { uri, title: title.to_string(), options, trusted: true, user_options: Vec::new() }
 }
 
 #[cfg(target_os = "linux")]
@@ -111,7 +111,7 @@ pub fn item(capture: &Capture) -> Item {
     {
         options.push(format!(":input-slave={}", pulse(audio)));
     }
-    Item { uri, title: title.to_string(), options, trusted: true }
+    Item { uri, title: title.to_string(), options, trusted: true, user_options: Vec::new() }
 }
 
 /// Lists cameras, microphones and screens. Must run on the main thread.

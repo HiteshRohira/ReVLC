@@ -1,16 +1,17 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Moon, Repeat, Rows3, Settings2, SlidersVertical, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Moon, Repeat, Rows3, Save, Settings2, SlidersVertical, X } from "@lucide/svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import { effectiveBindings, formatBinding } from "./actions";
   import { settings } from "./settings.svelte";
+  import KeepSettings from "./KeepSettings.svelte";
 
   // "subtitles" is the subtitle button's menu; "settings" is the gear menu.
   let { kind = "settings", onclose }: { kind?: "settings" | "subtitles"; onclose: () => void } = $props();
 
-  type Page = "root" | "speed" | "audio" | "video" | "subtitles" | "crop" | "chapters" | "loop" | "bookmarks" | "sleep";
+  type Page = "root" | "speed" | "audio" | "video" | "subtitles" | "crop" | "chapters" | "loop" | "bookmarks" | "sleep" | "keep";
   // svelte-ignore state_referenced_locally
   let page = $state<Page>(kind === "subtitles" ? "subtitles" : "root");
 
@@ -96,6 +97,7 @@
     {@render item("A–B loop", loopLabel, "loop", Repeat)}
     {@render item("Bookmarks", player.bookmarks.length ? String(player.bookmarks.length) : "None", "bookmarks", Bookmark)}
     {@render item("Sleep timer", sleepLabel, "sleep", Moon)}
+    {#if player.kept.available}{@render item("Remember for this video", player.kept.on ? "On" : "Off", "keep", Save)}{/if}
     <hr />
     <button class="it" role="menuitemcheckbox" aria-checked={player.deinterlace} onclick={() => player.setDeinterlace(!player.deinterlace)}>
       <Rows3 size={18} /><span class="lab">Deinterlace</span><span class="tog" class:on={player.deinterlace}></span>
@@ -245,6 +247,9 @@
       {@render choice(sleepName(p), sleepOn(p), () => player.setSleepTimer(p))}
     {/each}
     {#if s.sleepAt !== null}<p class="note">Pauses in {sleepLabel.replace(" left", "")}.</p>{/if}
+  {:else if page === "keep"}
+    {@render header("Remember for this video")}
+    <KeepSettings />
   {:else if page === "crop"}
     {@render header("Crop & aspect")}
     <div class="cols">
