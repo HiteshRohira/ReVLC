@@ -25,6 +25,7 @@ export const MENUS: MenuDef[] = [
       SEP,
       ["savePlaylist", "Save Playlist…"],
       ["convert", "Convert / Save…"],
+      ["conversions", "Conversions"],
       ["stream", "Stream…"],
       SEP,
       ["quit", "Quit"],

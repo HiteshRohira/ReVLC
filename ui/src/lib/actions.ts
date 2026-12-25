@@ -29,7 +29,7 @@ export const REPEATABLE = new Set([
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
-export const NEEDS_ROOM = new Set(["convert", "stream", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
+export const NEEDS_ROOM = new Set(["convert", "conversions", "stream", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
 
 function cycle<T>(list: T[], current: T): T {
   return list[(list.indexOf(current) + 1) % list.length];
@@ -83,8 +83,9 @@ export const ACTIONS: Action[] = [
   { id: "audioDelayDown", label: "Decrease audio delay", group: "Audio", keys: "J", run: () => player.setAudioDelay(s().audioDelay - 50) },
 
   { id: "fullscreen", label: "Toggle fullscreen", group: "Video", keys: "F", run: (h) => h.toggleFullscreen() },
-  // On macOS ⇧⌘M is for messages.
-  { id: "miniPlayer", label: "Mini player", group: "Video", keys: isMac ? "Shift+Cmd+P" : "Shift+Cmd+M", run: () => toggleMini() },
+  // Not Ctrl+Shift+M: AMD's Radeon software takes that system-wide, with
+  // Ctrl+Shift and E, G, I, J, O or S.
+  { id: "miniPlayer", label: "Mini player", group: "Video", keys: "Shift+Cmd+P", run: () => toggleMini() },
   { id: "snapshot", label: "Take snapshot", group: "Video", keys: "Shift+S", run: () => player.snapshot() },
   { id: "cycleAspect", label: "Next aspect ratio", group: "Video", keys: "A", run: () => player.setAspect(cycle(ASPECT_RATIOS, player.aspect)) },
   { id: "cycleCrop", label: "Next crop", group: "Video", keys: "C", run: () => player.setCrop(cycle(CROPS, player.crop)) },
@@ -112,7 +113,8 @@ export const ACTIONS: Action[] = [
   { id: "openDisc", label: "Open disc", group: "App", keys: "Cmd+D", run: () => (ui.dialog = "disc") },
   { id: "openCapture", label: "Open capture device", group: "App", keys: "", run: () => (ui.dialog = "capture") },
   { id: "convert", label: "Convert or save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },
-  { id: "stream", label: "Stream to the network", group: "App", keys: "Shift+Cmd+S", run: () => (ui.dialog = "stream") },
+  { id: "conversions", label: "Conversions", group: "App", keys: "", run: () => (ui.dialog = "jobs") },
+  { id: "stream", label: "Stream to the network", group: "App", keys: isMac ? "Shift+Cmd+S" : "Cmd+U", run: () => (ui.dialog = "stream") },
   { id: "savePlaylist", label: "Save playlist", group: "App", keys: "Cmd+S", run: () => savePlaylist() },
   { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => (ui.playlistOpen = !ui.playlistOpen) },
   { id: "mediaInfo", label: "Media information", group: "App", keys: "Cmd+I", run: () => openInfo("general") },

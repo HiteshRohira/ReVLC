@@ -234,16 +234,20 @@ pub async fn update_install(app: AppHandle) {
 /// Restarts into the installed update, saving the resume point first.
 #[tauri::command]
 pub async fn update_restart(app: AppHandle) {
+    if !crate::quit::may_restart(&app).await {
+        return;
+    }
     // Off the main thread, like the player's own Stop: stopping can wait
     // for the event thread, which can be waiting for the main thread.
     let player = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
+        // The Windows installer ends the app without the usual exit, so
+        // everything that does on the way out happens here.
+        crate::quit::end(&player);
         if let Some(shared) = crate::shared_of(&player) {
             for session in shared.sessions() {
                 session.stop();
             }
-            crate::quit::end(&player);
-            // The Windows installer ends the app without the usual exit.
             let _ = shared.write_history(true);
             shared.freeze_volume();
         }

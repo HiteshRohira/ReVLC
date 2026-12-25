@@ -30,10 +30,11 @@
   const sized = $derived(profile.video.width > 0 || profile.video.height > 0);
 </script>
 
+<!-- Return starts the job, which has to have what was just typed. -->
 {#snippet num(id: string, label: string, value: number, placeholder: string, max: number, set: (n: number) => void)}
   <div class="cell">
     <label for={id}>{label}</label>
-    <input {id} type="text" inputmode="decimal" value={value || ""} {placeholder} onchange={(e) => set(number(e, max))} />
+    <input {id} type="text" inputmode="decimal" value={value || ""} {placeholder} onchange={(e) => set(number(e, max))} onkeydown={(e) => e.key === "Enter" && set(number(e, max))} />
   </div>
 {/snippet}
 
