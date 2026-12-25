@@ -22,13 +22,13 @@ pub struct Entry {
 
 impl From<Item> for Entry {
     fn from(item: Item) -> Self {
-        Self { uri: item.uri, title: item.title, options: item.options }
+        Self { options: item.all_options(), uri: item.uri, title: item.title }
     }
 }
 
 impl From<Entry> for Item {
     fn from(entry: Entry) -> Self {
-        Self { uri: entry.uri, title: entry.title, options: entry.options, trusted: false }
+        Self { uri: entry.uri, title: entry.title, options: entry.options, trusted: false, user_options: Vec::new() }
     }
 }
 
@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn item(uri: &str) -> Item {
-        Item { uri: uri.into(), title: uri.into(), options: Vec::new(), trusted: false }
+        Item { uri: uri.into(), title: uri.into(), options: Vec::new(), trusted: false, user_options: Vec::new() }
     }
 
     #[test]
