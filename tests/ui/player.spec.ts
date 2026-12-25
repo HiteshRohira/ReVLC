@@ -33,6 +33,16 @@ test("keyboard shortcuts send the right commands", async ({ page }) => {
   }
 });
 
+test("a number given to an action runs it, and the button's hint has the key", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setSettings({ shortcuts: { mute: "1" } }));
+  await page.keyboard.press("1");
+  await expect.poll(() => lastCall(page, "set_muted")).toEqual({ muted: true });
+  expect(await calls(page, "seek")).toEqual([]);
+  await expect(page.getByRole("button", { name: /^(Mute|Unmute)$/ })).toHaveAttribute("data-tip", "Mute (1)");
+  await page.keyboard.press("5");
+  await expect.poll(() => lastCall(page, "seek")).toEqual({ ms: 298000 });
+});
+
 test("holding Space toggles once; holding → keeps seeking", async ({ page }) => {
   const press = (key: string, code: string, repeat: boolean) =>
     page.evaluate(([k, c, r]) => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: k as string, code: c as string, repeat: r as boolean, bubbles: true })), [key, code, repeat]);

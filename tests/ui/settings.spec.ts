@@ -36,6 +36,21 @@ test("a shortcut can be recorded", async ({ page }) => {
   await expect.poll(async () => (await calls(page, "settings_set")).at(-1)).toMatchObject({ settings: { shortcuts: { mute: "Y" } } });
 });
 
+test("a menu command's shortcut can be recorded, and the menu bar has its keys back after", async ({ page }, info) => {
+  const mac = isMacProject(info.project.name);
+  await page.getByRole("button", { name: "Shortcuts", exact: true }).click();
+  const mute = page.locator(".row", { hasText: /^Mute/ }).getByRole("button").first();
+  await mute.click();
+  await page.keyboard.press(mac ? "Meta+o" : "Control+o");
+  await expect(mute).toHaveText(mac ? "⌘O" : "Ctrl+O");
+  await expect(page.getByText("was used by “Open files”")).toBeVisible();
+  // Leaving the window ends it too.
+  await mute.click();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(mute).not.toHaveText("Press keys…");
+  expect((await calls(page, "shortcut_recording")).map((c) => (c as { on: boolean }).on)).toEqual(mac ? [true, false, true, false] : []);
+});
+
 test("shortcuts are written the way this platform writes them", async ({ page }, info) => {
   await page.getByRole("button", { name: "Shortcuts", exact: true }).click();
   const text = await page.locator("main").innerText();
