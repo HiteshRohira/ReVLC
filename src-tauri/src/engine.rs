@@ -1037,6 +1037,9 @@ pub mod mock {
         /// The players made with [`Engine::new_player`].
         pub players: Mutex<Vec<std::sync::Arc<MockEngine>>>,
         pub discovery_stops: AtomicU64,
+        /// The last recording's folder, and what it reports to.
+        pub recording: Mutex<Option<(std::path::PathBuf, std::sync::Arc<super::Recording>)>>,
+        pub record_stops: AtomicU64,
     }
 
     impl Default for MockEngine {
@@ -1082,6 +1085,8 @@ pub mod mock {
                 tx: Mutex::new(None),
                 players: Mutex::new(Vec::new()),
                 discovery_stops: AtomicU64::new(0),
+                recording: Mutex::default(),
+                record_stops: AtomicU64::new(0),
             }
         }
     }
@@ -1298,6 +1303,14 @@ pub mod mock {
         fn parse(&self, path: &str, _timeout_ms: i32) -> Result<MediaMeta, String> {
             self.parse_calls.lock().unwrap().push(path.to_string());
             Ok(MediaMeta::default())
+        }
+        fn record_start(&self, dir: &Path) -> Result<std::sync::Arc<super::Recording>, String> {
+            let recording = std::sync::Arc::<super::Recording>::default();
+            *self.recording.lock().unwrap() = Some((dir.to_path_buf(), recording.clone()));
+            Ok(recording)
+        }
+        fn record_stop(&self) {
+            self.record_stops.fetch_add(1, Ordering::AcqRel);
         }
         fn thumbnail(&self, _path: &str, _out: &Path, _fraction: f64, _width: u32) -> Result<(), String> {
             Ok(())

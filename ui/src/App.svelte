@@ -461,11 +461,11 @@
     {/await}
   {/if}
 
-  {#if jobs.recordingSince !== null && showPlayer && !ui.mini}
-    {#await import("./lib/RecordingBadge.svelte") then { default: RecordingBadge }}<RecordingBadge since={jobs.recordingSince} />{/await}
+  {#if jobs.recording.on && showPlayer && !ui.mini}
+    {#await import("./lib/RecordingBadge.svelte") then { default: RecordingBadge }}<RecordingBadge since={jobs.recording.since} />{/await}
   {/if}
 
-  {#if ui.mini && (jobs.streams.length || jobs.recordingSince !== null)}
+  {#if ui.mini && (jobs.streams.length || jobs.recording.on)}
     {#await import("./lib/MiniActivity.svelte") then { default: MiniActivity }}<MiniActivity />{/await}
   {/if}
 

@@ -92,7 +92,7 @@ fn busy(app: &AppHandle, leaving: &str) -> Vec<String> {
 pub fn end(app: &AppHandle) {
     if let Some(shared) = crate::shared_of(app) {
         for session in shared.sessions() {
-            session.engine.record_stop();
+            crate::record::stop(&session);
         }
     }
     app.state::<crate::stream::Streams>().end();
