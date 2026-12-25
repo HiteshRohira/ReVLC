@@ -703,8 +703,9 @@ fn vlc_it_messages_reach_the_panel() {
 #[test]
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_only_the_users_options_are_trusted() {
-    let film = media("one-track.mkv", &["-f", "lavfi", "-i", "color=c=red:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "20", "-c:v", "mpeg4", "-c:a", "aac"]);
-    let along = [format!(":input-slave={}", crate::playlist_file::file_uri(left_tone().to_str().unwrap()))];
+    let film = media("one-track.mp4", &["-f", "lavfi", "-i", "color=c=red:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "20", "-c:v", "mpeg4", "-c:a", "aac"]);
+    let sound = media("along.m4a", &["-f", "lavfi", "-i", "sine=frequency=880", "-t", "20", "-c:a", "aac"]);
+    let along = [format!(":input-slave={}", crate::playlist_file::file_uri(sound.to_str().unwrap()))];
     let vlc = load(&["--aout=dummy", "--vout=dummy"]);
     let tracks = |options: &[String], user_options: &[String]| {
         vlc.open(film.to_str().unwrap(), options, false, user_options).unwrap();
@@ -713,4 +714,10 @@ fn vlc_it_only_the_users_options_are_trusted() {
     };
     assert_eq!(tracks(&along, &[]), 1);
     assert_eq!(tracks(&[], &along), 2);
+    // Picked, it's heard too.
+    let played = || vlc.stats().map_or(0, |s| s.played_abuffers);
+    vlc.set_audio_track(vlc.audio_tracks().last().unwrap().id);
+    std::thread::sleep(Duration::from_millis(700));
+    let before = played();
+    wait("the other file's sound", 5, || (played() > before + 20).then_some(()));
 }
