@@ -484,6 +484,8 @@ class Player {
   notices = $state<Notice[]>([]);
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
+  /** The picture can be dragged. Not while there's none, as with music. */
+  pannable = $derived(this.showsVideo && this.picture.pannable);
   zoomText = $derived(
     Math.abs(this.picture.magnify - 1) < 0.001
       ? (ZOOMS.find(([z]) => z === this.effects.zoom)?.[1] ?? "Fit to window")
@@ -798,6 +800,8 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
+  /** Plays the first, which was picked, then the rest: shuffle only mixes those. */
+  playFrom = (uris: string[]) => this.#call("open", { uris, play: true, chosen: true });
   /** Opens with libVLC options for just this time, written ":name=value", and perhaps another file to play along. */
   openWithOptions = (uris: string[], options: string, slave: string | null) => this.#call("open_with_options", { uris, options, slave });
   /** Remembers this video's settings as they are and change, or forgets them. */
@@ -913,7 +917,7 @@ class Player {
   }
   /** Moves the view over a picture larger than the window, by a tenth of the window. */
   look(right: number, down: number) {
-    if (this.picture.pannable) void this.#call("pan_picture", { dx: -right / 10, dy: -down / 10 });
+    if (this.pannable) void this.#call("pan_picture", { dx: -right / 10, dy: -down / 10 });
   }
 
   setTeletext = (page: number) => this.#call("set_teletext", { page });

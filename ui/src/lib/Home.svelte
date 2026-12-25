@@ -64,7 +64,7 @@
   /** Plays a library file and the rest of its show or folder after it. */
   function playFromFolder(item: LibraryItem) {
     const items = groups.find((g) => g.items.includes(item))?.items ?? [item];
-    player.open(items.slice(items.indexOf(item)).map((i) => i.uri));
+    player.playFrom(items.slice(items.indexOf(item)).map((i) => i.uri));
   }
 
   const episodeCode = (i: LibraryItem) => (i.season !== null && i.episode !== null ? `S${i.season}·E${i.episode}` : i.episode !== null ? `E${i.episode}` : "");

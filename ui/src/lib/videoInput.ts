@@ -95,7 +95,7 @@ export const gestureList = (): [string, string][] =>
 
 /** Listens until the returned function is called. `wake` shows the controls. */
 export function videoInput(host: Host, wake: () => void) {
-  let scroll = { sideways: false, total: 0, at: -Infinity };
+  let scroll = { sideways: false, total: 0, at: -Infinity, dx: 0, dy: 0 };
 
   function onWheel(e: WheelEvent) {
     if (ui.mini ? !onMini(e.target) : !onPicture(e.target) && !onTitle(e.target)) return;
@@ -111,10 +111,15 @@ export function videoInput(host: Host, wake: () => void) {
     wake();
     // Fingers never move perfectly straight: the way a scroll starts decides
     // what it does, until it clearly goes the other way.
-    const sideways = Math.abs(dx) > Math.abs(dy);
-    const turned = Math.abs(sideways ? dx : dy) > 2 * Math.abs(sideways ? dy : dx) + 4;
-    if (e.timeStamp - scroll.at > WHEEL_PAUSE_MS || (sideways !== scroll.sideways && turned)) scroll = { sideways, total: 0, at: 0 };
+    // Judged by the last few events, as a slow scroll moves a pixel at a time.
+    if (e.timeStamp - scroll.at > WHEEL_PAUSE_MS) scroll = { sideways: Math.abs(dx) > Math.abs(dy), total: 0, at: 0, dx: 0, dy: 0 };
+    const other = (x: number, y: number) => (scroll.sideways ? Math.abs(y) > 2 * Math.abs(x) + 4 : Math.abs(x) > 2 * Math.abs(y) + 4);
     scroll.at = e.timeStamp;
+    scroll.dx = scroll.dx * 0.8 + dx;
+    scroll.dy = scroll.dy * 0.8 + dy;
+    if (other(dx, dy) || other(scroll.dx, scroll.dy)) {
+      scroll = { sideways: !scroll.sideways, total: 0, at: e.timeStamp, dx, dy };
+    }
     const mode: Wheel = (scroll.sideways ? settings.value?.wheelHorizontal : settings.value?.wheel) ?? (scroll.sideways ? "seek" : "volume");
     if (mode === "none") return;
     // Up and right turn it up or jump forward.
@@ -163,6 +168,12 @@ export function videoInput(host: Host, wake: () => void) {
     delete document.documentElement.dataset.panning;
   }
 
+  /** The press ends elsewhere, so no click follows it. */
+  function letGo() {
+    release();
+    dragged = false;
+  }
+
   function onPointerDown(e: PointerEvent) {
     dragged = false;
     release();
@@ -170,7 +181,7 @@ export function videoInput(host: Host, wake: () => void) {
     const trigger = { left: 0, middle: 1, right: 2 }[settings.value?.gestureButton ?? "left"];
     // A picture larger than the window is there to be moved, so with the
     // left button that comes before gestures.
-    const does = e.button === 0 && player.picture.pannable ? "pan" : settings.value?.gestures && e.button === trigger ? "gesture" : null;
+    const does = e.button === 0 && player.pannable ? "pan" : settings.value?.gestures && e.button === trigger ? "gesture" : null;
     if (does) press = { id: e.pointerId, target: e.target as Element, does, x: e.clientX, y: e.clientY, moved: false, strokes: [] };
   }
 
@@ -199,6 +210,8 @@ export function videoInput(host: Host, wake: () => void) {
   }
 
   function onPointerUp(e: PointerEvent) {
+    // Only the left button clicks.
+    if (e.button !== 0) dragged = false;
     if (press?.id !== e.pointerId) return;
     const action = GESTURES[press.strokes.join("")];
     release();
@@ -209,8 +222,10 @@ export function videoInput(host: Host, wake: () => void) {
   }
 
   function onClick(e: MouseEvent) {
-    if (dragged) {
-      dragged = false;
+    const afterDrag = dragged;
+    dragged = false;
+    // The keyboard's clicks have no count.
+    if (afterDrag && e.detail > 0) {
       e.stopPropagation();
       return;
     }
@@ -233,7 +248,9 @@ export function videoInput(host: Host, wake: () => void) {
   window.addEventListener("pointerdown", onPointerDown, { signal });
   window.addEventListener("pointermove", onPointerMove, { signal });
   window.addEventListener("pointerup", onPointerUp, { signal });
-  window.addEventListener("pointercancel", release, { signal });
+  window.addEventListener("pointercancel", letGo, { signal });
+  window.addEventListener("blur", letGo, { signal });
+  window.addEventListener("lostpointercapture", (e) => press?.id === e.pointerId && letGo(), { signal });
   window.addEventListener("mousedown", onMouseDown, { signal });
   // Before the picture's own click handler.
   window.addEventListener("click", onClick, { signal, capture: true });

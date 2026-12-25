@@ -370,6 +370,7 @@ impl Session {
             playlist.set_shuffle(was.shuffle);
         }
         if was.items.is_empty() {
+            self.emit_playlist();
             return Ok(());
         }
         let _transition = self.transition();

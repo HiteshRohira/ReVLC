@@ -7,10 +7,12 @@ const STOPS = "a[href], button, input, select, textarea, [tabindex]:not([tabinde
  * control. WebKit leaves buttons out of its own Tab order (unless the Mac's
  * keyboard navigation setting is on), so what it would go to next can be
  * past the dialog's end while focus is in its middle.
+ *
+ * With another modal open over it, the dialog is inert and leaves Tab alone.
  */
 export function focusTrap(dialog: HTMLElement) {
   function onKey(e: KeyboardEvent) {
-    if (e.key !== "Tab" || e.defaultPrevented) return;
+    if (e.key !== "Tab" || e.defaultPrevented || dialog.closest("[inert]")) return;
     e.preventDefault();
     const stops = [...dialog.querySelectorAll<HTMLElement>(STOPS)].filter((el) => !el.matches(":disabled") && el.getClientRects().length > 0);
     const at = stops.indexOf(document.activeElement as HTMLElement);

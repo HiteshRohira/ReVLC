@@ -589,6 +589,22 @@ struct Early {
     resume: Option<ResumeOffer>,
 }
 
+/// Which of the items added to the queue plays now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Play {
+    No,
+    /// The first, which the user picked; the others follow it.
+    First,
+    /// The first too, but with shuffle on any of them, as in VLC.
+    Any,
+}
+
+impl From<bool> for Play {
+    fn from(play: bool) -> Self {
+        if play { Self::Any } else { Self::No }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
@@ -1052,6 +1068,7 @@ impl Session {
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.picture_gone();
         let user_options = self.kept_open(&item);
         if in_history(uri) {
             // A start time it's opened with says where to start. One remembered
@@ -1117,6 +1134,7 @@ impl Session {
         self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
         advanced::closed(&self.label);
+        self.picture_gone();
         self.kept_end();
         self.thumbs.wake.notify_all();
         self.emit_state();
@@ -1124,7 +1142,7 @@ impl Session {
     }
 
     /// Adds paths or URLs to the playlist, optionally starting the first
-    /// new item. Folders add their media (and join the library); playlist
+    /// new item, or any of them with shuffle on. Folders add their media (and join the library); playlist
     /// files add their entries.
     fn add(&self, uris: Vec<String>, play: bool) -> Result<(), String> {
         self.add_with_options(uris, play, &[])
@@ -1132,7 +1150,7 @@ impl Session {
 
     /// [`Core::add`], giving each new item the libVLC `options` the user gave
     /// (on the command line or under More options, like ":start-time=30").
-    fn add_with_options(&self, uris: Vec<String>, play: bool, options: &[String]) -> Result<(), String> {
+    fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
         // A folder joins the library even if nothing in it, or in the rest, can play.
         for folder in folders {
@@ -1150,25 +1168,25 @@ impl Session {
         for item in &mut items {
             item.user_options.extend(options.iter().cloned());
         }
-        self.add_with_subtitles(items, subtitles, play)
+        self.add_with_subtitles(items, subtitles, play.into())
     }
 
     /// Plays `uris` in this window, which [`route_open`] picked and marked
     /// as taken. However the open ends, it no longer holds the window: once
     /// it plays (or waits for the video view) the window is busy instead.
-    fn add_routed(&self, uris: Vec<String>, options: &[String]) -> Result<(), String> {
-        let result = self.add_with_options(uris, true, options);
+    fn add_routed(&self, uris: Vec<String>, play: Play, options: &[String]) -> Result<(), String> {
+        let result = self.add_with_options(uris, play, options);
         self.claimed.store(false, Ordering::Release);
         result
     }
 
     fn add_items(&self, items: Vec<Item>, play: bool) -> Result<(), String> {
-        self.add_with_subtitles(items, Vec::new(), play)
+        self.add_with_subtitles(items, Vec::new(), play.into())
     }
 
     /// Like VLC, subtitle files go into what's playing, or into the video
     /// opened along with them.
-    fn add_with_subtitles(&self, items: Vec<Item>, subtitles: Vec<String>, play: bool) -> Result<(), String> {
+    fn add_with_subtitles(&self, items: Vec<Item>, subtitles: Vec<String>, play: Play) -> Result<(), String> {
         // Opened just as the window was closed: it has nowhere to play.
         if self.is_closing() {
             return Ok(());
@@ -1185,12 +1203,14 @@ impl Session {
         }
         // libVLC looks for subtitles when it opens a video, so only one
         // opened with it here can already have them.
-        let opened_now = !items.is_empty() && play;
+        let opened_now = !items.is_empty() && play != Play::No;
         if !items.is_empty() {
+            let count = items.len();
             let first = self.playlist().add(items);
             self.emit_playlist();
-            if play {
-                self.play_index(first)?;
+            if play != Play::No {
+                let any = play == Play::Any && self.playlist().shuffle;
+                self.play_index(if any { first + shuffle::random_index(count) } else { first })?;
             }
         }
         let (autodetect, fuzzy) = {
@@ -1233,7 +1253,7 @@ impl Session {
         let waited = !pending.items.is_empty() || was.is_some();
         let result = match was {
             Some(was) => self.reopen(was),
-            None => self.add_with_subtitles(pending.items, pending.subtitles, true),
+            None => self.add_with_subtitles(pending.items, pending.subtitles, Play::Any),
         };
         if let Err(e) = result {
             self.notice("error", e);
@@ -2982,15 +3002,17 @@ fn background_priority() {
 // the transition lock, and the event thread can hold it while libVLC needs
 // the main thread to close the previous video.
 
+/// `chosen`: the user picked the first of `uris`, so that's the one to play.
 #[tauri::command]
-async fn open(app: AppHandle, player: Player, uris: Vec<String>, play: bool) -> Res {
+async fn open(app: AppHandle, player: Player, uris: Vec<String>, play: bool, chosen: Option<bool>) -> Res {
     if !play {
         return off_main(player, move |core| core.add(uris, false)).await?;
     }
     // With "Open each video in a new window", a video that would replace
     // what's playing starts in a new window instead.
     let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
-    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, Vec::new()).map(|_| ()))
+    let play = if chosen == Some(true) { Play::First } else { Play::Any };
+    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, play, Vec::new()).map(|_| ()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -3600,11 +3622,13 @@ fn set_filter(player: Player, id: String, filter: Filter) -> Res {
 }
 
 #[tauri::command]
-fn set_transform(player: Player, transform: Transform) -> Res {
-    let core = player.core()?;
-    let effects = core.update_effects(|e| e.transform = transform);
-    core.engine.apply_video_filters(&effects);
-    Ok(())
+async fn set_transform(player: Player, transform: Transform) -> Res {
+    off_main(player, move |core| {
+        let effects = core.update_effects(|e| e.transform = transform);
+        core.engine.apply_video_filters(&effects);
+        core.picture_turned();
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4648,9 +4672,9 @@ fn route_open(shared: &Shared, here: Option<Arc<Session>>, uris: &[String]) -> O
 
 /// Plays `uris` where [`route_open`] says. Blocks (it may make a window),
 /// so not on the main thread.
-fn open_routed(app: &AppHandle, shared: &Arc<Shared>, here: Option<Arc<Session>>, uris: Vec<String>, options: Vec<String>) -> Result<Arc<Session>, String> {
+fn open_routed(app: &AppHandle, shared: &Arc<Shared>, here: Option<Arc<Session>>, uris: Vec<String>, play: Play, options: Vec<String>) -> Result<Arc<Session>, String> {
     match route_open(shared, here, &uris) {
-        Some(session) => session.add_routed(uris, &options).map(|()| session),
+        Some(session) => session.add_routed(uris, play, &options).map(|()| session),
         None => open_player(app, shared, Launch { files: uris, media_options: options, ..Launch::default() }),
     }
 }
@@ -4705,7 +4729,7 @@ fn hand_over(app: &AppHandle, shared: &Arc<Shared>, files: Vec<String>, options:
 /// does. Blocks, so not on the main thread.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn open_handed_over(app: &AppHandle, shared: &Arc<Shared>, hand_over: HandOver) -> Result<Arc<Session>, String> {
-    open_routed(app, shared, None, hand_over.files, hand_over.options)
+    open_routed(app, shared, None, hand_over.files, Play::Any, hand_over.options)
 }
 
 /// Saves the audio device under the id the audio output now uses (see
@@ -6157,7 +6181,7 @@ pub fn run() {
                         let app = handle.clone();
                         // Off the main thread, which creating a window can block.
                         thread::spawn(move || {
-                            if let Err(e) = open_routed(&app, &shared, None, uris, Vec::new()) {
+                            if let Err(e) = open_routed(&app, &shared, None, uris, Play::Any, Vec::new()) {
                                 match shared.target_session() {
                                     Some(session) => session.notice("error", e),
                                     None => eprintln!("revlc: could not open the file: {e}"),
@@ -6549,6 +6573,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const WIDE: picture::Source = picture::Source { width: 1280, height: 720, sar: 1.0, orientation: 0 };
+
+    #[test]
+    fn the_last_videos_size_goes_with_it() {
+        let (shared, _, _, dir) = test_shared("picture-gone");
+        let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        session.add(vec![dir.join("song.mp3").to_string_lossy().into_owned()], false).unwrap();
+        session.window_resized((1280, 720));
+        let zoomed = |on: bool| {
+            assert_eq!(session.picture_shown().pannable, on && !cfg!(target_os = "linux"));
+            assert_eq!(mock.crops.lock().unwrap().last().cloned().flatten().is_some(), on);
+        };
+        let video = |source| {
+            *mock.source.lock().unwrap() = source;
+            session.picture_changed(true);
+        };
+        session.zoom_by(0, Some(2.0), (0.5, 0.5));
+        video(Some(WIDE));
+        zoomed(true);
+        // Another opens: its size isn't known yet, and a song never has one.
+        session.play_index(1).unwrap();
+        zoomed(false);
+        video(None);
+        zoomed(false);
+        video(Some(WIDE));
+        zoomed(true);
+        session.stop();
+        zoomed(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_window_size_wins_while_libvlc_is_busy() {
+        let (shared, _, _, dir) = test_shared("picture-resize");
+        let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        session.window_resized((1280, 720));
+        *mock.source.lock().unwrap() = Some(WIDE);
+        session.zoom_by(0, Some(2.0), (0.5, 0.5));
+        session.picture_changed(true);
+        // libVLC takes its time over a crop, and the window goes on changing.
+        let busy = mock.crops.lock().unwrap();
+        let zooming = session.clone();
+        let zoom = thread::spawn(move || zooming.zoom_by(0, Some(1.5), (0.5, 0.5)));
+        thread::sleep(Duration::from_millis(50));
+        for size in 1..200 {
+            session.window_resized((1280 - size, 720));
+        }
+        session.window_resized((500, 500));
+        drop(busy);
+        zoom.join().unwrap();
+        // A third of the width shows, and as much of the height as the window's square has room for.
+        let last = || mock.crops.lock().unwrap().last().cloned().flatten();
+        assert!(wait_until(Duration::from_secs(5), || last().as_deref() == Some("427+147+426+146")), "{:?}", last());
+        thread::sleep(Duration::from_millis(100));
+        assert!(last().as_deref() == Some("427+147+426+146"), "{:?}", last());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shuffled_a_batch_starts_anywhere_but_a_picked_file_starts_first() {
+        let (shared, _, _, dir) = test_shared("shuffle-first");
+        let (session, _, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let files: Vec<_> = (0..40).map(|i| dir.join(format!("{i}.mp4")).to_string_lossy().into_owned()).collect();
+        // Which of the batch plays, each time it's opened.
+        let starts = |play: Play, files: &[String]| -> Vec<usize> {
+            (0..8)
+                .map(|_| {
+                    let before = session.playlist().items.len();
+                    session.add_with_options(files.to_vec(), play, &[]).unwrap();
+                    let current = session.playlist().current;
+                    current.unwrap() - before
+                })
+                .collect()
+        };
+        assert_eq!(starts(Play::Any, &files), [0; 8]);
+        session.playlist().set_shuffle(true);
+        assert_ne!(starts(Play::Any, &files), [0; 8]);
+        assert_eq!(starts(Play::First, &files), [0; 8]);
+        assert_eq!(starts(Play::Any, &files[..1]), [0; 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_with_nothing_open_shows_its_shuffle_and_repeat() {
+        let (shared, mock, ui, dir) = test_shared("reopen-empty");
+        let session = test_window(&shared, mock);
+        session.playlist().set_shuffle(true);
+        session.playlist().repeat = Repeat::All;
+        let was = advanced::Reopen::of(&session, None);
+        session.playlist().set_shuffle(false);
+        session.playlist().repeat = Repeat::Off;
+        session.reopen(was).unwrap();
+        let events = ui.events.lock().unwrap();
+        let sent = &events.iter().rfind(|(event, _)| event == "player://playlist").expect("the queue is sent").1;
+        assert_eq!((sent["shuffle"].as_bool(), sent["repeat"].as_str()), (Some(true), Some("all")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_reopened_queue_plays_on_as_it_was_not_as_the_command_line_says() {
         let (shared, _, _, dir) = test_shared("reopen-mode");
@@ -6612,7 +6734,7 @@ mod tests {
         let idle = test_window(&shared, mock);
         let missing = vec![dir.join("missing.m3u").to_string_lossy().into_owned()];
         let routed = route_open(&shared, None, &missing).expect("the idle window takes it");
-        assert!(routed.add_routed(missing, &[]).is_err());
+        assert!(routed.add_routed(missing, Play::Any, &[]).is_err());
         // Nothing opened, so the next video still goes to the idle window.
         let next = vec![dir.join("b.mp4").to_string_lossy().into_owned()];
         assert!(route_open(&shared, None, &next).is_some_and(|s| s.label == idle.label));
@@ -6626,7 +6748,7 @@ mod tests {
         let idle = test_window(&shared, mock.clone());
         let uri = |n: &str| vec![dir.join(n).to_string_lossy().into_owned()];
         let first = route_open(&shared, None, &uri("a.mp4")).expect("the idle window takes the first");
-        first.add_routed(uri("a.mp4"), &[]).unwrap();
+        first.add_routed(uri("a.mp4"), Play::Any, &[]).unwrap();
         // libVLC hasn't reported Opening yet: the window is busy all the same.
         *mock.state.lock().unwrap() = State::Idle;
         assert!(!idle.claimed.load(Ordering::Acquire));
@@ -6671,7 +6793,7 @@ mod tests {
         assert!(route_open(&shared, None, &uri("a.mp4")).is_some_and(|s| s.label == idle.label));
         assert!(route_open(&shared, None, &uri("b.mp4")).is_none());
         // Once its open has run, it's busy playing, and the claim is gone.
-        idle.add_routed(uri("a.mp4"), &[]).unwrap();
+        idle.add_routed(uri("a.mp4"), Play::Any, &[]).unwrap();
         assert!(!idle.claimed.load(Ordering::Acquire));
         assert!(idle.is_busy());
         // A window still waiting for its video view counts as busy too.

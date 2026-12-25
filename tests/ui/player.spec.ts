@@ -68,6 +68,38 @@ test("media information keeps focus inside, and Escape gives it back", async ({ 
   await expect(dialog).toHaveCount(0);
 });
 
+test("Settings over another dialog keeps Tab working", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "mediaInfo"));
+  await expect(page.getByRole("dialog", { name: "Media information" })).toBeVisible();
+  await page.evaluate(() => window.__mock.emit("ui://open-settings", null));
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await expect(settings).toBeVisible();
+  const focused = () => page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent?.trim());
+  const seen = new Set<string | undefined>();
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press("Tab");
+    await expect(settings.locator(":focus")).toHaveCount(1);
+    seen.add(await focused());
+  }
+  expect(seen.size).toBeGreaterThan(2);
+});
+
+test("shuffle and repeat show that they're on", async ({ page }) => {
+  await page.getByRole("button", { name: "Up next" }).click();
+  for (const [name, on] of [["Shuffle", { shuffle: true }], [/^Repeat/, { repeat: "all" }]] as const) {
+    const button = page.getByRole("button", { name });
+    const looks = () => button.evaluate((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el, "::after").height]);
+    await expect(button).toHaveAttribute("aria-pressed", "false");
+    const off = await looks();
+    await page.evaluate((mode) => window.__mock.emit("player://playlist", { items: [], current: null, repeat: "off", shuffle: false, ...mode }), on);
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    const now = await looks();
+    // A background and a line, whatever the accent colour is.
+    expect(now[0]).not.toBe(off[0]);
+    expect(now[1]).toBe("2px");
+  }
+});
+
 test("the shortcut list names this platform's keys", async ({ page }, info) => {
   await page.keyboard.press("?");
   const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
