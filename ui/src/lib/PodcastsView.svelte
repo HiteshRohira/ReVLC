@@ -57,10 +57,33 @@
   const shows = $derived(found?.query === at.query ? found.shows : []);
 
   const oldest = $derived(at.oldest ?? open?.serial ?? false);
+  const episodeHaystacks = $derived.by(() => {
+    const list = open?.episodes ?? [];
+    return list.map((e) => `${e.title}\u0000${e.summary}`.toLowerCase());
+  });
   const episodes = $derived.by(() => {
+    const all = open?.episodes ?? [];
     const words = at.filter.toLowerCase().split(/\s+/).filter(Boolean);
-    const list = (open?.episodes ?? []).filter((e) => words.every((w) => e.title.toLowerCase().includes(w) || e.summary.toLowerCase().includes(w)));
-    return oldest ? list.reverse() : list;
+    let list: Episode[];
+    if (!words.length) {
+      list = oldest ? [...all].reverse() : all;
+    } else {
+      const hay = episodeHaystacks;
+      list = [];
+      for (let i = 0; i < all.length; i++) {
+        const text = hay[i];
+        let ok = true;
+        for (let w = 0; w < words.length; w++) {
+          if (!text.includes(words[w])) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) list.push(all[i]);
+      }
+      if (oldest) list.reverse();
+    }
+    return list;
   });
   const history = $derived(new Map(player.history.map((e) => [e.uri, e])));
   const queued = $derived(new Set(podcasts.queue.map((e) => e.url)));

@@ -55,8 +55,10 @@ class Podcasts {
   refreshing = $state(false);
   /** The feeds the last refresh couldn't fetch. */
   #failed = $state.raw<string[]>([]);
+  #failedSet = $derived(new Set(this.#failed));
+  #showKeys = $derived(new Set((this.shows ?? []).map((s) => feedKey(s.url))));
   /** Their shows' names, those still subscribed to. */
-  failed = $derived((this.shows ?? []).filter((s) => this.#failed.includes(s.url)).map((s) => s.title));
+  failed = $derived((this.shows ?? []).filter((s) => this.#failedSet.has(s.url)).map((s) => s.title));
   /** Episodes picked to play one after another. */
   queue = $state.raw<Episode[]>([]);
 
@@ -66,7 +68,7 @@ class Podcasts {
     this.shows = await invoke<Subscription[]>("podcasts_list").catch(() => this.shows ?? []);
   }
 
-  has = (url: string) => this.shows?.some((s) => feedKey(s.url) === feedKey(url)) ?? false;
+  has = (url: string) => this.#showKeys.has(feedKey(url));
 
   /** Fetches every feed, a few at a time, showing what's new as it comes. */
   async refresh(force = false) {
