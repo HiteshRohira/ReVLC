@@ -25,6 +25,7 @@ test("converts what's playing with a changed profile", async ({ page }) => {
   await expect(dialog.getByRole("combobox", { name: "Codec" }).first()).toHaveText("VP8");
   await dialog.getByRole("textbox", { name: "Width" }).fill("640");
   await dialog.getByRole("textbox", { name: "Width" }).blur();
+  await dialog.getByRole("textbox", { name: "Frame rate (fps)" }).fill("25");
   await expect(dialog.getByRole("combobox", { name: "Profile" })).toHaveText("Custom (from Video - H.264 + MP3 (MP4))");
 
   // Saved, it's in the list; Return in the name saves it and doesn't convert.
@@ -42,7 +43,7 @@ test("converts what's playing with a changed profile", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Conversions" })).toBeVisible();
   const [{ request }] = (await calls(page, "convert_start")) as [{ request: Record<string, any> }];
   expect(request).toMatchObject({ sources: [{ kind: "current" }], subtitle: { track: 1 }, folder: "/Users/me/Movies", name: "Bunny", allAudio: true });
-  expect(request.profile).toMatchObject({ container: "webm", video: { codec: "vp8", width: 640, subtitles: true }, audio: { codec: "vorbis" } });
+  expect(request.profile).toMatchObject({ container: "webm", video: { codec: "vp8", width: 640, fps: 25, subtitles: true }, audio: { codec: "vorbis" } });
 });
 
 test("says why a conversion can't start", async ({ page }) => {
