@@ -19,6 +19,7 @@ use crate::engine::{
     Navigate, State, Stats, StreamInfo, SubitemExpansion, Title, Track, TrackInfo, Tracks,
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
+use crate::network::strip_credentials;
 use crate::settings::Settings;
 
 #[path = "vlc_options.rs"]
@@ -1115,7 +1116,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_new_path)(self.inst, c.as_ptr())
             };
             if media.is_null() {
-                return Err(format!("could not open {uri}: {}", errmsg(&self.api)));
+                return Err(format!("could not open {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
             let flags = if trusted { OPTION_TRUSTED | OPTION_UNIQUE } else { OPTION_UNIQUE };
             // A connection to the cache that ends early (the network dropped
@@ -1136,7 +1137,7 @@ impl VlcEngine {
             let result = self.play_media(media);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
-                return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
+                return Err(format!("could not play {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
         }
         Ok(())
@@ -1407,7 +1408,7 @@ impl VlcEngine {
         let c = cstr(uri);
         match unsafe { (self.api.libvlc_media_player_add_slave)(self.mp, 0, c.as_ptr(), select) } {
             0 => Ok(()),
-            _ => Err(format!("could not load subtitles from {uri}")),
+            _ => Err(format!("could not load subtitles from {}", strip_credentials(uri))),
         }
     }
 
@@ -2077,7 +2078,7 @@ impl Vlc {
         unsafe {
             let media = if remote { (self.api.libvlc_media_new_location)(self.inst, c.as_ptr()) } else { (self.api.libvlc_media_new_path)(self.inst, c.as_ptr()) };
             if media.is_null() {
-                return Err(format!("could not open {uri}"));
+                return Err(format!("could not open {}", strip_credentials(uri)));
             }
             for opt in options {
                 (self.api.libvlc_media_add_option_flag)(media, cstr(opt).as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
@@ -2093,7 +2094,7 @@ impl Vlc {
             let tracks = self.with_tracks_of(media, |tracks| tracks.iter().map(|t| self.track_info(t)).collect::<Vec<_>>());
             let length = (self.api.libvlc_media_get_duration)(media).max(0);
             (self.api.libvlc_media_release)(media);
-            if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {uri}")) }
+            if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {}", strip_credentials(uri))) }
         }
     }
 

@@ -2349,10 +2349,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 && titled != Some(generation));
         if wants_title && let Some(title) = core.engine.media_title() {
             titled = Some(generation);
-            // A stream without one reports the end of its address, query and
-            // all, which can hold a token.
+            // A stream without one reports the end of its address, password,
+            // query and all, which can hold a token.
             let title = match core.current_uri() {
-                Some(uri) if uri.contains("://") && uri.ends_with(&title) => playlist::title_for(&uri),
+                Some(uri) if uri.contains("://") && (uri.ends_with(&title) || playlist::percent_decode(&uri).ends_with(&title)) => playlist::title_for(&uri),
                 _ => title,
             };
             let title = core.better_title(title);

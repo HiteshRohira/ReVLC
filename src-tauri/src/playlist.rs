@@ -57,8 +57,10 @@ pub struct Playlist {
     pub shuffle: bool,
 }
 
-/// A readable title for a path or URL until the media reports its own.
+/// A readable title for a path or URL until the media reports its own. Never
+/// with an address's password: titles are shown, and name files.
 pub fn title_for(uri: &str) -> String {
+    let uri = &crate::network::strip_credentials(uri);
     let trimmed = uri.trim_end_matches('/');
     let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let last = last.split(['?', '#']).next().unwrap_or(last);
@@ -273,6 +275,7 @@ mod tests {
         assert_eq!(title_for("/Users/a/Movies/My%20Film.mkv"), "My Film.mkv");
         assert_eq!(title_for("https://example.com/live/stream.m3u8?token=1"), "stream.m3u8");
         assert_eq!(title_for("https://example.com/"), "example.com");
+        assert_eq!(title_for("rtsp://me:p%40ss@cam.local:554"), "cam.local:554");
     }
 
     #[test]
