@@ -15,16 +15,18 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize};
 
-use crate::engine::LoadError;
+use crate::engine::{LoadError, State as Playback};
+use crate::playlist::Item;
 use crate::settings::Settings;
 use crate::vlc::options::{Value, VlcOption, set_base_chain};
 use crate::vlc::{Instance, VlcEngine, vlc_config};
-use crate::{Player, Res, cli, effects, store, webcache};
+use crate::{PendingSeek, Player, Res, Session, cli, effects, roster, store, unix_ms, webcache};
 
 const FILE: &str = "advanced.json";
 const MARKER: &str = "advanced-starting.json";
+const REOPEN: &str = "advanced-reopen.json";
 /// How long ReVLC has to keep running for a start to count as a good one.
 const SETTLED: Duration = Duration::from_secs(10);
 
@@ -46,6 +48,10 @@ struct State {
     command_line: Vec<String>,
     /// What libVLC started with, for telling whether a restart changes anything.
     started_with: BTreeMap<String, Value>,
+    /// What the video open in each window started with, by window label.
+    opened_with: BTreeMap<String, BTreeMap<String, Value>>,
+    /// What to go back to, after "Restart ReVLC".
+    reopen: Option<Reopen>,
     /// Something to tell the user about the start, until it's been told.
     notice: Option<String>,
 }
@@ -239,6 +245,8 @@ pub fn load_engine(
         instance: engine.as_ref().ok().map(|vlc| vlc.instance()),
         command_line,
         started_with: active,
+        opened_with: BTreeMap::new(),
+        reopen: Reopen::read(dir),
         notice,
     };
     *state() = Some(state_now);
@@ -249,6 +257,111 @@ pub fn load_engine(
         });
     }
     engine
+}
+
+/// What "Restart ReVLC" goes back to: what the window that asked was playing,
+/// and where the window was.
+#[derive(Serialize, Deserialize)]
+pub struct Reopen {
+    /// When, in Unix ms: only for the start that follows at once.
+    at: u64,
+    /// The queue: address, title, libVLC options, and whether they're trusted.
+    items: Vec<(String, String, Vec<String>, bool)>,
+    current: usize,
+    position: i64,
+    frame: Option<Frame>,
+}
+
+/// In pixels, with the scale they were read at.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Frame {
+    position: (i32, i32),
+    size: (u32, u32),
+    scale: f64,
+    maximized: bool,
+}
+
+impl Reopen {
+    fn read(dir: &Path) -> Option<Self> {
+        let file = dir.join(REOPEN);
+        let was: Option<Self> = store::read_json(&file).ok().flatten();
+        let _ = std::fs::remove_file(file);
+        was.filter(|w| unix_ms().abs_diff(w.at) < 60_000)
+    }
+
+    pub fn of(session: &Session, frame: Option<Frame>) -> Self {
+        let playing = matches!(session.engine.state(), Playback::Opening | Playback::Buffering | Playback::Playing | Playback::Paused);
+        let playlist = session.playlist();
+        let items = playlist.items.iter().filter(|_| playing).map(|i| (i.uri.clone(), i.title.clone(), i.options.clone(), i.trusted)).collect();
+        Self { at: unix_ms(), items, current: playlist.current.unwrap_or(0), position: session.engine.time(), frame }
+    }
+}
+
+impl Frame {
+    fn of(window: &tauri::Window) -> tauri::Result<Option<Self>> {
+        if window.is_fullscreen()? {
+            return Ok(None);
+        }
+        let (position, size) = (window.outer_position()?, window.inner_size()?);
+        Ok(Some(Self { position: position.into(), size: size.into(), scale: window.scale_factor()?, maximized: window.is_maximized()? }))
+    }
+
+    fn apply(self, window: &tauri::Window) -> tauri::Result<()> {
+        // macOS places windows in points, whatever the scale of the screen.
+        if cfg!(target_os = "macos") {
+            let place = PhysicalPosition::<i32>::from(self.position).to_logical::<f64>(self.scale);
+            window.set_position(LogicalPosition::new(place.x, place.y))?;
+            window.set_size(PhysicalSize::<u32>::from(self.size).to_logical::<f64>(self.scale))?;
+        } else {
+            window.set_position(PhysicalPosition::<i32>::from(self.position))?;
+            window.set_size(PhysicalSize::<u32>::from(self.size))?;
+        }
+        if self.maximized { window.maximize() } else { Ok(()) }
+    }
+}
+
+/// Puts the first window back where it was before "Restart ReVLC".
+pub fn restore_window(app: &AppHandle) {
+    let frame = state().as_ref().and_then(|s| s.reopen.as_ref()?.frame);
+    if let (Some(frame), Some(window)) = (frame, app.get_window(roster::MAIN))
+        && let Err(e) = frame.apply(&window)
+    {
+        eprintln!("revlc: the window can't be put back: {e}");
+    }
+}
+
+/// What was playing before "Restart ReVLC", once.
+pub fn take_reopen() -> Option<Reopen> {
+    state().as_mut()?.reopen.take()
+}
+
+impl Session {
+    pub fn reopen(&self, was: Reopen) -> Res {
+        if was.items.is_empty() {
+            return Ok(());
+        }
+        let items = was.items.into_iter().map(|(uri, title, options, trusted)| Item { uri, title, options, trusted }).collect();
+        let _transition = self.transition();
+        let first = self.playlist().add(items);
+        self.play_index_locked(first + was.current)?;
+        // Whatever Settings says about resuming: it never really stopped.
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = (was.position > 0).then_some(PendingSeek::Seek { ms: was.position, announce: false });
+        Ok(())
+    }
+}
+
+/// The window `label` opens a video, with the options as they are now.
+pub fn opened(label: &str) {
+    if let Some(state) = state().as_mut() {
+        state.opened_with.insert(label.to_string(), state.saved.active());
+    }
+}
+
+/// Nothing is open in the window `label` any more.
+pub fn closed(label: &str) {
+    if let Some(state) = state().as_mut() {
+        state.opened_with.remove(label);
+    }
 }
 
 /// Something about the start to tell the user, once.
@@ -321,6 +434,7 @@ impl State {
             values: self.saved.options.clone(),
             suspended: self.saved.suspended,
             restart: self.saved.active() != self.started_with,
+            reopen: self.opened_with.values().any(|with| *with != self.saved.active()),
         }
     }
 }
@@ -441,6 +555,8 @@ pub struct Values {
     suspended: bool,
     /// libVLC started with something else, so some may need a restart.
     restart: bool,
+    /// A video that's open started with something else.
+    reopen: bool,
 }
 
 #[derive(Serialize)]
@@ -533,21 +649,31 @@ pub async fn advanced_resume() -> Result<Values, String> {
 
 /// Reopens what's playing where it is, so it picks up the changes.
 #[tauri::command]
-pub async fn advanced_reopen(player: Player) -> Res {
-    for session in player.shared()?.sessions() {
-        std::thread::spawn(move || session.reload());
-    }
-    Ok(())
+pub async fn advanced_reopen(player: Player) -> Result<Values, String> {
+    let sessions = player.shared()?.sessions();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::scope(|s| sessions.iter().for_each(|session| drop(s.spawn(|| session.reload()))));
+    })
+    .await;
+    with_state(|state, _| Ok(state.values())).await
 }
 
-/// Closes ReVLC as usual and opens it again.
+/// Closes ReVLC as usual and opens it again, with what this window was playing.
 #[tauri::command]
-pub async fn advanced_restart(app: AppHandle) {
+pub async fn advanced_restart(app: AppHandle, player: Player) {
     // Off the main thread, like the player's own Stop: stopping can wait
     // for the event thread, which can be waiting for the main thread.
     let stopping = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         if let Some(shared) = crate::shared_of(&stopping) {
+            if let Some(session) = player.session.or_else(|| shared.sessions().pop()) {
+                let frame = stopping.get_window(&session.label).and_then(|w| Frame::of(&w).ok().flatten());
+                let dir = state().as_ref().map(|s| s.dir.clone());
+                // Addresses can hold passwords.
+                if let Some(Err(e)) = dir.map(|dir| store::write_json_private(&dir.join(REOPEN), &Reopen::of(&session, frame), false)) {
+                    eprintln!("revlc: {e}");
+                }
+            }
             for session in shared.sessions() {
                 session.save_progress(false);
                 session.stop();

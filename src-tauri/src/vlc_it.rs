@@ -683,7 +683,11 @@ fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
     assert_eq!((caching.module.as_str(), caching.category), ("core", 4));
     assert!(find("avcodec-skip-frame").choices.iter().any(|(v, _)| *v == Value::Int(0)));
     assert!(find("demux").choices.iter().any(|(v, _)| *v == Value::Str("mp4".into())), "module options list the plugins");
-    assert_eq!(find("demux").choices[0], (find("demux").default.clone(), "Automatic".into()));
+    // One "Automatic" for a module left to libVLC, "" or "any" alike.
+    for o in list.iter().filter(|o| o.kind == Kind::Module && [Value::Str(String::new()), Value::Str("any".into())].contains(&o.default)) {
+        let automatic: Vec<_> = o.choices.iter().filter(|(v, label)| *v == o.default || label == "Automatic").collect();
+        assert_eq!(automatic, [&(o.default.clone(), "Automatic".to_string())], "{}", o.name);
+    }
     // The guard on the file's names lets every one that can be changed by.
     let refused: Vec<&str> = list.iter().map(|o| o.name.as_str()).filter(|n| crate::advanced::refused(n)).collect();
     assert_eq!(refused, Vec::<&str>::new());

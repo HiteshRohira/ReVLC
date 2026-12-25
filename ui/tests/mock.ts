@@ -80,7 +80,7 @@ const advancedOptions = [
   // Enough for the list to be drawn a screen at a time.
   ...Array.from({ length: 200 }, (_, i) => advancedOption(`x264-${i}`, `Encoder option ${i}`, "int", i, { category: 5, subcategory: 501 })),
 ];
-let advanced = { values: {} as Json, suspended: false, restart: false };
+let advanced = { values: {} as Json, suspended: false, restart: false, reopen: false };
 const history = [
   { uri: VIDEO, title: "Big Buck Bunny.mp4", position: 120_000, length: 596_000, updated: 1_790_000_000, finished: false, thumb: null },
 ];
@@ -281,9 +281,10 @@ const handlers: Record<string, (args: Json) => unknown> = {
     const { [a.name as string]: _, ...rest } = advanced.values;
     const o = advancedOptions.find((o) => o.name === a.name)!;
     const value = typeof a.value === "number" ? Math.min((o.max as number | null) ?? Infinity, a.value) : a.value;
-    return (advanced = { ...advanced, values: value === null || value === o.default ? rest : { ...rest, [a.name as string]: value }, restart: true });
+    return (advanced = { ...advanced, values: value === null || value === o.default ? rest : { ...rest, [a.name as string]: value }, restart: true, reopen: true });
   },
-  advanced_reset: () => (advanced = { values: {}, suspended: false, restart: false }),
+  advanced_reset: () => (advanced = { ...advanced, values: {}, suspended: false, restart: false }),
+  advanced_reopen: () => (advanced = { ...advanced, reopen: false }),
   advanced_resume: () => (advanced = { ...advanced, suspended: false }),
   podcasts_list: () => subscribed,
   podcasts_search: (a) => shows.filter((s) => String(s.title).toLowerCase().includes(String(a.query).toLowerCase())),
@@ -340,7 +341,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "advanced_reopen", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
+  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
   "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",

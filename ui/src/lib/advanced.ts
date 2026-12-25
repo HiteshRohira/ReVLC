@@ -29,7 +29,10 @@ export interface Values {
   values: Record<string, Value>;
   /** Left out since a start with them went wrong. */
   suspended: boolean;
+  /** libVLC started with other values. */
   restart: boolean;
+  /** So did a video that's open. */
+  reopen: boolean;
 }
 
 export type Row =
