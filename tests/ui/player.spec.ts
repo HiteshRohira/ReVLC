@@ -479,3 +479,58 @@ test("a menu command chosen before the page was ready still runs", async ({ page
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
+test("a video's settings are remembered, shown and forgotten", async ({ page }) => {
+  await page.mouse.move(400, 300);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^Remember for this video/ }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Remember for this video" }).click();
+  expect((await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: true, volume: false, options: "" });
+  await page.evaluate(() => window.__mock.setState({ rate: 1.5, audioDelay: -250 }));
+  const menu = page.getByRole("menu", { name: "Settings" });
+  await expect(menu.locator("dl")).toHaveText(/Speed\s*1.5×\s*Audio delay\s*-0.25 s/);
+  // Leaving the options field by clicking something saves both, in order.
+  await page.evaluate(() => (window.__mock.delays.keep_video_settings = [300, 0, 300, 0]));
+  await menu.getByLabel("libVLC options").fill(":start-time=30");
+  await menu.getByRole("menuitemcheckbox", { name: "The volume too" }).click();
+  await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(1)).toEqual([
+    { on: true, volume: false, options: ":start-time=30" },
+    { on: true, volume: true, options: ":start-time=30" },
+  ]);
+  await menu.getByLabel("libVLC options").fill(":start-time=60");
+  await menu.getByRole("button", { name: "Forget" }).click();
+  await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(3)).toEqual([
+    { on: true, volume: true, options: ":start-time=60" },
+    { on: false, volume: false, options: "" },
+  ]);
+  // The crop a video was opened with shows in the menu.
+  await page.evaluate(() => window.__mock.emit("player://kept", { available: true, on: true, volume: false, options: "", aspect: null, crop: "4:3", deinterlace: true }));
+  await menu.getByRole("button", { name: "Remember for this video" }).first().click();
+  await expect(menu.getByRole("button", { name: /^Crop & aspect/ })).toContainText("Crop 4:3");
+  await expect(menu.getByRole("menuitemcheckbox", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
+});
+
+test("the Messages panel shows, filters, pauses and saves the log", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "messages"));
+  const panel = page.getByRole("region", { name: "Messages" });
+  await expect(panel.getByRole("listitem")).toHaveCount(2);
+  // Everything libVLC says is only asked for when chosen.
+  await panel.getByRole("combobox", { name: "Verbosity" }).click();
+  await page.getByRole("option", { name: "Everything" }).click();
+  await expect(panel.getByRole("listitem")).toHaveCount(3);
+  await panel.getByLabel("Filter messages").fill("error http");
+  await expect(panel.getByRole("listitem")).toHaveText(/error.*http access: cannot open/);
+  await panel.getByRole("button", { name: "Save…" }).click();
+  await expect.poll(async () => (await calls(page, "messages_save")).length).toBe(1);
+  expect((await lastCall(page, "messages_save")) as { text: string }).toMatchObject({ text: expect.stringMatching(/^\S+ error   http access: cannot open .*\n$/) });
+  await panel.getByLabel("Filter messages").fill("");
+  await panel.getByRole("button", { name: "Pause" }).click();
+  await panel.getByRole("button", { name: "Clear" }).click();
+  await expect(panel.getByRole("listitem")).toHaveCount(0);
+  // Arrow keys scroll the log rather than change the volume; Esc closes it.
+  await panel.getByRole("log").focus();
+  await page.keyboard.press("ArrowUp");
+  expect(await calls(page, "set_volume")).toHaveLength(0);
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  expect(await calls(page, "messages_close")).toHaveLength(1);
+});

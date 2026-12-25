@@ -67,7 +67,7 @@ fn wait<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 fn play(vlc: &Vlc, path: &Path) {
-    vlc.open(path.to_str().unwrap(), &[], true).unwrap();
+    vlc.open(path.to_str().unwrap(), &[], true, &[]).unwrap();
     wait("playback to start", 15, || (vlc.state() == State::Playing && vlc.time() > 0).then_some(()));
 }
 
@@ -278,7 +278,7 @@ fn record(path: &Path, setup: impl FnOnce(&Vlc)) -> (Vec<f32>, Vec<f32>) {
     let _ = std::fs::remove_file(&wav);
     let file = format!("--audiofile-file={}", wav.display());
     let vlc = load(&["--no-video", "--aout=afile", &file, "--audiofile-format=s16", "--audiofile-channels=2", "--audiofile-wav"]);
-    vlc.open(path.to_str().unwrap(), &[], true).unwrap();
+    vlc.open(path.to_str().unwrap(), &[], true, &[]).unwrap();
     wait("audio to play", 15, || (vlc.time() > 200).then_some(()));
     // Like ReVLC, which applies audio settings once the output exists.
     setup(&vlc);
@@ -530,6 +530,9 @@ fn vlc_it_shows_rotated_video_turned() {
     play(&vlc, &turned);
     let (px, w, h) = frame(&frames, Duration::from_millis(300));
     assert_eq!((w, h), (310, 318), "frame size");
+    // What the mini player takes its shape from.
+    let aspect = Engine::video_aspect(&vlc).expect("the picture's shape");
+    assert!((aspect - 310.0 / 318.0).abs() < 0.001, "shape {aspect}");
     // A quarter turn anticlockwise: red on the left goes to the bottom.
     let rows = |y0: f64, y1: f64| -> Vec<[u8; 3]> { px[(h as f64 * y0) as usize * w as usize..(h as f64 * y1) as usize * w as usize].to_vec() };
     let (top, bottom) = (mean(&rows(0.1, 0.4)), mean(&rows(0.6, 0.9)));
@@ -566,6 +569,8 @@ fn vlc_it_switches_video_tracks() {
         (c[2] > 180.0 && c[0] < 80.0).then_some((px, w, h))
     });
     assert_eq!((w, h), (320, 180), "second track");
+    let aspect = Engine::video_aspect(&vlc).expect("the second track's shape");
+    assert!((aspect - 320.0 / 180.0).abs() < 0.001, "shape {aspect}");
 
     // Paused, the other track's picture shows without playing on.
     vlc.set_pause(true);
@@ -602,7 +607,7 @@ fn vlc_it_broken_files_end_cleanly_and_the_next_file_plays() {
     std::fs::write(&empty, b"").unwrap();
     let (vlc, frames) = video_player();
     for bad in [&truncated, &garbage, &empty] {
-        vlc.open(bad.to_str().unwrap(), &[], true).unwrap();
+        vlc.open(bad.to_str().unwrap(), &[], true, &[]).unwrap();
         // Ends or fails within a few seconds; never stuck opening.
         wait(&format!("{} to end or fail", bad.display()), 20, || {
             matches!(vlc.state(), State::Ended | State::Error | State::Stopped).then_some(())
@@ -668,4 +673,135 @@ fn vlc_it_browses_a_folder_the_way_it_browses_a_server() {
     vlc.discovery_stop();
     assert_eq!(vlc.discovered(), []);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
+    use options::{Kind, Value};
+    let (vlc, frames) = video_player();
+    let list = vlc.instance().options().unwrap();
+    assert!(list.len() > 500, "only {} options", list.len());
+    let find = |name: &str| list.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let caching = find("network-caching");
+    assert_eq!((caching.kind, caching.min, caching.max, &caching.default), (Kind::Int, Some(0.0), Some(60_000.0), &Value::Int(1000)));
+    assert_eq!((caching.module.as_str(), caching.category), ("core", 4));
+    assert!(find("avcodec-skip-frame").choices.iter().any(|(v, _)| *v == Value::Int(0)));
+    assert!(find("demux").choices.iter().any(|(v, _)| *v == Value::Str("mp4".into())), "module options list the plugins");
+    // One "Automatic" for a module left to libVLC, "" or "any" alike.
+    for o in list.iter().filter(|o| o.kind == Kind::Module && [Value::Str(String::new()), Value::Str("any".into())].contains(&o.default)) {
+        let automatic: Vec<_> = o.choices.iter().filter(|(v, label)| *v == o.default || label == "Automatic").collect();
+        assert_eq!(automatic, [&(o.default.clone(), "Automatic".to_string())], "{}", o.name);
+    }
+    // The guard on the file's names lets every one that can be changed by.
+    let refused: Vec<&str> = list.iter().map(|o| o.name.as_str()).filter(|n| crate::advanced::refused(n)).collect();
+    assert_eq!(refused, Vec::<&str>::new());
+
+    // Taken by the next video, and gone again after a reset.
+    let instance = vlc.instance();
+    assert!(!instance.set_option("no-such-option", &Value::Bool(true)));
+    assert!(!instance.set_option("start-time", &Value::Str("ten".into())));
+    assert!(instance.set_option("start-time", &Value::Float(10.0)));
+    play(&vlc, &pattern());
+    assert!(vlc.time() >= 9_500, "started at {}", vlc.time());
+    assert!(instance.set_option("start-time", &find("start-time").default));
+    play(&vlc, &pattern());
+    assert!(vlc.time() < 5_000, "started at {}", vlc.time());
+
+    // Filters asked for under Advanced stay in front of the Effects panel's.
+    options::set_base_chain("video-filter", "sepia:");
+    assert_eq!(options::with_base_chain("video-filter", "invert"), "sepia:invert");
+    assert_eq!(options::with_base_chain("video-filter", ""), "sepia");
+    options::set_base_chain("video-filter", "");
+    assert_eq!(options::with_base_chain("video-filter", "invert"), "invert");
+
+    // The next video takes them up, and drops them after a reset.
+    let red = |base: &str| {
+        options::set_base_chain("video-filter", base);
+        play(&vlc, &halves());
+        let (pixels, w, h) = frame(&frames, Duration::from_millis(500));
+        pixels[(h / 2 * w + w / 4) as usize][0]
+    };
+    assert!(red("invert") < 60);
+    assert!(red("") > 200);
+}
+
+/// A start with this advanced.json: what's left in it, the notice, and
+/// whether the next start would be held against it.
+fn start_with(json: &str) -> (serde_json::Value, String, bool) {
+    let dir = work().join("advanced-start");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("advanced.json"), json).unwrap();
+    let args = ["--no-audio".to_string()];
+    assert!(crate::advanced::load_engine(&dir, None, &args, &[], &Default::default(), &[]).is_ok());
+    // (Nothing left, no file.)
+    let saved = std::fs::read(dir.join("advanced.json")).map_or(serde_json::Value::Null, |json| serde_json::from_slice(&json).unwrap());
+    (saved, crate::advanced::take_notice().unwrap_or_default(), dir.join("advanced-starting.json").exists())
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_starts_without_the_advanced_settings_it_cannot_take() {
+    // One it doesn't have, the start of a name, a value of another type.
+    let (saved, notice, guarded) = start_with(r#"{"options":{"gain":2.0,"gone-option":1,"network-cachi":5,"http-proxy":true}}"#);
+    assert_eq!(saved["options"], serde_json::json!({ "gain": 2.0 }));
+    assert!(notice.contains("gone-option, http-proxy, network-cachi"), "{notice}");
+    assert!(guarded && saved["suspended"] != true);
+
+    let (saved, notice, guarded) = start_with(r#"{"options":{"gone-option":1}}"#);
+    assert!(saved.is_null() && !notice.is_empty());
+    assert!(!guarded, "a start without any isn't held against the next one");
+}
+
+/// libVLC's messages reach the Messages panel, formatted, and its debug
+/// ones only while the panel asks for them.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_messages_reach_the_panel() {
+    let read = |verbosity| {
+        let messages = crate::messages::read("test", 0, verbosity);
+        serde_json::to_value(messages).unwrap()["messages"].as_array().unwrap().clone()
+    };
+    let debug = |messages: &[serde_json::Value]| messages.iter().filter(|m| m["level"] == "debug").count();
+    let vlc = load(&["--no-audio", "--vout=dummy"]);
+    play(&vlc, &pattern());
+    assert_eq!(debug(&read(1)), 0);
+    vlc.stop();
+    read(2);
+    play(&vlc, &pattern());
+    let messages = read(2);
+    assert!(debug(&messages) > 20, "{messages:?}");
+    // One with a formatted string in it.
+    assert!(messages.iter().any(|m| m["text"].as_str().unwrap().contains("pattern.mp4")), "{messages:?}");
+    assert!(messages.iter().all(|m| m["source"].as_str().unwrap().len() > 3));
+    crate::messages::close("test");
+    assert_eq!(debug(&read(1)), 0);
+    // A file that isn't there is an error, which is always kept.
+    let _ = vlc.open("/nowhere/at-all.mp4", &[], true, &[]);
+    wait("the error", 10, || read(0).iter().any(|m| m["level"] == "error" && m["text"].as_str().unwrap().contains("at-all.mp4")).then_some(()));
+}
+
+/// A file the user plays along gives a second audio track; one a playlist
+/// file asks for doesn't: libVLC only takes that from someone it trusts.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_only_the_users_options_are_trusted() {
+    let film = media("one-track.mp4", &["-f", "lavfi", "-i", "color=c=red:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "20", "-c:v", "mpeg4", "-c:a", "aac"]);
+    let sound = media("along.m4a", &["-f", "lavfi", "-i", "sine=frequency=880", "-t", "20", "-c:a", "aac"]);
+    let along = [format!(":input-slave={}", crate::playlist_file::file_uri(sound.to_str().unwrap()))];
+    let vlc = load(&["--aout=dummy", "--vout=dummy"]);
+    let tracks = |options: &[String], user_options: &[String]| {
+        vlc.open(film.to_str().unwrap(), options, false, user_options).unwrap();
+        wait("playback to start", 15, || (vlc.state() == State::Playing && vlc.time() > 500).then_some(()));
+        vlc.audio_tracks().iter().filter(|t| t.id >= 0).count()
+    };
+    assert_eq!(tracks(&along, &[]), 1);
+    assert_eq!(tracks(&[], &along), 2);
+    // Picked, it's heard too.
+    let played = || vlc.stats().map_or(0, |s| s.played_abuffers);
+    vlc.set_audio_track(vlc.audio_tracks().last().unwrap().id);
+    std::thread::sleep(Duration::from_millis(700));
+    let before = played();
+    wait("the other file's sound", 5, || (played() > before + 20).then_some(()));
 }

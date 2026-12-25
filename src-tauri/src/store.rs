@@ -51,17 +51,24 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Damaged>
 /// Writes `value` as JSON to `path`. Goes through a temporary file, so a
 /// failed or interrupted write leaves the previous contents intact.
 pub fn write_json(path: &Path, value: &impl Serialize, pretty: bool) -> Result<(), String> {
-    write(path, value, pretty, false)
+    write(path, value, pretty, false, false)
 }
 
 /// [`write_json`], flushed to the disk before it replaces the old file, so
 /// a power cut can't leave an empty file. For files saved rarely.
 pub fn write_json_durable(path: &Path, value: &impl Serialize, pretty: bool) -> Result<(), String> {
-    write(path, value, pretty, true)
+    write(path, value, pretty, true, false)
 }
 
-/// Writes through a temporary file; `flush` makes it reach the disk before the rename.
-fn write(path: &Path, value: &impl Serialize, pretty: bool, flush: bool) -> Result<(), String> {
+/// [`write_json_durable`], in a file only the user can read, for passwords.
+/// (On Windows, the folder it's in already is.)
+pub fn write_json_private(path: &Path, value: &impl Serialize, pretty: bool) -> Result<(), String> {
+    write(path, value, pretty, true, true)
+}
+
+/// Writes through a temporary file; `flush` makes it reach the disk before the
+/// rename, and `private` keeps other users from reading it from the start.
+fn write(path: &Path, value: &impl Serialize, pretty: bool, flush: bool, private: bool) -> Result<(), String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let fail = |e: &dyn std::fmt::Display| format!("Could not save {name}: {e}");
     let json = if pretty { serde_json::to_vec_pretty(value) } else { serde_json::to_vec(value) }.map_err(|e| fail(&e))?;
@@ -70,7 +77,15 @@ fn write(path: &Path, value: &impl Serialize, pretty: bool, flush: bool) -> Resu
     }
     let tmp = path.with_file_name(format!("{name}.tmp"));
     if flush {
-        let mut file = std::fs::File::create(&tmp).map_err(|e| fail(&e))?;
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        if private {
+            // One left behind keeps the permissions it had.
+            let _ = std::fs::remove_file(&tmp);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        }
+        let mut file = open.open(&tmp).map_err(|e| fail(&e))?;
         file.write_all(&json).map_err(|e| fail(&e))?;
         file.sync_all().map_err(|e| fail(&e))?;
     } else {
