@@ -89,3 +89,38 @@ test("what needs more room leaves the mini player first", async ({ page }, info)
     expect(keys.filter((key, n) => keys.indexOf(key) !== n)).toEqual([]);
   }
 });
+
+test("in the mini player the wheel works, and dragging only moves the window", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 600 });
+  await open(page, "playing");
+  await page.evaluate(() => window.__mock.setSettings({ gestures: true, gestureButton: "left" }));
+  // Zoomed in, so in the full window a drag would move the picture.
+  await page.evaluate(() => window.__mock.emit("player://picture", { magnify: 2, pannable: true }));
+  await page.getByRole("button", { name: "Mini player" }).click();
+  await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 180 });
+
+  for (const hasVideo of [true, false]) {
+    await page.evaluate((hasVideo) => window.__mock.setState({ hasVideo }), hasVideo);
+    if (!hasVideo) await expect(page.getByText("Teardrop")).toBeVisible();
+    const before = async (cmd: string) => (await calls(page, cmd)).length;
+    const [volume, drags, paused] = [await before("set_volume"), await before("plugin:window|start_dragging"), await before("toggle_pause")];
+    // Not on its buttons.
+    await page.mouse.move(300, 60);
+    await page.mouse.wheel(0, -100);
+    await expect.poll(() => before("set_volume")).toBeGreaterThan(volume);
+    await page.mouse.down();
+    await page.mouse.move(200, 60, { steps: 6 });
+    await page.mouse.up();
+    await expect.poll(() => before("plugin:window|start_dragging")).toBe(drags + 1);
+    await page.waitForTimeout(300);
+    expect(await before("toggle_pause")).toBe(paused);
+    // A click still plays or pauses.
+    await page.mouse.click(300, 60);
+    await expect.poll(() => before("toggle_pause")).toBe(paused + 1);
+  }
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -100);
+  await page.keyboard.up("Control");
+  for (const cmd of ["pan_picture", "seek_by", "zoom_picture"]) expect(await calls(page, cmd)).toHaveLength(0);
+});

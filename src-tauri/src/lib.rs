@@ -63,6 +63,8 @@ mod surface_windows;
 mod system_windows;
 #[cfg(windows)]
 mod webview_windows;
+mod picture;
+mod shuffle;
 mod updater;
 mod visualisation;
 mod vlc;
@@ -329,6 +331,8 @@ struct Session {
     /// Equaliser, stereo mode, video effects and zoom; they stay on from
     /// one item to the next.
     effects: Mutex<Effects>,
+    /// Where the picture is: zoom, pan and crop.
+    picture: picture::SessionPicture,
     /// What else this window's player is set to, and which of it is only
     /// for the video that's open.
     kept: Mutex<kept::Now>,
@@ -618,6 +622,22 @@ struct Early {
     resume: Option<ResumeOffer>,
 }
 
+/// Which of the items added to the queue plays now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Play {
+    No,
+    /// The first, which the user picked; the others follow it.
+    First,
+    /// The first too, but with shuffle on any of them, as in VLC.
+    Any,
+}
+
+impl From<bool> for Play {
+    fn from(play: bool) -> Self {
+        if play { Self::Any } else { Self::No }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
@@ -629,6 +649,7 @@ struct Snapshot {
     bookmarks: Vec<Bookmark>,
     effects: Effects,
     kept: Option<kept::View>,
+    picture: Option<picture::Shown>,
     /// `--fullscreen` was given.
     start_fullscreen: bool,
     engine: Result<String, String>,
@@ -1175,12 +1196,13 @@ impl Session {
         let item = {
             let mut playlist = self.playlist();
             let item = playlist.items.get(index).ok_or("no such playlist item")?.clone();
-            playlist.current = Some(index);
+            playlist.play(index);
             item
         };
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.picture_gone();
         let user_options = self.kept_open(&item);
         if in_history(uri) {
             // A start time it's opened with says where to start. One remembered
@@ -1250,6 +1272,7 @@ impl Session {
         self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
         advanced::closed(&self.label);
+        self.picture_gone();
         self.kept_end();
         self.thumbs.wake.notify_all();
         self.emit_state();
@@ -1257,7 +1280,7 @@ impl Session {
     }
 
     /// Adds paths or URLs to the playlist, optionally starting the first
-    /// new item. Folders add their media (and join the library); playlist
+    /// new item, or any of them with shuffle on. Folders add their media (and join the library); playlist
     /// files add their entries.
     fn add(&self, uris: Vec<String>, play: bool) -> Result<(), String> {
         self.add_with_options(uris, play, &[])
@@ -1265,7 +1288,7 @@ impl Session {
 
     /// [`Core::add`], giving each new item the libVLC `options` the user gave
     /// (on the command line or under More options, like ":start-time=30").
-    fn add_with_options(&self, uris: Vec<String>, play: bool, options: &[String]) -> Result<(), String> {
+    fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
         // A folder joins the library even if nothing in it, or in the rest, can play.
         for folder in folders {
@@ -1283,25 +1306,25 @@ impl Session {
         for item in &mut items {
             item.user_options.extend(options.iter().cloned());
         }
-        self.add_with_subtitles(items, subtitles, play)
+        self.add_with_subtitles(items, subtitles, play.into())
     }
 
     /// Plays `uris` in this window, which [`route_open`] picked and marked
     /// as taken. However the open ends, it no longer holds the window: once
     /// it plays (or waits for the video view) the window is busy instead.
-    fn add_routed(&self, uris: Vec<String>, options: &[String]) -> Result<(), String> {
-        let result = self.add_with_options(uris, true, options);
+    fn add_routed(&self, uris: Vec<String>, play: Play, options: &[String]) -> Result<(), String> {
+        let result = self.add_with_options(uris, play, options);
         self.claimed.store(false, Ordering::Release);
         result
     }
 
     fn add_items(&self, items: Vec<Item>, play: bool) -> Result<(), String> {
-        self.add_with_subtitles(items, Vec::new(), play)
+        self.add_with_subtitles(items, Vec::new(), play.into())
     }
 
     /// Like VLC, subtitle files go into what's playing, or into the video
     /// opened along with them.
-    fn add_with_subtitles(&self, items: Vec<Item>, subtitles: Vec<String>, play: bool) -> Result<(), String> {
+    fn add_with_subtitles(&self, items: Vec<Item>, subtitles: Vec<String>, play: Play) -> Result<(), String> {
         // Opened just as the window was closed: it has nowhere to play.
         if self.is_closing() {
             return Ok(());
@@ -1318,12 +1341,14 @@ impl Session {
         }
         // libVLC looks for subtitles when it opens a video, so only one
         // opened with it here can already have them.
-        let opened_now = !items.is_empty() && play;
+        let opened_now = !items.is_empty() && play != Play::No;
         if !items.is_empty() {
+            let count = items.len();
             let first = self.playlist().add(items);
             self.emit_playlist();
-            if play {
-                self.play_index(first)?;
+            if play != Play::No {
+                let any = play == Play::Any && self.playlist().shuffle;
+                self.play_index(if any { first + shuffle::random_index(count) } else { first })?;
             }
         }
         for uri in subtitles {
@@ -1338,6 +1363,27 @@ impl Session {
             self.notice("osd", "Subtitles added");
         }
         Ok(())
+    }
+
+    /// Plays `items` in the queue's place, from `index`, or with shuffle on
+    /// from any of them when none was picked.
+    fn play_instead(&self, items: Vec<Item>, index: Option<usize>) -> Res {
+        let last = items.len().saturating_sub(1);
+        let index = match index {
+            Some(index) => index.min(last),
+            None if self.playlist().shuffle => shuffle::random_index(last + 1),
+            None => 0,
+        };
+        let beside = items.get(index).and_then(|item| self.look_beside(item));
+        let _transition = self.transition();
+        self.stop_locked();
+        {
+            let mut queue = self.playlist();
+            queue.clear();
+            queue.add(items);
+        }
+        self.emit_playlist();
+        self.play_index_locked(index, beside)
     }
 
     fn mark_ready(&self) {
@@ -1362,7 +1408,7 @@ impl Session {
         let waited = !pending.items.is_empty() || was.is_some();
         let result = match was {
             Some(was) => self.reopen(was),
-            None => self.add_with_subtitles(pending.items, pending.subtitles, true),
+            None => self.add_with_subtitles(pending.items, pending.subtitles, Play::Any),
         };
         if let Err(e) = result {
             self.notice("error", e);
@@ -2412,6 +2458,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             let effects = core.effects().clone();
             core.engine.on_playing(&settings, &effects);
         }
+        if has(EventKind::Vout) || has(EventKind::EsSelected) {
+            core.picture_changed(has(EventKind::Vout));
+        }
         if has(EventKind::Opening) {
             volume_due = Some(None);
             audio_track = None;
@@ -2576,6 +2625,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             bookmarks: Vec::new(),
             effects: Effects::default(),
             kept: None,
+            picture: None,
             start_fullscreen: false,
             engine: Err(e),
             early: Early::default(),
@@ -2593,6 +2643,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
         titles: core.engine.titles(),
         effects: core.effects().clone(),
         kept: Some(core.kept_view()),
+        picture: Some(core.picture_shown()),
         start_fullscreen: core.start_fullscreen,
         engine: Ok(core.engine.name_and_version()),
         early: core.early().take().unwrap_or_default(),
@@ -3123,15 +3174,17 @@ fn background_priority() {
 // the transition lock, and the event thread can hold it while libVLC needs
 // the main thread to close the previous video.
 
+/// `chosen`: the user picked the first of `uris`, so that's the one to play.
 #[tauri::command]
-async fn open(app: AppHandle, player: Player, uris: Vec<String>, play: bool) -> Res {
+async fn open(app: AppHandle, player: Player, uris: Vec<String>, play: bool, chosen: Option<bool>) -> Res {
     if !play {
         return off_main(player, move |core| core.add(uris, false)).await?;
     }
     // With "Open each video in a new window", a video that would replace
     // what's playing starts in a new window instead.
     let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
-    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, Vec::new()).map(|_| ()))
+    let play = if chosen == Some(true) { Play::First } else { Play::Any };
+    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, play, Vec::new()).map(|_| ()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -3153,7 +3206,7 @@ fn toggle_pause_now(core: &Session) -> Res {
         _ => {
             let index = {
                 let playlist = core.playlist();
-                playlist.current.or(if playlist.items.is_empty() { None } else { Some(0) })
+                playlist.current.or_else(|| playlist.next_index(false))
             };
             if let Some(i) = index {
                 return core.play_index(i);
@@ -3657,22 +3710,6 @@ fn set_subtitle_delay(player: Player, ms: i64) -> Res {
 }
 
 #[tauri::command]
-fn set_aspect_ratio(player: Player, ratio: Option<String>) -> Res {
-    let core = player.core()?;
-    core.engine.set_aspect_ratio(ratio.as_deref());
-    core.adjusted(|look| look.aspect = ratio);
-    Ok(())
-}
-
-#[tauri::command]
-fn set_crop(player: Player, geometry: Option<String>) -> Res {
-    let core = player.core()?;
-    core.engine.set_crop(geometry.as_deref());
-    core.adjusted(|look| look.crop = geometry);
-    Ok(())
-}
-
-#[tauri::command]
 fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
     let core = player.core()?;
     core.engine.set_deinterlace(mode.as_deref());
@@ -3778,11 +3815,13 @@ fn set_filter(player: Player, id: String, filter: Filter) -> Res {
 }
 
 #[tauri::command]
-fn set_transform(player: Player, transform: Transform) -> Res {
-    let core = player.core()?;
-    let effects = core.update_effects(|e| e.transform = transform);
-    core.engine.apply_video_filters(&effects);
-    Ok(())
+async fn set_transform(player: Player, transform: Transform) -> Res {
+    off_main(player, move |core| {
+        let effects = core.update_effects(|e| e.transform = transform);
+        core.engine.apply_video_filters(&effects);
+        core.picture_turned();
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3800,15 +3839,6 @@ fn set_marquee(player: Player, marquee: Marquee) -> Res {
     let marquee = marquee.normalized();
     core.engine.apply_marquee(&marquee);
     core.update_effects(|e| e.marquee = marquee);
-    Ok(())
-}
-
-#[tauri::command]
-fn set_zoom(player: Player, zoom: f32) -> Res {
-    let core = player.core()?;
-    let zoom = effects::zoom_preset(zoom);
-    core.engine.set_zoom(zoom);
-    core.update_effects(|e| e.zoom = zoom);
     Ok(())
 }
 
@@ -4008,7 +4038,7 @@ fn set_repeat(player: Player, repeat: Repeat) -> Res {
 #[tauri::command]
 fn set_shuffle(player: Player, shuffle: bool) -> Res {
     let core = player.core()?;
-    core.playlist().shuffle = shuffle;
+    core.playlist().set_shuffle(shuffle);
     core.emit_playlist();
     Ok(())
 }
@@ -4218,25 +4248,16 @@ async fn playlists_remove_item(player: Player, id: String, index: usize, uri: St
     .await?
 }
 
-/// Plays a saved playlist from its item `index`. It takes the queue's place.
+/// Plays a saved playlist from its item `index`, which the user picked, or
+/// all of it. It takes the queue's place.
 #[tauri::command]
-async fn playlists_play(player: Player, id: String, index: usize) -> Res {
+async fn playlists_play(player: Player, id: String, index: Option<usize>) -> Res {
     off_main(player, move |core| {
         let items = core.playlists().items(&id)?;
         if items.is_empty() {
             return Err("That playlist is empty".to_string());
         }
-        let index = index.min(items.len() - 1);
-        let beside = core.look_beside(&items[index]);
-        let _transition = core.transition();
-        core.stop_locked();
-        let first = {
-            let mut queue = core.playlist();
-            queue.clear();
-            queue.add(items)
-        };
-        core.emit_playlist();
-        core.play_index_locked(first + index, beside)
+        core.play_instead(items, index)
     })
     .await?
 }
@@ -4382,6 +4403,14 @@ fn notify(app: &AppHandle, notice: Notice) {
     }
 }
 
+/// Tells `session` how large its window is: later sizes come as events, but a
+/// video with a zoom of its own can start before any.
+fn learn_window_size(app: &AppHandle, session: &Arc<Session>) {
+    if let Some(size) = app.get_window(&session.label).and_then(|w| w.inner_size().ok()) {
+        session.window_resized((size.width, size.height));
+    }
+}
+
 /// What the command line gave the first window.
 #[derive(Default)]
 struct Launch {
@@ -4389,6 +4418,8 @@ struct Launch {
     media_options: Vec<String>,
     fullscreen: bool,
     play_and_exit: bool,
+    shuffle: bool,
+    repeat: Repeat,
 }
 
 impl Session {
@@ -4408,13 +4439,16 @@ impl Session {
             _ => 100,
         });
         engine.set_start_volume(chosen_volume.load(Ordering::Relaxed));
+        let mut playlist = Playlist::default();
+        playlist.repeat = launch.repeat;
+        playlist.set_shuffle(launch.shuffle);
         Session {
             shared,
             label,
             engine,
             chosen_volume,
             volume_lock: Mutex::default(),
-            playlist: Mutex::default(),
+            playlist: Mutex::new(playlist),
             ready: AtomicBool::new(false),
             pending: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -4437,6 +4471,7 @@ impl Session {
             early: Mutex::new(Some(Early::default())),
             quality: Mutex::default(),
             effects: Mutex::default(),
+            picture: Default::default(),
             kept: Mutex::default(),
             start_fullscreen: launch.fullscreen,
             play_and_exit: launch.play_and_exit,
@@ -4545,6 +4580,7 @@ fn open_player_as(
     if label == roster::MAIN {
         advanced::restore_window(app);
     }
+    learn_window_size(app, &session);
     // Files passed on the command line; they wait until the video view exists.
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
@@ -4786,9 +4822,9 @@ fn route_open(shared: &Shared, here: Option<Arc<Session>>, uris: &[String]) -> O
 
 /// Plays `uris` where [`route_open`] says. Blocks (it may make a window),
 /// so not on the main thread.
-fn open_routed(app: &AppHandle, shared: &Arc<Shared>, here: Option<Arc<Session>>, uris: Vec<String>, options: Vec<String>) -> Result<Arc<Session>, String> {
+fn open_routed(app: &AppHandle, shared: &Arc<Shared>, here: Option<Arc<Session>>, uris: Vec<String>, play: Play, options: Vec<String>) -> Result<Arc<Session>, String> {
     match route_open(shared, here, &uris) {
-        Some(session) => session.add_routed(uris, &options).map(|()| session),
+        Some(session) => session.add_routed(uris, play, &options).map(|()| session),
         None => open_player(app, shared, Launch { files: uris, media_options: options, ..Launch::default() }),
     }
 }
@@ -4843,7 +4879,7 @@ fn hand_over(app: &AppHandle, shared: &Arc<Shared>, files: Vec<String>, options:
 /// does. Blocks, so not on the main thread.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn open_handed_over(app: &AppHandle, shared: &Arc<Shared>, hand_over: HandOver) -> Result<Arc<Session>, String> {
-    open_routed(app, shared, None, hand_over.files, hand_over.options)
+    open_routed(app, shared, None, hand_over.files, Play::Any, hand_over.options)
 }
 
 /// Saves the audio device under the id the audio output now uses (see
@@ -5245,7 +5281,7 @@ fn start_macos_direct_playback(
     })?;
     app.manage(Players(Ok(shared.clone())));
 
-    let launch = Launch { files: p.cli.files, media_options: p.cli.media_options, fullscreen: p.cli.fullscreen, play_and_exit: p.cli.play_and_exit };
+    let launch = Launch { files: p.cli.files, media_options: p.cli.media_options, fullscreen: p.cli.fullscreen, play_and_exit: p.cli.play_and_exit, shuffle: p.cli.shuffle, repeat: p.cli.repeat };
     let label = shared.registry().windows.open();
     let session = Arc::new(Session::new(shared.clone(), label.clone(), first_player, &launch));
     shared.registry().sessions.insert(label.clone(), session.clone());
@@ -5255,6 +5291,7 @@ fn start_macos_direct_playback(
     thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
 
     advanced::restore_window(app.handle());
+    learn_window_size(app.handle(), &session);
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
     }
@@ -5556,7 +5593,7 @@ fn setup(
         })?;
         app.manage(Players(Ok(shared.clone())));
 
-        let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit };
+        let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit, shuffle: cli.shuffle, repeat: cli.repeat };
         let label = shared.registry().windows.open();
         let session = {
             let _changing = shared.settings_change.lock().unwrap_or_else(|e| e.into_inner());
@@ -5572,6 +5609,7 @@ fn setup(
         thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
         session.engine.set_hwnd(video_hwnd);
         advanced::restore_window(app.handle());
+        learn_window_size(app.handle(), &session);
         if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
             session.notice("error", e);
         }
@@ -5812,7 +5850,7 @@ fn setup(
 
     // The first window gets the command line: its files, then any Finder
     // opened before now.
-    let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit };
+    let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit, shuffle: cli.shuffle, repeat: cli.repeat };
     let session = open_player_with_engine(&app_handle, &shared, launch, first_player)?;
     if !cli.ignored.is_empty() {
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
@@ -6044,6 +6082,11 @@ pub fn run() {
             if !is_player {
                 return;
             }
+            if let WindowEvent::Resized(size) = event
+                && let Some(session) = shared.session(window.label())
+            {
+                session.window_resized((size.width, size.height));
+            }
             match event {
                 WindowEvent::Focused(true) => {
                     shared.registry().windows.focus(window.label());
@@ -6139,8 +6182,8 @@ pub fn run() {
             subtitle_search::subtitle_site,
             set_audio_delay,
             set_subtitle_delay,
-            set_aspect_ratio,
-            set_crop,
+            picture::set_aspect_ratio,
+            picture::set_crop,
             set_deinterlace,
             set_video_track,
             set_stereo_mode,
@@ -6153,7 +6196,10 @@ pub fn run() {
             set_transform,
             set_logo,
             set_marquee,
-            set_zoom,
+            picture::set_zoom,
+            picture::zoom_picture,
+            picture::pan_picture,
+            picture::menu_pointer,
             set_teletext,
             set_teletext_transparent,
             media_info,
@@ -6294,7 +6340,7 @@ pub fn run() {
                         let app = handle.clone();
                         // Off the main thread, which creating a window can block.
                         thread::spawn(move || {
-                            if let Err(e) = open_routed(&app, &shared, None, uris, Vec::new()) {
+                            if let Err(e) = open_routed(&app, &shared, None, uris, Play::Any, Vec::new()) {
                                 match shared.target_session() {
                                     Some(session) => session.notice("error", e),
                                     None => eprintln!("revlc: could not open the file: {e}"),
@@ -6670,6 +6716,153 @@ mod tests {
     }
 
     #[test]
+    fn a_videos_own_zoom_ends_with_it() {
+        let (shared, _, _, dir) = test_shared("kept-zoom");
+        let (session, _, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        session.add(vec![dir.join("other.mp4").to_string_lossy().into_owned()], false).unwrap();
+        let magnify = || session.picture_shown().magnify;
+        session.kept_set(true, false, Vec::new()).unwrap();
+        session.zoom_by(0, Some(2.0), (0.5, 0.5));
+        session.play_index(1).unwrap();
+        assert_eq!(magnify(), 1.0);
+        // Without the switch it stays from one video to the next.
+        session.zoom_by(0, Some(1.5), (0.5, 0.5));
+        session.play_index(0).unwrap();
+        assert_eq!(magnify(), if cfg!(target_os = "linux") { 1.0 } else { 2.0 });
+        session.play_index(1).unwrap();
+        assert_eq!(magnify(), if cfg!(target_os = "linux") { 1.0 } else { 1.5 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const WIDE: picture::Source = picture::Source { width: 1280, height: 720, sar: 1.0, orientation: 0 };
+
+    /// Linux doesn't zoom.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_last_videos_size_goes_with_it() {
+        let (shared, _, _, dir) = test_shared("picture-gone");
+        let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        session.add(vec![dir.join("song.mp3").to_string_lossy().into_owned()], false).unwrap();
+        session.window_resized((1280, 720));
+        let zoomed = |on: bool| {
+            assert_eq!(session.picture_shown().pannable, on);
+            assert_eq!(mock.crops.lock().unwrap().last().cloned().flatten().is_some(), on);
+        };
+        let video = |source| {
+            *mock.source.lock().unwrap() = source;
+            session.picture_changed(true);
+        };
+        session.zoom_by(0, Some(2.0), (0.5, 0.5));
+        video(Some(WIDE));
+        zoomed(true);
+        // Another opens: its size isn't known yet, and a song never has one.
+        session.play_index(1).unwrap();
+        zoomed(false);
+        video(None);
+        zoomed(false);
+        video(Some(WIDE));
+        zoomed(true);
+        session.stop();
+        zoomed(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_window_size_wins_while_libvlc_is_busy() {
+        let (shared, _, _, dir) = test_shared("picture-resize");
+        let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        session.window_resized((1280, 720));
+        *mock.source.lock().unwrap() = Some(WIDE);
+        session.zoom_by(0, Some(2.0), (0.5, 0.5));
+        session.picture_changed(true);
+        // libVLC takes its time over a crop, and the window goes on changing.
+        let busy = mock.crops.lock().unwrap();
+        let zooming = session.clone();
+        let zoom = thread::spawn(move || zooming.zoom_by(0, Some(1.5), (0.5, 0.5)));
+        thread::sleep(Duration::from_millis(50));
+        for size in 1..200 {
+            session.window_resized((1280 - size, 720));
+        }
+        session.window_resized((500, 500));
+        drop(busy);
+        zoom.join().unwrap();
+        // A third of the width shows, and as much of the height as the window's square has room for.
+        let last = || mock.crops.lock().unwrap().last().cloned().flatten();
+        assert!(wait_until(Duration::from_secs(5), || last().as_deref() == Some("427+147+426+146")), "{:?}", last());
+        thread::sleep(Duration::from_millis(100));
+        assert!(last().as_deref() == Some("427+147+426+146"), "{:?}", last());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shuffled_a_batch_starts_anywhere_but_a_picked_file_starts_first() {
+        let (shared, _, _, dir) = test_shared("shuffle-first");
+        let (session, _, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let files: Vec<_> = (0..40).map(|i| dir.join(format!("{i}.mp4")).to_string_lossy().into_owned()).collect();
+        // Which of the batch plays, each time it's opened.
+        let starts = |play: Play, files: &[String]| -> Vec<usize> {
+            (0..8)
+                .map(|_| {
+                    let before = session.playlist().items.len();
+                    session.add_with_options(files.to_vec(), play, &[]).unwrap();
+                    let current = session.playlist().current;
+                    current.unwrap() - before
+                })
+                .collect()
+        };
+        assert_eq!(starts(Play::Any, &files), [0; 8]);
+        session.playlist().set_shuffle(true);
+        assert_ne!(starts(Play::Any, &files), [0; 8]);
+        assert_eq!(starts(Play::First, &files), [0; 8]);
+        assert_eq!(starts(Play::Any, &files[..1]), [0; 8]);
+        // A saved playlist likewise, in the queue's place.
+        let playlist = |index| -> Vec<_> {
+            (0..8)
+                .map(|_| {
+                    session.play_instead(files.iter().map(Item::new).collect(), index).unwrap();
+                    assert_eq!(session.playlist().items.len(), files.len());
+                    session.playlist().current
+                })
+                .collect()
+        };
+        assert_eq!(playlist(Some(3)), [Some(3); 8]);
+        assert_ne!(playlist(None), [Some(0); 8]);
+        session.playlist().set_shuffle(false);
+        assert_eq!(playlist(None), [Some(0); 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_with_nothing_open_shows_its_shuffle_and_repeat() {
+        let (shared, mock, ui, dir) = test_shared("reopen-empty");
+        let session = test_window(&shared, mock);
+        session.playlist().set_shuffle(true);
+        session.playlist().repeat = Repeat::All;
+        let was = advanced::Reopen::of(&session, None);
+        session.playlist().set_shuffle(false);
+        session.playlist().repeat = Repeat::Off;
+        session.reopen(was).unwrap();
+        let events = ui.events.lock().unwrap();
+        let sent = &events.iter().rfind(|(event, _)| event == "player://playlist").expect("the queue is sent").1;
+        assert_eq!((sent["shuffle"].as_bool(), sent["repeat"].as_str()), (Some(true), Some("all")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reopened_queue_plays_on_as_it_was_not_as_the_command_line_says() {
+        let (shared, _, _, dir) = test_shared("reopen-mode");
+        let (session, _, _) = playing_window(&shared, &dir, "a.mp4", 1_000);
+        session.playlist().repeat = Repeat::One;
+        let was = advanced::Reopen::of(&session, None);
+        session.playlist().repeat = Repeat::All;
+        session.playlist().set_shuffle(true);
+        session.reopen(was).unwrap();
+        let playlist = session.playlist().clone();
+        assert_eq!((playlist.repeat, playlist.shuffle), (Repeat::One, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_closing_window_starts_nothing_and_gets_no_opens() {
         let (shared, mock, _, dir) = test_shared("closing");
         let first = test_window(&shared, mock.clone());
@@ -6718,7 +6911,7 @@ mod tests {
         let idle = test_window(&shared, mock);
         let missing = vec![dir.join("missing.m3u").to_string_lossy().into_owned()];
         let routed = route_open(&shared, None, &missing).expect("the idle window takes it");
-        assert!(routed.add_routed(missing, &[]).is_err());
+        assert!(routed.add_routed(missing, Play::Any, &[]).is_err());
         // Nothing opened, so the next video still goes to the idle window.
         let next = vec![dir.join("b.mp4").to_string_lossy().into_owned()];
         assert!(route_open(&shared, None, &next).is_some_and(|s| s.label == idle.label));
@@ -6732,7 +6925,7 @@ mod tests {
         let idle = test_window(&shared, mock.clone());
         let uri = |n: &str| vec![dir.join(n).to_string_lossy().into_owned()];
         let first = route_open(&shared, None, &uri("a.mp4")).expect("the idle window takes the first");
-        first.add_routed(uri("a.mp4"), &[]).unwrap();
+        first.add_routed(uri("a.mp4"), Play::Any, &[]).unwrap();
         // libVLC hasn't reported Opening yet: the window is busy all the same.
         *mock.state.lock().unwrap() = State::Idle;
         assert!(!idle.claimed.load(Ordering::Acquire));
@@ -6777,7 +6970,7 @@ mod tests {
         assert!(route_open(&shared, None, &uri("a.mp4")).is_some_and(|s| s.label == idle.label));
         assert!(route_open(&shared, None, &uri("b.mp4")).is_none());
         // Once its open has run, it's busy playing, and the claim is gone.
-        idle.add_routed(uri("a.mp4"), &[]).unwrap();
+        idle.add_routed(uri("a.mp4"), Play::Any, &[]).unwrap();
         assert!(!idle.claimed.load(Ordering::Acquire));
         assert!(idle.is_busy());
         // A window still waiting for its video view counts as busy too.

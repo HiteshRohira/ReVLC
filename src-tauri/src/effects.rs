@@ -232,6 +232,11 @@ impl Transform {
             Self::AntiTranspose => "antitranspose",
         })
     }
+
+    /// Whether it lays the picture on its side, so a wide one gets tall.
+    pub fn sideways(self) -> bool {
+        matches!(self, Self::Rotate90 | Self::Rotate270 | Self::Transpose | Self::AntiTranspose)
+    }
 }
 
 /// A setting of a VLC filter. For video filters `key` is the filter's own
