@@ -106,7 +106,7 @@ impl History {
     pub fn load(data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         let file = data_dir.join("history.json");
         let mut damaged = None;
-        let entries = match std::fs::read(&file).map(|bytes| serde_json::from_slice(&bytes)) {
+        let mut entries: Vec<Entry> = match std::fs::read(&file).map(|bytes| serde_json::from_slice(&bytes)) {
             Ok(Ok(entries)) => entries,
             // Unreadable: keep it aside rather than overwrite it with an empty history.
             Ok(Err(e)) => {
@@ -117,6 +117,12 @@ impl History {
             }
             Err(_) => Vec::new(),
         };
+        // Up to 0.2.16 a disc was listed under its address.
+        for entry in &mut entries {
+            if let Some(name) = crate::disc::name_of(&entry.title) {
+                entry.title = name;
+            }
+        }
         let thumbs = cache_dir.join("thumbs");
         let _ = std::fs::create_dir_all(&thumbs);
         let _ = std::fs::create_dir_all(&data_dir);

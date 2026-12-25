@@ -54,6 +54,9 @@ pub struct Playlist {
 
 /// A readable title for a path or URL until the media reports its own.
 pub fn title_for(uri: &str) -> String {
+    if let Some(name) = crate::disc::name_of(uri) {
+        return name;
+    }
     let trimmed = uri.trim_end_matches('/');
     let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let last = last.split(['?', '#']).next().unwrap_or(last);

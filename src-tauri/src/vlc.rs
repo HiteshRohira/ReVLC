@@ -1585,7 +1585,7 @@ impl VlcEngine {
             }
             let title = CStr::from_ptr(raw).to_string_lossy().into_owned();
             (self.api.libvlc_free)(raw as *mut c_void);
-            Some(title).filter(|t| !t.trim().is_empty())
+            Some(crate::disc::name_of(&title).unwrap_or(title)).filter(|t| !t.trim().is_empty())
         }
     }
 }
