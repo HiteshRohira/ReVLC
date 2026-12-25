@@ -178,9 +178,9 @@
       <SubtitleForm mode="key" account={at.start.account} ondone={changed} />
     {:else if at.start}
       <form class="query" role="search" onsubmit={submit}>
-        <input class="title" type="text" bind:this={titleInput} bind:value={at.title} aria-label="Title" placeholder="Film or show" spellcheck="false" autocomplete="off" />
-        <input class="n" type="text" inputmode="numeric" maxlength="4" bind:value={at.season} aria-label="Season" placeholder="Season" autocomplete="off" />
-        <input class="n" type="text" inputmode="numeric" maxlength="4" bind:value={at.episode} aria-label="Episode" placeholder="Episode" autocomplete="off" />
+        <label class="title">Title<input type="text" bind:this={titleInput} bind:value={at.title} placeholder="Film or show" spellcheck="false" autocomplete="off" /></label>
+        <label class="n">Season<input type="text" inputmode="numeric" maxlength="4" bind:value={at.season} autocomplete="off" /></label>
+        <label class="n">Episode<input type="text" inputmode="numeric" maxlength="4" bind:value={at.episode} autocomplete="off" /></label>
         <button class="btn primary" disabled={!at.title.trim()}><Search size={15} />Search</button>
       </form>
       <div class="languages" role="group" aria-label="Languages">
@@ -293,11 +293,19 @@
   }
   .query {
     display: flex;
+    align-items: flex-end;
     gap: 8px;
     padding: 4px 20px 0;
   }
+  .query label {
+    font-size: 12px;
+    color: var(--muted);
+  }
   .query input {
+    display: block;
     box-sizing: border-box;
+    width: 100%;
+    margin-top: 5px;
     height: 34px;
     padding: 0 10px;
     border-radius: 9px;
@@ -305,6 +313,7 @@
     background: rgb(0 0 0 / 0.3);
     color: var(--text);
     font: inherit;
+    font-size: 13px;
     outline: none;
     -webkit-user-select: text;
     user-select: text;
