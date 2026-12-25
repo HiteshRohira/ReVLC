@@ -14,20 +14,21 @@ set -euo pipefail
 VLC_VERSION="${VLC_VERSION:-3.0.24}"
 # Bump when the pruned plugin set changes so existing src-tauri/vlc trees are
 # copied from VLC again: a pruned tree can't get plugins back by itself.
-PRUNE_VERSION="4"
+PRUNE_VERSION="5"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/src-tauri/vlc"
 
 if [[ "$(uname -s)" == Linux ]]; then
   echo "Linux uses system libVLC 3. On Mint/Ubuntu, install:"
-  echo "  sudo apt install libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output"
+  echo "  sudo apt install libvlc5 libvlccore9 vlc-plugin-base vlc-plugin-video-output vlc-plugin-visualization"
   exit 0
 fi
 
 # Plugins ReVLC never uses: VLC's own UIs/controls, the VOD server and
-# Chromecast, audio visualisers, video wall splitters, and filters not exposed
+# Chromecast, video wall splitters, and filters not exposed
 # by effects.rs. All playback decoders/demuxers, effects.rs filters, subtitles/
-# teletext, discs, capture, network/UPnP/SAP/Bonjour/Lua and snapshots remain.
+# teletext, visualisers, discs, capture, network/UPnP/SAP/Bonjour/Lua and
+# snapshots remain.
 # Of stream output, only what converting, streaming and recording use stays
 # (KEEP_SOUT, and the encoders: x264, x265, twolame and those in the codec
 # plugins playback needs anyway).
@@ -39,8 +40,8 @@ PRUNE_NAMES=(
   x26410b t140 edummy
   # VOD server, Chromecast, exporting
   vod_rtsp demux_chromecast export demuxdump
-  # Visualisers, video splitters, remote OSD, addons/scrobbling/fingerprinting
-  goom visual projectm glspectrum wall clone panoramix remoteosd
+  # Video splitters, remote OSD, addons/scrobbling/fingerprinting
+  wall clone panoramix remoteosd
   addonsfsstorage addonsvorepository audioscrobbler fingerprinter
   blendbench flaschen yuv dynamicoverlay rss mosaic
   audiobargraph_v audiobargraph_a scene puzzle magnify erase alphamask
@@ -63,7 +64,7 @@ prune_plugins() {
   local ext="$1"
   local dir="$DEST/plugins"
   # Windows lays plugins out in category subdirectories; macOS keeps them flat.
-  rm -rf "$dir/gui" "$dir/visualization" "$dir/video_splitter"
+  rm -rf "$dir/gui" "$dir/video_splitter"
   local name
   local keep=()
   for name in "${KEEP_SOUT[@]}"; do
@@ -130,6 +131,9 @@ prepare_windows() {
   prune_plugins dll
   # Lua scripts (sites like Vimeo, playlist parsers) and HRTF data.
   cp -r "$src/lua" "$src/hrtfs" "$DEST/"
+  # Presets for projectM, where VLC looks for them; it comes with none.
+  mkdir -p "$DEST/visualization"
+  cp "$ROOT/assets/projectm/"*.milk "$DEST/visualization/"
   # A plugin cache makes libVLC start faster. libVLC checks each plugin's
   # modification time against it, and the NSIS installer keeps times only
   # to 2 seconds: a plugin copied in an odd second looks stale once

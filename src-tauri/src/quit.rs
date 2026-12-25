@@ -54,26 +54,60 @@ fn ask(app: &AppHandle, what: Vec<String>, go: &str, then: impl FnOnce(bool) + S
     let title = format!("{go} ReVLC?");
     let go = go.to_string();
     let shown = app.run_on_main_thread(move || {
-        // The first button is the one Return presses.
-        let mut dialog = rfd::AsyncMessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title(title)
-            .set_description(what.join("\n\n"))
-            .set_buttons(rfd::MessageButtons::OkCancelCustom("Keep Going".into(), go.clone()));
-        if let Some(window) = &window {
-            dialog = dialog.set_parent(window);
-        }
-        let answer = dialog.show();
-        std::thread::spawn(move || {
-            let answer = tauri::async_runtime::block_on(answer);
+        show(window.as_ref(), title, what.join("\n\n"), go, move |yes| {
             ASKING.store(false, Ordering::Release);
-            // Not when the box is only closed: that's another answer.
-            then(answer == rfd::MessageDialogResult::Custom(go));
+            then(yes);
         });
     });
     if shown.is_err() {
         ASKING.store(false, Ordering::Release);
     }
+}
+
+/// Shows the question on `window`, on the main thread, without waiting for
+/// the answer. Only the button `go` says yes; Return, Escape and closing the
+/// box keep going.
+#[cfg(not(target_os = "linux"))]
+fn show(window: Option<&tauri::Window>, title: String, what: String, go: String, then: impl FnOnce(bool) + Send + 'static) {
+    // The first button is the one Return presses.
+    let mut dialog = rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title(title)
+        .set_description(what)
+        .set_buttons(rfd::MessageButtons::OkCancelCustom("Keep Going".into(), go.clone()));
+    if let Some(window) = window {
+        dialog = dialog.set_parent(window);
+    }
+    let answer = dialog.show();
+    std::thread::spawn(move || {
+        let answer = tauri::async_runtime::block_on(answer);
+        // Not when the box is only closed: that's another answer.
+        then(answer == rfd::MessageDialogResult::Custom(go));
+    });
+}
+
+/// GTK's own: rfd's doesn't say there which of its named buttons was pressed,
+/// nor belong to a window.
+#[cfg(target_os = "linux")]
+fn show(window: Option<&tauri::Window>, title: String, what: String, go: String, then: impl FnOnce(bool) + Send + 'static) {
+    use gtk::prelude::*;
+    let parent = window.and_then(|w| w.gtk_window().ok());
+    let dialog = gtk::MessageDialog::new(parent.as_ref(), gtk::DialogFlags::MODAL, gtk::MessageType::Warning, gtk::ButtonsType::None, &title);
+    dialog.set_title(&title);
+    dialog.set_secondary_text(Some(&what));
+    dialog.add_button(&go, gtk::ResponseType::Accept);
+    dialog.add_button("Keep Going", gtk::ResponseType::Cancel);
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    let then = std::cell::Cell::new(Some(then));
+    dialog.connect_response(move |dialog, response| {
+        if let Some(then) = then.take() {
+            // Off the main thread, as on the other systems.
+            std::thread::spawn(move || then(response == gtk::ResponseType::Accept));
+        }
+        // SAFETY: nothing else has the dialog, and this is its last event.
+        unsafe { dialog.destroy() };
+    });
+    dialog.show_all();
 }
 
 /// What `leaving` ("Quitting") would interrupt.
