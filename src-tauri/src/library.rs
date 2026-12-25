@@ -32,7 +32,7 @@ const MAX_FILES: usize = 10_000;
 const MAX_ENTRIES: usize = 200_000;
 const MAX_DEPTH: usize = 8;
 
-fn has_ext(path: &Path, exts: &[&str]) -> bool {
+pub(crate) fn has_ext(path: &Path, exts: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))

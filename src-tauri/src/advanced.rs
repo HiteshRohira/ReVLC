@@ -547,7 +547,7 @@ fn rule(name: &str) -> Rule {
     }
     match name {
         "snapshot-path" | "video-on-top" | "fullscreen" => return Elsewhere(Place::Video),
-        "vbi-opaque" => return Elsewhere(Place::Player),
+        "vbi-opaque" | "audio-visual" | "effect-list" => return Elsewhere(Place::Player),
         "brightness" | "contrast" | "hue" | "saturation" | "gamma" | "blur-factor" | "transform-type" | "rotate-angle" | "equalizer-preset" | "equalizer-bands" | "equalizer-preamp"
         | "marq-marquee" | "marq-position" | "marq-opacity" | "marq-color" | "marq-size" | "marq-timeout" | "logo-file" | "logo-opacity" | "logo-position" => {
             return Elsewhere(Place::Effects);

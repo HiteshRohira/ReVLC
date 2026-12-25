@@ -62,6 +62,7 @@ mod system_windows;
 #[cfg(windows)]
 mod webview_windows;
 mod updater;
+mod visualisation;
 mod vlc;
 mod webcache;
 
@@ -106,6 +107,8 @@ trait UiEvents: Send + Sync {
     fn exit(&self, code: i32);
     /// Hints the platform webview to enter or leave low-memory mode (Windows WebView2).
     fn set_window_memory_low(&self, _label: &str, _low: bool) {}
+    /// Another visualisation was chosen, for the menu bar's check mark.
+    fn visualisation_changed(&self, _chosen: visualisation::Visualisation) {}
 }
 
 impl UiEvents for AppHandle {
@@ -124,6 +127,11 @@ impl UiEvents for AppHandle {
     #[cfg(windows)]
     fn set_window_memory_low(&self, label: &str, low: bool) {
         webview_windows::set_label_memory_low(self, label, low);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn visualisation_changed(&self, chosen: visualisation::Visualisation) {
+        visualisation::menu_bar::sync(self, chosen);
     }
 }
 
@@ -549,6 +557,8 @@ struct PlayerState {
     length: i64,
     seekable: bool,
     has_video: bool,
+    /// A visualisation is showing, for something without video.
+    visualising: bool,
     rate: f32,
     volume: i32,
     muted: bool,
@@ -948,6 +958,7 @@ impl Session {
             length: e.length(),
             seekable: e.seekable(),
             has_video: e.has_video(),
+            visualising: e.visualising(),
             rate: e.rate(),
             volume: self.chosen_volume.load(Ordering::Relaxed),
             muted: e.muted(),
@@ -1454,6 +1465,11 @@ impl Shared {
             .collect();
         telemetry::set_enabled(settings.analytics);
         *self.settings() = settings.clone();
+        if settings.visualisation != previous.visualisation {
+            self.ui.visualisation_changed(settings.visualisation);
+            // Paused players report nothing by themselves.
+            self.sessions().iter().for_each(|s| s.emit_state());
+        }
         self.emit("settings://changed", settings);
         for session in reopen {
             thread::spawn(move || session.reload());
@@ -2382,6 +2398,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             core.emit_tracks();
         }
 
+        core.engine.update_visualisation();
+
         // Time and buffering progress arrive many times a second; throttle
         // them, but always send the moment buffering finishes.
         let minor = events.iter().all(|&e| e == EventKind::TimeChanged || e == EventKind::Buffering)
@@ -3157,6 +3175,13 @@ static MENU_INSTALLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static LAST_MENU_KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
+/// For the check mark in the menu bar. "Off" until the settings are loaded;
+/// the page has the menu bar built again after that.
+#[cfg(target_os = "macos")]
+fn chosen_visualisation(app: &AppHandle) -> visualisation::Visualisation {
+    shared_of(app).map(|shared| shared.settings().visualisation).unwrap_or_default()
+}
+
 /// Rebuilds the menu bar with the current shortcut bindings.
 #[tauri::command]
 fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
@@ -3173,7 +3198,7 @@ fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
         {
             return Ok(());
         }
-        let menu = menu::build(&app, &keys).map_err(|e| e.to_string())?;
+        let menu = menu::build(&app, &keys, chosen_visualisation(&app)).map_err(|e| e.to_string())?;
         app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())?;
         *LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
         MENU_INSTALLED.store(true, Ordering::Release);
@@ -3234,7 +3259,22 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
                 app.exit(0);
             }
         }
-        _ => return false,
+        _ => {
+            let Some(chosen) = visualisation::menu_bar::choice(id) else { return false };
+            // Off the main thread: it writes the settings file.
+            let app = app.clone();
+            thread::spawn(move || {
+                let Some(shared) = shared_of(&app) else { return };
+                let settings = Settings { visualisation: chosen, ..shared.settings().clone() };
+                if let Err(e) = shared.set_settings(settings)
+                    && let Some(session) = shared.target_session()
+                {
+                    session.notice("error", e);
+                }
+                // The click flipped the item's own check mark, even with nothing to change.
+                shared.ui.visualisation_changed(shared.settings().visualisation);
+            });
+        }
     }
     true
 }
@@ -4993,7 +5033,7 @@ fn schedule_macos_menu_fallback(app_handle: AppHandle) {
             .into_iter()
             .map(|(a, k)| (a.to_string(), k.to_string()))
             .collect();
-            if let Ok(menu) = menu::build(&app_inner, &keys) {
+            if let Ok(menu) = menu::build(&app_inner, &keys, chosen_visualisation(&app_inner)) {
                 let _ = app_inner.set_menu(menu);
                 MENU_INSTALLED.store(true, Ordering::Release);
             }
@@ -5966,6 +6006,7 @@ pub fn run() {
             updater::update_install,
             updater::update_restart,
             snapshot,
+            visualisation::visualisations,
             perf_mark,
             scrub_prepare,
             scrub_focus,
