@@ -5,6 +5,7 @@
 pub mod files;
 pub mod profiles;
 pub mod sout;
+pub mod source;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +64,9 @@ impl Source {
                 if !item.trusted {
                     item.options.clear();
                 }
+                // The user's own are for watching it, apart from what it
+                // takes to read it at all.
+                item.options.extend(item.user_options.drain(..).filter(|o| source::needed(o)));
                 Ok(vec![item])
             }
             Self::Disc { disc, path, title } => {
@@ -200,9 +204,10 @@ impl Drop for Part {
 /// Options every player that only feeds a chain needs, whatever the user's
 /// settings are for playing.
 pub fn job_options() -> Vec<String> {
+    let mut options = crate::advanced::defaults_for_job(source::reaches);
     // Hardware decoders hand over pictures that encoders and filters can't
     // read. Subtitles are only what was asked for, not a file next to it.
-    let mut options = vec![":avcodec-hw=none".to_string(), ":no-sub-autodetect-file".to_string()];
+    options.extend([":avcodec-hw=none".to_string(), ":no-sub-autodetect-file".to_string()]);
     if cfg!(target_os = "macos") {
         options.push(":no-videotoolbox".into());
     }
@@ -261,8 +266,8 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     let shape = source.and_then(|tracks| tracks.iter().find(|t| t.kind == "video"));
     let fitted = shape.map_or_else(|| profile.clone(), |shape| profile.clone().fitted(shape));
     let modules: Vec<Module> = fitted.transcode().into_iter().chain([output]).collect();
-    let mut options = item.options.clone();
-    options.extend(job_options());
+    let mut options = job_options();
+    options.extend(item.options.iter().cloned());
     options.extend(direct(&item.uri));
     let track = match &work.subtitle {
         Some(Subtitle::Track(n)) => Some(*n),
@@ -275,7 +280,7 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     options.extend(profile.track_options(work.all_audio, track));
     options.push(sout::option(&modules));
 
-    engine.open(&item.uri, &options, true)?;
+    engine.open(&item.uri, &options, true, &[])?;
     let mut reached = 0;
     let mut full = false;
     let ended = loop {
@@ -599,8 +604,10 @@ pub struct Inspected {
 
 fn current_item(player: &Player) -> Option<Item> {
     let session = player.core().ok()?;
-    let playlist = session.playlist();
-    playlist.items.get(playlist.current?).cloned()
+    let mut item = session.current_item()?;
+    // With those remembered for this video.
+    item.user_options = session.user_options(&item);
+    Some(item)
 }
 
 /// What `source` holds, for picking subtitles.

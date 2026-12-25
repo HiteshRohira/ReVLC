@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn quality_tracks_ttff_seeks_stalls_and_watch_time_with_mock_engine() {
         let engine = crate::engine::mock::MockEngine::default();
-        engine.open("/Movies/clip.mp4", &[], true).unwrap();
+        engine.open("/Movies/clip.mp4", &[], true, &[]).unwrap();
         let generation = engine.generation();
         let (mut q, log) = recorder();
         q.opened(
