@@ -100,13 +100,14 @@ vlc.libvlc_release(ctypes.c_void_p(inst))
   [[ -f "$DEST/plugins/plugins.dat" ]] || { echo "libVLC did not write plugins.dat" >&2; exit 1; }
 }
 
-if [[ $# -eq 0 && "$(cat "$DEST/VERSION" 2>/dev/null)" == "$VLC_VERSION" &&
-  "$(cat "$DEST/PRUNE_VERSION" 2>/dev/null)" == "$PRUNE_VERSION" ]]; then
-  if [[ "$(uname -s)" == Darwin && ! -f "$DEST/plugins/plugins.dat" ]]; then
-    make_plugin_cache_macos
+if [[ $# -eq 0 && "$(cat "$DEST/VERSION" 2>/dev/null)" == "$VLC_VERSION" ]]; then
+  if [[ "$(cat "$DEST/PRUNE_VERSION" 2>/dev/null)" == "$PRUNE_VERSION" ]]; then
+    if [[ "$(uname -s)" == Darwin && ! -f "$DEST/plugins/plugins.dat" ]]; then
+      make_plugin_cache_macos
+    fi
+    echo "libVLC $VLC_VERSION is already in $DEST"
+    exit 0
   fi
-  echo "libVLC $VLC_VERSION is already in $DEST"
-  exit 0
 fi
 
 prepare_windows() {
