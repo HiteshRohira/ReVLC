@@ -78,7 +78,8 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Logo and marquee overlays
 - [x] Video track selection
 - [x] Always on top
-- [ ] Mini player, picture-in-picture. macOS's built-in picture-in-picture needs us to pass it video frames ourselves instead of letting libVLC draw into the window, which costs performance. A mini player is simpler and comes first.
+- [x] Mini player: the window made small, always on top and drawn to the corners of the screen (VLC has only its minimal interface)
+- [ ] System picture-in-picture. macOS's built-in picture-in-picture needs us to pass it video frames ourselves instead of letting libVLC draw into the window, which costs performance.
 - [ ] HDR shown as HDR on XDR displays (see plan M2). libVLC 3 appears to convert HDR to SDR on macOS, so this probably needs libVLC 4.
 
 ## Convert, stream and record
@@ -99,7 +100,8 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Configurable shortcuts
 - [x] macOS menu bar (File, Playback, Audio, Video, Subtitles, Window, Help)
 - [ ] Mouse wheel and gesture actions
-- [ ] Media keys and the macOS Now Playing widget
+- [x] Media keys and the system's player controls on macOS (Now Playing) and Windows (media flyout), with title, artist and cover, also in the background
+- [ ] The same on Linux (MPRIS)
 - [ ] Web interface and remote control
 - [x] Command-line options
 

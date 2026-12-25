@@ -24,7 +24,9 @@ mod machine;
 mod menu;
 mod messages;
 mod meta;
+mod mini_player;
 mod network;
+mod now_playing;
 mod perf;
 mod playlist;
 mod playlist_file;
@@ -642,6 +644,7 @@ impl Session {
         }
         self.save_progress(false);
         self.quality().close(why);
+        now_playing::closed(&self.label);
     }
 
     /// Ends the window's player: stops it, its previews and its sleep timer,
@@ -961,7 +964,9 @@ impl Session {
     }
 
     fn emit_state(&self) {
-        self.emit("player://state", self.state());
+        let state = self.state();
+        now_playing::changed(self, &state);
+        self.emit("player://state", state);
     }
 
     fn emit_tracks(&self) {
@@ -987,6 +992,10 @@ impl Session {
     fn emit_playlist(&self) {
         let playlist = self.playlist().clone();
         self.emit("player://playlist", playlist);
+        // Whether there's a next item, which no event tells while it's paused.
+        if self.engine.state() == State::Paused {
+            now_playing::changed(self, &self.state());
+        }
     }
 
     fn notice(&self, kind: &'static str, text: impl Into<String>) {
@@ -5762,6 +5771,7 @@ fn fail_to_start(error: &dyn std::fmt::Display) -> ! {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     perf::init();
+    now_playing::name_app();
     #[cfg(target_os = "linux")]
     surface_linux::init();
     let (boot_rx, preload_handle) = match spawn_preload() {
@@ -5842,6 +5852,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            mini_player::on_window_event(window, event);
             if matches!(event, WindowEvent::Destroyed) {
                 menu_not_ready(window.label());
                 MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(l, _)| l != window.label());
@@ -6013,6 +6024,10 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            mini_player::mini_enter,
+            mini_player::mini_exit,
+            mini_player::mini_fit,
+            mini_player::mini_card,
             messages::messages_read,
             messages::messages_close,
             messages::messages_clear,
@@ -6034,6 +6049,7 @@ pub fn run() {
     {
         Ok(app) => {
             sp_build.end();
+            now_playing::start(app.handle());
             app
         }
         Err(e) => fail_to_start(&e),

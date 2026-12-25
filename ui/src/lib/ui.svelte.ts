@@ -18,6 +18,8 @@ export const ui = $state({
   helpOpen: false,
   settingsOpen: false,
   fullscreen: false,
+  /** This window is the mini player now (see mini.svelte.ts). */
+  mini: false,
   /** The sidebar section on show. Kept here so it's still there after playback. */
   homeView: "home" as HomeView,
   /** Goes up when Podcasts is picked in the sidebar while it's on show: back to its list. */
