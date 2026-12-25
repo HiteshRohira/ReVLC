@@ -13,6 +13,8 @@ export interface PlayerState {
   length: number;
   seekable: boolean;
   hasVideo: boolean;
+  /** A visualisation is showing, for something without video. */
+  visualising: boolean;
   rate: number;
   volume: number;
   muted: boolean;
@@ -423,6 +425,7 @@ class Player {
     length: 0,
     seekable: false,
     hasVideo: false,
+    visualising: false,
     rate: 1,
     volume: 100,
     muted: false,
@@ -441,8 +444,10 @@ class Player {
    *  video output while it switches, which shouldn't flash the audio screen. */
   switchingVideo = $state(false);
   #switchTimer?: ReturnType<typeof setTimeout>;
+  /** Whether what's playing has a picture of its own. */
+  hasPicture = $derived(this.state.hasVideo || (this.switchingVideo && this.state.state !== "stopped"));
   /** Whether to show the picture rather than the audio screen. */
-  showsVideo = $derived(this.state.hasVideo || (this.switchingVideo && this.state.state !== "stopped"));
+  showsVideo = $derived(this.hasPicture || this.state.visualising);
   effects = $state<Effects>(structuredClone(DEFAULT_EFFECTS));
   /** The settings remembered for what's playing. */
   kept = $state<Kept>({ available: false, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null });
@@ -484,8 +489,8 @@ class Player {
   notices = $state<Notice[]>([]);
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
-  /** The picture can be dragged. Not while there's none, as with music. */
-  pannable = $derived(this.showsVideo && this.picture.pannable);
+  /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
+  pannable = $derived(this.hasPicture && this.picture.pannable);
   zoomText = $derived(
     Math.abs(this.picture.magnify - 1) < 0.001
       ? (ZOOMS.find(([z]) => z === this.effects.zoom)?.[1] ?? "Fit to window")
@@ -716,7 +721,8 @@ class Player {
   addToPlaylist = (id: string, uris: string[]) => this.#playlists("playlists_add", { id, uris });
   removeFromPlaylist = (id: string, index: number, uri: string) => this.#playlists("playlists_remove_item", { id, index, uri });
   /** Plays a saved playlist from one of its items; it takes the queue's place. */
-  playPlaylist = (id: string, index = 0) => this.#call("playlists_play", { id, index });
+  /** Plays a saved playlist from the item picked, or all of it: with shuffle on that starts anywhere. */
+  playPlaylist = (id: string, index?: number) => this.#call("playlists_play", { id, index });
 
   async loadStations() {
     try {

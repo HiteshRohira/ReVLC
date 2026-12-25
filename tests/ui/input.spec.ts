@@ -125,6 +125,23 @@ test("with music on, a drag doesn't move the last video's zoomed picture", async
   await expect(page.locator(".app")).not.toHaveClass(/pannable/);
   await drag(page, [[600, 100], [500, 150]]);
   expect(await calls(page, "pan_picture")).toHaveLength(0);
+
+  await pauseWait(page);
+  const toggled = (await calls(page, "toggle_pause")).length;
+
+  // Nor over a visualisation, where a drag is a gesture. The wheel and a click work.
+  await page.evaluate(() => (window.__mock.setState({ visualising: true }), window.__mock.setSettings({ gestures: true })));
+  await expect(page.locator(".audio")).toHaveCount(0);
+  await expect(page.locator(".app")).not.toHaveClass(/pannable/);
+  await drag(page, [[600, 300], [400, 300]]);
+  await expect.poll(() => calls(page, "seek_by")).toEqual([{ deltaMs: -5_000 }]);
+  expect(await calls(page, "pan_picture")).toHaveLength(0);
+  await scroll(page, null, 0, -notch());
+  await expect.poll(() => last(page, "set_volume")).toEqual({ volume: 105 });
+  await pauseWait(page);
+  expect(await calls(page, "toggle_pause")).toHaveLength(toggled);
+  await page.mouse.click(600, 300);
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(toggled + 1);
 });
 
 test("zooming in lets the picture be dragged, without pausing it", async ({ page }) => {

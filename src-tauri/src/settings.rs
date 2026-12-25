@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::visualisation::Visualisation;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Resume {
@@ -91,6 +93,8 @@ pub struct Settings {
     pub time_stretch: bool,
     pub replay_gain: String,
     pub spdif: bool,
+    /// Drawn while something without video plays.
+    pub visualisation: Visualisation,
 
     // Subtitles & OSD
     /// `None` means "use the system languages".
@@ -161,6 +165,7 @@ impl Default for Settings {
             time_stretch: true,
             replay_gain: "none".into(),
             spdif: false,
+            visualisation: Visualisation::Off,
 
             subtitle_language: None,
             sub_autodetect: true,

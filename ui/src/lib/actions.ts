@@ -4,6 +4,7 @@ import { player, ASPECT_RATIOS, CROPS, PLAYLIST_EXTENSIONS, SUBTITLE_EXTENSIONS 
 import { ui } from "./ui.svelte";
 import { isMac, isWindows } from "./platform";
 import { toggleMini } from "./mini.svelte";
+import { cycleVisualisation } from "./visualisation.svelte";
 
 /** App-level operations the actions need (provided by the main window). */
 export interface Host {
@@ -78,6 +79,7 @@ export const ACTIONS: Action[] = [
   },
   { id: "cycleAudio", label: "Next audio track", group: "Audio", keys: "B", run: () => player.cycle("audio") },
   { id: "cycleStereo", label: "Next stereo mode", group: "Audio", keys: "", run: () => player.cycleStereoMode() },
+  { id: "cycleVisualisation", label: "Next visualisation", group: "Audio", keys: "", run: () => cycleVisualisation() },
   { id: "audioDelayUp", label: "Increase audio delay", group: "Audio", keys: "K", run: () => player.setAudioDelay(s().audioDelay + 50) },
   { id: "audioDelayDown", label: "Decrease audio delay", group: "Audio", keys: "J", run: () => player.setAudioDelay(s().audioDelay - 50) },
 
