@@ -27,6 +27,8 @@
   // pointer, so the app says when it comes and goes (never on other
   // systems). It can't tell when it rests, so the controls stay.
   let watched = $state(false);
+  // It has the last word: a move can still come in after the pointer left.
+  let gone = false;
   let inFront = $state(document.hasFocus());
   let keyboard = $state(false);
   /** Where the seek line is being dragged to. */
@@ -35,6 +37,9 @@
 
   const hideCursor = $derived(over && !shown && player.playing && player.showsVideo);
 
+  function here() {
+    if (!gone) over = true;
+  }
   function leave() {
     over = false;
     onControl = false;
@@ -47,7 +52,9 @@
   onMount(() => {
     const off = listenHere<boolean>("mini://hover", ({ payload }) => {
       watched = payload;
-      if (!payload) leave();
+      gone = !payload;
+      if (gone) leave();
+      else here();
     });
     return () => off.then((f) => f());
   });
@@ -91,7 +98,7 @@
     pressedAt = e.button === 0 && !(e.target as Element).closest("button, input") ? { x: e.clientX, y: e.clientY } : null;
   }
   function onMove(e: PointerEvent) {
-    over = true;
+    here();
     if (!pressedAt || !(e.buttons & 1) || Math.hypot(e.clientX - pressedAt.x, e.clientY - pressedAt.y) < DRAG_PX) return;
     pressedAt = null;
     dragged = true;
@@ -108,7 +115,7 @@
 </script>
 
 <svelte:window onfocus={() => (inFront = true)} onblur={() => (inFront = false)} />
-<svelte:document onpointerleave={leave} onpointerenter={() => (over = true)} />
+<svelte:document onpointerleave={leave} onpointerenter={here} />
 
 <!-- The keyboard has the same: Space, Escape. -->
 <div class="mini" class:shown class:hide-cursor={hideCursor} role="presentation" onpointerdown={onDown} onpointermove={onMove}

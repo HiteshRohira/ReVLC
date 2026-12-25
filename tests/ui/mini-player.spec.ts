@@ -42,6 +42,13 @@ test("the mini player opens, works, and gives the window back", async ({ page })
   await page.waitForTimeout(300);
   expect(await calls(page, "toggle_pause")).toHaveLength(paused);
 
+  // A move that comes in after the pointer has left doesn't bring the controls back.
+  await page.evaluate(() => window.__mock.emit("mini://hover", false));
+  await page.mouse.move(60, 60);
+  await expect(mini).toHaveCSS("opacity", "0");
+  await page.evaluate(() => window.__mock.emit("mini://hover", true));
+  await expect(mini).toHaveCSS("opacity", "1");
+
   // Without a picture it shows what the music is.
   await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
   await expect(page.getByText("Teardrop")).toBeVisible();
