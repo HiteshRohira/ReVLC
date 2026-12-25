@@ -88,7 +88,7 @@
     gap: 4px;
     border-radius: 9px;
   }
-  /* In a VirtualList every row is as tall, whatever its text (an emoji's font is taller). */
+  /* VirtualList's default rows are all as tall, whatever their text (an emoji's font is taller). */
   .page :global(.rows.even .row) {
     box-sizing: border-box;
     height: 34px;

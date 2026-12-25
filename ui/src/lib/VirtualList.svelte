@@ -4,20 +4,21 @@
   let {
     items,
     keyOf,
-    rowHeight = 35,
+    rowHeight: given,
     threshold = 40,
     ariaLabel,
     children,
   }: {
     items: T[];
     keyOf: (item: T, index: number) => string;
-    /** From one row to the next, in px. The default is for `.row`, which Page gives that height in here. */
+    /** From one row to the next, in px. Left out, Page gives each `.row` the default height. */
     rowHeight?: number;
     threshold?: number;
     ariaLabel?: string;
     children: Snippet<[T, number]>;
   } = $props();
 
+  const rowHeight = $derived(given ?? 35);
   let listEl = $state<HTMLElement>();
   // Signed offsets of the scroll viewport relative to this list's top edge.
   let visibleTop = $state(0);
@@ -70,7 +71,8 @@
 </script>
 
 <ol
-  class="rows even"
+  class="rows"
+  class:even={given === undefined}
   bind:this={listEl}
   aria-label={ariaLabel}
   style:padding-top={padTop ? `${padTop}px` : undefined}
