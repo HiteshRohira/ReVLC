@@ -69,6 +69,7 @@ export const MENUS: MenuDef[] = [
       SEP,
       ["cycleAudio", "Next Audio Track"],
       ["cycleStereo", "Next Stereo Mode"],
+      ["cycleVisualisation", "Next Visualisation"],
       ["audioDelayUp", "Increase Audio Delay"],
       ["audioDelayDown", "Decrease Audio Delay"],
     ],

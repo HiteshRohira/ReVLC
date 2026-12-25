@@ -20,6 +20,7 @@ use crate::disc::{self, DiscKind};
 use crate::engine::{Engine, State, TrackInfo};
 use crate::playlist::{Item, title_for};
 use crate::settings::Settings;
+use crate::visualisation::Visualisation;
 use crate::{Player, Res, Shared, store};
 use profiles::{Container, ContainerInfo, Mode, Named, Profile, VideoCodec};
 use sout::Module;
@@ -223,7 +224,7 @@ pub fn job_options() -> Vec<String> {
 /// a lock taken in the expression that runs the job is held until it ends.
 pub fn job_settings(shared: &Shared) -> Settings {
     let settings = shared.settings().clone();
-    Settings { hardware_decoding: false, show_title: false, ..settings }
+    Settings { hardware_decoding: false, show_title: false, visualisation: Visualisation::Off, ..settings }
 }
 
 /// libVLC's own requests rather than the web cache, which is for seeking.

@@ -63,7 +63,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Compressor, spatialiser, stereo widener, normalisation, pitch
 - [x] Stereo mode (left / right / reverse / mono)
 - [x] S/PDIF passthrough
-- [ ] Visualisations
+- [x] Visualisations: spectrometer, scope, spectrum, VU meter and Goom; on Windows also projectM and the 3D spectrum, which libVLC 3 can't draw inside another program's window elsewhere
 
 ## Video
 - [x] Aspect ratio override
