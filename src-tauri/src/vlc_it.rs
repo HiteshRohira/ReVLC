@@ -1031,7 +1031,7 @@ fn kinds(vlc: &Vlc, path: &Path) -> (i64, Vec<(&'static str, String)>) {
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_converts_and_draws_subtitles() {
     let (vlc, dir) = (load(&[]), odd_folder("convert"));
-    let mut work = job("h264-mp4", &dir);
+    let mut work = job("h264-aac-mp4", &dir);
     work.profile.video.subtitles = true;
     work.profile.video.width = 160;
     // More than the 250 pictures up to the encoder's second keyframe.
@@ -1043,7 +1043,7 @@ fn vlc_it_converts_and_draws_subtitles() {
     let (length, tracks) = kinds(&vlc, &done.output);
     assert!((5000..=6500).contains(&length), "{length} ms");
     assert_eq!(tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ["audio", "video"]);
-    assert_eq!(tracks[1].1, "h264");
+    assert_eq!((tracks[0].1.as_str(), tracks[1].1.as_str()), ("mp4a", "h264"));
     // White letters on black, in a picture half the size, from the start.
     let (player, frames) = video_player();
     let mut mov = work.clone();
