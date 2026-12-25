@@ -7,7 +7,7 @@ use std::ffi::{CStr, CString, c_char, c_float, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -403,6 +403,8 @@ fn teletext_ids(text: &[(i32, bool)], listed: &[i32]) -> Vec<i32> {
 struct CoreApi {
     put_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64),
     put_psz: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+    /// var_Inherit, for a string, which the caller frees.
+    inherit_psz: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_char) -> c_int,
     /// var_Type, var_Create and var_SetChecked. vlc_value_t is an 8-byte
     /// union passed by value, which the C ABIs pass like an i64.
     var_type: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
@@ -603,6 +605,9 @@ pub struct VlcEngine {
     buffering: Arc<AtomicU32>,
     /// Another file plays along with this one (":input-slave").
     along: AtomicBool,
+    /// This one's title, once it's been read by itself: libVLC reports the
+    /// other file's for both.
+    title_alone: Mutex<Arc<OnceLock<String>>>,
     /// Bumped whenever this player gets new media, and sent with each event,
     /// so a late event from the previous media can be told apart. Bumped once
     /// the previous media has stopped: libVLC sends events from the input's
@@ -773,6 +778,7 @@ impl VlcEngine {
                 chains: Mutex::new(["video-filter", "audio-filter"].map(|o| (o, SetChain { own: String::new(), full: options::with_base_chain(o, "") })).into()),
                 buffering: Arc::default(),
                 along: AtomicBool::new(false),
+                title_alone: Mutex::default(),
                 generation: Arc::default(),
                 subscription: AtomicPtr::new(std::ptr::null_mut()),
                 record_slot: std::sync::OnceLock::new(),
@@ -894,6 +900,7 @@ impl Instance {
             CoreApi {
                 put_int: *core_lib.get(b"config_PutInt\0").map_err(missing)?,
                 put_psz: *core_lib.get(b"config_PutPsz\0").map_err(missing)?,
+                inherit_psz: *core_lib.get(b"var_Inherit\0").map_err(missing)?,
                 var_type: *core_lib.get(b"var_Type\0").map_err(missing)?,
                 var_create: *core_lib.get(b"var_Create\0").map_err(missing)?,
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
@@ -1074,7 +1081,8 @@ impl VlcEngine {
                 let Some(kind) = event::to_kind(ty) else { return };
                 // libvlc_event_t: int type, void *p_obj, then the union, whose
                 // first member is `float new_cache` for Buffering and
-                // `libvlc_time_t new_time` for TimeChanged.
+                // `libvlc_time_t new_time` for TimeChanged; for EsSelected it's
+                // the track's type (0 audio, 1 video, 2 text) and its id, -1 for none.
                 let union = (ev as *const u8).add(2 * size_of::<*const c_void>());
                 let sub = &*(data as *const Subscription);
                 if ty == event::BUFFERING {
@@ -1087,6 +1095,10 @@ impl VlcEngine {
                         at: Instant::now(),
                         cache: f32::from_bits(sub.buffering.load(Ordering::Relaxed)),
                         time: if ty == event::TIME_CHANGED { *(union as *const i64) } else { -1 },
+                        plays: ty == event::ES_SELECTED && {
+                            let [track, id] = *(union as *const [c_int; 2]);
+                            matches!(track, 0 | 1) && id >= 0
+                        },
                     });
                 }
             }
@@ -1145,6 +1157,19 @@ impl VlcEngine {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Whether a file plays along with everything: "--input-slave" on the
+    /// command line, or VLC's setting, which can change at any time.
+    fn plays_all_along(&self) -> bool {
+        unsafe {
+            let mut file = std::ptr::null_mut();
+            // As libVLC looks it up for what it opens.
+            (self.core.inherit_psz)(self.mp.cast(), c"input-slave".as_ptr(), VAR_STRING, &mut file);
+            let set = !file.is_null() && *file != 0;
+            (self.api.libvlc_free)(file.cast());
+            set
+        }
+    }
+
     /// Opens a local path or a URL and starts playback. `options` are
     /// per-media libVLC options such as ":network-caching=1000"; unless
     /// `trusted`, libVLC ignores the unsafe ones (use for playlist files).
@@ -1152,7 +1177,11 @@ impl VlcEngine {
     /// after the others, so they win.
     pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
-        self.along.store(user_options.iter().any(|o| o.starts_with(":input-slave=")), Ordering::Relaxed);
+        // Before the flag, so the last one's title isn't taken for this one's.
+        let title = Arc::new(OnceLock::new());
+        *self.title_alone.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
+        let along = user_options.iter().any(|o| o.starts_with(":input-slave=")) || self.plays_all_along();
+        self.along.store(along, Ordering::Release);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
         let plain = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o));
@@ -1192,6 +1221,14 @@ impl VlcEngine {
             if result != 0 {
                 return Err(format!("could not play {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
+        }
+        if along && !uri.contains("://") {
+            let (instance, path) = (self.instance.clone(), uri.to_string());
+            std::thread::spawn(move || {
+                if let Some(t) = instance.parse(&path, 5000).ok().and_then(|meta| meta.title) {
+                    let _ = title.set(t);
+                }
+            });
         }
         Ok(())
     }
@@ -1625,6 +1662,9 @@ impl VlcEngine {
         unsafe { (self.api.libvlc_media_player_navigate)(self.mp, action as c_uint) }
     }
 
+}
+
+impl Instance {
     /// Reads a local file's tags, embedded artwork and duration. Blocks for
     /// up to `timeout_ms`; doesn't touch playback.
     pub fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
@@ -1703,9 +1743,16 @@ impl VlcEngine {
             result
         }
     }
+}
 
+impl VlcEngine {
     /// The title reported by the current media (e.g. a stream's title).
     pub fn media_title(&self) -> Option<String> {
+        // For what an address expands into too: libVLC plays the other file
+        // along with that as well.
+        if self.along.load(Ordering::Acquire) {
+            return self.title_alone.lock().unwrap_or_else(|e| e.into_inner()).get().cloned();
+        }
         unsafe {
             let media = (self.api.libvlc_media_player_get_media)(self.mp);
             if media.is_null() {
@@ -3362,7 +3409,7 @@ impl Engine for VlcEngine {
     }
 
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
-        VlcEngine::parse(self, path, timeout_ms)
+        Instance::parse(self, path, timeout_ms)
     }
 
     fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {

@@ -104,9 +104,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Cli {
             }
             _ if name.is_empty() || BLOCKED.contains(&name) => cli.ignored.push(arg),
             _ => {
-                // "--network-caching 3000": a number after an option is its value.
+                // "--network-caching 3000": a number after an option is its value,
+                // and so is the file after "--input-slave".
                 match inline {
-                    None if !negated && args.peek().is_some_and(|next| is_number(next)) => {
+                    None if !negated && args.peek().is_some_and(|next| is_number(next) || name == "input-slave") => {
                         let value = args.next().unwrap_or_default();
                         cli.vlc_args.push(format!("{arg}={value}"));
                     }
@@ -184,6 +185,8 @@ mod tests {
         assert_eq!(cli.vlc_args, ["--no-audio", "--network-caching=3000", "--deinterlace-mode=yadif", "--no-video-title-show"]);
         assert_eq!(cli.files, ["a.mkv"]);
         // A flag followed by a file keeps the file.
+        let cli = p(&["--input-slave", "a.mp3", "b.mkv"]);
+        assert_eq!((cli.vlc_args, cli.files), (vec!["--input-slave=a.mp3".to_string()], vec!["b.mkv".to_string()]));
         let cli = p(&["--no-spu", "b.mkv"]);
         assert_eq!((cli.vlc_args, cli.files), (vec!["--no-spu".to_string()], vec!["b.mkv".to_string()]));
     }

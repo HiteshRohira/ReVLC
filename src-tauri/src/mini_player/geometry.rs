@@ -73,6 +73,11 @@ impl Rect {
         w.max(0.0) * h.max(0.0)
     }
 
+    /// The same place and size, give or take the platform's rounding.
+    pub fn is_near(&self, other: &Rect) -> bool {
+        [self.x - other.x, self.y - other.y, self.w - other.w, self.h - other.h].iter().all(|d| d.abs() < 2.0)
+    }
+
     /// The same window at another size, with `corner` staying where it is.
     pub fn resized(&self, (w, h): (f64, f64), corner: Corner) -> Rect {
         Rect {
@@ -125,6 +130,34 @@ pub fn in_corner(corner: Corner, (w, h): (f64, f64), screen: &Screen) -> Rect {
         w,
         h,
     }
+}
+
+/// `spot`, or the nearest place to it, away from its corner, where a window
+/// of its size covers none of `others`. With no room for that, a step away
+/// from each of them, so all can be seen.
+pub fn beside(spot: Rect, corner: Corner, others: &[Rect], screen: &Screen) -> Rect {
+    let moved = |x: f64, y: f64| Rect {
+        x: if corner.right() { spot.x - x } else { spot.x + x },
+        y: if corner.bottom() { spot.y - y } else { spot.y + y },
+        ..spot
+    };
+    let fits = |r: &Rect| screen.area.overlap(r) >= r.w * r.h - 1.0;
+    let gap = MARGIN * screen.unit;
+    let columns = (0..).map(|n| moved(f64::from(n) * (spot.w + gap), 0.0)).take_while(fits);
+    let mut places = columns.flat_map(|c| (0..).map(move |n| Rect { y: moved(0.0, f64::from(n) * (spot.h + gap)).y, ..c }).take_while(fits));
+    if let Some(free) = places.find(|r| others.iter().all(|o| r.overlap(o) == 0.0)) {
+        return free;
+    }
+    // Further than a corner's pull, or it would end up in the corner after all.
+    let step = (REACH + 8.0) * screen.unit;
+    let mut steps = (0..).map(|n| moved(f64::from(n) * step, f64::from(n) * step)).take_while(fits);
+    steps.find(|r| others.iter().all(|o| (o.x - r.x).abs() >= step / 2.0 || (o.y - r.y).abs() >= step / 2.0)).unwrap_or(spot)
+}
+
+/// Whether the user can have given a window this size: at the most the mini
+/// player opens at, or beyond, it was maximised or the like, and shrunk to fit.
+pub fn chosen(rect: &Rect, screen: &Screen) -> bool {
+    rect.w < screen.area.w * MOST - 1.0 && rect.h < screen.area.h * MOST - 1.0
 }
 
 /// Where a window let go at `rect` ends up: pulled into a corner it's close
@@ -197,5 +230,41 @@ mod tests {
         assert_eq!(returned(&full, &screens, &LEFT), full);
         let back = returned(&full, &[LEFT], &LEFT);
         assert_eq!(LEFT.area.overlap(&back), back.w * back.h);
+    }
+
+    #[test]
+    fn a_size_it_was_forced_into_is_not_the_users() {
+        for screen in [&LEFT, &RIGHT] {
+            assert!(chosen(&in_corner(Corner::BottomRight, size(300.0, 16.0 / 9.0, screen), screen), screen));
+            // Maximised, and then given the picture's shape again.
+            assert!(!chosen(&screen.area, screen));
+            for aspect in [0.45, 9.0 / 16.0, 1.0, 16.0 / 9.0, 3.2] {
+                let (w, h) = size(5000.0, aspect, screen);
+                assert!(!chosen(&Rect { w, h, ..screen.area }, screen), "{aspect}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_one_does_not_cover_the_first() {
+        for screen in [LEFT, RIGHT] {
+            for corner in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
+                for side in [300.0, 5000.0] {
+                    let spot = in_corner(corner, size(side, 16.0 / 9.0, &screen), &screen);
+                    let mut open: Vec<Rect> = Vec::new();
+                    for n in 0..3 {
+                        let at = beside(spot, corner, &open, &screen);
+                        assert_eq!(at == spot, n == 0, "only the first is in the corner");
+                        assert_eq!(settled(&at, &[screen]).unwrap_or(at), at, "it stays there");
+                        assert!(screen.area.overlap(&at) >= at.w * at.h - 1.0, "{at:?} is on screen");
+                        if side < 1000.0 {
+                            assert!(open.iter().all(|o| at.overlap(o) == 0.0), "{at:?} is clear of {open:?}");
+                        }
+                        assert!(!open.contains(&at));
+                        open.push(at);
+                    }
+                }
+            }
+        }
     }
 }
