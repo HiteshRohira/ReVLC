@@ -6,6 +6,7 @@ import { ui } from "./ui.svelte";
 import { isMac, isWindows } from "./platform";
 import { toggleMini } from "./mini.svelte";
 import { cycleVisualisation } from "./visualisation.svelte";
+import { settings } from "./settings.svelte";
 
 /** App-level operations the actions need (provided by the main window). */
 export interface Host {
@@ -219,6 +220,20 @@ export function formatBinding(binding: string) {
   }
   return parts.map((p) => SYMBOLS[p] ?? p).join("") + (SYMBOLS[key] ?? key);
 }
+
+/** A button's hint: `label` with the key that does the same, if there is one. */
+export function withKey(label: string, id: string) {
+  const binding = settings.value?.shortcuts?.[id] ?? ACTION_BY_ID.get(id)?.keys;
+  return binding ? `${label} (${formatBinding(binding)})` : label;
+}
+
+/** The ⌘ keys of macOS's own menu commands, which come before any action's. */
+export const MENU_BAR_KEYS: Record<string, string> = isMac
+  ? {
+      "Cmd+,": "Settings", "Cmd+Q": "Quit ReVLC", "Cmd+W": "Close Window", "Cmd+M": "Minimise", "Cmd+H": "Hide ReVLC", "Alt+Cmd+H": "Hide Others",
+      "Cmd+Z": "Undo", "Shift+Cmd+Z": "Redo", "Cmd+X": "Cut", "Cmd+C": "Copy", "Cmd+V": "Paste", "Cmd+A": "Select All",
+    }
+  : {};
 
 /** Tells the menu bar which bindings to show as accelerators. */
 export function syncMenu(bindings: Record<string, string>) {

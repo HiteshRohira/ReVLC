@@ -28,7 +28,7 @@ impl From<Item> for Entry {
 
 impl From<Entry> for Item {
     fn from(entry: Entry) -> Self {
-        Self { uri: entry.uri, title: entry.title, options: entry.options, trusted: false, user_options: Vec::new() }
+        Self { uri: entry.uri, title: entry.title, options: entry.options, trusted: false, user_options: Vec::new(), stream: None }
     }
 }
 
@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn item(uri: &str) -> Item {
-        Item { uri: uri.into(), title: uri.into(), options: Vec::new(), trusted: false, user_options: Vec::new() }
+        Item { uri: uri.into(), title: uri.into(), options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None }
     }
 
     #[test]

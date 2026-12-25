@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { withKey } from "./actions";
   import { jobs } from "./jobs.svelte";
   import { formatTime } from "./player.svelte";
 
@@ -15,7 +16,7 @@
   const time = $derived(since === null ? null : formatTime(Math.max(0, now - since)));
 </script>
 
-<button class="badge tnum" class:mini class:waiting={time === null} data-tip={time === null ? "Recording begins in a moment, where the video allows it. Click to stop" : "Stop recording (Shift+R)"}
+<button class="badge tnum" class:mini class:waiting={time === null} data-tip={time === null ? "Recording begins in a moment, where the video allows it. Click to stop" : withKey("Stop recording", "record")}
   aria-label={time === null ? "Waiting to record. Stop" : `Recording, ${time}. Stop`} onclick={() => jobs.record()}><span></span>{time === null ? "Waiting…" : `REC ${time}`}</button>
 
 <style>

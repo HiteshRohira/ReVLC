@@ -184,6 +184,7 @@ const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
 const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
 const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
 const profiles = [
+  { id: "h264-aac-mp4", name: "Video - H.264 + AAC (MP4)", profile: { container: "mp4", video: videoSettings({}), audio: audioSettings({ codec: "aac", bitrate: 192, rate: 48_000 }) } },
   { id: "h264-mp4", name: "Video - H.264 + MP3 (MP4)", profile: { container: "mp4", video: videoSettings({}), audio: audioSettings({}) } },
   { id: "h264-ts", name: "Video - H.264 + MP3 (TS)", profile: { container: "ts", video: videoSettings({ bitrate: 800 }), audio: audioSettings({}) } },
   { id: "mp3", name: "Audio - MP3", profile: { container: "mp3", video: videoSettings({ mode: "off" }), audio: audioSettings({}) } },
@@ -238,6 +239,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   history_list: () => history,
   // Menu commands chosen before the page was ready: a test sets them with
   // an init script.
+  shortcut_recording: () => {},
   menu_ready: () => ((window as unknown as { __menuWaiting?: string[] }).__menuWaiting ?? []).splice(0),
   history_remove: (a) => {
     const i = history.findIndex((h) => h.uri === a.uri);
@@ -407,7 +409,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     const { target } = a.request as { target: Json };
     (a.begun as { onmessage: (id: number) => void }).onmessage(1);
     if (target.path === "/slow") return new Promise(() => {});
-    const stream = { id: 1, title: "Big Buck Bunny", method: target.method, state: "running", url: "http://192.168.1.20:8080/", local: "http://127.0.0.1:8080/", address: null, since: Date.now(), error: null };
+    const stream = { id: 1, title: "Big Buck Bunny", method: target.method, state: "running", url: "http://192.168.1.20:8080/", address: null, since: Date.now(), error: null };
     void push("stream://changed", [stream]);
     return stream;
   },
@@ -444,7 +446,7 @@ const NO_ANSWER = new Set([
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
   "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
-  "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
+  "stream_play", "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");

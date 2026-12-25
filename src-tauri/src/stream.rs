@@ -3,19 +3,19 @@
 //! libVLC player of its own, with no window or sound.
 
 use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::State as Managed;
+use tauri::{AppHandle, State as Managed};
 use tauri::ipc::Channel;
 
 use crate::convert::profiles::Profile;
 use crate::convert::sout::{self, Module};
 use crate::convert::{Source, Subtitle, current_item, direct, job_options, job_settings, stem};
 use crate::engine::{Engine, State};
-use crate::playlist::Item;
+use crate::playlist::{Item, percent_decode, title_for};
 use crate::{Player, Res, Shared, unix_ms};
 
 /// How long starting may take before the dialog stops waiting for it.
@@ -61,6 +61,8 @@ struct Plan {
     /// A port on this computer that gets a copy, to play it here too. Only
     /// for what's sent to an address: a served one is played like anyone else.
     copy: Option<u16>,
+    /// It's what's playing, already under the name the player shows.
+    named: bool,
 }
 
 impl Target {
@@ -84,7 +86,7 @@ impl Target {
                 return Err(format!("{address} isn't an address"));
             }
         }
-        Ok(Plan { method: self.method, address, port: self.port, path: url_path(&self.path), profile, copy: None })
+        Ok(Plan { method: self.method, address, port: self.port, path: url_path(&self.path), profile, copy: None, named: false })
     }
 }
 
@@ -154,6 +156,30 @@ fn lan_address() -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
+/// Takes the stream `id` out of every window that has it, as it's over.
+/// Only needed for the copy of one sent by RTP or UDP: nothing tells its
+/// player that no more will come, so it would wait for ever.
+fn close_here(shared: &Shared, id: u64) {
+    let its = |item: &Item| item.stream == Some(id);
+    for session in shared.sessions() {
+        // Without the transition lock, which a window can hold for a while.
+        if session.is_closing() || !session.playlist().items.iter().any(its) {
+            continue;
+        }
+        let _transition = session.transition();
+        if session.current_item().as_ref().is_some_and(its) {
+            session.stop_locked();
+        }
+        {
+            let mut queue = session.playlist();
+            while let Some(i) = queue.items.iter().position(its) {
+                queue.remove(i);
+            }
+        }
+        session.emit_playlist();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum StreamState {
@@ -171,9 +197,8 @@ pub struct StreamView {
     title: String,
     method: Method,
     state: StreamState,
-    /// Where others open it, and where this computer does.
+    /// Where others open it.
     url: String,
-    local: String,
     /// Who it's sent to, for RTP and UDP.
     address: Option<String>,
     /// When it started, in Unix ms.
@@ -183,6 +208,8 @@ pub struct StreamView {
 
 struct Stream {
     view: StreamView,
+    /// Where this computer opens it.
+    local: String,
     stop: bool,
 }
 
@@ -190,6 +217,8 @@ struct Stream {
 #[derive(Clone, Default)]
 pub struct Streams {
     inner: Arc<(Mutex<Vec<Stream>>, Condvar)>,
+    /// The app is quitting, and closes its players itself.
+    quitting: Arc<AtomicBool>,
 }
 
 impl Streams {
@@ -228,6 +257,7 @@ impl Streams {
 
     /// Stops them all as the app quits.
     pub fn end(&self) {
+        self.quitting.store(true, Ordering::Release);
         self.stop(|_| true);
         let _ = self.inner.1.wait_timeout_while(self.list(), Duration::from_secs(3), |list| !list.is_empty());
     }
@@ -244,10 +274,21 @@ impl Streams {
             Err(e) => (view.state, view.error) = (StreamState::Failed, Some(e)),
         });
         // Time for `start` to see how it ended, if it's still waiting.
-        self.stopping(id, Duration::from_millis(500));
+        let stopped = self.stopping(id, Duration::from_millis(500));
         self.list().retain(|s| s.view.id != id);
         self.inner.1.notify_all();
         shared.ui.emit_json("stream://changed", serde_json::json!(self.views()));
+
+        if plan.copy.is_some() {
+            if !stopped {
+                // What's still buffered here is the end of it.
+                let buffered = shared.settings().network_caching.clamp(0, 10_000) as u64;
+                std::thread::sleep(Duration::from_millis(buffered));
+            }
+            if !self.quitting.load(Ordering::Acquire) {
+                close_here(shared, id);
+            }
+        }
     }
 
     fn follow(&self, shared: &Shared, engine: &dyn Engine, id: u64, item: &Item, plan: &Plan, options: &[String]) -> Result<(), String> {
@@ -261,7 +302,13 @@ impl Streams {
                 State::Ended | State::Stopped => return Ok(()),
                 State::Playing if !running && engine.time() > 0 => {
                     running = true;
-                    self.update(shared, id, |view| view.state = StreamState::Running);
+                    // Its own title, as the player shows, not the end of its address.
+                    let end_of = |address: &str, title: &str| address.ends_with(title) || percent_decode(address).ends_with(title);
+                    let title = engine.media_title().filter(|t| !plan.named && !end_of(&item.uri, t));
+                    self.update(shared, id, |view| {
+                        view.state = StreamState::Running;
+                        view.title = title.unwrap_or_else(|| view.title.clone());
+                    });
                 }
                 _ => {}
             }
@@ -312,6 +359,7 @@ pub async fn stream_start(player: Player, streams: Managed<'_, Streams>, request
 fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut plan = request.target.check()?;
+    plan.named = matches!(request.source, Source::Current);
     let items = request.source.items(current)?;
     let item = items.into_iter().next().ok_or("Choose something to stream first")?;
     // libVLC only says the output failed, not why.
@@ -338,20 +386,21 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     options.extend(plan.profile.track_options(false, track));
 
     let host = lan_address().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)).to_string();
+    // Until its own title is known, unless that's from its file name too.
+    let title = if plan.named && item.title != title_for(&item.uri) { item.title.clone() } else { stem(&item) };
     let view = StreamView {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
-        title: stem(&item),
+        title,
         method: plan.method,
         state: StreamState::Starting,
         url: plan.url(&host),
-        local: plan.local_url(),
         address: (!plan.method.serves()).then(|| plan.address.clone()),
         since: unix_ms(),
         error: None,
     };
     let id = view.id;
     let mut last = view.clone();
-    streams.list().push(Stream { view, stop: false });
+    streams.list().push(Stream { view, local: plan.local_url(), stop: false });
     let _ = begun.send(id);
     shared.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
     {
@@ -379,6 +428,26 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
         }
         list = streams.inner.1.wait_timeout(list, left).unwrap_or_else(|e| e.into_inner()).0;
     }
+}
+
+/// Plays the stream `id` here, under its name. Where opened media plays,
+/// like [`crate::open_routed`].
+#[tauri::command]
+pub async fn stream_play(app: AppHandle, player: Player, streams: Managed<'_, Streams>, id: u64) -> Res {
+    let found = streams.list().iter().find(|s| s.view.id == id).map(|s| (s.local.clone(), s.view.title.clone()));
+    // Over already, which the list of streams shows.
+    let Some((uri, title)) = found else { return Ok(()) };
+    let item = Item { uri, title, options: Vec::new(), trusted: false, user_options: Vec::new(), stream: Some(id) };
+    let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
+    let open = move || match crate::route_open(&shared, Some(here), std::slice::from_ref(&item.uri)) {
+        Some(session) => {
+            let result = session.add_items(vec![item], true);
+            session.claimed.store(false, Ordering::Release);
+            result
+        }
+        None => crate::open_player(&app, &shared, crate::Launch::default())?.add_items(vec![item], true),
+    };
+    tauri::async_runtime::spawn_blocking(open).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
