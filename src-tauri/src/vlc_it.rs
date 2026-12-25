@@ -882,6 +882,14 @@ fn vlc_it_only_the_users_options_are_trusted() {
     assert_eq!(tracks(&[], &along), 2);
     // The film keeps its own name, not the other file's.
     assert_eq!(wait("the film's name", 5, || vlc.media_title()), "one-track.mp4");
+    // As it does with one given for everything (a command-line option or VLC's setting).
+    let all = load(&["--aout=dummy", "--vout=dummy", &format!("--input-slave={}", sound.to_str().unwrap())]);
+    all.open(film.to_str().unwrap(), &[], false, &[]).unwrap();
+    wait("both files' sound", 15, || (all.audio_tracks().iter().filter(|t| t.id >= 0).count() == 2).then_some(()));
+    // By now libVLC has the other file's.
+    wait("playback to go on", 15, || (all.time() > 500).then_some(()));
+    assert_eq!(wait("the film's name again", 5, || all.media_title()), "one-track.mp4");
+    drop(all);
     // Picked, it's heard too.
     let played = || vlc.stats().map_or(0, |s| s.played_abuffers);
     vlc.set_audio_track(vlc.audio_tracks().last().unwrap().id);

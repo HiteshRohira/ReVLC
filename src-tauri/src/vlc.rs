@@ -403,6 +403,8 @@ fn teletext_ids(text: &[(i32, bool)], listed: &[i32]) -> Vec<i32> {
 struct CoreApi {
     put_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64),
     put_psz: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+    /// var_Inherit, for a string, which the caller frees.
+    inherit_psz: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_char) -> c_int,
     /// var_Type, var_Create and var_SetChecked. vlc_value_t is an 8-byte
     /// union passed by value, which the C ABIs pass like an i64.
     var_type: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
@@ -898,6 +900,7 @@ impl Instance {
             CoreApi {
                 put_int: *core_lib.get(b"config_PutInt\0").map_err(missing)?,
                 put_psz: *core_lib.get(b"config_PutPsz\0").map_err(missing)?,
+                inherit_psz: *core_lib.get(b"var_Inherit\0").map_err(missing)?,
                 var_type: *core_lib.get(b"var_Type\0").map_err(missing)?,
                 var_create: *core_lib.get(b"var_Create\0").map_err(missing)?,
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
@@ -1154,6 +1157,19 @@ impl VlcEngine {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Whether a file plays along with everything: "--input-slave" on the
+    /// command line, or VLC's setting, which can change at any time.
+    fn plays_all_along(&self) -> bool {
+        unsafe {
+            let mut file = std::ptr::null_mut();
+            // As libVLC looks it up for what it opens.
+            (self.core.inherit_psz)(self.mp.cast(), c"input-slave".as_ptr(), VAR_STRING, &mut file);
+            let set = !file.is_null() && *file != 0;
+            (self.api.libvlc_free)(file.cast());
+            set
+        }
+    }
+
     /// Opens a local path or a URL and starts playback. `options` are
     /// per-media libVLC options such as ":network-caching=1000"; unless
     /// `trusted`, libVLC ignores the unsafe ones (use for playlist files).
@@ -1164,7 +1180,7 @@ impl VlcEngine {
         // Before the flag, so the last one's title isn't taken for this one's.
         let title = Arc::new(OnceLock::new());
         *self.title_alone.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
-        let along = user_options.iter().any(|o| o.starts_with(":input-slave="));
+        let along = user_options.iter().any(|o| o.starts_with(":input-slave=")) || self.plays_all_along();
         self.along.store(along, Ordering::Release);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
