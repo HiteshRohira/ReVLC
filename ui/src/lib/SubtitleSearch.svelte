@@ -30,7 +30,7 @@
   import { player } from "./player.svelte";
   import { focusTrap } from "./focusTrap";
   import { covered, ui } from "./ui.svelte";
-  import { hasKey, problem, type Account, type Added, type Problem, type Results } from "./opensubtitles";
+  import { hasKey, openSite, problem, type Account, type Added, type Problem, type Results } from "./opensubtitles";
 
   let loading = $state<"search" | "more" | null>(null);
   /** The file being downloaded. */
@@ -254,7 +254,8 @@
       </div>
 
       <footer>
-        <p>Subtitles come from OpenSubtitles.com. Searching sends it {at.start.exact ? "a fingerprint of this file, " : ""}the title and your languages.</p>
+        <!-- The credit their terms ask for, word for word. -->
+        <p>Subtitles provided by <button class="link" onclick={() => openSite("home")}>OpenSubtitles.com</button>. Searching sends it {at.start.exact ? "a fingerprint of this file, " : ""}the title and your languages.</p>
         {#if at.start.account.user}
           <span class="who">{at.start.account.user}{at.remaining !== null ? ` · ${at.remaining} left today` : ""}</span>
         {:else}
@@ -475,6 +476,15 @@
     margin: 0;
     font-size: 12px;
     color: var(--faint);
+  }
+  .link {
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    color: var(--muted);
+    text-decoration: underline;
+    cursor: pointer;
   }
   .who {
     font-size: 12px;

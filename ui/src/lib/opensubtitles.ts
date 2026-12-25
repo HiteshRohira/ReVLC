@@ -71,4 +71,4 @@ export function problem(e: unknown): Problem {
 /** Whether searching can work: there's an API key to use. */
 export const hasKey = (a: Account) => a.builtIn || a.ownKey;
 
-export const openSite = (page: "key" | "account") => void invoke("subtitle_site", { page }).catch(() => {});
+export const openSite = (page: "key" | "account" | "home") => void invoke("subtitle_site", { page }).catch(() => {});
