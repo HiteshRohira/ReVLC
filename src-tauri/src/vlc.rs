@@ -552,6 +552,8 @@ pub struct VlcEngine {
     software_decoding: AtomicBool,
     /// Percentage of the input cache filled, from the last Buffering event.
     buffering: Arc<AtomicU32>,
+    /// Another file plays along with this one (":input-slave").
+    along: AtomicBool,
     /// Bumped whenever this player gets new media, and sent with each event,
     /// so a late event from the previous media can be told apart. Bumped once
     /// the previous media has stopped: libVLC sends events from the input's
@@ -712,6 +714,7 @@ impl VlcEngine {
                 mp,
                 software_decoding: AtomicBool::new(false),
                 buffering: Arc::default(),
+                along: AtomicBool::new(false),
                 generation: Arc::default(),
                 subscription: AtomicPtr::new(std::ptr::null_mut()),
                 start_volume: AtomicI32::new(-1),
@@ -1080,6 +1083,7 @@ impl VlcEngine {
     /// after the others, so they win.
     pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
+        self.along.store(user_options.iter().any(|o| o.starts_with(":input-slave=")), Ordering::Relaxed);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
         let plain = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o));
@@ -1362,6 +1366,11 @@ impl VlcEngine {
 
     pub fn set_audio_track(&self, id: i32) {
         unsafe { (self.api.libvlc_audio_set_track)(self.mp, id) };
+        // libVLC takes an MP4 playing along for finished while none of its
+        // tracks is on, and only a seek has it read again.
+        if id >= 0 && self.along.load(Ordering::Relaxed) {
+            self.set_time(self.time());
+        }
     }
 
     pub fn subtitle_tracks(&self) -> Vec<Track> {
