@@ -15,6 +15,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::effects::{Effects, Logo, Marquee, StereoMode};
+use crate::picture::Source;
 use crate::settings::Settings;
 use crate::visualisation::Visualisation;
 
@@ -276,6 +277,41 @@ pub struct PresentedFrame {
     pub stride: i32,
 }
 
+/// Follows one recording made with [`Engine::record_start`].
+#[derive(Default)]
+pub struct Recording {
+    state: Mutex<RecordState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RecordState {
+    /// Asked for, not begun yet.
+    #[default]
+    Starting,
+    On,
+    /// The file, if there is one, is complete.
+    Over,
+}
+
+impl Recording {
+    /// The engine began (`on`) or ended it.
+    pub fn report(&self, on: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != RecordState::Over {
+            *state = if on { RecordState::On } else { RecordState::Over };
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits up to `wait` for it to be over, and says whether it is.
+    pub fn over(&self, wait: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self.changed.wait_timeout_while(state, wait, |s| *s != RecordState::Over).unwrap_or_else(|e| e.into_inner());
+        *state == RecordState::Over
+    }
+}
+
 /// Playback engine interface implemented by [`crate::vlc::VlcEngine`] and
 /// mocked in unit tests.
 pub trait Engine: Send + Sync {
@@ -367,6 +403,14 @@ pub trait Engine: Send + Sync {
     /// Leaves deinterlacing to the settings again, after [`Engine::set_deinterlace`].
     fn reset_deinterlace(&self, _settings: &crate::settings::Settings) {}
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String>;
+    /// Saves what's playing from here on, as it is, into a file it names in
+    /// `dir`. Seeking, another title and the end of the media end it, and
+    /// `dir` has to stay the same for as long as the media is open.
+    fn record_start(&self, _dir: &Path) -> Result<Arc<Recording>, String> {
+        Err("this can't be recorded".into())
+    }
+    /// Asks for the recording to end; [`Recording::over`] says when it has.
+    fn record_stop(&self) {}
 
     // Effects (engine handles backend-specific filter-chain & quirk details).
     fn set_stereo_mode(&self, mode: StereoMode) -> bool;
@@ -388,6 +432,12 @@ pub trait Engine: Send + Sync {
     fn apply_logo(&self, logo: &Logo);
     fn apply_marquee(&self, marquee: &Marquee);
     fn set_zoom(&self, factor: f32);
+    /// The shape of the video track that's playing.
+    fn source(&self) -> Option<Source> {
+        None
+    }
+    /// Points at a pixel of the video, and with `click` clicks it: disc menus follow.
+    fn menu_pointer(&self, _x: i32, _y: i32, _click: bool) {}
 
     // Info, stats, metadata parsing, thumbnails & network.
     fn stream_info(&self) -> StreamInfo;
@@ -400,6 +450,11 @@ pub trait Engine: Send + Sync {
     fn media_info(&self) -> Option<MediaInfo>;
     fn stats(&self) -> Option<Stats>;
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String>;
+    /// The length in ms (0 when unknown) and tracks of something not playing.
+    /// Gives up as soon as `stop` says so.
+    fn inspect(&self, _uri: &str, _options: &[String], _timeout_ms: i32, _stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
+        Err("not supported".into())
+    }
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String>;
     fn thumbnail_at(&self, path: &str, out: &Path, start: i64, width: u32, precise: bool) -> Result<(), String>;
     fn browse(&self, url: &str, timeout_ms: i32) -> Result<Vec<BrowseEntry>, String>;
@@ -846,6 +901,17 @@ impl Engine for LazyEngine {
             None => Err("nothing is playing".into()),
         }
     }
+    fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
+        match self.live.get() {
+            Some(e) => e.record_start(dir),
+            None => Err("nothing is playing".into()),
+        }
+    }
+    fn record_stop(&self) {
+        if let Some(e) = self.live.get() {
+            e.record_stop();
+        }
+    }
     fn set_stereo_mode(&self, mode: StereoMode) -> bool {
         if let Some(e) = self.live.get() {
             return e.set_stereo_mode(mode);
@@ -915,6 +981,14 @@ impl Engine for LazyEngine {
             e.set_zoom(factor);
         }
     }
+    fn source(&self) -> Option<Source> {
+        self.live.get().and_then(|e| e.source())
+    }
+    fn menu_pointer(&self, x: i32, y: i32, click: bool) {
+        if let Some(e) = self.live.get() {
+            e.menu_pointer(x, y, click);
+        }
+    }
     fn stream_info(&self) -> StreamInfo {
         self.live.get().map_or_else(StreamInfo::default, |e| e.stream_info())
     }
@@ -932,6 +1006,9 @@ impl Engine for LazyEngine {
     }
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
         self.shared.parse(path, timeout_ms)
+    }
+    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
+        self.shared.inspect(uri, options, timeout_ms, stop)
     }
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
         self.shared.thumbnail(path, out, fraction, width)
@@ -997,6 +1074,11 @@ pub mod mock {
         /// The players made with [`Engine::new_player`].
         pub players: Mutex<Vec<std::sync::Arc<MockEngine>>>,
         pub discovery_stops: AtomicU64,
+        /// The last recording's folder, and what it reports to.
+        pub recording: Mutex<Option<(std::path::PathBuf, std::sync::Arc<super::Recording>)>>,
+        pub record_stops: AtomicU64,
+        pub source: Mutex<Option<Source>>,
+        pub crops: Mutex<Vec<Option<String>>>,
     }
 
     impl Default for MockEngine {
@@ -1042,6 +1124,10 @@ pub mod mock {
                 tx: Mutex::new(None),
                 players: Mutex::new(Vec::new()),
                 discovery_stops: AtomicU64::new(0),
+                recording: Mutex::default(),
+                record_stops: AtomicU64::new(0),
+                source: Mutex::new(None),
+                crops: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1222,7 +1308,12 @@ pub mod mock {
             vec![("".into(), "System default".into())]
         }
         fn set_aspect_ratio(&self, _ratio: Option<&str>) {}
-        fn set_crop(&self, _geometry: Option<&str>) {}
+        fn set_crop(&self, geometry: Option<&str>) {
+            self.crops.lock().unwrap().push(geometry.map(str::to_string));
+        }
+        fn source(&self) -> Option<Source> {
+            *self.source.lock().unwrap()
+        }
         fn set_deinterlace(&self, _mode: Option<&str>) {}
         fn snapshot(&self, _path: &Path, _width: u32) -> Result<(), String> {
             Ok(())
@@ -1266,6 +1357,14 @@ pub mod mock {
         fn parse(&self, path: &str, _timeout_ms: i32) -> Result<MediaMeta, String> {
             self.parse_calls.lock().unwrap().push(path.to_string());
             Ok(MediaMeta::default())
+        }
+        fn record_start(&self, dir: &Path) -> Result<std::sync::Arc<super::Recording>, String> {
+            let recording = std::sync::Arc::<super::Recording>::default();
+            *self.recording.lock().unwrap() = Some((dir.to_path_buf(), recording.clone()));
+            Ok(recording)
+        }
+        fn record_stop(&self) {
+            self.record_stops.fetch_add(1, Ordering::AcqRel);
         }
         fn thumbnail(&self, _path: &str, _out: &Path, _fraction: f64, _width: u32) -> Result<(), String> {
             Ok(())

@@ -23,7 +23,7 @@ test("Music sorts songs into albums and plays an album from the song picked", as
   const songs = page.getByRole("list", { name: "Songs on Mezzanine" }).getByRole("button");
   await expect(songs).toHaveText([/1\s*Angel\s*6:19/, /2\s*Risingson\s*4:58/]);
   await songs.nth(1).click();
-  expect(await calls(page, "open")).toEqual([{ uris: ["/media/Music/02 Risingson.flac"], play: true }]);
+  expect(await calls(page, "open")).toEqual([{ uris: ["/media/Music/02 Risingson.flac"], play: true, chosen: true }]);
   await page.getByRole("button", { name: "Play", exact: true }).click();
   expect((await calls(page, "open"))[1]).toEqual({ uris: ["/media/Music/01 Angel.flac", "/media/Music/02 Risingson.flac"], play: true });
 
@@ -61,7 +61,9 @@ test("a playlist is made, renamed, played and deleted", async ({ page }) => {
   await page.getByRole("button", { name: "Playlists", exact: true }).last().click();
   await page.getByRole("button", { name: /^Road trip/ }).click();
   await page.getByRole("list", { name: "Items in Road trip" }).getByRole("button", { name: /Sintel/ }).first().click();
-  expect(await calls(page, "playlists_play")).toEqual([{ id: "p1", index: 1 }]);
+  // The button plays all of it, from no item in particular.
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  expect(await calls(page, "playlists_play")).toEqual([{ id: "p1", index: 1 }, { id: "p1" }]);
   await page.getByRole("button", { name: "Remove Sintel from the playlist" }).click();
   await expect(page.getByRole("list", { name: "Items in Road trip" }).getByRole("listitem")).toHaveCount(1);
 
@@ -81,7 +83,7 @@ test("a mounted share is browsed folder by folder and played from the file picke
   await expect(contents.getByRole("listitem")).toHaveCount(3);
   // The file picked, then the rest of the folder; not the folder above it.
   await contents.getByRole("button", { name: "Pilot.mkv" }).click();
-  expect(await calls(page, "open")).toEqual([{ uris: ["/Volumes/films/Pilot.mkv", "/Volumes/films/Theme.mp3"], play: true }]);
+  expect(await calls(page, "open")).toEqual([{ uris: ["/Volumes/films/Pilot.mkv", "/Volumes/films/Theme.mp3"], play: true, chosen: true }]);
   await page.getByRole("button", { name: "Add to library" }).click();
   expect(await calls(page, "library_add")).toEqual([{ path: "/Volumes/films" }]);
 

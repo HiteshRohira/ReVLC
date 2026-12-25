@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::natural_cmp;
 use crate::playlist::{Item, title_for};
-use crate::playlist_file::file_uri;
+use crate::playlist_file::{file_uri, file_uri_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,7 +142,22 @@ fn disc_name(path: &Path) -> String {
     } else {
         path
     };
-    p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| title_for(&p.to_string_lossy()))
+    // Only an image has an extension: a folder can be called "Vol. 2".
+    let image = p.extension().is_some_and(|e| ["iso", "img", "udf"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let name = if image { p.file_stem() } else { p.file_name() };
+    name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| title_for(&p.to_string_lossy()))
+}
+
+/// The name of the disc at an address like "dvd:///Films/Heat/VIDEO_TS", as
+/// [`items`] gives it; `None` if it isn't a disc's. libVLC reports the
+/// address as the title of a disc that has none.
+pub fn name_of(address: &str) -> Option<String> {
+    let (scheme, path) = address.split_once("://")?;
+    if !["dvd", "dvdsimple", "bluray", "cdda"].contains(&scheme) {
+        return None;
+    }
+    let path = file_uri_path(&format!("file://{}", path.split('#').next()?))?;
+    Some(disc_name(Path::new(&path))).filter(|n| !n.is_empty())
 }
 
 /// Playlist items for the disc at `path` (a mounted volume, a folder or a
@@ -182,6 +197,39 @@ pub fn items(kind: DiscKind, path: &str, menus: bool) -> Result<Vec<Item>, Strin
     Ok(items)
 }
 
+/// The tracks of an audio CD that libVLC reads itself (`whole` is all of it),
+/// each to be read on its own.
+pub fn cd_tracks(whole: &Item, path: &str) -> Result<Vec<Item>, String> {
+    let tracks = cd_track_numbers(path);
+    if tracks.is_empty() {
+        return Err(format!("The tracks on {} can't be read", whole.title));
+    }
+    Ok(tracks
+        .into_iter()
+        .map(|n| Item { title: format!("{} - Track {n:02}", whole.title), options: vec![format!(":cdda-track={n}")], ..whole.clone() })
+        .collect())
+}
+
+/// Windows shows a CD's tracks as files, Track01.cda and so on.
+#[cfg(not(target_os = "linux"))]
+fn cd_track_numbers(path: &str) -> Vec<u32> {
+    let number = |f: &String| Path::new(f).file_stem()?.to_str()?.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok();
+    files(Path::new(path), &["cda"]).iter().filter_map(number).collect()
+}
+
+/// Asks the drive, `path`, for the first and last track.
+#[cfg(target_os = "linux")]
+fn cd_track_numbers(path: &str) -> Vec<u32> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::fd::AsRawFd;
+    const CDROMREADTOCHDR: u32 = 0x5305;
+    let Ok(drive) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) else { return Vec::new() };
+    let mut ends = [0u8; 2];
+    let ok = unsafe { libc::ioctl(drive.as_raw_fd(), CDROMREADTOCHDR as _, ends.as_mut_ptr()) } == 0;
+    // libVLC counts from the first one, whatever its number.
+    if ok && ends[1] >= ends[0] { (1..=u32::from(ends[1] - ends[0]) + 1).collect() } else { Vec::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +252,12 @@ mod tests {
         let items = items(DiscKind::Dvd, &dvd.to_string_lossy(), true).unwrap();
         assert!(items[0].uri.starts_with("dvd:///") && items[0].uri.ends_with("/MY%20MOVIE"));
         assert_eq!(items[0].title, "MY MOVIE");
+        // The same from its address, whichever folder was opened.
+        assert_eq!(name_of(&items[0].uri).as_deref(), Some("MY MOVIE"));
+        assert_eq!(title_for(&format!("{}/VIDEO_TS", items[0].uri)), "MY MOVIE");
+        assert_eq!(name_of("bluray:///Films/Heat%20Vol.%202/BDMV").as_deref(), Some("Heat Vol. 2"));
+        assert_eq!(name_of("dvd:///Films/HEAT.ISO").as_deref(), Some("HEAT"));
+        assert_eq!(name_of("https://example.com/VIDEO_TS"), None);
         let tracks = super::items(DiscKind::Cd, &cd.to_string_lossy(), true).unwrap();
         assert_eq!(tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["2 Audio Track.aiff", "10 Audio Track.aiff"]);
     }

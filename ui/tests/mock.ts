@@ -19,9 +19,10 @@ const SECOND = "/media/Sintel.mkv";
 
 const settingsDefaults: Json = {
   resume: "ask", stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
+  wheelHorizontal: "seek", gestures: false, gestureButton: "left",
   autoUpdate: false, analytics: false,
   video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
-  snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false,
+  snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
   fontColor: 0xffffff, fontOpacity: 255, bold: false, outlineThickness: 4, outlineColor: 0, backgroundOpacity: 0,
@@ -62,6 +63,7 @@ const effects: Json = {
   transform: "none",
   filters: {},
 };
+const picture = { magnify: 1, pannable: false };
 let settings: Json = { ...settingsDefaults };
 /** A few of libVLC's options, one of each kind of place and value. */
 const advancedOption = (name: string, label: string, kind: string, value: unknown, more: Json = {}): Json => ({
@@ -172,6 +174,22 @@ const folders: Record<string, Json[]> = {
   "/Volumes/films/Season 1": [{ uri: "/Volumes/films/Season 1/Episode 1.mkv", name: "Episode 1.mkv", dir: false }],
   "ftp://nas.local/films": [{ uri: "ftp://nas.local/films/Trailer.mp4", name: "Trailer.mp4", dir: false }],
 };
+
+const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
+const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
+const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
+const profiles = [
+  { id: "h264-mp4", name: "Video - H.264 + MP3 (MP4)", profile: { container: "mp4", video: videoSettings({}), audio: audioSettings({}) } },
+  { id: "h264-ts", name: "Video - H.264 + MP3 (TS)", profile: { container: "ts", video: videoSettings({ bitrate: 800 }), audio: audioSettings({}) } },
+  { id: "mp3", name: "Audio - MP3", profile: { container: "mp3", video: videoSettings({ mode: "off" }), audio: audioSettings({}) } },
+];
+let savedProfiles: Json[] = [];
+const containers = [
+  { id: "mp4", name: "MP4", video: ["h264", "h265", "mpeg4"], audio: ["aac", "mp3", "ac3"], http: false, network: false },
+  { id: "webm", name: "WebM", video: ["vp8"], audio: ["vorbis", "opus"], http: true, network: false },
+  { id: "ts", name: "MPEG-TS", video: ["h264", "h265", "mpeg4", "mpeg2", "dirac"], audio: ["aac", "mp3", "mp2", "ac3"], http: true, network: true },
+  { id: "mp3", name: "MP3", video: [], audio: ["mp3"], http: true, network: false },
+];
 
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];
@@ -345,6 +363,30 @@ const handlers: Record<string, (args: Json) => unknown> = {
                         decodedVideo: 300, decodedAudio: 500, displayedPictures: 298, lostPictures: 0, playedAbuffers: 500, lostAbuffers: 0 }),
   update_state: () => ({ status: "idle", version: "", progress: null, byUser: false }),
   disc_list: () => [],
+  convert_options: () => ({ containers, profiles, saved: savedProfiles, last: null, folder: "/Users/me/Movies" }),
+  convert_profile_save: (a) => {
+    const saved = { id: `my-${savedProfiles.length}`, name: a.name, profile: a.profile };
+    savedProfiles = [...savedProfiles, saved];
+    return saved;
+  },
+  convert_profile_delete: (a) => {
+    savedProfiles = savedProfiles.filter((p) => p.id !== a.id);
+  },
+  convert_inspect: () => ({ length: 596_000, tracks: [{ kind: "text", language: "en", description: null }, { kind: "text", language: "fr", description: "Forced" }] }),
+  convert_jobs: () => [],
+  stream_list: () => [],
+  stream_preview: (a) => {
+    const { method, port, path } = a.target as Json;
+    return { sout: `#std{access=${method},mux=ts,dst=':${port}${path}'}`, url: `${method}://192.168.1.20:${port}${path}`, online: true };
+  },
+  stream_start: (a) => {
+    const { target } = a.request as { target: Json };
+    (a.begun as { onmessage: (id: number) => void }).onmessage(1);
+    if (target.path === "/slow") return new Promise(() => {});
+    const stream = { id: 1, title: "Big Buck Bunny", method: target.method, state: "running", url: "http://192.168.1.20:8080/", local: "http://127.0.0.1:8080/", address: null, since: Date.now(), error: null };
+    void push("stream://changed", [stream]);
+    return stream;
+  },
   capture_devices: () => ({ video: [], audio: [] }),
   scrub_prepare: () => (window.__mock.scrubPrepare ? window.__mock.scrubPrepare() : null),
   toggle_pause: () => setState({ state: state.state === "playing" ? "paused" : "playing" }),
@@ -353,6 +395,12 @@ const handlers: Record<string, (args: Json) => unknown> = {
   set_volume: (a) => setState({ volume: a.volume }),
   set_muted: (a) => setState({ muted: a.muted }),
   set_rate: (a) => setState({ rate: a.rate }),
+  zoom_picture: (a) => {
+    picture.magnify *= a.factor ? (a.factor as number) : (a.step as number) > 0 ? 1.25 : 0.8;
+    picture.pannable = picture.magnify > 1.001;
+    void push("player://picture", { ...picture });
+    return { ...picture };
+  },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
 };
@@ -363,14 +411,16 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
-  "library_remove", "mini_enter", "mini_exit", "mini_fit", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
-  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "resume_at",
+  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
+  "convert_start", "convert_stop", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
+  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
+  "previous", "radio_play", "record_toggle", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
   "set_subtitle_track", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
-  "take_snapshot", "update_check", "update_install", "update_restart"
+  "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");

@@ -64,7 +64,7 @@
   const open = $derived(albums.find((a) => a.key === at.album) ?? null);
 
   /** Plays a song and the ones after it in its list. */
-  const playFrom = (list: Song[], index: number) => player.open(list.slice(index).map((s) => s.uri));
+  const playFrom = (list: Song[], index: number) => player.playFrom(list.slice(index).map((s) => s.uri));
 
   const count = (n: number) => `${n} song${n === 1 ? "" : "s"}`;
   const length = (ms: number) => (ms >= 3_600_000 ? `${Math.floor(ms / 3_600_000)} h ${Math.round((ms % 3_600_000) / 60_000)} min` : `${Math.max(1, Math.round(ms / 60_000))} min`);
@@ -95,7 +95,7 @@
           <h2>{open.title}</h2>
           <p>{open.artist}{#if open.year}&nbsp;· {open.year}{/if}</p>
           <p class="sub">{count(open.songs.length)}{#if open.duration}&nbsp;· {length(open.duration)}{/if}</p>
-          <button class="btn pri" onclick={() => playFrom(open.songs, 0)}><Play size={15} fill="currentColor" />Play</button>
+          <button class="btn pri" onclick={() => player.open(open.songs.map((s) => s.uri))}><Play size={15} fill="currentColor" />Play</button>
         </div>
       </div>
       <ol class="rows" aria-label="Songs on {open.title}">
