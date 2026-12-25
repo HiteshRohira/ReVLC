@@ -102,9 +102,26 @@ interface, send the video elsewhere, or move libVLC's settings and plugins
 (`--intf`, `--vout`, `--sout`, `--config`, `--reset-config`, `--help` and
 similar) are ignored, also with a notice.
 
-Options given on the command line override the same setting in Settings
-until ReVLC quits. On Windows, if ReVLC is already running, it plays the new
+The same options can be kept in Settings › Advanced, which lists every one
+libVLC and its plugins have, like VLC's Preferences with "Show settings: All".
+If ReVLC doesn't start properly after a change there, it starts without them
+the next time and says so.
+
+Options given on the command line override the same setting in Settings,
+Advanced included, until ReVLC quits. On Windows, if ReVLC is already running, it plays the new
 files (with their `--start-time` and friends) and ignores the other options.
+
+For one video or stream, **Open URL › More options** takes the same options
+in VLC's `:network-caching=3000` form, and the player menu's **Remember for
+this video** keeps them with the speed, delays, picture and sound you set.
+
+## When something doesn't play
+
+**Messages** (⇧⌘M, Ctrl+M on Windows) shows what libVLC and ReVLC have to
+say, like VLC's window of the same name. Errors and warnings are there after
+the fact; to see everything, choose it in the panel first and then play the
+file again. Passwords and the values in web addresses' queries are hidden,
+in what you copy or save too, but file names aren't.
 
 ## Building
 

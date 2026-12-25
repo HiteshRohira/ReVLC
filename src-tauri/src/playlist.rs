@@ -14,13 +14,22 @@ pub struct Item {
     /// libVLC should apply unsafe ones too. Not for options read from files.
     #[serde(skip)]
     pub trusted: bool,
+    /// Options the user gave for it, which are trusted whatever `options` are.
+    #[serde(skip)]
+    pub user_options: Vec<String>,
 }
 
 impl Item {
+    /// All its options, for saving it to a playlist. They come back as the
+    /// playlist's own, untrusted.
+    pub fn all_options(&self) -> Vec<String> {
+        [&self.options[..], &self.user_options].concat()
+    }
+
     pub fn new(uri: impl Into<String>) -> Self {
         let uri = uri.into();
         let title = if uri.contains("://") { title_for(&uri) } else { crate::meta::display_title(std::path::Path::new(&uri)) };
-        Self { title, uri, options: Vec::new(), trusted: false }
+        Self { title, uri, options: Vec::new(), trusted: false, user_options: Vec::new() }
     }
 }
 

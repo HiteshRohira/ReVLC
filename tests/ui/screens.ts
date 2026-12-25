@@ -28,6 +28,12 @@ export const SCREENS: Record<string, (page: Page) => Promise<void>> = {
     await page.keyboard.press("?");
     await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
   },
+  "advanced settings": async (page) => {
+    await SCREENS.settings(page);
+    await page.getByRole("button", { name: "Advanced", exact: true }).click();
+    await page.getByRole("searchbox", { name: "Search advanced settings" }).fill("a");
+    await page.getByRole("spinbutton", { name: "Audio gain" }).focus();
+  },
   settings: async (page) => {
     await open(page, "home", { settings: true });
     await expect(page.getByRole("button", { name: "General" }).first()).toBeVisible();

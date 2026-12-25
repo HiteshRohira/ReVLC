@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::Serialize;
 
 use crate::effects::Transform;
+use crate::kept::Look;
 use crate::{Player, Res, Session, off_main};
 
 /// Whether zoom and crop reach the screen. On Linux libVLC draws to memory
@@ -398,6 +399,45 @@ impl Session {
         });
     }
 
+    /// Goes from one video's `before` to another's `look`, at a zoom preset.
+    /// The new one's size follows with [`Self::picture_changed`].
+    pub fn place_look(&self, before: &Look, look: &Look, zoom: f32) {
+        if look.aspect != before.aspect {
+            self.engine.set_aspect_ratio(look.aspect.as_deref().map(vlc_ratio).as_deref());
+        }
+        self.change_picture(|p| {
+            (p.aspect, p.crop) = (look.aspect.clone(), look.crop.clone());
+            p.zoom = zoom as f64;
+            p.magnify = if PLACED_BY_VLC && look.magnify.is_finite() { look.magnify.clamp(MIN_MAGNIFY, MAX_MAGNIFY) } else { 1.0 };
+            p.centre = look.centre;
+        });
+    }
+
+    pub fn picture_shown(&self) -> Shown {
+        let mut shown = self.picture().shown();
+        shown.pannable &= PLACED_BY_VLC;
+        shown
+    }
+
+    /// Zooms by one `step`, or by `factor`, around `at` of the window.
+    pub fn zoom_by(&self, step: i32, factor: Option<f64>, at: (f64, f64)) -> Shown {
+        let shown = self.change_picture(|p| {
+            let to = factor.map_or_else(|| p.step(step), |f| p.magnify * f);
+            p.magnify_to(to, at);
+        });
+        self.view_changed();
+        shown
+    }
+
+    /// The user zoomed or moved the picture: part of what's kept for a video.
+    fn view_changed(&self) {
+        let (magnify, centre) = {
+            let picture = self.picture();
+            (picture.magnify, picture.centre)
+        };
+        self.adjusted(|look| (look.magnify, look.centre) = (magnify, centre));
+    }
+
     /// Learns the window's size if it isn't known, and the video's.
     fn measure(&self, window: &tauri::Window) {
         let size = window.inner_size().ok().map(|s| (s.width, s.height)).filter(|s| s.0 > 0 && s.1 > 0);
@@ -412,7 +452,8 @@ impl Session {
 pub async fn set_aspect_ratio(player: Player, ratio: Option<String>) -> Res {
     off_main(player, move |core| {
         core.engine.set_aspect_ratio(ratio.as_deref().map(vlc_ratio).as_deref());
-        core.change_picture(|p| p.aspect = ratio);
+        core.change_picture(|p| p.aspect = ratio.clone());
+        core.adjusted(|look| look.aspect = ratio);
     })
     .await
 }
@@ -420,7 +461,8 @@ pub async fn set_aspect_ratio(player: Player, ratio: Option<String>) -> Res {
 #[tauri::command]
 pub async fn set_crop(player: Player, geometry: Option<String>) -> Res {
     off_main(player, move |core| {
-        core.change_picture(|p| p.crop = geometry);
+        core.change_picture(|p| p.crop = geometry.clone());
+        core.adjusted(|look| look.crop = geometry);
     })
     .await
 }
@@ -432,6 +474,7 @@ pub async fn set_zoom(window: tauri::Window, player: Player, zoom: f32) -> Res {
     off_main(player, move |core| {
         core.measure(&window);
         core.change_picture(|p| (p.zoom, p.magnify, p.centre) = (zoom as f64, 1.0, (0.5, 0.5)));
+        core.view_changed();
         core.update_effects(|e| e.zoom = zoom);
     })
     .await
@@ -447,10 +490,7 @@ pub async fn zoom_picture(window: tauri::Window, player: Player, step: i32, fact
     off_main(player, move |core| {
         core.measure(&window);
         let at = (x.unwrap_or(0.5).clamp(0.0, 1.0), y.unwrap_or(0.5).clamp(0.0, 1.0));
-        core.change_picture(|p| {
-            let to = factor.map_or_else(|| p.step(step), |f| p.magnify * f);
-            p.magnify_to(to, at);
-        })
+        core.zoom_by(step, factor, at)
     })
     .await
 }
@@ -460,6 +500,7 @@ pub async fn zoom_picture(window: tauri::Window, player: Player, step: i32, fact
 pub async fn pan_picture(player: Player, dx: f64, dy: f64) -> Res {
     off_main(player, move |core| {
         core.change_picture(|p| p.pan((dx, dy)));
+        core.view_changed();
     })
     .await
 }
