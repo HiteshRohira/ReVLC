@@ -110,7 +110,8 @@
   </div>
 
   <div class="bottom" role="presentation" onpointerenter={() => (ui.overControls = true)} onpointerleave={() => (ui.overControls = false)}>
-    <SeekBar />
+    <!-- A disc's menu has nothing to seek in, and buttons of its own down here. -->
+    {#if !player.inMenu}<SeekBar />{/if}
     <div class="row">
       <div class="grp">
         <button class="icon" data-tip="Previous (P)" aria-label="Previous" onclick={player.previous}><SkipBack size={19} /></button>

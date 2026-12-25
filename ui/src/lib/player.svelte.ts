@@ -429,7 +429,7 @@ class Player {
   /** `--fullscreen` was given on the command line. */
   startFullscreen = $state(false);
   playlist = $state<Playlist>({ items: [], current: null, repeat: "off", shuffle: false });
-  chapters = $state<Chapter[]>([]);
+  #chapters = $state<Chapter[]>([]);
   titles = $state<Title[]>([]);
   bookmarks = $state<Bookmark[]>([]);
   history = $state<HistoryEntry[]>(getBootData()?.history ?? []);
@@ -484,9 +484,11 @@ class Player {
       (this.state.state === "playing" && this.state.buffering < 100),
   );
   current = $derived(this.playlist.current != null ? (this.playlist.items[this.playlist.current] ?? null) : null);
-  chapter = $derived(chapterAt(this.chapters, this.state.time));
   /** In a DVD or Blu-ray menu: arrow keys and Enter move around it. */
   inMenu = $derived(this.titles[this.state.title]?.menu ?? false);
+  /** None in a disc's menu: libVLC lists its menus there (Root, Angle and so on). */
+  chapters = $derived(this.inMenu ? [] : this.#chapters);
+  chapter = $derived(chapterAt(this.chapters, this.state.time));
 
   #noticeId = 0;
   /** A resume point waiting for the user's answer; it lapses after a while. */
@@ -501,7 +503,7 @@ class Player {
       listen<PlayerState>("player://state", (e) => (this.state = e.payload)),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
       listen<Playlist>("player://playlist", (e) => (this.playlist = e.payload)),
-      listen<Chapter[]>("player://chapters", (e) => (this.chapters = e.payload)),
+      listen<Chapter[]>("player://chapters", (e) => (this.#chapters = e.payload)),
       listen<Title[]>("player://titles", (e) => (this.titles = e.payload)),
       listen<Bookmark[]>("player://bookmarks", (e) => (this.bookmarks = e.payload)),
       listen<{ run: number; k: number }>("player://scrub", (e) => {
@@ -549,7 +551,7 @@ class Player {
     if (snap.state) this.state = snap.state;
     if (snap.tracks) this.tracks = snap.tracks;
     if (snap.playlist) this.playlist = snap.playlist;
-    this.chapters = snap.chapters;
+    this.#chapters = snap.chapters;
     this.titles = snap.titles;
     this.bookmarks = snap.bookmarks;
     this.effects = snap.effects;

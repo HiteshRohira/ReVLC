@@ -131,3 +131,33 @@ test("in a disc's menu the mouse points and clicks, and doesn't pause", async ({
   await page.mouse.click(width / 4, height / 2);
   await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
 });
+
+test("a disc menu's buttons under the controls can be clicked, and it shows no chapters", async ({ page }) => {
+  await expect(page.getByRole("slider", { name: "Seek" })).toBeVisible();
+  await page.evaluate(() => {
+    void window.__mock.emit("player://titles", [{ name: "Menu", duration: 0, menu: true }, { name: "Film", duration: 60_000, menu: false }]);
+    void window.__mock.emit("player://chapters", [{ start: 0, duration: 0, name: "Root" }, { start: 0, duration: 0, name: "Angle" }]);
+    window.__mock.setState({ title: 0 });
+  });
+  // No seek bar, so what's under it is the menu's.
+  await expect(page.getByRole("slider", { name: "Seek" })).toHaveCount(0);
+  await expect(page.getByText("Angle")).toHaveCount(0);
+  // With the mouse resting on a control the controls still go, and a click
+  // there is the menu's. Moving the mouse brings them back.
+  const next = (await page.getByRole("button", { name: "Next", exact: true }).boundingBox())!;
+  const [x, y] = [next.x + next.width / 2, next.y + next.height / 2];
+  await page.mouse.move(x, y);
+  await expect(page.locator(".player")).toHaveClass(/hidden/);
+  await page.mouse.down();
+  await page.mouse.up();
+  const clicked = async () => ((await calls(page, "menu_pointer")) as { click: boolean }[]).filter((c) => c.click).length;
+  await expect.poll(clicked).toBe(1);
+  expect(await calls(page, "next")).toHaveLength(0);
+  await expect(page.locator(".player")).not.toHaveClass(/hidden/);
+  await page.mouse.click(x + 1, y);
+  await expect.poll(() => calls(page, "next")).toHaveLength(1);
+  expect(await clicked()).toBe(1);
+
+  await page.evaluate(() => window.__mock.setState({ title: 1 }));
+  await expect(page.getByRole("slider", { name: "Seek" })).toBeVisible();
+});

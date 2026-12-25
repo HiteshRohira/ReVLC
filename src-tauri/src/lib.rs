@@ -4160,6 +4160,8 @@ struct Launch {
     media_options: Vec<String>,
     fullscreen: bool,
     play_and_exit: bool,
+    shuffle: bool,
+    repeat: Repeat,
 }
 
 impl Session {
@@ -4179,13 +4181,16 @@ impl Session {
             _ => 100,
         });
         engine.set_start_volume(chosen_volume.load(Ordering::Relaxed));
+        let mut playlist = Playlist::default();
+        playlist.repeat = launch.repeat;
+        playlist.set_shuffle(launch.shuffle);
         Session {
             shared,
             label,
             engine,
             chosen_volume,
             volume_lock: Mutex::default(),
-            playlist: Mutex::default(),
+            playlist: Mutex::new(playlist),
             ready: AtomicBool::new(false),
             pending: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -5012,7 +5017,7 @@ fn start_macos_direct_playback(
     })?;
     app.manage(Players(Ok(shared.clone())));
 
-    let launch = Launch { files: p.cli.files, media_options: p.cli.media_options, fullscreen: p.cli.fullscreen, play_and_exit: p.cli.play_and_exit };
+    let launch = Launch { files: p.cli.files, media_options: p.cli.media_options, fullscreen: p.cli.fullscreen, play_and_exit: p.cli.play_and_exit, shuffle: p.cli.shuffle, repeat: p.cli.repeat };
     let label = shared.registry().windows.open();
     let session = Arc::new(Session::new(shared.clone(), label.clone(), first_player, &launch));
     shared.registry().sessions.insert(label.clone(), session.clone());
@@ -5318,7 +5323,7 @@ fn setup(
         })?;
         app.manage(Players(Ok(shared.clone())));
 
-        let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit };
+        let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit, shuffle: cli.shuffle, repeat: cli.repeat };
         let label = shared.registry().windows.open();
         let session = {
             let _changing = shared.settings_change.lock().unwrap_or_else(|e| e.into_inner());
@@ -5569,7 +5574,7 @@ fn setup(
 
     // The first window gets the command line: its files, then any Finder
     // opened before now.
-    let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit };
+    let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit, shuffle: cli.shuffle, repeat: cli.repeat };
     let session = open_player_with_engine(&app_handle, &shared, launch, first_player)?;
     if !cli.ignored.is_empty() {
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));

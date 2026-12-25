@@ -91,7 +91,7 @@
     <button class="forget" data-tip="Remove from history" aria-label="Remove {cleanTitle(e.title)} from history" onclick={() => player.forget(e.uri)}><X size={14} /></button>
     <!-- The tip has the whole name, quality and all. -->
     <div class="n" data-tip={e.title}>{cleanTitle(e.title)}</div>
-    <div class="m">{withProgress ? left(e) : e.finished ? "Watched" : e.uri.includes("://") ? "Stream" : "Recently opened"}</div>
+    <div class="m">{withProgress ? left(e) : e.finished ? "Watched" : /^(dvd|dvdsimple|bluray|cdda|vcd):/.test(e.uri) ? "Disc" : e.uri.includes("://") ? "Stream" : "Recently opened"}</div>
   </div>
 {/snippet}
 
