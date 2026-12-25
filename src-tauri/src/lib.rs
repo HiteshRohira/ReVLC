@@ -41,6 +41,7 @@ mod quality;
 mod quit;
 mod radio;
 mod record;
+mod remote;
 mod roster;
 mod scrub;
 mod secrets;
@@ -3642,11 +3643,14 @@ async fn history_remove(player: Player, uri: String) -> Res {
 
 #[tauri::command]
 fn seek(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
+    seek_now(player.core()?, ms);
+    Ok(())
+}
+
+fn seek_now(core: &Session, ms: i64) {
     core.seeking(ms, "jump");
     core.engine.set_time(ms);
     core.emit_state();
-    Ok(())
 }
 
 #[tauri::command]
@@ -6100,7 +6104,8 @@ pub fn run() {
         }
     }));
     let sp_ctx = perf::Span::start("tauri_generate_context");
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    remote::set_apart(context.config_mut());
     sp_ctx.end();
     let sp_plug = perf::Span::start("tauri_plugins_init");
     let dialog_plugin = tauri_plugin_dialog::init();
@@ -6376,6 +6381,7 @@ pub fn run() {
         Ok(app) => {
             sp_build.end();
             now_playing::start(app.handle());
+            remote::start(app.handle());
             app
         }
         Err(e) => fail_to_start(&e),

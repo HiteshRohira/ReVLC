@@ -104,6 +104,8 @@ impl Quality {
     /// A new item was opened (or failed to open) as `generation`.
     pub fn opened(&mut self, open: Open, generation: u64, error: Option<&str>) {
         self.close("replaced");
+        // What a playback's `ttff_ms` counts from.
+        crate::perf::mark("quality_opened", None, Value::Null);
         let mut props = source_props(open.uri);
         let network = props.get("source").and_then(Value::as_str) == Some("network");
         props.insert("resumed".into(), open.resume_ms.is_some().into());
