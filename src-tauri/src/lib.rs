@@ -18,6 +18,7 @@ mod perf;
 mod playlist;
 mod playlist_file;
 mod playlists;
+mod podcasts;
 mod preview;
 mod quality;
 mod radio;
@@ -1201,6 +1202,27 @@ impl Session {
         }
     }
 
+    /// The current item's title, given the one libVLC reports. For a web file
+    /// without a title that's the end of its address: the name it was opened
+    /// under (a podcast episode's, say), now or last time, says more.
+    fn better_title(&self, reported: String) -> String {
+        let Some((uri, title)) = ({
+            let playlist = self.playlist();
+            playlist.current.and_then(|i| playlist.items.get(i)).map(|i| (i.uri.clone(), i.title.clone()))
+        }) else {
+            return reported;
+        };
+        if !container::source::is_http(&uri) {
+            return reported;
+        }
+        let given = |t: &String| !t.trim().is_empty() && !playlist::named_by_address(&uri, t);
+        match Some(title).filter(given).or_else(|| self.history().title(&uri).filter(given)) {
+            // Old tags (ID3v1) cut a title off after 30 characters.
+            Some(name) if playlist::named_by_address(&uri, &reported) || name.starts_with(&reported) => name,
+            _ => reported,
+        }
+    }
+
     /// Replaces the current item (a playlist URL) with what it lists, and
     /// plays the first. Transition lock held.
     fn expand_current(&self, subitems: Vec<(String, Option<String>)>) -> Res {
@@ -2284,6 +2306,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 && titled != Some(generation));
         if wants_title && let Some(title) = core.engine.media_title() {
             titled = Some(generation);
+            let title = core.better_title(title);
             let mut playlist = core.playlist();
             let changed = match playlist.current.and_then(|i| playlist.items.get_mut(i)) {
                 Some(item) if item.title != title => {
@@ -5970,6 +5993,16 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            podcasts::podcasts_list,
+            podcasts::podcasts_search,
+            podcasts::podcasts_import,
+            podcasts::podcasts_export,
+            podcasts::podcast_open,
+            podcasts::podcast_refresh,
+            podcasts::podcast_subscribe,
+            podcasts::podcast_add,
+            podcasts::podcast_play,
+            podcasts::podcast_artwork,
         ])
         .build(context)
     {
