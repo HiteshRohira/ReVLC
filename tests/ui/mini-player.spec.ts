@@ -49,8 +49,8 @@ test("the mini player opens, works, and gives the window back", async ({ page })
   await page.evaluate(() => window.__mock.emit("mini://hover", true));
   await expect(mini).toHaveCSS("opacity", "1");
 
-  // Without a picture it shows what the music is.
-  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
+  // Without a picture it shows what the music is, also with a visualisation on.
+  await page.evaluate(() => window.__mock.setState({ hasVideo: false, visualising: true }));
   await expect(page.getByText("Teardrop")).toBeVisible();
   await expect(page.getByText("Massive Attack")).toBeVisible();
 

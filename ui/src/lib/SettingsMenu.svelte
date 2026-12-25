@@ -6,6 +6,7 @@
   import { ui } from "./ui.svelte";
   import { effectiveBindings, formatBinding } from "./actions";
   import { settings } from "./settings.svelte";
+  import { VISUALISATIONS, visualisations } from "./visualisation.svelte";
   import KeepSettings from "./KeepSettings.svelte";
 
   // "subtitles" is the subtitle button's menu; "settings" is the gear menu.
@@ -14,6 +15,8 @@
   type Page = "root" | "speed" | "audio" | "video" | "subtitles" | "crop" | "chapters" | "loop" | "bookmarks" | "sleep" | "keep";
   // svelte-ignore state_referenced_locally
   let page = $state<Page>(kind === "subtitles" ? "subtitles" : "root");
+
+  visualisations.load();
 
   const s = $derived(player.state);
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
@@ -133,6 +136,15 @@
       {#each STEREO_MODES as [mode, label]}{@render choice(label, player.effects.stereo === mode, () => player.setStereoMode(mode))}{/each}
     </div>
     <hr />
+    <!-- On Linux they come in a package of their own, which may be missing. -->
+    {#if visualisations.available.length > 1}
+      <h6>Visualisation</h6>
+      <div class="cols" role="group" aria-label="Visualisation">
+        {#each visualisations.available as v}{@render choice(VISUALISATIONS[v], (settings.value?.visualisation ?? "off") === v, () => settings.set({ visualisation: v }))}{/each}
+      </div>
+      {#if s.hasVideo}<p class="note">Shows when what's playing has no video.</p>{/if}
+      <hr />
+    {/if}
     {@render delay("Audio delay", s.audioDelay, (v) => player.setAudioDelay(v))}
   {:else if page === "video"}
     {@render header("Video")}

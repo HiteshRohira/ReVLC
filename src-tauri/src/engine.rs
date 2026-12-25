@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::{Effects, Logo, Marquee, StereoMode};
 use crate::settings::Settings;
+use crate::visualisation::Visualisation;
 
 /// Engine-agnostic playback event kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,6 +370,13 @@ pub trait Engine: Send + Sync {
 
     // Effects (engine handles backend-specific filter-chain & quirk details).
     fn set_stereo_mode(&self, mode: StereoMode) -> bool;
+    /// The visualisations this engine can show, "off" first.
+    fn visualisations(&self) -> Vec<Visualisation>;
+    /// Shows the visualisation chosen in the settings once what's playing
+    /// turns out to have no video. Called as playback goes on.
+    fn update_visualisation(&self);
+    /// Whether a visualisation is on screen.
+    fn visualising(&self) -> bool;
     /// Reapplies settings/effects that the backend resets when a new stream starts playing.
     fn on_playing(&self, settings: &Settings, effects: &Effects);
     fn equalizer_info(&self) -> EqualizerInfo;
@@ -858,6 +866,17 @@ impl Engine for LazyEngine {
             e.on_playing(settings, effects);
         }
     }
+    fn visualisations(&self) -> Vec<Visualisation> {
+        self.shared.visualisations()
+    }
+    fn update_visualisation(&self) {
+        if let Some(e) = self.live.get() {
+            e.update_visualisation();
+        }
+    }
+    fn visualising(&self) -> bool {
+        self.live.get().is_some_and(|e| e.visualising())
+    }
     fn equalizer_info(&self) -> EqualizerInfo {
         self.shared.equalizer_info()
     }
@@ -1222,6 +1241,13 @@ pub mod mock {
             true
         }
         fn on_playing(&self, _settings: &Settings, _effects: &Effects) {}
+        fn visualisations(&self) -> Vec<Visualisation> {
+            Vec::new()
+        }
+        fn update_visualisation(&self) {}
+        fn visualising(&self) -> bool {
+            false
+        }
         fn equalizer_info(&self) -> EqualizerInfo {
             EqualizerInfo { presets: vec!["Flat".into()], bands: vec![60.0; 10] }
         }

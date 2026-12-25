@@ -35,7 +35,7 @@
   let dragTo = $state<number | null>(null);
   const shown = $derived(dragTo !== null || keyboard || (over && (!idle || onControl)) || (watched && !inFront));
 
-  const hideCursor = $derived(over && !shown && player.playing && player.showsVideo);
+  const hideCursor = $derived(over && !shown && player.playing && player.hasPicture);
 
   function here() {
     if (!gone) over = true;
@@ -73,7 +73,7 @@
   /** What to show for what has no picture. */
   let card = $state<{ uri: string; title: string; artist: string | null; cover: string | null } | null>(null);
   $effect(() => {
-    if (player.showsVideo || !uri || card?.uri === uri) return;
+    if (player.hasPicture || !uri || card?.uri === uri) return;
     const wanted = uri;
     // Between two videos this comes and goes: don't read files for that.
     const timer = setTimeout(async () => {
@@ -120,7 +120,8 @@
 <!-- The keyboard has the same: Space, Escape. -->
 <div class="mini" class:shown class:hide-cursor={hideCursor} role="presentation" onpointerdown={onDown} onpointermove={onMove}
   onclick={(e) => !dragged && videoClick(e)} ondblclick={(e) => !dragged && videoDoubleClick(e, () => leaveMini())}>
-  {#if !player.showsVideo}
+  <!-- Over a visualisation too: at this size, what's playing says more. -->
+  {#if !player.hasPicture}
     <div class="card" data-backdrop>
       {#if cover}<img class="glow" src={thumbUrl(cover)} alt="" draggable="false" />{/if}
       <!-- Later than the backdrop, so going from one video to the next doesn't flash it. -->
@@ -146,7 +147,7 @@
       <button aria-label="Back to the full window" data-tip="Full window (Esc)" onclick={() => leaveMini()}><Maximize2 size={15} /></button>
     </div>
     <!-- Music has them beside the cover, under its title. -->
-    <div class="middle" class:beside={!player.showsVideo} role="presentation" onpointerenter={() => (onControl = true)} onpointerleave={() => (onControl = false)}>
+    <div class="middle" class:beside={!player.hasPicture} role="presentation" onpointerenter={() => (onControl = true)} onpointerleave={() => (onControl = false)}>
       <button aria-label="Previous" onclick={player.previous}><SkipBack size={18} fill="currentColor" /></button>
       <button class="play" aria-label={player.playing ? "Pause" : "Play"} onclick={player.togglePause}><Transport playing={player.playing} size={26} /></button>
       <button aria-label="Next" onclick={player.next}><SkipForward size={18} fill="currentColor" /></button>
