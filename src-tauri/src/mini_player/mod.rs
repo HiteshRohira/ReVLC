@@ -362,7 +362,7 @@ fn settle(window: &Window) {
         seen = mini.moves;
     }
     let placed = on_main(window, |window| {
-        let aspect = minis().get(window.label())?.aspect;
+        let (aspect, placed) = minis().get(window.label()).map(|m| (m.aspect, m.placed))?;
         // Put back, it moves, and that is followed in its turn.
         if platform::unsnap(window) {
             return None;
@@ -370,24 +370,26 @@ fn settle(window: &Window) {
         let screens = platform::screens(window);
         let mut frame = visible_frame(window)?;
         let screen = geometry::screen_of(&frame, &screens)?;
+        let untouched = placed.is_some_and(|p| p.is_near(&frame));
         // Where the system doesn't keep the shape while it's resized, or it
         // was minimised when the picture's shape changed.
         if (frame.w / frame.h / aspect - 1.0).abs() > 0.03 {
             frame = reshape(window, &frame, aspect, &screen);
         }
+        // Where it opened isn't the user's choice, even if it's near a corner.
+        if untouched {
+            minis().get_mut(window.label())?.placed = Some(frame);
+            return None;
+        }
+        minis().get_mut(window.label())?.placed = None;
         if let Some(spot) = platform::PULLS.then(|| geometry::settled(&frame, &screens)).flatten()
             && ((spot.x - frame.x).abs() >= 1.0 || (spot.y - frame.y).abs() >= 1.0)
         {
             frame = spot;
             platform::glide(window, spot);
         }
-        // Only what the user chose: not where it opened, nor a size another
-        // program gave it.
-        if minis().get(window.label())?.placed.is_some_and(|p| p.is_near(&frame)) || !geometry::chosen(&frame, &screen) {
-            return None;
-        }
-        minis().get_mut(window.label())?.placed = None;
-        Some(Saved { side: (frame.w * frame.h).sqrt() / screen.unit, corner: geometry::corner_of(&frame, &screen) })
+        // Nor is a size another program gave it.
+        geometry::chosen(&frame, &screen).then(|| Saved { side: (frame.w * frame.h).sqrt() / screen.unit, corner: geometry::corner_of(&frame, &screen) })
     });
     if let Ok(Some(saved)) = placed
         && let Some(shared) = shared_of(window.app_handle())

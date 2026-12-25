@@ -1036,7 +1036,8 @@ impl VlcEngine {
                 let Some(kind) = event::to_kind(ty) else { return };
                 // libvlc_event_t: int type, void *p_obj, then the union, whose
                 // first member is `float new_cache` for Buffering and
-                // `libvlc_time_t new_time` for TimeChanged.
+                // `libvlc_time_t new_time` for TimeChanged; for EsSelected it's
+                // the track's type (0 audio, 1 video, 2 text) and its id, -1 for none.
                 let union = (ev as *const u8).add(2 * size_of::<*const c_void>());
                 let sub = &*(data as *const Subscription);
                 if ty == event::BUFFERING {
@@ -1049,6 +1050,10 @@ impl VlcEngine {
                         at: Instant::now(),
                         cache: f32::from_bits(sub.buffering.load(Ordering::Relaxed)),
                         time: if ty == event::TIME_CHANGED { *(union as *const i64) } else { -1 },
+                        plays: ty == event::ES_SELECTED && {
+                            let [track, id] = *(union as *const [c_int; 2]);
+                            matches!(track, 0 | 1) && id >= 0
+                        },
                     });
                 }
             }
@@ -1114,10 +1119,11 @@ impl VlcEngine {
     /// after the others, so they win.
     pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
-        let along = user_options.iter().any(|o| o.starts_with(":input-slave="));
-        self.along.store(along, Ordering::Relaxed);
+        // Before the flag, so the last one's title isn't taken for this one's.
         let title = Arc::new(OnceLock::new());
         *self.title_alone.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
+        let along = user_options.iter().any(|o| o.starts_with(":input-slave="));
+        self.along.store(along, Ordering::Release);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
         let plain = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o));
@@ -1656,7 +1662,9 @@ impl Instance {
 impl VlcEngine {
     /// The title reported by the current media (e.g. a stream's title).
     pub fn media_title(&self) -> Option<String> {
-        if self.along.load(Ordering::Relaxed) {
+        // For what an address expands into too: libVLC plays the other file
+        // along with that as well.
+        if self.along.load(Ordering::Acquire) {
             return self.title_alone.lock().unwrap_or_else(|e| e.into_inner()).get().cloned();
         }
         unsafe {
