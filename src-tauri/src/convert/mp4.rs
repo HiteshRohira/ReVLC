@@ -55,14 +55,15 @@ fn top_box(file: &mut File, at: u64, end: u64) -> Result<([u8; 4], u64)> {
     let mut head = [0; 16];
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(&mut head[..8])?;
-    let size = match u32::from_be_bytes(head[..4].try_into().unwrap()) {
+    let (size, least) = match u32::from_be_bytes(head[..4].try_into().unwrap()) {
+        // The real size follows, and is part of the header.
         1 => {
             file.read_exact(&mut head[8..])?;
-            u64::from_be_bytes(head[8..].try_into().unwrap())
+            (u64::from_be_bytes(head[8..].try_into().unwrap()), 16)
         }
-        n => n.into(),
+        n => (n.into(), 8),
     };
-    if size < 8 || size > end - at {
+    if size < least || size > end - at {
         return Err(broken());
     }
     Ok((head[4..8].try_into().unwrap(), size))
@@ -96,9 +97,18 @@ fn marked(data: &[u8]) -> Result<Vec<u8>> {
         let body = &whole[8..];
         if PARENTS.iter().any(|p| *kind == p.as_slice()) {
             out.extend(make(kind, &marked(body)?));
-        } else if h264 && *kind == b"stss" && body.len() >= 8 && body.get(8..12) != Some(&[0, 0, 0, 1]) {
-            let count = u32::from_be_bytes(body[4..8].try_into().unwrap()) + 1;
-            out.extend(make(kind, &[&body[..4], &count.to_be_bytes(), &[0, 0, 0, 1], &body[8..]].concat()));
+        } else if h264 && *kind == b"stss" {
+            let count = body.get(4..8).map(|n| u32::from_be_bytes(n.try_into().unwrap())).ok_or_else(broken)?;
+            let keyframes = &body[8..];
+            if (keyframes.len() as u64) < u64::from(count) * 4 {
+                return Err(broken());
+            }
+            if count > 0 && keyframes.starts_with(&[0, 0, 0, 1]) {
+                out.extend_from_slice(whole);
+                continue;
+            }
+            let count = count.checked_add(1).ok_or_else(broken)?;
+            out.extend(make(kind, &[&body[..4], &count.to_be_bytes(), &[0, 0, 0, 1], keyframes].concat()));
         } else {
             out.extend_from_slice(whole);
         }
@@ -144,9 +154,16 @@ mod tests {
         old[4..8].copy_from_slice(b"free");
         assert_eq!(std::fs::read(&path).unwrap(), [old, media, moov(b"avc1", Some(&[1, 251]))].concat());
         // Something else is left alone.
-        std::fs::write(&path, b"not one").unwrap();
-        assert!(mark_first_keyframe(&path).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"not one");
+        let short = [&[0, 0, 0, 1][..], b"wide", &12u64.to_be_bytes()].concat();
+        let mut long = moov(b"avc1", Some(&[251]));
+        // More keyframes than it has.
+        let count = long.len() - 5;
+        long[count] = 9;
+        for bad in [b"not one".to_vec(), short, long] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(mark_first_keyframe(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }
