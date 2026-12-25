@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
 
   let {
     title,
@@ -17,6 +17,7 @@
 
   // Tab stays inside the dialog, not on the window controls behind it.
   function onKey(e: KeyboardEvent) {
+    if (covered(e)) return;
     if (e.key === "Escape") {
       close();
       return;

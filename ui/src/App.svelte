@@ -235,7 +235,15 @@
       }
       return;
     }
-    if (!theme.onboarded || ui.dialog) return;
+    if (!theme.onboarded) return;
+    if (ui.dialog) {
+      // The dialog has the keys, unless the shortcut list is over it.
+      if (ui.helpOpen && e.key === "Escape") {
+        ui.helpOpen = false;
+        e.preventDefault();
+      }
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, select, textarea")) return;
     // Space and Return press the button the keyboard is on (a favourite's
