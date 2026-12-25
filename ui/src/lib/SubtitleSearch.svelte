@@ -137,10 +137,10 @@
     failed = null;
     try {
       const added = await invoke<Added>("subtitle_download", { uri: at.start.uri, fileId: item.fileId, language: item.language });
-      at.added = [...at.added, item.fileId];
+      if (!at.added.includes(item.fileId)) at.added = [...at.added, item.fileId];
       at.remaining = added.remaining;
       const where = added.besideVideo ? "" : ", kept in ReVLC's data folder";
-      player.notify("info", added.loaded ? `Subtitles added${where}` : `Saved as ${added.name} for the video you searched for`);
+      player.notify("info", added.already ? "You already have these: pick them in the Subtitles menu" : added.loaded ? `Subtitles added${where}` : `Saved as ${added.name} for the video you searched for`);
       if (ui.dialog === "subtitles") close();
     } catch (e) {
       fail(e);

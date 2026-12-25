@@ -53,6 +53,8 @@ export interface Added {
   name: string;
   besideVideo: boolean;
   loaded: boolean;
+  /** The video had these subtitles before. */
+  already: boolean;
   remaining: number | null;
 }
 
