@@ -28,7 +28,7 @@ export const REPEATABLE = new Set([
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
-export const NEEDS_ROOM = new Set(["jumpToTime", "effects", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
+export const NEEDS_ROOM = new Set(["jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
 
 function cycle<T>(list: T[], current: T): T {
   return list[(list.indexOf(current) + 1) % list.length];
@@ -81,7 +81,8 @@ export const ACTIONS: Action[] = [
   { id: "audioDelayDown", label: "Decrease audio delay", group: "Audio", keys: "J", run: () => player.setAudioDelay(s().audioDelay - 50) },
 
   { id: "fullscreen", label: "Toggle fullscreen", group: "Video", keys: "F", run: (h) => h.toggleFullscreen() },
-  { id: "miniPlayer", label: "Mini player", group: "Video", keys: "Shift+Cmd+M", run: () => toggleMini() },
+  // On macOS ⇧⌘M is for messages.
+  { id: "miniPlayer", label: "Mini player", group: "Video", keys: isMac ? "Shift+Cmd+P" : "Shift+Cmd+M", run: () => toggleMini() },
   { id: "snapshot", label: "Take snapshot", group: "Video", keys: "Shift+S", run: () => player.snapshot() },
   { id: "cycleAspect", label: "Next aspect ratio", group: "Video", keys: "A", run: () => player.setAspect(cycle(ASPECT_RATIOS, player.aspect)) },
   { id: "cycleCrop", label: "Next crop", group: "Video", keys: "C", run: () => player.setCrop(cycle(CROPS, player.crop)) },
@@ -112,6 +113,8 @@ export const ACTIONS: Action[] = [
   { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => (ui.playlistOpen = !ui.playlistOpen) },
   { id: "mediaInfo", label: "Media information", group: "App", keys: "Cmd+I", run: () => openInfo("general") },
   { id: "codecInfo", label: "Codec information", group: "App", keys: "Cmd+J", run: () => openInfo("codec") },
+  // VLC's keys: ⌘M minimises on macOS.
+  { id: "messages", label: "Messages", group: "App", keys: isMac ? "Shift+Cmd+M" : "Cmd+M", run: () => (ui.messagesOpen = !ui.messagesOpen) },
   { id: "help", label: "Keyboard shortcuts", group: "App", keys: "?", run: () => (ui.helpOpen = !ui.helpOpen) },
 ];
 

@@ -1,4 +1,4 @@
-import { test, expect, open, calls } from "./fixtures";
+import { test, expect, open, calls, isMacProject } from "./fixtures";
 
 test("the mini player opens, works, and gives the window back", async ({ page }) => {
   await page.setViewportSize({ width: 960, height: 600 });
@@ -60,11 +60,26 @@ test("the mini player opens, works, and gives the window back", async ({ page })
   await expect(page.getByRole("button", { name: "Up next" })).toBeVisible();
 });
 
-test("what needs more room leaves the mini player first", async ({ page }) => {
+test("what needs more room leaves the mini player first", async ({ page }, info) => {
   await open(page, "playing");
   await page.getByRole("button", { name: "Mini player" }).click();
   await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
   await page.evaluate(() => window.__mock.emit("menu://action", "openUrl"));
   await expect(page.getByRole("dialog")).toBeVisible();
   expect(await calls(page, "mini_exit")).toHaveLength(1);
+  await page.keyboard.press("Escape");
+
+  // On macOS the menu bar takes the keys.
+  const mac = isMacProject(info.project.name);
+  const pick = (id: string, keys: string) => (mac ? page.evaluate((id) => window.__mock.emit("menu://action", id), id) : page.keyboard.press(keys));
+  await pick("miniPlayer", "Shift+Control+M");
+  await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
+  await pick("messages", "Control+M");
+  await expect(page.getByRole("region", { name: "Messages" })).toBeVisible();
+  expect(await calls(page, "mini_exit")).toHaveLength(2);
+  if (mac) {
+    const sent = (await calls(page, "set_menu_shortcuts")).at(-1) as { keys: Record<string, string> };
+    const keys = Object.values(sent.keys).filter(Boolean);
+    expect(keys.filter((key, n) => keys.indexOf(key) !== n)).toEqual([]);
+  }
 });

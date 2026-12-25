@@ -300,8 +300,12 @@ pub trait Engine: Send + Sync {
     #[cfg(target_os = "linux")]
     fn set_gtk_surface(&self, frames: std::sync::Arc<std::sync::Mutex<Option<PresentedFrame>>>);
 
+    /// Makes the player now rather than when something is first opened, so
+    /// it can be set up beforehand.
+    fn prepare(&self) {}
     /// Opens a local path or URL and starts playback.
-    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String>;
+    /// `user_options` are trusted even when `options` aren't.
+    fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String>;
     fn stop(&self);
     fn set_pause(&self, pause: bool);
     fn state(&self) -> State;
@@ -356,6 +360,8 @@ pub trait Engine: Send + Sync {
     fn set_aspect_ratio(&self, ratio: Option<&str>);
     fn set_crop(&self, geometry: Option<&str>);
     fn set_deinterlace(&self, mode: Option<&str>);
+    /// Leaves deinterlacing to the settings again, after [`Engine::set_deinterlace`].
+    fn reset_deinterlace(&self, _settings: &crate::settings::Settings) {}
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String>;
 
     // Effects (engine handles backend-specific filter-chain & quirk details).
@@ -584,8 +590,12 @@ impl Engine for LazyEngine {
             pending.gtk_surface = Some(frames);
         }
     }
-    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
-        self.materialize()?.open(uri, options, trusted)
+    fn prepare(&self) {
+        // An error comes up again, and is shown, when something is opened.
+        let _ = self.materialize();
+    }
+    fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
+        self.materialize()?.open(uri, options, trusted, user_options)
     }
     fn stop(&self) {
         if let Some(e) = self.live.get() {
@@ -812,6 +822,11 @@ impl Engine for LazyEngine {
     fn set_deinterlace(&self, mode: Option<&str>) {
         if let Some(e) = self.live.get() {
             e.set_deinterlace(mode);
+        }
+    }
+    fn reset_deinterlace(&self, settings: &Settings) {
+        if let Some(e) = self.live.get() {
+            e.reset_deinterlace(settings);
         }
     }
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String> {
@@ -1052,7 +1067,7 @@ pub mod mock {
         #[cfg(target_os = "linux")]
         fn set_gtk_surface(&self, _frames: std::sync::Arc<std::sync::Mutex<Option<PresentedFrame>>>) {}
 
-        fn open(&self, uri: &str, _options: &[String], _trusted: bool) -> Result<(), String> {
+        fn open(&self, uri: &str, _options: &[String], _trusted: bool, _user_options: &[String]) -> Result<(), String> {
             self.opened_uris.lock().unwrap().push(uri.to_string());
             if let Some(err) = self.open_error.lock().unwrap().clone() {
                 return Err(err);
@@ -1266,7 +1281,7 @@ pub mod mock {
         assert!(lazy.muted());
         assert_eq!(lazy.rate(), 1.5);
 
-        lazy.open("/movies/sample.mp4", &[], true).unwrap();
+        lazy.open("/movies/sample.mp4", &[], true, &[]).unwrap();
         let players = shared.players.lock().unwrap();
         assert_eq!(players.len(), 1);
         let p = &players[0];
@@ -1289,7 +1304,7 @@ pub mod mock {
         // Channel closed so pump_events exits cleanly.
         assert!(rx.recv().is_err());
         // Opening after shutdown is rejected without creating a player.
-        assert!(lazy.open("/movies/sample.mp4", &[], true).is_err());
+        assert!(lazy.open("/movies/sample.mp4", &[], true, &[]).is_err());
         assert_eq!(shared.players.lock().unwrap().len(), 0);
     }
 }

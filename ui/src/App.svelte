@@ -37,7 +37,7 @@
   let menusWidth = $state(0);
   // Hide the controls and cursor while video plays and the mouse is still.
   const controlsHidden = $derived(
-    idle && player.playing && player.state.hasVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
+    idle && player.playing && player.state.hasVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.messagesOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
@@ -242,8 +242,8 @@
     // star, say) rather than play or pause. A button that was only clicked
     // doesn't keep them: Space after clicking Mute still pauses.
     if ((e.key === " " || e.key === "Enter") && !e.metaKey && !e.ctrlKey && !e.altKey && target === keyboardFocus && target?.matches("button, a[href], [role=button]")) return;
-    // The shortcut list scrolls with these, not the player.
-    if (target?.closest(".help") && SCROLL_KEYS.has(e.key)) return;
+    // The shortcut list and the log scroll with these, not the player.
+    if (target?.closest(".help, .messages [role=log]") && SCROLL_KEYS.has(e.key)) return;
     const menuKey = MENU_KEYS[e.key];
     const primary = isMac ? e.metaKey : e.ctrlKey;
     if (player.inMenu && menuKey && !primary && !e.shiftKey) {
@@ -254,6 +254,7 @@
       else if (ui.menu) ui.menu = null;
       else if (ui.effectsOpen) ui.effectsOpen = false;
       else if (ui.playlistOpen) ui.playlistOpen = false;
+      else if (ui.messagesOpen) ui.messagesOpen = false;
       else if (ui.helpOpen) ui.helpOpen = false;
       else exitFullscreen();
     } else if (/^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
@@ -411,6 +412,10 @@
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
     <Home onopen={openFiles} onopenfolder={openFolder} />
+  {/if}
+
+  {#if ui.messagesOpen && theme.onboarded}
+    {#await import("./lib/MessagesPanel.svelte") then { default: MessagesPanel }}<MessagesPanel raised={showPlayer} />{/await}
   {/if}
 
   {#if resumePrompt !== null && showPlayer}
