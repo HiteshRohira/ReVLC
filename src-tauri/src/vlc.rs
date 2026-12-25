@@ -16,9 +16,10 @@ use libloading::Library;
 use crate::engine::PresentedFrame;
 use crate::engine::{
     BrowseEntry, Chapter, Engine, EngineEvent, EqualizerInfo, EventKind, Found, LoadError, MediaInfo, MediaMeta,
-    Navigate, State, Stats, StreamInfo, SubitemExpansion, Title, Track, TrackInfo, Tracks,
+    Navigate, Recording, State, Stats, StreamInfo, SubitemExpansion, Title, Track, TrackInfo, Tracks,
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
+use crate::network::strip_credentials;
 use crate::picture::Source;
 use crate::settings::Settings;
 use crate::visualisation::Visualisation;
@@ -252,6 +253,7 @@ api! {
     libvlc_media_player_navigate: fn(*mut Player, c_uint);
     libvlc_media_parse_with_options: fn(*mut Media, c_int, c_int) -> c_int;
     libvlc_media_get_parsed_status: fn(*mut Media) -> c_int;
+    libvlc_media_parse_stop: fn(*mut Media);
     libvlc_media_get_duration: fn(*mut Media) -> i64;
     libvlc_media_tracks_get: fn(*mut Media, *mut *mut *mut MediaTrack) -> c_uint;
     libvlc_media_tracks_release: fn(*mut *mut MediaTrack, c_uint);
@@ -406,6 +408,9 @@ struct CoreApi {
     var_type: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     var_create: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
     var_set: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, i64) -> c_int,
+    /// var_GetChecked and var_AddCallback.
+    var_get: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int,
+    var_add_callback: unsafe extern "C" fn(*mut c_void, *const c_char, VarCallback, *mut c_void),
     /// vlc_list_children and vlc_list_release.
     list_children: unsafe extern "C" fn(*mut c_void) -> *mut VlcList,
     list_release: unsafe extern "C" fn(*mut VlcList),
@@ -414,6 +419,9 @@ struct CoreApi {
     /// For the list of every option, if this libVLC can give it.
     options: Option<options::OptionsApi>,
 }
+
+/// vlc_callback_t: the object, the variable, its old and new value, and our data.
+type VarCallback = unsafe extern "C" fn(*mut c_void, *const c_char, i64, i64, *mut c_void) -> c_int;
 
 /// vlc_list_t: `count` held objects, one per 8-byte vlc_value_t.
 #[repr(C)]
@@ -424,6 +432,7 @@ struct VlcList {
 }
 
 /// VLC variable types (VLC_VAR_*).
+const VAR_BOOL: c_int = 0x20;
 const VAR_INTEGER: c_int = 0x30;
 const VAR_STRING: c_int = 0x40;
 const VAR_FLOAT: c_int = 0x50;
@@ -433,9 +442,16 @@ const VAR_COORDS: c_int = 0xA0;
 enum Var<'a> {
     Int(i64),
     Float(f32),
+    Bool(bool),
     Str(&'a CStr),
     /// A spot of the video, in its own pixels.
     Coords(i32, i32),
+}
+
+/// What the recording callback reads; freed after the player (see [`Drop`]).
+struct RecordSlot {
+    var_get: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int,
+    recording: Mutex<Option<Arc<Recording>>>,
 }
 
 /// A value for `VlcEngine::set_config`.
@@ -594,6 +610,12 @@ pub struct VlcEngine {
     generation: Arc<AtomicU64>,
     /// What the event callback reads; freed after the player (see [`Drop`]).
     subscription: AtomicPtr<Subscription>,
+    /// What the callback on the input reads, once something was recorded.
+    record_slot: std::sync::OnceLock<usize>,
+    /// The media generation that callback was last added for.
+    record_input: Mutex<Option<u64>>,
+    /// Set from asking for a recording until asking for its end.
+    recording: AtomicBool,
     /// The volume each new media is set to between libVLC getting it and
     /// playing it, negative for none: PulseAudio gives a volume set then to
     /// the new stream, which it otherwise starts at the one it last had.
@@ -753,6 +775,9 @@ impl VlcEngine {
                 along: AtomicBool::new(false),
                 generation: Arc::default(),
                 subscription: AtomicPtr::new(std::ptr::null_mut()),
+                record_slot: std::sync::OnceLock::new(),
+                record_input: Mutex::default(),
+                recording: AtomicBool::new(false),
                 start_volume: AtomicI32::new(-1),
                 teletext_page: Mutex::default(),
                 // VLC's default (vbi-opaque off).
@@ -872,6 +897,8 @@ impl Instance {
                 var_type: *core_lib.get(b"var_Type\0").map_err(missing)?,
                 var_create: *core_lib.get(b"var_Create\0").map_err(missing)?,
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
+                var_get: *core_lib.get(b"var_GetChecked\0").map_err(missing)?,
+                var_add_callback: *core_lib.get(b"var_AddCallback\0").map_err(missing)?,
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
                 module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
@@ -1142,7 +1169,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_new_path)(self.inst, c.as_ptr())
             };
             if media.is_null() {
-                return Err(format!("could not open {uri}: {}", errmsg(&self.api)));
+                return Err(format!("could not open {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
             let flags = if trusted { OPTION_TRUSTED | OPTION_UNIQUE } else { OPTION_UNIQUE };
             // A connection to the cache that ends early (the network dropped
@@ -1163,7 +1190,7 @@ impl VlcEngine {
             let result = self.play_media(media, visual);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
-                return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
+                return Err(format!("could not play {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
         }
         Ok(())
@@ -1308,6 +1335,7 @@ impl VlcEngine {
     }
 
     pub fn set_time(&self, ms: i64) {
+        self.record_stop();
         unsafe { (self.api.libvlc_media_player_set_time)(self.mp, ms.max(0)) }
     }
 
@@ -1444,7 +1472,7 @@ impl VlcEngine {
         let c = cstr(uri);
         match unsafe { (self.api.libvlc_media_player_add_slave)(self.mp, 0, c.as_ptr(), select) } {
             0 => Ok(()),
-            _ => Err(format!("could not load subtitles from {uri}")),
+            _ => Err(format!("could not load subtitles from {}", strip_credentials(uri))),
         }
     }
 
@@ -1578,6 +1606,7 @@ impl VlcEngine {
     }
 
     pub fn set_title(&self, index: i32) {
+        self.record_stop();
         unsafe { (self.api.libvlc_media_player_set_title)(self.mp, index) }
     }
 
@@ -1587,6 +1616,7 @@ impl VlcEngine {
     }
 
     pub fn set_chapter(&self, index: i32) {
+        self.record_stop();
         unsafe { (self.api.libvlc_media_player_set_chapter)(self.mp, index) }
     }
 
@@ -2078,47 +2108,90 @@ impl Vlc {
                     (self.api.libvlc_free)(raw as *mut c_void);
                 }
             }
-            for t in tracks {
-                let codec_name = (self.api.libvlc_media_get_codec_description)(t.kind, t.codec);
-                let mut track = TrackInfo {
-                    kind: match t.kind {
-                        0 => "audio",
-                        1 => "video",
-                        2 => "text",
-                        _ => "unknown",
-                    },
-                    id: t.id,
-                    codec: fourcc(t.codec),
-                    codec_name: (!codec_name.is_null()).then(|| CStr::from_ptr(codec_name).to_string_lossy().into_owned()).filter(|s| !s.is_empty()),
-                    language: text(t.language),
-                    description: text(t.description),
-                    bitrate: t.bitrate,
-                    ..Default::default()
-                };
-                if !t.details.is_null() {
-                    match t.kind {
-                        0 => {
-                            let a = &*(t.details as *const AudioTrack);
-                            (track.channels, track.rate) = (a.channels, a.rate);
-                        }
-                        1 => {
-                            let v = &*(t.details as *const VideoTrack);
-                            (track.width, track.height) = (v.width, v.height);
-                            if v.frame_rate_den > 0 {
-                                track.fps = v.frame_rate_num as f32 / v.frame_rate_den as f32;
-                            }
-                            if v.sar_num > 0 && v.sar_den > 0 {
-                                track.sar = Some(format!("{}:{}", v.sar_num, v.sar_den));
-                            }
-                        }
-                        2 => track.encoding = text((*(t.details as *const SubtitleTrack)).encoding),
-                        _ => {}
-                    }
-                }
-                info.tracks.push(track);
-            }
+            info.tracks = tracks.iter().map(|t| self.track_info(t)).collect();
             info
         })
+    }
+
+    fn track_info(&self, t: &MediaTrack) -> TrackInfo {
+        let text = |p: *mut c_char| unsafe {
+            (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
+        };
+        unsafe {
+            let codec_name = (self.api.libvlc_media_get_codec_description)(t.kind, t.codec);
+            let mut track = TrackInfo {
+                kind: match t.kind {
+                    0 => "audio",
+                    1 => "video",
+                    2 => "text",
+                    _ => "unknown",
+                },
+                id: t.id,
+                codec: fourcc(t.codec),
+                codec_name: (!codec_name.is_null()).then(|| CStr::from_ptr(codec_name).to_string_lossy().into_owned()).filter(|s| !s.is_empty()),
+                language: text(t.language),
+                description: text(t.description),
+                bitrate: t.bitrate,
+                ..Default::default()
+            };
+            if !t.details.is_null() {
+                match t.kind {
+                    0 => {
+                        let a = &*(t.details as *const AudioTrack);
+                        (track.channels, track.rate) = (a.channels, a.rate);
+                    }
+                    1 => {
+                        let v = &*(t.details as *const VideoTrack);
+                        (track.width, track.height) = (v.width, v.height);
+                        if v.frame_rate_den > 0 {
+                            track.fps = v.frame_rate_num as f32 / v.frame_rate_den as f32;
+                        }
+                        if v.sar_num > 0 && v.sar_den > 0 {
+                            track.sar = Some(format!("{}:{}", v.sar_num, v.sar_den));
+                        }
+                    }
+                    2 => track.encoding = text((*(t.details as *const SubtitleTrack)).encoding),
+                    _ => {}
+                }
+            }
+            track
+        }
+    }
+
+    /// The length in ms (0 when unknown) and tracks of a file or URL that
+    /// isn't playing. A device or a page is opened to look, so not for those.
+    /// Gives up as soon as `stop` says so.
+    pub fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
+        // libvlc_media_parse_network, and libvlc_media_parsed_status_done.
+        const NETWORK: c_int = 0x01;
+        const DONE: c_int = 4;
+        let remote = uri.contains("://");
+        let c = if remote { cstr(uri) } else { path_cstr(uri) };
+        unsafe {
+            let media = if remote { (self.api.libvlc_media_new_location)(self.inst, c.as_ptr()) } else { (self.api.libvlc_media_new_path)(self.inst, c.as_ptr()) };
+            if media.is_null() {
+                return Err(format!("could not open {}", strip_credentials(uri)));
+            }
+            for opt in options {
+                (self.api.libvlc_media_add_option_flag)(media, cstr(opt).as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
+            }
+            let mut status = 0;
+            if (self.api.libvlc_media_parse_with_options)(media, NETWORK, timeout_ms) == 0 {
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64 + 500);
+                while status == 0 && std::time::Instant::now() < end {
+                    if stop() {
+                        (self.api.libvlc_media_parse_stop)(media);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    status = (self.api.libvlc_media_get_parsed_status)(media);
+                }
+            }
+            let tracks = self.with_tracks_of(media, |tracks| tracks.iter().map(|t| self.track_info(t)).collect::<Vec<_>>());
+            let length = (self.api.libvlc_media_get_duration)(media).max(0);
+            (self.api.libvlc_media_release)(media);
+            if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {}", strip_credentials(uri))) }
+        }
     }
 
     /// Playback statistics of what's playing.
@@ -2161,6 +2234,7 @@ impl Vlc {
         let (ty, bits) = match value {
             Var::Int(v) => (VAR_INTEGER, *v),
             Var::Float(v) => (VAR_FLOAT, v.to_bits() as i64),
+            Var::Bool(v) => (VAR_BOOL, *v as i64),
             Var::Str(v) => (VAR_STRING, v.as_ptr() as i64),
             // Two int32_t in the union, x first; every platform here is little-endian.
             Var::Coords(x, y) => (VAR_COORDS, *x as u32 as i64 | (*y as i64) << 32),
@@ -2174,7 +2248,7 @@ impl Vlc {
     }
 
     /// Calls `f` with each of the player's child objects of `kind`
-    /// ("audio output" or "video output"), held for the call.
+    /// ("audio output", "video output" or "input"), held for the call.
     fn each_child(&self, kind: &str, f: impl Fn(*mut c_void)) {
         self.each_child_of(self.mp, kind, f);
     }
@@ -2194,6 +2268,65 @@ impl Vlc {
                 }
             }
             (self.core.list_release)(list);
+        }
+    }
+
+    /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
+    pub fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
+        // INPUT_EVENT_DEAD and INPUT_EVENT_RECORD, sent as "intf-event".
+        const DEAD: i64 = 1;
+        const RECORD: i64 = 10;
+        unsafe extern "C" fn on_input(input: *mut c_void, _: *const c_char, _: i64, event: i64, data: *mut c_void) -> c_int {
+            // vlc_value_t is a union, and only its int is set.
+            let event = event as i32 as i64;
+            if event == DEAD || event == RECORD {
+                // SAFETY: the slot outlives the player, and so its inputs.
+                let slot = unsafe { &*(data as *const RecordSlot) };
+                let mut on = 0;
+                if event == RECORD {
+                    unsafe { (slot.var_get)(input, c"record".as_ptr(), VAR_BOOL, &mut on) };
+                }
+                if let Some(recording) = slot.recording.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    recording.report(on & 0xff != 0);
+                }
+            }
+            0
+        }
+        let slot = *self.record_slot.get_or_init(|| {
+            Box::into_raw(Box::new(RecordSlot { var_get: self.core.var_get, recording: Mutex::default() })) as usize
+        }) as *mut RecordSlot;
+        let recording = Arc::<Recording>::default();
+        let path = cstr(&dir.to_string_lossy());
+        let mut added = self.record_input.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.generation();
+        let new = *added != Some(generation);
+        let found = std::cell::Cell::new(false);
+        self.each_child("input", |input| {
+            if found.replace(true) {
+                return;
+            }
+            // SAFETY: freed only in `drop`, after the player's inputs are gone.
+            *unsafe { &*slot }.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(recording.clone());
+            if new {
+                unsafe { (self.core.var_add_callback)(input, c"intf-event".as_ptr(), on_input, slot as *mut c_void) };
+            }
+            self.set_var(input, "input-record-path", &Var::Str(&path));
+            self.set_var(input, "record", &Var::Bool(true));
+        });
+        if !found.get() {
+            return Err("nothing is playing".into());
+        }
+        *added = Some(generation);
+        self.recording.store(true, Ordering::Release);
+        Ok(recording)
+    }
+
+    /// Ends a recording, if there is one. libVLC does what it's asked in
+    /// order, so a seek right after this comes once the file is complete
+    /// (it ignores seeks while it records).
+    pub fn record_stop(&self) {
+        if self.recording.swap(false, Ordering::AcqRel) {
+            self.each_child("input", |input| self.set_var(input, "record", &Var::Bool(false)));
         }
     }
 
@@ -2327,6 +2460,9 @@ impl Drop for VlcEngine {
             let sub = *self.subscription.get_mut();
             if !sub.is_null() {
                 drop(Box::from_raw(sub));
+            }
+            if let Some(slot) = self.record_slot.take() {
+                drop(Box::from_raw(slot as *mut RecordSlot));
             }
             // Its video thread has stopped, so nothing draws with it now.
             #[cfg(any(target_os = "linux", test))]
@@ -3105,6 +3241,14 @@ impl Engine for VlcEngine {
         VlcEngine::snapshot(self, path, width)
     }
 
+    fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
+        VlcEngine::record_start(self, dir)
+    }
+
+    fn record_stop(&self) {
+        VlcEngine::record_stop(self)
+    }
+
     fn set_stereo_mode(&self, mode: StereoMode) -> bool {
         VlcEngine::set_stereo_mode(self, mode.code())
     }
@@ -3219,6 +3363,10 @@ impl Engine for VlcEngine {
 
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
         VlcEngine::parse(self, path, timeout_ms)
+    }
+
+    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
+        VlcEngine::inspect(self, uri, options, timeout_ms, stop)
     }
 
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {

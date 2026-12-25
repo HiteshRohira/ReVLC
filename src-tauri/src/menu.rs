@@ -22,6 +22,7 @@ const PLAYBACK: &[(&str, &str)] = &[
     ("nextFrame", "Next Frame"),
     ("jumpToTime", "Jump to Time…"),
     ("abLoop", "A–B Loop"),
+    ("record", "Record"),
     ("-", ""),
     ("nextChapter", "Next Chapter"),
     ("previousChapter", "Previous Chapter"),
@@ -142,7 +143,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::show_all(app, None)?,
             &sep()?,
-            &PredefinedMenuItem::quit(app, None)?,
+            // Not the system's own item, which quits without asking even
+            // while something is still being converted.
+            &MenuItem::with_id(app, "quit", "Quit ReVLC", true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
     let file = Submenu::with_items(
@@ -159,6 +162,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
             &item("openCapture", "Open Capture Device…")?,
             &sep()?,
             &item("savePlaylist", "Save Playlist…")?,
+            &item("convert", "Convert / Save…")?,
+            &item("conversions", "Conversions")?,
+            &item("stream", "Stream…")?,
             &sep()?,
             &PredefinedMenuItem::close_window(app, None)?,
         ],
