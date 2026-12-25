@@ -22,6 +22,12 @@ use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FI
 use crate::settings::Settings;
 use crate::visualisation::Visualisation;
 
+#[path = "vlc_options.rs"]
+pub mod options;
+
+#[path = "vlc_log.rs"]
+mod log;
+
 type Inst = c_void;
 type Player = c_void;
 type Media = c_void;
@@ -32,6 +38,7 @@ type LockCb = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void
 type UnlockCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *const *mut c_void);
 type DisplayCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FormatCb = unsafe extern "C" fn(*mut *mut c_void, *mut c_char, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_uint;
+type LogCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *const c_char, *mut c_void);
 type CleanupCb = unsafe extern "C" fn(*mut c_void);
 
 #[repr(C)]
@@ -159,6 +166,9 @@ api! {
     libvlc_set_user_agent: fn(*mut Inst, *const c_char, *const c_char);
     libvlc_set_app_id: fn(*mut Inst, *const c_char, *const c_char, *const c_char);
     libvlc_free: fn(*mut c_void);
+    libvlc_log_set: fn(*mut Inst, LogCb, *mut c_void);
+    libvlc_log_get_context: fn(*const c_void, *mut *const c_char, *mut *const c_char, *mut c_uint);
+    libvlc_log_get_object: fn(*const c_void, *mut *const c_char, *mut *const c_char, *mut usize);
     libvlc_media_new_path: fn(*mut Inst, *const c_char) -> *mut Media;
     libvlc_media_new_location: fn(*mut Inst, *const c_char) -> *mut Media;
     libvlc_media_release: fn(*mut Media);
@@ -389,6 +399,8 @@ struct CoreApi {
     list_release: unsafe extern "C" fn(*mut VlcList),
     /// Finds a plugin's module by name; null without it.
     module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    /// For the list of every option, if this libVLC can give it.
+    options: Option<options::OptionsApi>,
 }
 
 /// vlc_list_t: `count` held objects, one per 8-byte vlc_value_t.
@@ -542,14 +554,24 @@ pub struct Instance {
 unsafe impl Send for Instance {}
 unsafe impl Sync for Instance {}
 
+/// A filter chain as ReVLC set it, and with the user's own filters.
+struct SetChain {
+    own: String,
+    full: String,
+}
+
 /// One window's media player, made on the shared [`Instance`].
 pub struct VlcEngine {
     instance: Arc<Instance>,
     mp: *mut Player,
     /// Hardware decoding turned off; see [`VlcEngine::play_media`].
     software_decoding: AtomicBool,
+    /// The filter chains last set, by option name (see [`VlcEngine::set_chain`]).
+    chains: Mutex<std::collections::HashMap<&'static str, SetChain>>,
     /// Percentage of the input cache filled, from the last Buffering event.
     buffering: Arc<AtomicU32>,
+    /// Another file plays along with this one (":input-slave").
+    along: AtomicBool,
     /// Bumped whenever this player gets new media, and sent with each event,
     /// so a late event from the previous media can be told apart. Bumped once
     /// the previous media has stopped: libVLC sends events from the input's
@@ -710,7 +732,10 @@ impl VlcEngine {
                 instance,
                 mp,
                 software_decoding: AtomicBool::new(false),
+                // The player takes the user's own when it's made.
+                chains: Mutex::new(["video-filter", "audio-filter"].map(|o| (o, SetChain { own: String::new(), full: options::with_base_chain(o, "") })).into()),
                 buffering: Arc::default(),
+                along: AtomicBool::new(false),
                 generation: Arc::default(),
                 subscription: AtomicPtr::new(std::ptr::null_mut()),
                 start_volume: AtomicI32::new(-1),
@@ -835,6 +860,7 @@ impl Instance {
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
                 module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
+                options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
         sp_dl.end();
@@ -884,6 +910,9 @@ impl Instance {
                     "init",
                     format!("libVLC loaded from {location} but couldn't start: {}", errmsg(&api)),
                 ));
+            }
+            if crate::messages::echo(extra_args.iter().chain(user_args.iter().filter(|_| rejected_args.is_empty()))) {
+                log::install(&api, inst);
             }
             let sp_cfg = crate::perf::Span::start("vlc_put_config");
             for (name, value) in config {
@@ -1077,11 +1106,14 @@ impl VlcEngine {
     /// Opens a local path or a URL and starts playback. `options` are
     /// per-media libVLC options such as ":network-caching=1000"; unless
     /// `trusted`, libVLC ignores the unsafe ones (use for playlist files).
-    pub fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
+    /// `user_options`, which the user gave, are always trusted, and come
+    /// after the others, so they win.
+    pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
+        self.along.store(user_options.iter().any(|o| o.starts_with(":input-slave=")), Ordering::Relaxed);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
-        let plain = options.iter().all(|o| !crate::webcache::is_http_option(o));
+        let plain = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o));
         let cached = plain.then(|| crate::webcache::wrap(uri)).flatten();
         // An audio file on the web can be behind more redirects than libVLC follows.
         let followed = (plain && cached.is_none()).then(|| crate::webcache::follow(uri)).flatten();
@@ -1109,6 +1141,10 @@ impl VlcEngine {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), flags);
             }
+            for opt in user_options {
+                let o = cstr(opt);
+                (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
+            }
             let result = self.play_media(media, sound_file);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
@@ -1128,6 +1164,7 @@ impl VlcEngine {
                 let o = cstr(":avcodec-hw=none");
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
+            self.refresh_chains();
             (self.api.libvlc_media_player_set_media)(self.mp, media);
             if sound_file {
                 self.free_visual_window();
@@ -1364,6 +1401,11 @@ impl VlcEngine {
 
     pub fn set_audio_track(&self, id: i32) {
         unsafe { (self.api.libvlc_audio_set_track)(self.mp, id) };
+        // libVLC takes an MP4 playing along for finished while none of its
+        // tracks is on, and only a seek has it read again.
+        if id >= 0 && self.along.load(Ordering::Relaxed) {
+            self.set_time(self.time());
+        }
     }
 
     pub fn subtitle_tracks(&self) -> Vec<Track> {
@@ -2112,16 +2154,43 @@ impl Vlc {
     /// Sets the "video-filter" chain, like "transform{type=90}:sharpen".
     /// The video on screen rebuilds its filters; new videos inherit it.
     pub fn set_video_filters(&self, chain: &str) {
-        let c = cstr(chain);
+        let c = self.set_chain("video-filter", chain);
         self.set_var(self.mp, "video-filter", &Var::Str(&c));
         self.each_child("video output", |vout| self.set_var(vout, "video-filter", &Var::Str(&c)));
+    }
+
+    /// ReVLC's own `chain` for `option` with the user's filters from
+    /// Advanced in front, remembered for [`Self::refresh_chains`].
+    fn set_chain(&self, option: &'static str, chain: &str) -> CString {
+        let full = options::with_base_chain(option, chain);
+        let c = cstr(&full);
+        self.chains.lock().unwrap_or_else(|e| e.into_inner()).insert(option, SetChain { own: chain.to_string(), full });
+        c
+    }
+
+    /// Takes up filters changed under Advanced since the chains were set:
+    /// the player's own chains would hide them from the next video.
+    fn refresh_chains(&self) {
+        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        for (option, set) in chains.iter_mut() {
+            let full = options::with_base_chain(option, &set.own);
+            if full != set.full {
+                let c = cstr(&full);
+                self.set_var(self.mp, option, &Var::Str(&c));
+                // The last video's outputs can be used again for the next.
+                for output in ["video output", "audio output"] {
+                    self.each_child(output, |o| self.set_var(o, option, &Var::Str(&c)));
+                }
+                set.full = full;
+            }
+        }
     }
 
     /// Sets the audio filters' settings, then the "audio-filter" chain. Most
     /// filters follow setting changes as they play; with `restart` the
     /// chain is rebuilt so they all start again from the settings.
     pub fn set_audio_filters(&self, chain: &str, params: &[crate::effects::AudioParam], restart: bool) {
-        let c = cstr(chain);
+        let c = self.set_chain("audio-filter", chain);
         let empty = cstr("");
         let apply = |obj: *mut c_void| {
             for p in params {
@@ -2701,11 +2770,11 @@ impl Engine for VlcEngine {
         VlcEngine::set_gtk_surface(self, frames)
     }
 
-    fn open(&self, uri: &str, options: &[String], trusted: bool) -> Result<(), String> {
+    fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         // The option is shared by every player; this one's may have been
         // changed by another window since.
         self.put_teletext_background();
-        VlcEngine::open(self, uri, options, trusted)
+        VlcEngine::open(self, uri, options, trusted, user_options)
     }
 
     fn stop(&self) {
@@ -2943,6 +3012,17 @@ impl Engine for VlcEngine {
         VlcEngine::set_deinterlace(self, mode)
     }
 
+    fn reset_deinterlace(&self, settings: &Settings) {
+        // libVLC's own call only turns it on or off, not back to automatic.
+        let mode = cstr(&settings.deinterlace_mode);
+        let set = |obj: *mut c_void| {
+            self.set_var(obj, "deinterlace-mode", &Var::Str(&mode));
+            self.set_var(obj, "deinterlace", &Var::Int(settings.deinterlace));
+        };
+        set(self.mp);
+        self.each_child("video output", set);
+    }
+
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String> {
         VlcEngine::snapshot(self, path, width)
     }
@@ -3020,6 +3100,23 @@ impl Engine for VlcEngine {
 
     fn stream_info(&self) -> StreamInfo {
         VlcEngine::stream_info(self)
+    }
+
+    fn video_aspect(&self) -> Option<f64> {
+        let current = Engine::video_track(self);
+        self.with_tracks(|_, tracks| {
+            let videos: Vec<_> = tracks.iter().filter(|t| t.kind == 1 && !t.details.is_null()).collect();
+            let track = videos.iter().find(|t| t.id == current).or(videos.first())?;
+            // SAFETY: a video track's details, which last as long as the list does.
+            let video = unsafe { &*(track.details as *const VideoTrack) };
+            if video.width == 0 || video.height == 0 {
+                return None;
+            }
+            let pixel = if video.sar_num > 0 && video.sar_den > 0 { f64::from(video.sar_num) / f64::from(video.sar_den) } else { 1.0 };
+            let aspect = f64::from(video.width) * pixel / f64::from(video.height);
+            Some(if video.orientation >= 4 { 1.0 / aspect } else { aspect })
+        })
+        .flatten()
     }
 
     fn media_title(&self) -> Option<String> {

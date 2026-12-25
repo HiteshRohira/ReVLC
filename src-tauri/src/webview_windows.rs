@@ -35,11 +35,13 @@ use windows::core::Interface;
 ///   renders natively via libVLC on `ReVLCVideo` HWND; keeps GPU rasterization
 ///   and DirectComposition compositing enabled so closed-window GPU memory is
 ///   reclaimed cleanly and alpha transparency over native video works).
+/// - Leaves the media keys to ReVLC (`now_playing`); Chromium would otherwise
+///   claim them too.
 /// - Preserves any user/QA `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`.
 pub fn additional_browser_args() -> String {
     let base = concat!(
         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
-        "CalculateNativeWinOcclusion,Translate,OptimizationHints,MediaRouter ",
+        "CalculateNativeWinOcclusion,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling ",
         "--disable-background-networking --disable-component-update --disable-sync ",
         "--no-first-run ",
         "--disable-webgl --disable-webgl2 ",
