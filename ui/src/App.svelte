@@ -12,6 +12,7 @@
   import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, formatBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { formatTime } from "./lib/player.svelte";
   import { Moon } from "@lucide/svelte";
+  import { jobs } from "./lib/jobs.svelte";
   import { leaveMini } from "./lib/mini.svelte";
   import { settings } from "./lib/settings.svelte";
   import { theme } from "./lib/theme.svelte";
@@ -333,11 +334,17 @@
         readyForChrome = true;
         updater.start();
         unlisteners.push(
+          jobs.start(),
           getCurrentWebview().onDragDropEvent(({ payload }) => {
             if (payload.type === "enter" || payload.type === "over") dropping = true;
             else if (payload.type === "leave") dropping = false;
             else if (payload.type === "drop") {
               dropping = false;
+              // Files to convert, not to play.
+              if (ui.dialog === "convert") {
+                jobs.dropped = payload.paths;
+                return;
+              }
               if (!theme.onboarded) theme.finishOnboarding();
               // Together, so subtitles go with the video dropped along with them.
               const media = payload.paths.some((p) => !isSubtitle(p));
@@ -420,18 +427,26 @@
   </div>
 
   {#if dropping}
-    <div class="drop"><div>Drop to play{#if player.active} · subtitle files are added to this video{/if}</div></div>
+    <div class="drop"><div>{#if ui.dialog === "convert"}Drop to convert{:else}Drop to play{/if}{#if player.active && ui.dialog !== "convert"} · subtitle files are added to this video{/if}</div></div>
   {/if}
 
   {#if sleepLeft && showPlayer && !controlsHidden && !ui.mini}
     <button class="sleep tnum" class:captions={!isMac && !ui.fullscreen} data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 
+  {#if jobs.list.length && !controlsHidden && !ui.mini}
+    {#await import("./lib/ActivityPills.svelte") then { default: ActivityPills }}
+      <div class="pills" class:captions={!isMac && !ui.fullscreen} class:second={sleepLeft && showPlayer}><ActivityPills /></div>
+    {/await}
+  {/if}
+
   {#if ui.dialog === "url"}{#await import("./lib/UrlDialog.svelte") then { default: UrlDialog }}<UrlDialog />{/await}
   {:else if ui.dialog === "jump"}{#await import("./lib/JumpDialog.svelte") then { default: JumpDialog }}<JumpDialog />{/await}
   {:else if ui.dialog === "disc"}{#await import("./lib/DiscDialog.svelte") then { default: DiscDialog }}<DiscDialog />{/await}
   {:else if ui.dialog === "capture"}{#await import("./lib/CaptureDialog.svelte") then { default: CaptureDialog }}<CaptureDialog />{/await}
-  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}{/if}
+  {:else if ui.dialog === "info"}{#await import("./lib/MediaInfoDialog.svelte") then { default: MediaInfoDialog }}<MediaInfoDialog />{/await}
+  {:else if ui.dialog === "convert"}{#await import("./lib/ConvertDialog.svelte") then { default: ConvertDialog }}<ConvertDialog />{/await}
+  {:else if ui.dialog === "jobs"}{#await import("./lib/JobsDialog.svelte") then { default: JobsDialog }}<JobsDialog />{/await}{/if}
   </div>
 
   {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
@@ -540,6 +555,28 @@
   .sleep.captions {
     top: 7px;
     right: 152px;
+  }
+  /* The corner the sleep timer uses, or below it when that's on. */
+  .pills {
+    position: absolute;
+    top: 6px;
+    right: 14px;
+    display: flex;
+    gap: 6px;
+    z-index: 3;
+  }
+  .pills.captions {
+    top: 7px;
+    right: 152px;
+  }
+  .pills.second {
+    top: 34px;
+  }
+  /* The library's own buttons are at the top. */
+  .app.home .pills {
+    top: auto;
+    bottom: 16px;
+    right: 20px;
   }
   .notices {
     position: absolute;
