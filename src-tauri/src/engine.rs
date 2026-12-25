@@ -274,6 +274,41 @@ pub struct PresentedFrame {
     pub stride: i32,
 }
 
+/// Follows one recording made with [`Engine::record_start`].
+#[derive(Default)]
+pub struct Recording {
+    state: Mutex<RecordState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RecordState {
+    /// Asked for, not begun yet.
+    #[default]
+    Starting,
+    On,
+    /// The file, if there is one, is complete.
+    Over,
+}
+
+impl Recording {
+    /// The engine began (`on`) or ended it.
+    pub fn report(&self, on: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != RecordState::Over {
+            *state = if on { RecordState::On } else { RecordState::Over };
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits up to `wait` for it to be over, and says whether it is.
+    pub fn over(&self, wait: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self.changed.wait_timeout_while(state, wait, |s| *s != RecordState::Over).unwrap_or_else(|e| e.into_inner());
+        *state == RecordState::Over
+    }
+}
+
 /// Playback engine interface implemented by [`crate::vlc::VlcEngine`] and
 /// mocked in unit tests.
 pub trait Engine: Send + Sync {
@@ -365,6 +400,14 @@ pub trait Engine: Send + Sync {
     /// Leaves deinterlacing to the settings again, after [`Engine::set_deinterlace`].
     fn reset_deinterlace(&self, _settings: &crate::settings::Settings) {}
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String>;
+    /// Saves what's playing from here on, as it is, into a file it names in
+    /// `dir`. Seeking, another title and the end of the media end it, and
+    /// `dir` has to stay the same for as long as the media is open.
+    fn record_start(&self, _dir: &Path) -> Result<Arc<Recording>, String> {
+        Err("this can't be recorded".into())
+    }
+    /// Asks for the recording to end; [`Recording::over`] says when it has.
+    fn record_stop(&self) {}
 
     // Effects (engine handles backend-specific filter-chain & quirk details).
     fn set_stereo_mode(&self, mode: StereoMode) -> bool;
@@ -855,6 +898,17 @@ impl Engine for LazyEngine {
             None => Err("nothing is playing".into()),
         }
     }
+    fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
+        match self.live.get() {
+            Some(e) => e.record_start(dir),
+            None => Err("nothing is playing".into()),
+        }
+    }
+    fn record_stop(&self) {
+        if let Some(e) = self.live.get() {
+            e.record_stop();
+        }
+    }
     fn set_stereo_mode(&self, mode: StereoMode) -> bool {
         if let Some(e) = self.live.get() {
             return e.set_stereo_mode(mode);
@@ -1017,6 +1071,9 @@ pub mod mock {
         /// The players made with [`Engine::new_player`].
         pub players: Mutex<Vec<std::sync::Arc<MockEngine>>>,
         pub discovery_stops: AtomicU64,
+        /// The last recording's folder, and what it reports to.
+        pub recording: Mutex<Option<(std::path::PathBuf, std::sync::Arc<super::Recording>)>>,
+        pub record_stops: AtomicU64,
         pub source: Mutex<Option<Source>>,
         pub crops: Mutex<Vec<Option<String>>>,
     }
@@ -1064,6 +1121,8 @@ pub mod mock {
                 tx: Mutex::new(None),
                 players: Mutex::new(Vec::new()),
                 discovery_stops: AtomicU64::new(0),
+                recording: Mutex::default(),
+                record_stops: AtomicU64::new(0),
                 source: Mutex::new(None),
                 crops: Mutex::new(Vec::new()),
             }
@@ -1294,6 +1353,14 @@ pub mod mock {
         fn parse(&self, path: &str, _timeout_ms: i32) -> Result<MediaMeta, String> {
             self.parse_calls.lock().unwrap().push(path.to_string());
             Ok(MediaMeta::default())
+        }
+        fn record_start(&self, dir: &Path) -> Result<std::sync::Arc<super::Recording>, String> {
+            let recording = std::sync::Arc::<super::Recording>::default();
+            *self.recording.lock().unwrap() = Some((dir.to_path_buf(), recording.clone()));
+            Ok(recording)
+        }
+        fn record_stop(&self) {
+            self.record_stops.fetch_add(1, Ordering::AcqRel);
         }
         fn thumbnail(&self, _path: &str, _out: &Path, _fraction: f64, _width: u32) -> Result<(), String> {
             Ok(())

@@ -84,8 +84,8 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 
 ## Convert, stream and record
 - [x] Convert / save to another format (VLC's profiles and your own, a queue, no re-encoding where the format allows it)
-- [ ] Stream to the network (HTTP, RTSP, UDP)
-- [ ] Record while playing
+- [x] Stream to the network (HTTP, RTSP, RTP, UDP). Watchers can't be counted: libVLC doesn't say who is connected
+- [x] Record while playing (saved to Movies on macOS, Videos on Windows; seeking ends the recording, as libVLC can't seek while it records)
 
 ## Network and casting
 - [ ] Chromecast

@@ -1,16 +1,22 @@
 <script lang="ts">
-  import { Check, RefreshCw, TriangleAlert } from "@lucide/svelte";
+  import { Cast, Check, RefreshCw, TriangleAlert } from "@lucide/svelte";
   import { jobs } from "./jobs.svelte";
   import { ui } from "./ui.svelte";
 
   // What ReVLC is doing besides playing, in the window's corner. Each opens
-  // the dialog about it.
+  // the dialog about it. Streams stay while the controls hide: others can
+  // watch, and nothing else says so once playback stops.
+  let { controlsHidden }: { controlsHidden: boolean } = $props();
   const failed = $derived(jobs.unseen.some((j) => j.state === "failed"));
   const percent = $derived(jobs.running?.progress != null ? ` ${Math.floor(jobs.running.progress * 100)}%` : "");
-  const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
+    const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
 </script>
 
-{#if jobs.running || jobs.waiting}
+{#if jobs.streaming.length}
+  <button class="pill" data-tip="Show streams" onclick={() => (ui.dialog = "streams")}><Cast size={13} />{jobs.streaming.length > 1 ? `${jobs.streaming.length} streams` : "Streaming"}</button>
+{/if}
+{#if controlsHidden}<!-- Only streams. -->
+{:else if jobs.running || jobs.waiting}
   <button class="pill tnum" data-tip="Show conversions" onclick={() => (ui.dialog = "jobs")}><RefreshCw size={13} />Converting{percent}{more}</button>
 {:else if jobs.unseen.length}
   <button class="pill" data-tip="Show conversions" onclick={() => (ui.dialog = "jobs")}>

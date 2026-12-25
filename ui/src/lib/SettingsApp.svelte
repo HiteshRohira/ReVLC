@@ -18,6 +18,7 @@
 
   // VLC's default snapshot folder.
   const SNAPSHOT_DEFAULT = isMac ? "Desktop" : "Pictures";
+  const RECORD_DEFAULT = isMac ? "Movies" : "Videos";
 
   const TABS = [
     { id: "general", label: "General", icon: SlidersHorizontal },
@@ -51,7 +52,7 @@
   // Keys reset by each tab's "Restore defaults".
   const TAB_KEYS: Record<Exclude<Tab, "shortcuts" | "advanced">, (keyof Settings)[]> = {
     general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
-    video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential"],
+    video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
     subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
     input: ["hardwareDecoding", "fileCaching", "networkCaching", "webCache", "skipLoopFilter"],
@@ -128,6 +129,11 @@
   async function chooseSnapshotFolder() {
     const dir = await openDialog({ directory: true, title: "Snapshot folder" });
     if (typeof dir === "string") settings.set({ snapshotPath: dir });
+  }
+
+  async function chooseRecordFolder() {
+    const dir = await openDialog({ directory: true, title: "Recordings folder" });
+    if (typeof dir === "string") settings.set({ recordPath: dir });
   }
 
   onMount(() => {
@@ -283,6 +289,13 @@
         <Row label="File name prefix">{@render text("snapshotPrefix", "vlcsnap-")}</Row>
         <Row label="Format">{@render choice("snapshotFormat", [["png", "PNG"], ["jpg", "JPEG"], ["tiff", "TIFF"]])}</Row>
         <Row label="Number files sequentially" help="Instead of using timestamps.">{@render toggle("snapshotSequential")}</Row>
+      </div>
+      <h3>Recordings</h3>
+      <div class="group">
+        <Row label="Folder">
+          <span class="path" data-tip={v.recordPath || RECORD_DEFAULT}>{v.recordPath ? v.recordPath.split(/[\\/]/).pop() : RECORD_DEFAULT}</span>
+          <button class="btn" onclick={chooseRecordFolder}>Choose…</button>
+        </Row>
       </div>
     {:else if tab === "audio"}
       <h3>Output</h3>

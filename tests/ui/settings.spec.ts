@@ -44,6 +44,10 @@ test("shortcuts are written the way this platform writes them", async ({ page },
     expect(text).toContain("Ctrl+");
     expect(text).not.toContain("⌘");
   }
+  // No two alike, nor ones AMD's Radeon software keeps for itself.
+  const keys = (await page.locator("button.key").allInnerTexts()).filter((key) => key !== "None");
+  expect(keys.length).toBeGreaterThan(40);
+  expect(keys.filter((key, n) => keys.indexOf(key) !== n || /^Ctrl\+Shift\+[MS]$/.test(key))).toEqual([]);
 });
 
 test.describe("advanced", () => {
