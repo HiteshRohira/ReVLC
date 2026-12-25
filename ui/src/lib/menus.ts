@@ -87,6 +87,8 @@ export const MENUS: MenuDef[] = [
       SEP,
       ["cycleVideo", "Next Video Track"],
       ["cycleZoom", "Zoom"],
+      ["zoomIn", "Zoom In"],
+      ["zoomOut", "Zoom Out"],
       ["resetZoom", "Reset Zoom"],
       SEP,
       ["playerMenus", "Hide Menus While Playing"],

@@ -20,6 +20,7 @@ use crate::engine::{
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
 use crate::network::strip_credentials;
+use crate::picture::Source;
 use crate::settings::Settings;
 use crate::visualisation::Visualisation;
 
@@ -417,12 +418,15 @@ struct VlcList {
 const VAR_INTEGER: c_int = 0x30;
 const VAR_STRING: c_int = 0x40;
 const VAR_FLOAT: c_int = 0x50;
+const VAR_COORDS: c_int = 0xA0;
 
 /// A value for a VLC object variable.
 enum Var<'a> {
     Int(i64),
     Float(f32),
     Str(&'a CStr),
+    /// A spot of the video, in its own pixels.
+    Coords(i32, i32),
 }
 
 /// A value for `VlcEngine::set_config`.
@@ -1650,7 +1654,7 @@ impl VlcEngine {
             }
             let title = CStr::from_ptr(raw).to_string_lossy().into_owned();
             (self.api.libvlc_free)(raw as *mut c_void);
-            Some(title).filter(|t| !t.trim().is_empty())
+            Some(crate::disc::name_of(&title).unwrap_or(title)).filter(|t| !t.trim().is_empty())
         }
     }
 }
@@ -2167,6 +2171,8 @@ impl Vlc {
             Var::Int(v) => (VAR_INTEGER, *v),
             Var::Float(v) => (VAR_FLOAT, v.to_bits() as i64),
             Var::Str(v) => (VAR_STRING, v.as_ptr() as i64),
+            // Two int32_t in the union, x first; every platform here is little-endian.
+            Var::Coords(x, y) => (VAR_COORDS, *x as u32 as i64 | (*y as i64) << 32),
         };
         unsafe {
             if (self.core.var_type)(obj, n.as_ptr()) == 0 {
@@ -2198,6 +2204,34 @@ impl Vlc {
             }
             (self.core.list_release)(list);
         }
+    }
+
+    /// Points at the pixel `(x, y)` of the video, and with `click` clicks
+    /// it. What plays a DVD or Blu-ray follows these two variables of the
+    /// video output, which VLC's own window sets when the mouse is over it
+    /// (vout_SendDisplayEventMouse). ReVLC's web view covers that window, so
+    /// libVLC never sees the mouse, and its public API has no call for this.
+    pub fn menu_pointer(&self, x: i32, y: i32, click: bool) {
+        self.each_child("video output", |vout| {
+            self.set_var(vout, "mouse-moved", &Var::Coords(x, y));
+            if click {
+                self.set_var(vout, "mouse-clicked", &Var::Coords(x, y));
+            }
+        });
+    }
+
+    /// The shape of the video track that's playing.
+    pub fn source(&self) -> Option<Source> {
+        let current = self.video_track();
+        self.with_tracks(|_, tracks| {
+            // SAFETY: a video track's details are a libvlc_video_track_t.
+            let video = |t: &&MediaTrack| (t.kind == 1 && !t.details.is_null()).then(|| (t.id, unsafe { &*(t.details as *const VideoTrack) }));
+            let sized: Vec<_> = tracks.iter().filter_map(video).filter(|(_, v)| v.width > 0 && v.height > 0).collect();
+            let (_, v) = sized.iter().find(|(id, _)| *id == current).or(sized.first())?;
+            let sar = if v.sar_num > 0 && v.sar_den > 0 { v.sar_num as f64 / v.sar_den as f64 } else { 1.0 };
+            Some(Source { width: v.width, height: v.height, sar, orientation: v.orientation })
+        })
+        .flatten()
     }
 
     /// Sets the "video-filter" chain, like "transform{type=90}:sharpen".
@@ -3141,6 +3175,14 @@ impl Engine for VlcEngine {
 
     fn apply_marquee(&self, marquee: &Marquee) {
         self.set_marquee(marquee)
+    }
+
+    fn source(&self) -> Option<Source> {
+        VlcEngine::source(self)
+    }
+
+    fn menu_pointer(&self, x: i32, y: i32, click: bool) {
+        VlcEngine::menu_pointer(self, x, y, click);
     }
 
     fn set_zoom(&self, factor: f32) {

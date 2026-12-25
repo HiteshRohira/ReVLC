@@ -15,6 +15,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::effects::{Effects, Logo, Marquee, StereoMode};
+use crate::picture::Source;
 use crate::settings::Settings;
 use crate::visualisation::Visualisation;
 
@@ -385,6 +386,12 @@ pub trait Engine: Send + Sync {
     fn apply_logo(&self, logo: &Logo);
     fn apply_marquee(&self, marquee: &Marquee);
     fn set_zoom(&self, factor: f32);
+    /// The shape of the video track that's playing.
+    fn source(&self) -> Option<Source> {
+        None
+    }
+    /// Points at a pixel of the video, and with `click` clicks it: disc menus follow.
+    fn menu_pointer(&self, _x: i32, _y: i32, _click: bool) {}
 
     // Info, stats, metadata parsing, thumbnails & network.
     fn stream_info(&self) -> StreamInfo;
@@ -917,6 +924,14 @@ impl Engine for LazyEngine {
             e.set_zoom(factor);
         }
     }
+    fn source(&self) -> Option<Source> {
+        self.live.get().and_then(|e| e.source())
+    }
+    fn menu_pointer(&self, x: i32, y: i32, click: bool) {
+        if let Some(e) = self.live.get() {
+            e.menu_pointer(x, y, click);
+        }
+    }
     fn stream_info(&self) -> StreamInfo {
         self.live.get().map_or_else(StreamInfo::default, |e| e.stream_info())
     }
@@ -1002,6 +1017,8 @@ pub mod mock {
         /// The players made with [`Engine::new_player`].
         pub players: Mutex<Vec<std::sync::Arc<MockEngine>>>,
         pub discovery_stops: AtomicU64,
+        pub source: Mutex<Option<Source>>,
+        pub crops: Mutex<Vec<Option<String>>>,
     }
 
     impl Default for MockEngine {
@@ -1047,6 +1064,8 @@ pub mod mock {
                 tx: Mutex::new(None),
                 players: Mutex::new(Vec::new()),
                 discovery_stops: AtomicU64::new(0),
+                source: Mutex::new(None),
+                crops: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1226,7 +1245,12 @@ pub mod mock {
             vec![("".into(), "System default".into())]
         }
         fn set_aspect_ratio(&self, _ratio: Option<&str>) {}
-        fn set_crop(&self, _geometry: Option<&str>) {}
+        fn set_crop(&self, geometry: Option<&str>) {
+            self.crops.lock().unwrap().push(geometry.map(str::to_string));
+        }
+        fn source(&self) -> Option<Source> {
+            *self.source.lock().unwrap()
+        }
         fn set_deinterlace(&self, _mode: Option<&str>) {}
         fn snapshot(&self, _path: &Path, _width: u32) -> Result<(), String> {
             Ok(())

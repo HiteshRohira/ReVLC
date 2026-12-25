@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::{AUDIO_FILTERS, Effects};
 use crate::playlist::Item;
-use crate::{Player, Res, Session, cli, file_uri, in_history, off_main, open_routed, store, unix_ms};
+use crate::{Play, Player, Res, Session, cli, file_uri, in_history, off_main, open_routed, store, unix_ms};
 
 /// How many videos are kept; past that, the ones changed longest ago go.
 const MAX: usize = 500;
@@ -38,15 +38,29 @@ pub struct Look {
     /// The method, "" for off, or `None` while it's left to Settings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deinterlace: Option<String>,
+    /// Zoomed in or out from the preset in [`Effects`], and the spot of the
+    /// picture that's in the middle (see `picture`).
+    #[serde(skip_serializing_if = "is_one")]
+    pub magnify: f64,
+    #[serde(skip_serializing_if = "is_middle")]
+    pub centre: (f64, f64),
 }
 
 fn is_zero(ms: &i64) -> bool {
     *ms == 0
 }
 
+fn is_one(magnify: &f64) -> bool {
+    *magnify == 1.0
+}
+
+fn is_middle(centre: &(f64, f64)) -> bool {
+    *centre == (0.5, 0.5)
+}
+
 impl Default for Look {
     fn default() -> Self {
-        Self { audio_delay: 0, subtitle_delay: 0, rate: 1.0, aspect: None, crop: None, deinterlace: None }
+        Self { audio_delay: 0, subtitle_delay: 0, rate: 1.0, aspect: None, crop: None, deinterlace: None, magnify: 1.0, centre: (0.5, 0.5) }
     }
 }
 
@@ -274,12 +288,7 @@ impl Session {
         if look.rate != before.rate {
             engine.set_rate(look.rate);
         }
-        if look.aspect != before.aspect {
-            engine.set_aspect_ratio(look.aspect.as_deref());
-        }
-        if look.crop != before.crop {
-            engine.set_crop(look.crop.as_deref());
-        }
+        self.place_look(&before, &look, &effects);
         if look.deinterlace != before.deinterlace {
             match &look.deinterlace {
                 Some(mode) => engine.set_deinterlace(Some(mode.as_str()).filter(|m| !m.is_empty())),
@@ -310,9 +319,6 @@ impl Session {
             }
             if previous.marquee != effects.marquee {
                 engine.apply_marquee(&effects.marquee);
-            }
-            if previous.zoom != effects.zoom {
-                engine.set_zoom(effects.zoom);
             }
             self.update_effects(|e| *e = effects);
         }
@@ -497,7 +503,7 @@ pub async fn open_with_options(app: tauri::AppHandle, player: Player, uris: Vec<
         options.push(input_slave(&slave));
     }
     let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
-    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, options).map(|_| ()))
+    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, Play::Any, options).map(|_| ()))
         .await
         .map_err(|e| e.to_string())?
 }
