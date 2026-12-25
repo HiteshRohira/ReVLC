@@ -25,7 +25,7 @@ once in `~/revlc-qa/media/bench-1`; their sound is too quiet to hear.
   refreshes later. **First sound**: the file's clock started.
 - **Open**: from Home in a running app, after one uncounted round. The first
   one since the start also loads the player.
-- **Seek**: from the request until playback carries on.
+- **Seek**: from the request until playback carries on, averaged over five.
 - **Memory and CPU**: ReVLC plus its web view's and other helper processes,
   as Activity Monitor and Task Manager count memory (footprint; private
   working set). Not counted: work the system does for every app, such as
@@ -36,6 +36,6 @@ once in `~/revlc-qa/media/bench-1`; their sound is too quiet to hear.
 
 Each number is the median of its runs, and the spread is their middle half.
 The last column compares with the last full record from the same chip and
-memory, and says "better" or "WORSE" only beyond both spreads, 5% and a small
-fixed amount. Run again before believing one; check the `os`, `busy` (% of the
+memory, and says "better" or "WORSE" only beyond both spreads, 10% and a small
+fixed amount (for sizes, at any change). Run again before believing one; check the `os`, `busy` (% of the
 processor other apps used) and `battery` fields of both records too.
