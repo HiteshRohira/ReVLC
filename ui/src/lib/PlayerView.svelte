@@ -142,7 +142,7 @@
         <button class="icon" class:active={ui.playlistOpen} data-tip="Up next ({modKey}L)" aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
           <ListVideo size={21} />
         </button>
-        <button class="icon" data-tip="Mini player ({isMac ? '⇧⌘M' : 'Ctrl+Shift+M'})" aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
+        <button class="icon" data-tip="Mini player ({isMac ? '⇧⌘P' : 'Ctrl+Shift+M'})" aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
         <button class="icon" data-tip="Fullscreen (F)" aria-label={ui.fullscreen ? "Exit fullscreen" : "Fullscreen"} onclick={onfullscreen}>
           {#if ui.fullscreen}<Minimize size={19} />{:else}<Maximize size={19} />{/if}
         </button>

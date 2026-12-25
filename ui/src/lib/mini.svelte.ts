@@ -25,6 +25,7 @@ export function enterMini() {
     ui.menu = null;
     ui.dialog = null;
     ui.helpOpen = false;
+    ui.messagesOpen = false;
     // Before the window shrinks, so the full controls are never squeezed into it.
     ui.mini = true;
     try {

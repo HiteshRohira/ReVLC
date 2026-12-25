@@ -106,6 +106,7 @@ export const MENUS: MenuDef[] = [
       ["effects", "Effects and Filters…"],
       ["mediaInfo", "Media Information…"],
       ["codecInfo", "Codec Information…"],
+      ["messages", "Messages"],
       SEP,
       ["settings", "Settings…"],
     ],

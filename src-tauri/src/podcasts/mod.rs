@@ -549,7 +549,7 @@ pub(crate) struct Pick {
 
 impl Pick {
     fn item(self) -> Item {
-        Item { uri: self.url, title: feed::one_line(&self.title, 300), options: Vec::new(), trusted: false }
+        Item { uri: self.url, title: feed::one_line(&self.title, 300), options: Vec::new(), trusted: false, user_options: Vec::new() }
     }
 }
 
