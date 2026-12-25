@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ACTION_BY_ID, type Host } from "./actions";
+import { isWindows } from "./platform";
 import { player } from "./player.svelte";
 import { settings, type Wheel } from "./settings.svelte";
 import { closedMenu } from "./videoClick";
@@ -54,9 +55,10 @@ const point = coalesced(
   (a, b) => (a.click ? a : b),
 );
 
-// A mouse notch is about 40 px; trackpads send many small deltas, which add
-// up to steps. What's left over is dropped once scrolling pauses.
-const WHEEL_STEP = 32;
+// A mouse notch is one step: about 40 px, but 100 in WebView2. Trackpads send
+// many small deltas, which add up to steps. What's left over is dropped once
+// scrolling pauses.
+const WHEEL_STEP = isWindows ? 100 : 32;
 const WHEEL_PAUSE_MS = 400;
 
 type Direction = "L" | "R" | "U" | "D";
