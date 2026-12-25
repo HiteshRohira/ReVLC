@@ -22,7 +22,7 @@ const settingsDefaults: Json = {
   autoUpdate: false, analytics: false,
   video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false,
-  audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false,
+  audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
   fontColor: 0xffffff, fontOpacity: 255, bold: false, outlineThickness: 4, outlineColor: 0, backgroundOpacity: 0,
   backgroundColor: 0, shadowOpacity: 128, subMargin: 0, showTitle: false, titleTimeout: 5000, titlePosition: 4,
@@ -32,7 +32,7 @@ const settingsDefaults: Json = {
 const playing = scenario === "playing";
 const state: Json = {
   state: playing ? "playing" : "idle", time: playing ? 12_000 : 0, length: playing ? 596_000 : 0, seekable: playing,
-  hasVideo: playing, rate: 1, volume: 100, muted: false, buffering: 100, audioDelay: 0, subtitleDelay: 0,
+  hasVideo: playing, visualising: false, rate: 1, volume: 100, muted: false, buffering: 100, audioDelay: 0, subtitleDelay: 0,
   title: -1, chapter: playing ? 0 : -1, loopA: null, loopB: null, sleepAt: null, sleepAfterItem: false,
 };
 const tracks: Json = {
@@ -333,6 +333,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     ],
     audio: [{ id: "pitch", label: "Pitch", module: "scaletempo_pitch", params: [{ key: "pitch-shift", label: "Shift", min: -12, max: 12, step: 0.5, default: 0, unit: " semitones", int: false }] }],
   }),
+  visualisations: () => ["off", "spectrometer", "scope", "spectrum", "vuMeter", "goom"],
   equalizer_info: () => ({ presets: ["Flat", "Classical", "Club", "Dance", "Rock"], bands: [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000] }),
   media_info: () => ({
     location: VIDEO,

@@ -20,6 +20,7 @@ use crate::engine::{
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
 use crate::settings::Settings;
+use crate::visualisation::Visualisation;
 
 #[path = "vlc_options.rs"]
 pub mod options;
@@ -396,6 +397,8 @@ struct CoreApi {
     /// vlc_list_children and vlc_list_release.
     list_children: unsafe extern "C" fn(*mut c_void) -> *mut VlcList,
     list_release: unsafe extern "C" fn(*mut VlcList),
+    /// Finds a plugin's module by name; null without it.
+    module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     /// For the list of every option, if this libVLC can give it.
     options: Option<options::OptionsApi>,
 }
@@ -543,6 +546,8 @@ pub struct Instance {
     pub rejected_args: Vec<String>,
     /// Running network discoveries: each one's name and its libVLC object.
     discoverers: Mutex<Vec<(String, usize)>>,
+    /// The folder of projectM's presets, if there is one.
+    presets: Option<CString>,
 }
 
 // libVLC's instance API is thread-safe.
@@ -592,6 +597,7 @@ pub struct VlcEngine {
     /// because `libvlc_media_player_set_media(mp, NULL)` resets libVLC's
     /// reported state from `Stopped` back to `NothingSpecial` (`Idle`).
     stopped: AtomicBool,
+    visual: vlc_visual::Visual,
 }
 
 // libVLC's media player API is thread-safe.
@@ -739,6 +745,7 @@ impl VlcEngine {
                 #[cfg(any(target_os = "linux", test))]
                 gtk_output: AtomicPtr::new(std::ptr::null_mut()),
                 stopped: AtomicBool::new(false),
+                visual: Default::default(),
             })
         }
     }
@@ -755,6 +762,7 @@ impl VlcEngine {
     fn apply_player_settings(&self, settings: &Settings) {
         self.set_hardware_decoding(settings.hardware_decoding);
         crate::webcache::set_enabled(settings.web_cache);
+        self.choose_visualisation(settings.visualisation);
         // libVLC's player has its own title-display default; apply ours.
         self.set_title_display(settings.show_title, settings.title_position, settings.title_timeout);
         if !settings.audio_device.is_empty() {
@@ -851,6 +859,7 @@ impl Instance {
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
+                module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
                 options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
@@ -927,6 +936,7 @@ impl Instance {
                 openings: Default::default(),
                 making_opening: Default::default(),
                 discoverers: Default::default(),
+                presets: vlc_visual::preset_dir(dir.map(PathBuf::as_path)),
             }))
         }
     }
@@ -1064,6 +1074,7 @@ impl VlcEngine {
     /// Sets the window libVLC draws into (an `HWND` on Windows).
     #[cfg(windows)]
     pub fn set_hwnd(&self, hwnd: *mut c_void) {
+        self.set_visual_window(hwnd);
         unsafe { (self.api.libvlc_media_player_set_hwnd)(self.mp, hwnd) }
     }
 
@@ -1108,6 +1119,7 @@ impl VlcEngine {
         let followed = (plain && cached.is_none()).then(|| crate::webcache::follow(uri)).flatten();
         let location = cached.as_deref().or(followed.as_deref()).unwrap_or(uri);
         let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
+        let visual = self.visual_start(location);
         unsafe {
             let media = if location.contains("://") {
                 (self.api.libvlc_media_new_location)(self.inst, c.as_ptr())
@@ -1133,7 +1145,7 @@ impl VlcEngine {
                 let o = cstr(opt);
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
-            let result = self.play_media(media);
+            let result = self.play_media(media, visual);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
                 return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
@@ -1142,7 +1154,7 @@ impl VlcEngine {
         Ok(())
     }
 
-    unsafe fn play_media(&self, media: *mut Media) -> c_int {
+    unsafe fn play_media(&self, media: *mut Media, visual: vlc_visual::Start) -> c_int {
         unsafe {
             // Attaching the video view gives the player its own "avcodec-hw",
             // which hides the configured one from decoders. An option on the
@@ -1151,15 +1163,21 @@ impl VlcEngine {
                 let o = cstr(":avcodec-hw=none");
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
+            self.free_visual_window(visual);
             self.refresh_chains();
             (self.api.libvlc_media_player_set_media)(self.mp, media);
+            self.reset_visualisation(visual);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             let volume = self.start_volume.load(Ordering::Relaxed);
             if volume >= 0 {
                 (self.api.libvlc_audio_set_volume)(self.mp, volume.clamp(0, 200));
             }
-            (self.api.libvlc_media_player_play)(self.mp)
+            let result = (self.api.libvlc_media_player_play)(self.mp);
+            if result != 0 {
+                self.visual.switching.store(false, Ordering::Release);
+            }
+            result
         }
     }
 
@@ -1220,7 +1238,7 @@ impl VlcEngine {
             let result = match subs.as_slice() {
                 [sub] => {
                     self.buffering.store(0, Ordering::Relaxed);
-                    self.play_media(*sub) == 0
+                    self.play_media(*sub, Default::default()) == 0
                 }
                 _ => false,
             };
@@ -1237,6 +1255,7 @@ impl VlcEngine {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.visual.switching.store(false, Ordering::Release);
         unsafe {
             (self.api.libvlc_media_player_stop)(self.mp);
             // Release the stopped player's reference to the last media object immediately.
@@ -1258,6 +1277,8 @@ impl VlcEngine {
             2 => State::Buffering,
             3 => State::Playing,
             4 => State::Paused,
+            // Between a video and a song: neither stopped nor idle.
+            0 | 5 if self.visual.switching.load(Ordering::Acquire) => State::Opening,
             5 => State::Stopped,
             6 => State::Ended,
             7 => State::Error,
@@ -1284,8 +1305,9 @@ impl VlcEngine {
         unsafe { (self.api.libvlc_media_player_is_seekable)(self.mp) != 0 }
     }
 
+    /// Whether the media's own video is showing (a visualisation isn't).
     pub fn has_video(&self) -> bool {
-        unsafe { (self.api.libvlc_media_player_has_vout)(self.mp) > 0 }
+        unsafe { (self.api.libvlc_media_player_has_vout)(self.mp) > 0 && !self.visual_output() }
     }
 
     /// The codecs, size and frame rate of what's playing.
@@ -1961,15 +1983,22 @@ impl Vlc {
             if media.is_null() {
                 return None;
             }
+            let result = self.with_tracks_of(media, |tracks| f(media, tracks));
+            (self.api.libvlc_media_release)(media);
+            Some(result)
+        }
+    }
+
+    unsafe fn with_tracks_of<T>(&self, media: *mut Media, f: impl FnOnce(&[&MediaTrack]) -> T) -> T {
+        unsafe {
             let mut list: *mut *mut MediaTrack = std::ptr::null_mut();
             let count = (self.api.libvlc_media_tracks_get)(media, &mut list);
             let tracks: Vec<&MediaTrack> = (0..count as usize).map(|i| &**list.add(i)).collect();
-            let result = f(media, &tracks);
+            let result = f(&tracks);
             if count > 0 {
                 (self.api.libvlc_media_tracks_release)(list, count);
             }
-            (self.api.libvlc_media_release)(media);
-            Some(result)
+            result
         }
     }
 
@@ -2105,8 +2134,12 @@ impl Vlc {
     /// Calls `f` with each of the player's child objects of `kind`
     /// ("audio output" or "video output"), held for the call.
     fn each_child(&self, kind: &str, f: impl Fn(*mut c_void)) {
+        self.each_child_of(self.mp, kind, f);
+    }
+
+    fn each_child_of(&self, parent: *mut c_void, kind: &str, f: impl Fn(*mut c_void)) {
         unsafe {
-            let list = (self.core.list_children)(self.mp);
+            let list = (self.core.list_children)(parent);
             if list.is_null() {
                 return;
             }
@@ -2960,6 +2993,7 @@ impl Engine for VlcEngine {
                 }
             }
         }
+        self.choose_visualisation(settings.visualisation);
         if previous.is_none_or(|p| p.audio_device != settings.audio_device) {
             self.set_audio_device(&self.audio_device_id(&settings.audio_device));
         }
@@ -3009,6 +3043,18 @@ impl Engine for VlcEngine {
         if effects.stereo != StereoMode::Stereo && self.stereo_mode() != effects.stereo.code() {
             VlcEngine::set_stereo_mode(self, effects.stereo.code());
         }
+    }
+
+    fn visualisations(&self) -> Vec<Visualisation> {
+        self.available_visualisations()
+    }
+
+    fn update_visualisation(&self) {
+        self.follow_visualisation()
+    }
+
+    fn visualising(&self) -> bool {
+        self.is_visualising()
     }
 
     fn equalizer_info(&self) -> EqualizerInfo {
@@ -3198,6 +3244,9 @@ mod tests {
         assert_eq!(vlc_number(5.6, true), "6");
     }
 }
+
+#[path = "vlc_visual.rs"]
+mod vlc_visual;
 
 #[cfg(test)]
 #[path = "vlc_it.rs"]
