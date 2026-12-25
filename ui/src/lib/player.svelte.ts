@@ -13,6 +13,8 @@ export interface PlayerState {
   length: number;
   seekable: boolean;
   hasVideo: boolean;
+  /** A visualisation is showing, for something without video. */
+  visualising: boolean;
   rate: number;
   volume: number;
   muted: boolean;
@@ -422,6 +424,7 @@ class Player {
     length: 0,
     seekable: false,
     hasVideo: false,
+    visualising: false,
     rate: 1,
     volume: 100,
     muted: false,
@@ -440,8 +443,10 @@ class Player {
    *  video output while it switches, which shouldn't flash the audio screen. */
   switchingVideo = $state(false);
   #switchTimer?: ReturnType<typeof setTimeout>;
+  /** Whether what's playing has a picture of its own. */
+  hasPicture = $derived(this.state.hasVideo || (this.switchingVideo && this.state.state !== "stopped"));
   /** Whether to show the picture rather than the audio screen. */
-  showsVideo = $derived(this.state.hasVideo || (this.switchingVideo && this.state.state !== "stopped"));
+  showsVideo = $derived(this.hasPicture || this.state.visualising);
   effects = $state<Effects>(structuredClone(DEFAULT_EFFECTS));
   /** The settings remembered for what's playing. */
   kept = $state<Kept>({ available: false, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null });
