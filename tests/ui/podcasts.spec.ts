@@ -112,3 +112,27 @@ test("a search still under way when the page was left doesn't replace a newer on
   await page.waitForTimeout(1700);
   await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
 });
+
+test("unsubscribing clears the note that the show couldn't be refreshed, and the sidebar leads back to the list", async ({ page }) => {
+  await open(page, "home");
+  const nav = page.locator("aside");
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await page.evaluate(() => (window as unknown as { __TAURI_INTERNALS__: { invoke(cmd: string): Promise<unknown> } }).__TAURI_INTERNALS__.invoke("podcasts_import"));
+  await nav.getByRole("button", { name: "Home" }).click();
+  await page.evaluate(() => (window.__mock.failing.podcast_refresh = "down"));
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await expect(page.getByRole("alert")).toContainText("Couldn't refresh your podcasts");
+
+  const show = page.getByRole("button", { name: "Space Hour", exact: true });
+  await show.click();
+  await expect(page.getByRole("alert")).toHaveText("down. These are the episodes from last time.");
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await show.click();
+  await page.getByRole("button", { name: "Subscribed", exact: true }).click();
+  await nav.getByRole("button", { name: "Podcasts" }).click();
+  await expect(page.getByRole("button", { name: "Cooking Together", exact: true })).toBeVisible();
+  await expect(show).toHaveCount(0);
+  // The other one still couldn't be.
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("alert")).not.toContainText("Space Hour");
+});

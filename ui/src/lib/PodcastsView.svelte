@@ -23,7 +23,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { Check, ChevronLeft, FileDown, FileUp, Link, ListPlus, Play, Plus, Podcast, RefreshCw, Search, Video, Volume2, X } from "@lucide/svelte";
@@ -88,6 +88,17 @@
 
   $effect(() => {
     if (ui.dialog === "podcast") input?.focus();
+  });
+
+  // Podcasts picked in the sidebar again: from a show or a search, to the list.
+  let picked = ui.podcastsPicked;
+  $effect(() => {
+    if (ui.podcastsPicked === picked) return;
+    picked = ui.podcastsPicked;
+    untrack(() => {
+      back();
+      clearSearch();
+    });
   });
 
   /** Opens a show: what was fetched last time at once, then what's new. */
@@ -435,6 +446,10 @@
   }
   .add {
     flex: none;
+  }
+  /* In line with what's around it, and clear of the artwork below. */
+  p.note.error {
+    margin: 10px 0 14px;
   }
   .tile {
     min-width: 0;
