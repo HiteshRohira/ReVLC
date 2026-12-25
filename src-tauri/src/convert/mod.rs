@@ -3,6 +3,7 @@
 //! player of their own that has no window and makes no sound.
 
 pub mod files;
+mod mp4;
 pub mod profiles;
 pub mod sout;
 pub mod source;
@@ -20,7 +21,7 @@ use crate::engine::{Engine, State, TrackInfo};
 use crate::playlist::{Item, title_for};
 use crate::settings::Settings;
 use crate::{Player, Res, Shared, store};
-use profiles::{Container, ContainerInfo, Mode, Named, Profile};
+use profiles::{Container, ContainerInfo, Mode, Named, Profile, VideoCodec};
 use sout::Module;
 
 /// How long reading a source, or checking a result, may take.
@@ -311,6 +312,14 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     engine.stop();
     if full {
         return Err(Failure::Error("The disk is full".into()));
+    }
+    if matches!(profile.container, Container::Mp4 | Container::Mov)
+        && profile.video.mode == Mode::Encode
+        && profile.video.codec == VideoCodec::H264
+        && let Err(e) = mp4::mark_first_keyframe(&part.0)
+    {
+        // Still a good file, but for its first seconds.
+        eprintln!("revlc: the converted file's keyframes can't be put right: {e}");
     }
 
     let (made_length, made) = engine
