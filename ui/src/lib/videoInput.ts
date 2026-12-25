@@ -20,7 +20,7 @@ const onTitle = (target: EventTarget | null) => !!(target as Element | null)?.cl
 
 /** Disc menus have buttons all over, so between the controls counts as well. */
 const onDiscMenu = (target: EventTarget | null) =>
-  player.inMenu && !!(target as Element | null)?.closest?.(".player, [data-picture]") && !(target as Element).closest("button, input, .menu, .seek");
+  player.inMenu && !!(target as Element | null)?.closest?.(".player, [data-picture]") && !(target as Element).closest("button, input, .menu");
 
 const spot = (e: { clientX: number; clientY: number }) => ({ x: e.clientX / innerWidth, y: e.clientY / innerHeight });
 

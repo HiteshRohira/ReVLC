@@ -87,6 +87,8 @@ ReVLC takes files, folders and URLs like VLC does, plus some of VLC's options:
 | `--fullscreen`, `-f` | Go fullscreen when the video starts |
 | `--start-time=SECONDS` | Start what's opened at this point (instead of where you left off) |
 | `--stop-time=SECONDS`, `--run-time=SECONDS` | Stop at this point, or after this long |
+| `--random` | Shuffle the queue |
+| `--loop`, `--repeat` | Repeat the whole queue, or the file that's playing |
 | `--play-and-exit` | Quit once the queue has played to its end |
 | `--no-audio`, `--no-video` | Play without sound, or without picture |
 | `--` | Everything after it is a file, even if it starts with `-` |

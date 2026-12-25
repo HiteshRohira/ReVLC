@@ -36,9 +36,10 @@
   // in the player's top row, unless turned off; the title starts after them.
   const playerMenus = $derived(!isMac && !ui.fullscreen && settings.value?.playerMenus !== false);
   let menusWidth = $state(0);
-  // Hide the controls and cursor while video plays and the mouse is still.
+  // Hide the controls and cursor while video plays and the mouse is still. In
+  // a disc's menu also with the mouse on them: its buttons can be underneath.
   const controlsHidden = $derived(
-    idle && player.playing && player.state.hasVideo && !ui.overControls && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
+    idle && player.playing && player.state.hasVideo && (!ui.overControls || player.inMenu) && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
