@@ -390,7 +390,7 @@ fn unix_ms() -> u64 {
 
 /// Inputs that are live devices rather than media.
 fn is_capture(uri: &str) -> bool {
-    ["avcapture://", "avaudiocapture://", "screen://", "dshow://"].iter().any(|s| uri.starts_with(s))
+    ["avcapture://", "avaudiocapture://", "screen://", "dshow://", "v4l2://", "pulse://", "alsa://"].iter().any(|s| uri.starts_with(s))
 }
 
 /// How long after media starts playing its remembered tracks are held:
@@ -2353,10 +2353,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 && titled != Some(generation));
         if wants_title && let Some(title) = core.engine.media_title() {
             titled = Some(generation);
-            // A stream without one reports the end of its address, query and
-            // all, which can hold a token.
+            // A stream without one reports the end of its address, password,
+            // query and all, which can hold a token.
             let title = match core.current_uri() {
-                Some(uri) if uri.contains("://") && uri.ends_with(&title) => playlist::title_for(&uri),
+                Some(uri) if uri.contains("://") && (uri.ends_with(&title) || playlist::percent_decode(&uri).ends_with(&title)) => playlist::title_for(&uri),
                 _ => title,
             };
             let title = core.better_title(title);

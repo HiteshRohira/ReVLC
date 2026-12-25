@@ -35,6 +35,10 @@
   $effect(() => {
     sources = chosen;
   });
+  // What was playing ended: its tab goes too.
+  $effect(() => {
+    if (kind === "current" && !current) kind = "files";
+  });
 
   function add(paths: string[]) {
     kind = "files";
@@ -106,7 +110,7 @@
       </div>
       <button type="button" class="btn" onclick={chooseDisc}><FolderOpen size={15} />Folder…</button>
       {#if picked?.kind === "dvd" || picked?.kind === "bluray"}
-        <input class="title" type="text" inputmode="numeric" bind:value={title} placeholder="Main title" aria-label="Title number (empty for the main one)" />
+        <input class="title" type="text" inputmode="numeric" maxlength="4" bind:value={() => title, (v) => (title = v.replace(/\D/g, ""))} placeholder="Main title" aria-label="Title number (empty for the main one)" />
       {/if}
     </div>
   {/if}

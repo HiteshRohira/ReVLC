@@ -182,6 +182,39 @@ pub fn items(kind: DiscKind, path: &str, menus: bool) -> Result<Vec<Item>, Strin
     Ok(items)
 }
 
+/// The tracks of an audio CD that libVLC reads itself (`whole` is all of it),
+/// each to be read on its own.
+pub fn cd_tracks(whole: &Item, path: &str) -> Result<Vec<Item>, String> {
+    let tracks = cd_track_numbers(path);
+    if tracks.is_empty() {
+        return Err(format!("The tracks on {} can't be read", whole.title));
+    }
+    Ok(tracks
+        .into_iter()
+        .map(|n| Item { title: format!("{} - Track {n:02}", whole.title), options: vec![format!(":cdda-track={n}")], ..whole.clone() })
+        .collect())
+}
+
+/// Windows shows a CD's tracks as files, Track01.cda and so on.
+#[cfg(not(target_os = "linux"))]
+fn cd_track_numbers(path: &str) -> Vec<u32> {
+    let number = |f: &String| Path::new(f).file_stem()?.to_str()?.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok();
+    files(Path::new(path), &["cda"]).iter().filter_map(number).collect()
+}
+
+/// Asks the drive, `path`, for the first and last track.
+#[cfg(target_os = "linux")]
+fn cd_track_numbers(path: &str) -> Vec<u32> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::fd::AsRawFd;
+    const CDROMREADTOCHDR: u32 = 0x5305;
+    let Ok(drive) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) else { return Vec::new() };
+    let mut ends = [0u8; 2];
+    let ok = unsafe { libc::ioctl(drive.as_raw_fd(), CDROMREADTOCHDR as _, ends.as_mut_ptr()) } == 0;
+    // libVLC counts from the first one, whatever its number.
+    if ok && ends[1] >= ends[0] { (1..=u32::from(ends[1] - ends[0]) + 1).collect() } else { Vec::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

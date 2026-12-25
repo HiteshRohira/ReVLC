@@ -19,6 +19,7 @@ use crate::engine::{
     Navigate, Recording, State, Stats, StreamInfo, SubitemExpansion, Title, Track, TrackInfo, Tracks,
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
+use crate::network::strip_credentials;
 use crate::settings::Settings;
 
 #[path = "vlc_options.rs"]
@@ -239,6 +240,7 @@ api! {
     libvlc_media_player_navigate: fn(*mut Player, c_uint);
     libvlc_media_parse_with_options: fn(*mut Media, c_int, c_int) -> c_int;
     libvlc_media_get_parsed_status: fn(*mut Media) -> c_int;
+    libvlc_media_parse_stop: fn(*mut Media);
     libvlc_media_get_duration: fn(*mut Media) -> i64;
     libvlc_media_tracks_get: fn(*mut Media, *mut *mut *mut MediaTrack) -> c_uint;
     libvlc_media_tracks_release: fn(*mut *mut MediaTrack, c_uint);
@@ -1140,7 +1142,7 @@ impl VlcEngine {
                 (self.api.libvlc_media_new_path)(self.inst, c.as_ptr())
             };
             if media.is_null() {
-                return Err(format!("could not open {uri}: {}", errmsg(&self.api)));
+                return Err(format!("could not open {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
             let flags = if trusted { OPTION_TRUSTED | OPTION_UNIQUE } else { OPTION_UNIQUE };
             // A connection to the cache that ends early (the network dropped
@@ -1161,7 +1163,7 @@ impl VlcEngine {
             let result = self.play_media(media);
             (self.api.libvlc_media_release)(media);
             if result != 0 {
-                return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
+                return Err(format!("could not play {}: {}", strip_credentials(uri), errmsg(&self.api)));
             }
         }
         Ok(())
@@ -1433,7 +1435,7 @@ impl VlcEngine {
         let c = cstr(uri);
         match unsafe { (self.api.libvlc_media_player_add_slave)(self.mp, 0, c.as_ptr(), select) } {
             0 => Ok(()),
-            _ => Err(format!("could not load subtitles from {uri}")),
+            _ => Err(format!("could not load subtitles from {}", strip_credentials(uri))),
         }
     }
 
@@ -2096,7 +2098,8 @@ impl Vlc {
 
     /// The length in ms (0 when unknown) and tracks of a file or URL that
     /// isn't playing. A device or a page is opened to look, so not for those.
-    pub fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
+    /// Gives up as soon as `stop` says so.
+    pub fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
         // libvlc_media_parse_network, and libvlc_media_parsed_status_done.
         const NETWORK: c_int = 0x01;
         const DONE: c_int = 4;
@@ -2105,7 +2108,7 @@ impl Vlc {
         unsafe {
             let media = if remote { (self.api.libvlc_media_new_location)(self.inst, c.as_ptr()) } else { (self.api.libvlc_media_new_path)(self.inst, c.as_ptr()) };
             if media.is_null() {
-                return Err(format!("could not open {uri}"));
+                return Err(format!("could not open {}", strip_credentials(uri)));
             }
             for opt in options {
                 (self.api.libvlc_media_add_option_flag)(media, cstr(opt).as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
@@ -2114,6 +2117,10 @@ impl Vlc {
             if (self.api.libvlc_media_parse_with_options)(media, NETWORK, timeout_ms) == 0 {
                 let end = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64 + 500);
                 while status == 0 && std::time::Instant::now() < end {
+                    if stop() {
+                        (self.api.libvlc_media_parse_stop)(media);
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     status = (self.api.libvlc_media_get_parsed_status)(media);
                 }
@@ -2121,7 +2128,7 @@ impl Vlc {
             let tracks = self.with_tracks_of(media, |tracks| tracks.iter().map(|t| self.track_info(t)).collect::<Vec<_>>());
             let length = (self.api.libvlc_media_get_duration)(media).max(0);
             (self.api.libvlc_media_release)(media);
-            if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {uri}")) }
+            if status == DONE { Ok((length, tracks)) } else { Err(format!("could not read {}", strip_credentials(uri))) }
         }
     }
 
@@ -3237,8 +3244,8 @@ impl Engine for VlcEngine {
         VlcEngine::parse(self, path, timeout_ms)
     }
 
-    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32) -> Result<(i64, Vec<TrackInfo>), String> {
-        VlcEngine::inspect(self, uri, options, timeout_ms)
+    fn inspect(&self, uri: &str, options: &[String], timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<(i64, Vec<TrackInfo>), String> {
+        VlcEngine::inspect(self, uri, options, timeout_ms, stop)
     }
 
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
