@@ -135,19 +135,33 @@ impl VlcEngine {
         }
     }
 
+    /// Before a sound file starts with a visualisation: takes away the last
+    /// video's output, which keeps the window until something without video
+    /// is playing. The visualiser would have to be added after that, dropping
+    /// a second of the song. Only stopping libVLC's player closes it.
+    pub(super) fn free_visual_window(&self) {
+        {
+            let state = self.visual_state();
+            if state.shown == state.chosen {
+                return; // Any output is the visualiser's own.
+            }
+        }
+        let taken = std::cell::Cell::new(false);
+        self.each_child("video output", |_| taken.set(true));
+        if taken.get() {
+            // Not with the lock held: closing the output can wait for the
+            // main thread, which may be asking whether one is showing.
+            // SAFETY: the player lives as long as the engine.
+            unsafe { (self.api.libvlc_media_player_stop)(self.mp) };
+        }
+    }
+
     /// Starts new media with the chosen visualisation if it's a `sound_file`,
     /// and otherwise without one. Called once the last media has stopped and
     /// before the next one starts.
     pub(super) fn reset_visualisation(&self, sound_file: bool) {
         let mut state = self.visual_state();
-        // The last video's output may still have the window: then it's added
-        // later, like for anything else.
-        let window_free = || {
-            let free = std::cell::Cell::new(true);
-            self.each_child("video output", |_| free.set(false));
-            free.get()
-        };
-        let want = if sound_file && (state.shown == state.chosen || window_free()) { state.chosen } else { Visualisation::Off };
+        let want = if sound_file { state.chosen } else { Visualisation::Off };
         if want != Visualisation::Off || state.shown != Visualisation::Off {
             self.show(&mut state, want, self.visual_window_size());
         }
@@ -224,20 +238,26 @@ impl VlcEngine {
         self.visual.on.store(want != Visualisation::Off, Ordering::Release);
         let name = cstr(want.vlc_name());
         let module = cstr(if want == Visualisation::Off { "none" } else { want.module() });
-        self.each_child("audio output", |aout| {
+        let prepare = |object: *mut c_void| {
             if want.uses_opengl() {
-                self.set_var(aout, &format!("{}-width", want.module()), &Var::Int(size.0.into()));
-                self.set_var(aout, &format!("{}-height", want.module()), &Var::Int(size.1.into()));
+                self.set_var(object, &format!("{}-width", want.module()), &Var::Int(size.0.into()));
+                self.set_var(object, &format!("{}-height", want.module()), &Var::Int(size.1.into()));
             }
             if want == Visualisation::ProjectM
                 && let Some(presets) = self.presets.as_deref()
             {
-                self.set_var(aout, "projectm-preset-path", &Var::Str(presets));
+                self.set_var(object, "projectm-preset-path", &Var::Str(presets));
             }
             // "visual" only works while there are audio filters; these are
             // for ones made later (the audio track was off, say).
-            self.set_var(aout, "effect-list", &Var::Str(&name));
-            self.set_var(aout, "audio-visual", &Var::Str(&module));
+            self.set_var(object, "effect-list", &Var::Str(&name));
+            self.set_var(object, "audio-visual", &Var::Str(&module));
+        };
+        // Stopping throws the audio output away. The next one takes these
+        // from the player.
+        prepare(self.mp);
+        self.each_child("audio output", |aout| {
+            prepare(aout);
             self.set_var(aout, "visual", &Var::Str(&name));
         });
     }
