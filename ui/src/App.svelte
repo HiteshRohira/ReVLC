@@ -26,6 +26,19 @@
   const IDLE_HIDE_MS = 2500;
 
   let dropping = $state(false);
+  let dropTimer: ReturnType<typeof setTimeout> | undefined;
+  // A drag over the window says so many times a second, even held still. When
+  // another window comes in front of this one it only stops saying so, with
+  // no word that it left, so silence ends it too.
+  function dragOver() {
+    dropping = true;
+    clearTimeout(dropTimer);
+    dropTimer = setTimeout(() => (dropping = false), 1000);
+  }
+  function dragEnd() {
+    dropping = false;
+    clearTimeout(dropTimer);
+  }
   let idle = $state(false);
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -230,6 +243,8 @@
     if (target?.closest(".help, .messages [role=log]") && SCROLL_KEYS.has(e.key)) return;
     const menuKey = MENU_KEYS[e.key];
     const primary = isMac ? e.metaKey : e.ctrlKey;
+    const binding = eventBinding(e);
+    const action = binding ? ACTIONS.find((a) => bindings[a.id] === binding) : undefined;
     if (player.inMenu && menuKey && !primary && !e.shiftKey && !e.altKey) {
       // DVD and Blu-ray menus take the arrow keys and Return.
       player.navigate(menuKey);
@@ -241,14 +256,12 @@
       else if (ui.messagesOpen) ui.messagesOpen = false;
       else if (ui.helpOpen) ui.helpOpen = false;
       else exitFullscreen();
-    } else if (/^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
+    } else if (!action && /^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
       player.seek((Number(e.key) / 10) * player.state.length);
     } else {
-      const binding = eventBinding(e);
       // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself
       // (except ⌘ and a + key, which it doesn't take for ⌘=).
       if (!binding || (isMac && binding.includes("Cmd") && e.key !== "+")) return;
-      const action = ACTIONS.find((a) => bindings[a.id] === binding);
       if (action) {
         // Holding a key repeats it: fine for seeking, not for play/pause.
         if (!e.repeat || REPEATABLE.has(action.id)) run(action);
@@ -344,10 +357,10 @@
         unlisteners.push(
           jobs.start(),
           getCurrentWebview().onDragDropEvent(({ payload }) => {
-            if (payload.type === "enter" || payload.type === "over") dropping = true;
-            else if (payload.type === "leave") dropping = false;
+            if (payload.type === "enter" || payload.type === "over") dragOver();
+            else if (payload.type === "leave") dragEnd();
             else if (payload.type === "drop") {
-              dropping = false;
+              dragEnd();
               // Files to convert or stream, not to play.
               if (ui.dialog === "convert" || ui.dialog === "stream") {
                 jobs.dropped = payload.paths;

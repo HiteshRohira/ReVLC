@@ -4,7 +4,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { Captions, Cpu, Keyboard, ListTree, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
-  import { ACTIONS, FIXED_SHORTCUTS, effectiveBindings, eventBinding, formatBinding } from "./actions";
+  import { ACTIONS, FIXED_SHORTCUTS, MENU_BAR_KEYS, effectiveBindings, eventBinding, formatBinding } from "./actions";
   import { focusTrap } from "./focusTrap";
   import { settings, type Settings, type Wheel } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
@@ -94,6 +94,15 @@
   let conflict = $state<string | null>(null);
   const bindings = $derived(effectiveBindings(v?.shortcuts ?? {}));
 
+  // ⌘ keys are the menu bar's before they're the page's: ⌘O would open the
+  // file panel, not be recorded. (On Windows and Linux they all come here.)
+  const suspendMenu = $derived(isMac && recording !== null);
+  $effect(() => {
+    if (!suspendMenu) return;
+    invoke("shortcut_recording", { on: true }).catch(() => {});
+    return () => void invoke("shortcut_recording", { on: false }).catch(() => {});
+  });
+
   function setBinding(id: string, binding: string) {
     const overrides = { ...(v?.shortcuts ?? {}) };
     conflict = null;
@@ -122,7 +131,8 @@
     }
     const b = eventBinding(e);
     if (!b) return;
-    setBinding(recording, b);
+    if (MENU_BAR_KEYS[b]) conflict = `${formatBinding(b)} is always “${MENU_BAR_KEYS[b]}” on a Mac. Pick another shortcut.`;
+    else setBinding(recording, b);
     recording = null;
   }
 
@@ -142,7 +152,7 @@
   });
 </script>
 
-<svelte:window onkeydowncapture={onKey} />
+<svelte:window onkeydowncapture={onKey} onblur={() => (recording = null)} />
 
 {#snippet toggle(key: keyof Settings)}
   <!-- svelte-ignore a11y_consider_explicit_label (Row names it after its label) -->

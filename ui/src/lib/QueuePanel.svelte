@@ -1,9 +1,9 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { ArrowUpDown, Plus, Repeat, Repeat1, Save, Search, Shuffle, Trash2, X } from "@lucide/svelte";
-  import { savePlaylist } from "./actions";
+  import { savePlaylist, withKey } from "./actions";
   import { player, cleanTitle, type Repeat as RepeatMode, type SortKey } from "./player.svelte";
   import { ui } from "./ui.svelte";
-  import { modKey } from "./platform";
 
   let { onadd }: { onadd: () => void } = $props();
 
@@ -23,6 +23,13 @@
     const q = query.trim().toLowerCase();
     const all = player.playlist.items.map((item, i) => ({ item, i }));
     return q ? all.filter(({ item }) => item.title.toLowerCase().includes(q) || item.uri.toLowerCase().includes(q)) : all;
+  });
+
+  let listEl: HTMLOListElement;
+  // Opens at what's playing. After that the scrolling is the user's.
+  onMount(() => {
+    const row = listEl.querySelector("li.current")?.getBoundingClientRect();
+    if (row) listEl.scrollTop += row.top - listEl.getBoundingClientRect().top - (listEl.clientHeight - row.height) / 2;
   });
 
   function sort(by: SortKey) {
@@ -61,7 +68,7 @@
 <aside class="queue" aria-label="Up next">
   <header>
     <h2>Up next <span>{player.playlist.items.length}</span></h2>
-    <button class="icon" data-tip="Close ({modKey}L)" aria-label="Close" onclick={() => (ui.playlistOpen = false)}><X size={18} /></button>
+    <button class="icon" data-tip={withKey("Close", "queue")} aria-label="Close" onclick={() => (ui.playlistOpen = false)}><X size={18} /></button>
   </header>
   <div class="tools">
     <button class="tool" onclick={onadd}><Plus size={15} /> Add</button>
@@ -75,7 +82,7 @@
         </div>
       {/if}
     </div>
-    <button class="icon sm" data-tip="Save playlist ({modKey}S)" aria-label="Save playlist" disabled={!player.playlist.items.length}
+    <button class="icon sm" data-tip={withKey("Save playlist", "savePlaylist")} aria-label="Save playlist" disabled={!player.playlist.items.length}
       onclick={savePlaylist}><Save size={16} /></button>
     <button class="icon sm" class:on={player.playlist.shuffle} data-tip={player.playlist.shuffle ? "Shuffle on" : "Shuffle off"}
       aria-label="Shuffle" aria-pressed={player.playlist.shuffle} onclick={() => player.setShuffle(!player.playlist.shuffle)}><Shuffle size={16} /></button>
@@ -94,7 +101,7 @@
       {#if query}<button class="clear" aria-label="Clear search" onclick={() => (query = "")}><X size={13} /></button>{/if}
     </div>
   {/if}
-  <ol class:dragging={dragFrom !== null}>
+  <ol class:dragging={dragFrom !== null} bind:this={listEl} style="--digits: {String(player.playlist.items.length).length}">
     {#each visible as { item, i } (i + item.uri)}
       <li data-index={i} class:current={i === player.playlist.current} class:target={dropAt === i && dragFrom !== i}
         onpointerdown={(e) => onPress(e, i)}>
@@ -284,7 +291,8 @@
     text-align: left;
   }
   .n {
-    width: 20px;
+    flex: none;
+    width: max(20px, var(--digits) * 1ch);
     text-align: right;
     font-size: 11.5px;
     color: var(--muted);

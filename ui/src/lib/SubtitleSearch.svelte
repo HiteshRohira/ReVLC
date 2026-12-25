@@ -68,6 +68,8 @@
 
   function fail(e: unknown) {
     failed = problem(e);
+    // The count was from before.
+    if (failed.kind === "limit") at.remaining = null;
     if (failed.kind === "login") form = "login";
     if (failed.kind === "key" && at.start?.account.ownKey) form = "key";
   }
@@ -110,6 +112,8 @@
       const seen = new Set(before.map((i) => i.fileId));
       const fresh = got.items.filter((i) => !seen.has(i.fileId) && seen.add(i.fileId));
       at.found = { items: [...before, ...fresh], page, pages: got.pages, exact: got.exact };
+      // The key works after all.
+      if (form === "key") await closeForm();
     } catch (e) {
       if (id === request) fail(e);
     } finally {
@@ -163,11 +167,11 @@
     await closeForm();
   }
 
-  /** Focus was in the form: it goes to the search, not to the page behind. */
+  /** If focus was in the form it goes to the search, not to the page behind. */
   async function closeForm() {
     form = null;
     await tick();
-    titleInput?.focus();
+    if (!document.activeElement || document.activeElement === document.body) titleInput?.focus();
   }
 
   const count = new Intl.NumberFormat();
@@ -187,64 +191,66 @@
     {#if at.start && !ready}
       <SubtitleForm mode="key" account={at.start.account} ondone={changed} />
     {:else if at.start}
-      <form class="query" role="search" onsubmit={submit}>
-        <label class="title">Title<input type="text" bind:this={titleInput} bind:value={at.title} placeholder="Film or show" spellcheck="false" autocomplete="off" /></label>
-        <label class="n">Season<input type="text" inputmode="numeric" maxlength="4" bind:value={at.season} autocomplete="off" /></label>
-        <label class="n">Episode<input type="text" inputmode="numeric" maxlength="4" bind:value={at.episode} autocomplete="off" /></label>
-        <button class="btn primary" disabled={!at.title.trim()}><Search size={15} />Search</button>
-      </form>
-      <div class="languages" role="group" aria-label="Languages">
-        <Languages size={15} />
-        {#each languages as code (code)}
-          <button class="chip" aria-label="Remove {names.get(code)}" data-tip="Remove" onclick={() => setLanguages(languages.filter((l) => l !== code))}>{names.get(code)}<X size={12} /></button>
-        {:else}
-          <span class="any">Every language</span>
-        {/each}
-        <Select bind:value={another} options={others} label="Add a language" onchange={(code) => code && setLanguages([...languages, code])} />
-      </div>
+      <div class="body">
+        <form class="query" role="search" onsubmit={submit}>
+          <label class="title">Title<input type="text" bind:this={titleInput} bind:value={at.title} placeholder="Film or show" spellcheck="false" autocomplete="off" /></label>
+          <label class="n">Season<input type="text" inputmode="numeric" maxlength="4" bind:value={at.season} autocomplete="off" /></label>
+          <label class="n">Episode<input type="text" inputmode="numeric" maxlength="4" bind:value={at.episode} autocomplete="off" /></label>
+          <button class="btn primary" disabled={!at.title.trim()}><Search size={15} />Search</button>
+        </form>
+        <div class="languages" role="group" aria-label="Languages">
+          <Languages size={15} />
+          {#each languages as code (code)}
+            <button class="chip" aria-label="Remove {names.get(code)}" data-tip="Remove" onclick={() => setLanguages(languages.filter((l) => l !== code))}>{names.get(code)}<X size={12} /></button>
+          {:else}
+            <span class="any">Every language</span>
+          {/each}
+          <Select bind:value={another} options={others} label="Add a language" onchange={(code) => code && setLanguages([...languages, code])} />
+        </div>
 
-      {#if failed}
-        <p class="note error" role="alert">
-          {failed.text}{#if failed.kind === "limit" && !at.start.account.user}. Signing in to a free OpenSubtitles account gets you more{/if}.
-        </p>
-      {/if}
-      {#if form}
-        <SubtitleForm mode={form} account={at.start.account} ondone={changed} oncancel={closeForm} />
-      {/if}
-
-      <div class="results" aria-busy={loading !== null}>
-        {#if loading === "search"}
-          <p class="note" role="status">Searching OpenSubtitles…</p>
-        {:else if at.found && !at.found.items.length}
-          <p class="note" role="status">No subtitles found. Try a shorter title, or another language.</p>
-        {:else if at.found}
-          {#if at.found.exact}
-            <p class="note" role="status">Made for exactly this file, so they should be in sync. Search by title for others.</p>
-          {/if}
-          <ul aria-label="Subtitles found">
-            {#each at.found.items as item (item.fileId)}
-              {@const done = at.added.includes(item.fileId)}
-              <li>
-                <button class="row" disabled={adding !== null} onclick={() => add(item)}>
-                  <span class="get">{#if done}<Check size={17} />{:else}<Download size={17} />{/if}</span>
-                  <span class="t">{item.release || item.title || "Untitled"}</span>
-                  <span class="tags">
-                    {#if adding === item.fileId}<em>Downloading…</em>{:else if done}<em>Added</em>{/if}
-                    {#if item.hashMatch}<em class="good">Exact match</em>{/if}
-                    {#if item.trusted}<em><BadgeCheck size={12} />Trusted</em>{/if}
-                    {#if item.hearingImpaired}<em><Ear size={12} />Hearing impaired</em>{/if}
-                    {#if item.foreignParts}<em>Foreign parts only</em>{/if}
-                    {#if item.machine}<em>Machine translated</em>{/if}
-                  </span>
-                  <span class="d">{detail(item)}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
-          {#if at.found.page < at.found.pages}
-            <button class="btn more" disabled={loading !== null} onclick={() => search(at.found!.exact, at.found!.page + 1)}>{loading ? "Searching…" : "More results"}</button>
-          {/if}
+        {#if failed}
+          <p class="note error" role="alert">
+            {failed.text}{#if failed.kind === "limit" && !at.start.account.user}. Signing in to a free OpenSubtitles account gets you more{/if}.
+          </p>
         {/if}
+        {#if form}
+          <SubtitleForm mode={form} account={at.start.account} ondone={changed} oncancel={closeForm} />
+        {/if}
+
+        <div class="results" aria-busy={loading !== null}>
+          {#if loading === "search"}
+            <p class="note" role="status">Searching OpenSubtitles…</p>
+          {:else if at.found && !at.found.items.length}
+            <p class="note" role="status">No subtitles found. Try a shorter title, or another language.</p>
+          {:else if at.found}
+            {#if at.found.exact}
+              <p class="note" role="status">Made for exactly this file, so they should be in sync. Search by title for others.</p>
+            {/if}
+            <ul aria-label="Subtitles found">
+              {#each at.found.items as item (item.fileId)}
+                {@const done = at.added.includes(item.fileId)}
+                <li>
+                  <button class="row" disabled={adding !== null} onclick={() => add(item)}>
+                    <span class="get">{#if done}<Check size={17} />{:else}<Download size={17} />{/if}</span>
+                    <span class="t">{item.release || item.title || "Untitled"}</span>
+                    <span class="tags">
+                      {#if adding === item.fileId}<em>Downloading…</em>{:else if done}<em>Added</em>{/if}
+                      {#if item.hashMatch}<em class="good">Exact match</em>{/if}
+                      {#if item.trusted}<em><BadgeCheck size={12} />Trusted</em>{/if}
+                      {#if item.hearingImpaired}<em><Ear size={12} />Hearing impaired</em>{/if}
+                      {#if item.foreignParts}<em>Foreign parts only</em>{/if}
+                      {#if item.machine}<em>Machine translated</em>{/if}
+                    </span>
+                    <span class="d">{detail(item)}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+            {#if at.found.page < at.found.pages}
+              <button class="btn more" disabled={loading !== null} onclick={() => search(at.found!.exact, at.found!.page + 1)}>{loading ? "Searching…" : "More results"}</button>
+            {/if}
+          {/if}
+        </div>
       </div>
 
       <footer>
@@ -277,13 +283,23 @@
     flex-direction: column;
     width: min(680px, calc(100vw - 48px));
     max-height: min(640px, calc(100vh - 80px));
-    /* The results scroll by themselves; all of it does in a short window. */
     overflow-y: auto;
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--border);
     box-shadow: 0 20px 60px rgb(0 0 0 / 0.6);
     font-size: 13px;
+  }
+  /* The results scroll by themselves; all of this does in a short window. */
+  .body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .body > :global(*) {
+    flex-shrink: 0;
   }
   header {
     display: flex;
@@ -373,7 +389,7 @@
   .error {
     color: #ff7b72;
   }
-  .results {
+  .body > .results {
     flex: 1;
     min-height: 120px;
     overflow-y: auto;
