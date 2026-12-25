@@ -5,7 +5,7 @@
 /// Options that would replace ReVLC's interface or video window, send the
 /// video elsewhere, change where libVLC finds its plugins and settings, or
 /// print something and quit.
-const BLOCKED: &[&str] = &[
+pub const BLOCKED: &[&str] = &[
     "intf", "extraintf", "control", "vout", "video-wallpaper", "embedded-video", "daemon", "pidfile", "sout", "sout-all",
     "sout-keep", "vlm-conf", "config", "ignore-config", "reset-config", "reset-plugins-cache", "plugins-cache",
     "plugins-scan", "plugin-path", "data-path", "one-instance", "one-instance-when-started-from-file",

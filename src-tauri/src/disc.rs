@@ -159,15 +159,15 @@ pub fn items(kind: DiscKind, path: &str, menus: bool) -> Result<Vec<Item>, Strin
     let items = match kind {
         DiscKind::Dvd => {
             let scheme = if menus { "dvd" } else { "dvdsimple" };
-            vec![Item { uri: format!("{scheme}://{location}"), title: name.clone(), options: Vec::new(), trusted: true }]
+            vec![Item { uri: format!("{scheme}://{location}"), title: name.clone(), options: Vec::new(), trusted: true, user_options: Vec::new() }]
         }
         DiscKind::Bluray => {
             let options = if menus { Vec::new() } else { vec![":no-bluray-menu".to_string()] };
-            vec![Item { uri: format!("bluray://{location}"), title: name.clone(), options, trusted: true }]
+            vec![Item { uri: format!("bluray://{location}"), title: name.clone(), options, trusted: true, user_options: Vec::new() }]
         }
         // libVLC reads an audio CD drive directly and lists its tracks.
         DiscKind::Cd if has_cda(p) || (cfg!(target_os = "linux") && !p.is_dir()) => {
-            vec![Item { uri: format!("cdda://{location}"), title: name.clone(), options: Vec::new(), trusted: true }]
+            vec![Item { uri: format!("cdda://{location}"), title: name.clone(), options: Vec::new(), trusted: true, user_options: Vec::new() }]
         }
         DiscKind::Cd => files(p, &["aiff", "aif", "wav", "flac"]).into_iter().map(Item::new).collect(),
         DiscKind::Vcd => ["MPEGAV", "mpegav", "MPEG2", "mpeg2"]

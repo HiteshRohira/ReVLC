@@ -16,7 +16,7 @@ use crate::container::{Source, source::is_http};
 use crate::opensubtitles::{self, Api, BUILT_IN_KEY, Found, Kind, Login, Page, Problem, Refused, Search};
 use crate::playlist::{Item, title_for};
 use crate::playlist_file::{file_uri, file_uri_path};
-use crate::{Player, Session, in_history, off_main, off_shared, open_externally, secrets, vlc_autodetects};
+use crate::{Player, Session, in_history, off_main, off_shared, open_externally, secrets};
 
 /// The languages OpenSubtitles has: its code, the name, and the other codes
 /// settings and systems use for it (ISO 639).
@@ -589,11 +589,7 @@ fn add(core: &Session, item: &Item, language: &str, format: &str, text: &[u8]) -
     let loaded = core.current_uri().as_ref() == Some(&item.uri);
     // The same subtitles picked again: loading the file again lists it twice.
     // One beside the video from before was loaded with it by libVLC.
-    let (autodetect, fuzzy) = {
-        let settings = core.settings();
-        (settings.sub_autodetect, settings.sub_autodetect_fuzzy)
-    };
-    let found = !new && autodetect && local_path(&item.uri).is_some_and(|video| vlc_autodetects(&video, &path, fuzzy));
+    let found = !new && core.vlc_finds(item, &core.user_options(item), &path);
     let already = loaded && (found || core.subtitles().contains(&uri));
     if loaded {
         if !already {
@@ -626,7 +622,7 @@ pub(crate) async fn subtitle_download(player: Player, uri: String, file_id: u64,
     run(player, move |core| {
         // The item searched for, even if another has started since.
         let item = core.playlist().items.iter().find(|i| i.uri == uri).cloned();
-        let item = item.unwrap_or_else(|| Item { title: title_for(&uri), uri, options: Vec::new(), trusted: false });
+        let item = item.unwrap_or_else(|| Item { title: title_for(&uri), uri, options: Vec::new(), trusted: false, user_options: Vec::new() });
         let api = account(&core.data_dir).api()?;
         let (text, format, remaining) = download(the_account(&core.data_dir), &api, file_id)?;
         Ok(Added { remaining, ..add(core, &item, &language, format, &text)? })
@@ -708,6 +704,7 @@ pub(crate) async fn subtitle_set_key(player: Player, key: String) -> Result<Acco
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vlc_autodetects;
     use crate::opensubtitles::tests::{Stub, answer};
 
     fn dir(name: &str) -> PathBuf {
@@ -718,7 +715,7 @@ mod tests {
     }
 
     fn item(uri: &str, title: &str) -> Item {
-        Item { uri: uri.into(), title: title.into(), options: Vec::new(), trusted: false }
+        Item { uri: uri.into(), title: title.into(), options: Vec::new(), trusted: false, user_options: Vec::new() }
     }
 
     #[test]

@@ -154,3 +154,32 @@ test("Open network stream only takes something that can be an address", async ({
   await play.click();
   expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["https://example.com/a.m3u8"] });
 });
+
+test("a stream opens with options, which are checked first", async ({ page }) => {
+  await open(page, "home");
+  await page.getByRole("button", { name: "Open URL" }).first().click();
+  await page.getByRole("textbox", { name: "Stream address" }).fill("example.com/a.mp4");
+  await page.getByRole("button", { name: "More options" }).click();
+  const dialog = page.getByRole("dialog", { name: "Open with options" });
+  const play = dialog.getByRole("button", { name: "Play", exact: true });
+  await dialog.getByLabel("Start at").fill("1:30");
+  await dialog.getByLabel("Stop at").fill("0:20");
+  await expect(play).toBeDisabled();
+  await expect(dialog.getByRole("alert")).toContainText("after the start time");
+  await dialog.getByLabel("Stop at").fill("1:02:00");
+  await dialog.getByLabel("Caching (ms)").fill("3000");
+  await dialog.getByLabel("libVLC options").fill(":sout=#x");
+  await play.click();
+  // Refused by the app: still there to correct.
+  await expect(page.locator(".notice.error")).toContainText("can't be used");
+  await dialog.getByLabel("libVLC options").fill(":no-audio");
+  await dialog.getByLabel("Address or file").fill('"C:\\Videos\\a b.mkv"');
+  await dialog.getByLabel(/^Play another file along/).fill("/Music/a --b :c.mp3");
+  await play.click();
+  await expect(dialog).toHaveCount(0);
+  expect((await calls(page, "open_with_options")).at(-1)).toEqual({
+    uris: ["C:\\Videos\\a b.mkv"],
+    slave: "/Music/a --b :c.mp3",
+    options: ":file-caching=3000 :live-caching=3000 :disc-caching=3000 :network-caching=3000 :start-time=90 :stop-time=3720 :no-audio",
+  });
+});

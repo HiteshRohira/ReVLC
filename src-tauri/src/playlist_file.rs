@@ -93,7 +93,7 @@ fn item(entry: &str, title: Option<String>, options: Vec<String>, dir: &Path) ->
     let uri = resolve(entry, dir);
     let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_for(&uri));
     // Options from a file aren't the user's choice: libVLC only applies the safe ones.
-    Item { uri, title, options, trusted: false }
+    Item { uri, title, options, trusted: false, user_options: Vec::new() }
 }
 
 /// Reads a playlist file.
@@ -240,7 +240,7 @@ fn write_m3u(items: &[Item]) -> String {
     let mut out = String::from("#EXTM3U\n");
     for it in items {
         out.push_str(&format!("#EXTINF:-1,{}\n", it.title.replace('\n', " ")));
-        for opt in &it.options {
+        for opt in &it.all_options() {
             out.push_str(&format!("#EXTVLCOPT:{}\n", opt.trim_start_matches(':')));
         }
         out.push_str(&it.uri);
@@ -271,9 +271,9 @@ fn write_xspf(items: &[Item]) -> String {
             escape(&location),
             escape(&it.title)
         ));
-        if !it.options.is_empty() {
+        if !it.all_options().is_empty() {
             out.push_str("\t\t\t<extension application=\"http://www.videolan.org/vlc/playlist/0\">\n");
-            for opt in &it.options {
+            for opt in &it.all_options() {
                 out.push_str(&format!("\t\t\t\t<vlc:option>{}</vlc:option>\n", escape(opt.trim_start_matches(':'))));
             }
             out.push_str("\t\t\t</extension>\n");
@@ -298,9 +298,9 @@ mod tests {
 
     fn items() -> Vec<Item> {
         vec![
-            Item { uri: MOVIE.into(), title: "A & B".into(), options: vec![], trusted: false },
-            Item { uri: "https://example.com/live.m3u8".into(), title: "Live".into(), options: vec![], trusted: false },
-            Item { uri: "cdda:///dev/rdisk4".into(), title: "Track 3".into(), options: vec![":cdda-track=3".into()], trusted: false },
+            Item { uri: MOVIE.into(), title: "A & B".into(), options: vec![], trusted: false, user_options: Vec::new() },
+            Item { uri: "https://example.com/live.m3u8".into(), title: "Live".into(), options: vec![], trusted: false, user_options: Vec::new() },
+            Item { uri: "cdda:///dev/rdisk4".into(), title: "Track 3".into(), options: vec![":cdda-track=3".into()], trusted: false, user_options: Vec::new() },
         ]
     }
 
