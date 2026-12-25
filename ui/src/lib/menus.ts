@@ -24,6 +24,8 @@ export const MENUS: MenuDef[] = [
       ["openCapture", "Open Capture Device…"],
       SEP,
       ["savePlaylist", "Save Playlist…"],
+      ["convert", "Convert / Save…"],
+      ["conversions", "Conversions"],
       SEP,
       ["quit", "Quit"],
     ],

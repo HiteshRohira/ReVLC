@@ -12,9 +12,9 @@
 set -euo pipefail
 
 VLC_VERSION="${VLC_VERSION:-3.0.24}"
-# Bump when the pruned plugin set changes, so existing src-tauri/vlc trees are
-# made again: plugins that are now kept have to come from VLC.
-PRUNE_VERSION="3"
+# Bump when the pruned plugin set changes so existing src-tauri/vlc trees are
+# copied from VLC again: a pruned tree can't get plugins back by itself.
+PRUNE_VERSION="5"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/src-tauri/vlc"
 
@@ -24,20 +24,22 @@ if [[ "$(uname -s)" == Linux ]]; then
   exit 0
 fi
 
-# Plugins ReVLC never uses: VLC's own UIs/controls, stream-out/muxers/VOD
-# servers, pure video/audio encoders (ReVLC only decodes; PNG/JPEG stay for
-# snapshots), video wall splitters, and filters not exposed
+# Plugins ReVLC never uses: VLC's own UIs/controls, the VOD server and
+# Chromecast, video wall splitters, and filters not exposed
 # by effects.rs. All playback decoders/demuxers, effects.rs filters, subtitles/
 # teletext, visualisers, discs, capture, network/UPnP/SAP/Bonjour/Lua and
 # snapshots remain.
+# Of stream output, only what converting, streaming and recording use stays
+# (KEEP_SOUT, and the encoders: x264, x265, twolame and those in the codec
+# plugins playback needs anyway).
 PRUNE_NAMES=(
   # Interfaces, controls, speech
   macosx osx_notifications qt skins2 ncurses oldrc hotkeys gestures motion
   netsync nsspeechsynthesizer win_msg ntservice
-  # Pure encoders (keep png & jpeg for snapshots; keep schroedinger for Dirac decode)
-  x264 x26410b x265 twolame t140 edummy
-  # Stream-out helpers, VOD server, Chromecast, recording/exporting
-  vod_rtsp demux_chromecast record export demuxdump
+  # Encoders no profile in convert/profiles.rs uses (10-bit H.264, T.140 text)
+  x26410b t140 edummy
+  # VOD server, Chromecast, exporting
+  vod_rtsp demux_chromecast export demuxdump
   # Video splitters, remote OSD, addons/scrobbling/fingerprinting
   wall clone panoramix remoteosd
   addonsfsstorage addonsvorepository audioscrobbler fingerprinter
@@ -48,18 +50,31 @@ PRUNE_NAMES=(
   file_logger syslog
 )
 
+# Stream output: files and network outputs, the containers of the profiles
+# (Matroska, WebM and FLV come from FFmpeg, in the avcodec plugin), and the
+# modules that put them together. stream_out_record is VLC's Record button.
+KEEP_SOUT=(
+  access_output_file access_output_http access_output_udp
+  mux_asf mux_avi mux_dummy mux_mp4 mux_ogg mux_ps mux_ts mux_wav
+  stream_out_duplicate stream_out_record stream_out_rtp stream_out_standard
+  stream_out_transcode
+)
+
 prune_plugins() {
   local ext="$1"
   local dir="$DEST/plugins"
   # Windows lays plugins out in category subdirectories; macOS keeps them flat.
-  rm -rf "$dir/gui" "$dir/stream_out" "$dir/access_output" "$dir/mux" \
-    "$dir/video_splitter"
+  rm -rf "$dir/gui" "$dir/video_splitter"
+  local name
+  local keep=()
+  for name in "${KEEP_SOUT[@]}"; do
+    keep+=(! -name "lib${name}_plugin.$ext")
+  done
   find "$dir" -type f \( \
     -name "libstream_out_*_plugin.$ext" \
     -o -name "libaccess_output_*_plugin.$ext" \
     -o -name "libmux_*_plugin.$ext" \
-  \) -delete
-  local name
+  \) "${keep[@]}" -delete
   for name in "${PRUNE_NAMES[@]}"; do
     find "$dir" -type f -name "lib${name}_plugin.$ext" -delete
   done

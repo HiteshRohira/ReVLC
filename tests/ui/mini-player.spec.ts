@@ -84,6 +84,24 @@ test("what needs more room leaves the mini player first", async ({ page }, info)
   }
 });
 
+test("a conversion leaves the mini player alone, and its dialog gets the full window", async ({ page }) => {
+  await open(page, "playing");
+  await expect.poll(async () => (await calls(page, "convert_jobs")).length).toBe(1);
+  await page.evaluate(() => window.__mock.emit("convert://jobs", [{
+    id: 1, title: "Sintel", profile: "Audio - MP3", state: "running", progress: 0.42, time: 1000, left: null, output: null, note: null, error: null,
+  }]));
+  await expect(page.getByRole("button", { name: "Converting 42%" })).toBeVisible();
+  await page.getByRole("button", { name: "Mini player" }).click();
+  await expect(page.getByRole("group", { name: "Mini player" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Converting 42%" })).toHaveCount(0);
+
+  await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
+  await page.evaluate(() => window.__mock.emit("menu://action", "convert"));
+  await expect(page.getByRole("dialog", { name: "Convert / save" })).toBeVisible();
+  await expect.poll(() => calls(page, "mini_exit")).toEqual([{ fullscreen: false }]);
+  await expect(page.getByRole("group", { name: "Mini player" })).toHaveCount(0);
+});
+
 test("in the mini player the wheel works, and dragging only moves the window", async ({ page }) => {
   await page.setViewportSize({ width: 960, height: 600 });
   await open(page, "playing");

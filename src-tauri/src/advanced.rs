@@ -22,7 +22,7 @@ use crate::playlist::{Item, Repeat};
 use crate::settings::Settings;
 use crate::vlc::options::{Value, VlcOption, set_base_chain};
 use crate::vlc::{Instance, VlcEngine, vlc_config};
-use crate::{PendingSeek, Player, Res, Session, cli, effects, mini_player, roster, store, unix_ms, webcache};
+use crate::{PendingSeek, Player, Res, Session, cli, effects, mini_player, quit, roster, store, unix_ms, webcache};
 
 const FILE: &str = "advanced.json";
 const MARKER: &str = "advanced-starting.json";
@@ -391,6 +391,23 @@ impl Session {
     }
 }
 
+/// Media options that put what's changed here back to libVLC's defaults, for
+/// a job whose result mustn't depend on them (a time to start at, a speed,
+/// an encoder's own settings). All but those `keep` picks by name.
+pub fn defaults_for_job(keep: fn(&str) -> bool) -> Vec<String> {
+    let mut state = state();
+    let Some(state) = state.as_mut() else { return Vec::new() };
+    let mut changed = state.saved.active();
+    // Those put back since the start may not all have taken.
+    changed.extend(state.started_with.clone());
+    changed.retain(|name, _| !keep(name));
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let known = known(state.instance.clone()).unwrap_or_default();
+    known.iter().filter(|o| changed.contains_key(&o.name)).map(|o| arg(&o.name, &o.default).replacen("--", ":", 1)).collect()
+}
+
 /// The window `label` opens a video, with the options as they are now.
 pub fn opened(label: &str) {
     if let Some(state) = state().as_mut() {
@@ -702,6 +719,9 @@ pub async fn advanced_reopen(player: Player) -> Result<Values, String> {
 /// Closes ReVLC as usual and opens it again, with what this window was playing.
 #[tauri::command]
 pub async fn advanced_restart(app: AppHandle, player: Player) {
+    if !quit::may_restart(&app).await {
+        return;
+    }
     // Off the main thread, like the player's own Stop: stopping can wait
     // for the event thread, which can be waiting for the main thread.
     let stopping = app.clone();

@@ -83,7 +83,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [ ] HDR shown as HDR on XDR displays (see plan M2). libVLC 3 appears to convert HDR to SDR on macOS, so this probably needs libVLC 4.
 
 ## Convert, stream and record
-- [ ] Convert / save to another format
+- [x] Convert / save to another format (VLC's profiles and your own, a queue, no re-encoding where the format allows it)
 - [ ] Stream to the network (HTTP, RTSP, UDP)
 - [ ] Record while playing
 
