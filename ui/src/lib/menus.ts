@@ -101,6 +101,7 @@ export const MENUS: MenuDef[] = [
     items: [
       ["toggleSubtitles", "Subtitles On / Off"],
       ["addSubtitle", "Add Subtitle File…"],
+      ["findSubtitles", "Find Subtitles Online…"],
       SEP,
       ["subtitleDelayUp", "Increase Subtitle Delay"],
       ["subtitleDelayDown", "Decrease Subtitle Delay"],

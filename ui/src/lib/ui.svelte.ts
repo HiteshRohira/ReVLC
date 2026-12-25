@@ -9,7 +9,7 @@ export const ui = $state({
   /** The open player popover, if any. */
   menu: null as "settings" | "subtitles" | null,
   /** The open modal dialog, if any. */
-  dialog: null as "url" | "jump" | "disc" | "capture" | "info" | "playlist" | "server" | "podcast" | "convert" | "jobs" | "stream" | "streams" | null,
+  dialog: null as "url" | "jump" | "disc" | "capture" | "info" | "playlist" | "server" | "podcast" | "subtitles" | "convert" | "jobs" | "stream" | "streams" | null,
   /** The media information dialog's tab. */
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
@@ -25,3 +25,7 @@ export const ui = $state({
   /** Goes up when Podcasts is picked in the sidebar while it's on show: back to its list. */
   podcastsPicked: 0,
 });
+
+/** Whether a key isn't a dialog's own: Settings or the shortcut list is over
+ *  it, or Escape has just closed one of those. */
+export const covered = (e: KeyboardEvent) => e.defaultPrevented || ui.settingsOpen || ui.helpOpen;

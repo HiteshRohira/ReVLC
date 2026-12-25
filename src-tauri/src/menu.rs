@@ -66,6 +66,7 @@ const VIDEO: &[(&str, &str)] = &[
 const SUBTITLES: &[(&str, &str)] = &[
     ("toggleSubtitles", "Subtitles On / Off"),
     ("addSubtitle", "Add Subtitle File…"),
+    ("findSubtitles", "Find Subtitles Online…"),
     ("-", ""),
     ("subtitleDelayUp", "Increase Subtitle Delay"),
     ("subtitleDelayDown", "Decrease Subtitle Delay"),

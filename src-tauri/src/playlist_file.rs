@@ -19,9 +19,17 @@ fn ext(path: &Path) -> String {
 
 /// `file://` URI for an absolute path, percent-encoding everything but
 /// unreserved characters and `/`. Windows paths (`C:\Videos\a.mkv`) become
-/// `file:///C:/Videos/a.mkv`.
+/// `file:///C:/Videos/a.mkv`, and network ones (`\\nas\share\a.mkv`)
+/// `file://nas/share/a.mkv`: libVLC can't open `file:////nas/share/a.mkv`.
 pub fn file_uri(path: &str) -> String {
-    let mut uri = String::from("file://");
+    let path = uri_path(path);
+    if cfg!(windows) && path.starts_with("//") { format!("file:{path}") } else { format!("file://{path}") }
+}
+
+/// The path part of a `file://` URI: percent-encoded, with forward slashes
+/// and starting with one (`/C:/Videos/a.mkv`).
+pub fn uri_path(path: &str) -> String {
+    let mut uri = String::new();
     let path = path.replace('\\', "/");
     let drive = has_drive(&path);
     if drive {
@@ -64,7 +72,7 @@ pub fn file_uri_path(uri: &str) -> Option<String> {
             _ => path,
         }));
     }
-    cfg!(windows).then(|| native_path(format!("//{host}{path}")))
+    cfg!(windows).then(|| native_path(format!("//{}{path}", percent_decode(host))))
 }
 
 /// Turns an entry into something we can open: a path for local files
@@ -358,6 +366,18 @@ mod tests {
         assert_eq!(resolve("file:///C:/My%20Videos/a.mkv", Path::new("/x")), expected);
         if cfg!(windows) {
             assert_eq!(expected, r"C:\My Videos\a.mkv");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_network_paths() {
+        for (path, uri) in [
+            (r"\\nas\My Videos\a.srt", "file://nas/My%20Videos/a.srt"),
+            (r"\\wsl$\Ubuntu\a.srt", "file://wsl%24/Ubuntu/a.srt"),
+        ] {
+            assert_eq!(file_uri(path), uri);
+            assert_eq!(file_uri_path(uri).as_deref(), Some(path));
         }
     }
 
