@@ -683,10 +683,15 @@ fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
     assert_eq!((caching.module.as_str(), caching.category), ("core", 4));
     assert!(find("avcodec-skip-frame").choices.iter().any(|(v, _)| *v == Value::Int(0)));
     assert!(find("demux").choices.iter().any(|(v, _)| *v == Value::Str("mp4".into())), "module options list the plugins");
+    assert_eq!(find("demux").choices[0], (find("demux").default.clone(), "Automatic".into()));
+    // The guard on the file's names lets every one that can be changed by.
+    let refused: Vec<&str> = list.iter().map(|o| o.name.as_str()).filter(|n| crate::advanced::refused(n)).collect();
+    assert_eq!(refused, Vec::<&str>::new());
 
     // Taken by the next video, and gone again after a reset.
     let instance = vlc.instance();
     assert!(!instance.set_option("no-such-option", &Value::Bool(true)));
+    assert!(!instance.set_option("start-time", &Value::Str("ten".into())));
     assert!(instance.set_option("start-time", &Value::Float(10.0)));
     play(&vlc, &pattern());
     assert!(vlc.time() >= 9_500, "started at {}", vlc.time());
@@ -710,4 +715,32 @@ fn vlc_it_lists_every_option_and_applies_changes_to_the_next_video() {
     };
     assert!(red("invert") < 60);
     assert!(red("") > 200);
+}
+
+/// A start with this advanced.json: what's left in it, the notice, and
+/// whether the next start would be held against it.
+fn start_with(json: &str) -> (serde_json::Value, String, bool) {
+    let dir = work().join("advanced-start");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("advanced.json"), json).unwrap();
+    let args = ["--no-audio".to_string()];
+    assert!(crate::advanced::load_engine(&dir, None, &args, &[], &Default::default(), &[]).is_ok());
+    // (Nothing left, no file.)
+    let saved = std::fs::read(dir.join("advanced.json")).map_or(serde_json::Value::Null, |json| serde_json::from_slice(&json).unwrap());
+    (saved, crate::advanced::take_notice().unwrap_or_default(), dir.join("advanced-starting.json").exists())
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_starts_without_the_advanced_settings_it_cannot_take() {
+    // One it doesn't have, the start of a name, a value of another type.
+    let (saved, notice, guarded) = start_with(r#"{"options":{"gain":2.0,"gone-option":1,"network-cachi":5,"http-proxy":true}}"#);
+    assert_eq!(saved["options"], serde_json::json!({ "gain": 2.0 }));
+    assert!(notice.contains("gone-option, http-proxy, network-cachi"), "{notice}");
+    assert!(guarded && saved["suspended"] != true);
+
+    let (saved, notice, guarded) = start_with(r#"{"options":{"gone-option":1}}"#);
+    assert!(saved.is_null() && !notice.is_empty());
+    assert!(!guarded, "a start without any isn't held against the next one");
 }

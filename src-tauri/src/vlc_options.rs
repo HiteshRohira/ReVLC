@@ -337,7 +337,9 @@ impl Instance {
                 choices.dedup();
                 if found[at].kind == Kind::Module {
                     // As VLC's own list: its choice first, then none at all.
-                    choices.insert(0, (Value::Str(String::new()), "Automatic".into()));
+                    // Some defaults say "any" for that.
+                    let automatic = if found[at].default == Value::Str("any".into()) { "any" } else { "" };
+                    choices.insert(0, (Value::Str(automatic.into()), "Automatic".into()));
                     choices.push((Value::Str("none".into()), "None".into()));
                 }
                 found[at].choices = choices;
@@ -347,23 +349,35 @@ impl Instance {
         Ok(found)
     }
 
-    /// Whether this libVLC has the option at all.
-    pub fn has_option(&self, name: &str) -> bool {
+    /// `value` as the type this libVLC has for the option, by its exact
+    /// name; `None` if it has no such option, or of another type.
+    fn typed(&self, name: &str, value: &Value) -> Option<Value> {
         let n = cstr(name);
-        self.core.options.as_ref().is_some_and(|api| unsafe { (api.config_get_type)(n.as_ptr()) } != 0)
+        let class = unsafe { (self.core.options.as_ref()?.config_get_type)(n.as_ptr()) } & VAR_CLASS;
+        match (class, value) {
+            (VAR_FLOAT, Value::Int(i)) => Some(Value::Float(*i as f64)),
+            (VAR_BOOL, Value::Bool(_)) | (VAR_INTEGER, Value::Int(_)) | (VAR_FLOAT, Value::Float(_)) | (VAR_STRING, Value::Str(_)) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    /// The names of the `options` this libVLC doesn't have, or not with that
+    /// type of value. `None` if this one can't tell.
+    pub fn misfits<'a>(&self, options: impl IntoIterator<Item = (&'a String, &'a Value)>) -> Option<Vec<String>> {
+        self.core.options.as_ref()?;
+        Some(options.into_iter().filter(|(name, value)| self.typed(name, value).is_none()).map(|(name, _)| name.clone()).collect())
     }
 
     /// Gives an option a value in the running libVLC, the same way its own
     /// command line does: as a variable of the root object, which wins over
     /// the configuration [`Instance::set_config`] changes. What's opened from
-    /// then on reads it. False if libVLC doesn't have the option.
+    /// then on reads it. False if libVLC doesn't have the option, or not with
+    /// that type of value.
     pub fn set_option(&self, name: &str, value: &Value) -> bool {
-        if !self.has_option(name) {
-            return false;
-        }
+        let Some(value) = self.typed(name, value) else { return false };
         let n = cstr(name);
-        let string = if let Value::Str(s) = value { cstr(s) } else { CString::default() };
-        let (ty, bits) = match value {
+        let string = if let Value::Str(s) = &value { cstr(s) } else { CString::default() };
+        let (ty, bits) = match &value {
             Value::Bool(b) => (VAR_BOOL, *b as i64),
             Value::Int(i) => (VAR_INTEGER, *i),
             Value::Float(f) => (VAR_FLOAT, (*f as f32).to_bits() as i64),
