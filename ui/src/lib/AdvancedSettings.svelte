@@ -389,6 +389,8 @@
     height: 100%;
     padding-left: 33px;
     text-align: left;
+    /* Chromium centres a block's children too when its button is a centred grid. */
+    justify-items: normal;
   }
   .lab .name,
   .lab small {
