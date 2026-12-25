@@ -13,12 +13,12 @@
 //! changes, from the same rules libVLC places the picture by
 //! (vout_display_PlacePicture in its src/video_output/display.c).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 
-use crate::effects::Transform;
+use crate::effects::{Effects, Transform};
 use crate::kept::Look;
 use crate::{Player, Res, Session, off_main};
 
@@ -59,7 +59,10 @@ struct Rect {
 pub struct Picture {
     /// The window's size in physical pixels, once known.
     window: (u32, u32),
+    /// The video that shows, or `None` until it's known.
     source: Option<Source>,
+    /// Turned or mirrored under Effects.
+    transform: Transform,
     /// The chosen crop and aspect ratio, like "16:9".
     crop: Option<String>,
     aspect: Option<String>,
@@ -74,6 +77,8 @@ pub struct Picture {
     applied: Applied,
     /// It was ever given one, which its video output may still have.
     used: bool,
+    /// What the UI was last told.
+    told: Shown,
 }
 
 /// The crop geometry and the scale (0 fits the window).
@@ -106,6 +111,7 @@ impl Default for Picture {
         Self {
             window: (0, 0),
             source: None,
+            transform: Transform::None,
             crop: None,
             aspect: None,
             zoom: 0.0,
@@ -113,6 +119,7 @@ impl Default for Picture {
             centre: (0.5, 0.5),
             applied: (None, 0.0),
             used: false,
+            told: Shown { magnify: 1.0, pannable: false },
         }
     }
 }
@@ -167,9 +174,9 @@ fn untransformed(transform: Transform, (x, y): (f64, f64)) -> (f64, f64) {
 /// what was asked for, so the picture still fills the window: a pixel off
 /// would show as a thin black line.
 fn whole((w, h): (f64, f64), max: (u32, u32)) -> (u32, u32) {
-    let around = h.round() as i64;
     let mut best = (f64::MAX, (1, 1));
-    for rows in around - 4..=around + 4 {
+    for by in [0, -1, 1, -2, 2, -3, 3, -4, 4] {
+        let rows = h.round() as i64 + by;
         let columns = (rows as f64 * w / h).round();
         if rows < 1 || rows > max.1 as i64 || columns < 1.0 || columns > max.0 as f64 {
             continue;
@@ -182,6 +189,14 @@ fn whole((w, h): (f64, f64), max: (u32, u32)) -> (u32, u32) {
     if best.0 == f64::MAX { ((w.round() as u32).clamp(1, max.0), (h.round() as u32).clamp(1, max.1)) } else { best.1 }
 }
 
+/// The width of a pixel over its height, once VLC's transform filter has
+/// turned the picture. libVLC scales a picture on its side back to the size
+/// the video has in pixels, in the same frame, and gives those another shape
+/// to make up for it (ThreadChangeFilters in its video_output.c).
+fn pixel_shape(source: Source, transform: Transform) -> f64 {
+    if transform.sideways() { (source.height as f64 / source.width as f64).powi(2) / source.sar } else { source.sar }
+}
+
 impl Picture {
     fn layout(&self) -> Option<Layout> {
         let source = self.source.filter(|s| s.width > 0 && s.height > 0 && s.sar > 0.0)?;
@@ -190,7 +205,7 @@ impl Picture {
             return None;
         }
         let (w, h) = (source.width as f64, source.height as f64);
-        let sar = self.aspect.as_deref().and_then(ratio).map_or(source.sar, |(a, b)| a as f64 * h / (b as f64 * w));
+        let sar = self.aspect.as_deref().and_then(ratio).map_or(pixel_shape(source, self.transform), |(a, b)| a as f64 * h / (b as f64 * w));
         let (cw, ch) = match self.crop.as_deref().and_then(ratio) {
             Some((a, b)) => {
                 let want = a as f64 / b as f64;
@@ -224,6 +239,7 @@ impl Picture {
     fn wanted(&self) -> Applied {
         let crop = self.crop.as_deref().map(vlc_ratio);
         let (Some(layout), Some(source)) = (self.layout(), self.source) else {
+            // Fitted, for as long as its size isn't known.
             return (crop, (self.zoom * self.magnify) as f32);
         };
         if layout.room == (1.0, 1.0) {
@@ -290,7 +306,7 @@ impl Picture {
 
     /// The video's own pixel shown at `(x, y)` of the window (in fractions),
     /// or `None` beside the picture.
-    fn pixel_at(&self, (x, y): (f64, f64), transform: Transform) -> Option<(i32, i32)> {
+    fn pixel_at(&self, (x, y): (f64, f64)) -> Option<(i32, i32)> {
         let (l, source) = (self.layout()?, self.source?);
         let along = |at: f64, window: u32, natural: f64, room: f64, centre: f64| {
             let shown = room * natural * l.scale / window as f64;
@@ -300,7 +316,7 @@ impl Picture {
         let u = along(x, self.window.0, l.natural.0, l.room.0, l.centre.0)?;
         let v = along(y, self.window.1, l.natural.1, l.room.1, l.centre.1)?;
         let (u, v) = stored(source.orientation, (u, v));
-        let (u, v) = untransformed(transform, (l.cropped.x + u * l.cropped.w, l.cropped.y + v * l.cropped.h));
+        let (u, v) = untransformed(self.transform, (l.cropped.x + u * l.cropped.w, l.cropped.y + v * l.cropped.h));
         Some(((u * source.width as f64) as i32, (v * source.height as f64) as i32))
     }
 
@@ -309,7 +325,8 @@ impl Picture {
         if PLACED_BY_VLC {
             return self.clone();
         }
-        Self { window: self.window, source: self.source.map(|s| Source { sar: 1.0, ..s }), ..Self::default() }
+        let square = |s: Source| Source { sar: pixel_shape(Source { sar: 1.0, ..s }, self.transform), ..s };
+        Self { window: self.window, source: self.source.map(square), transform: self.transform, ..Self::default() }
     }
 
     /// Whether nothing about it depends on the window or the video.
@@ -318,16 +335,28 @@ impl Picture {
     }
 }
 
-/// A session's picture, and whether it's about to be worked out again.
+/// A session's picture. Its lock is held while libVLC is told, so what the
+/// main thread has to say is kept beside it.
 #[derive(Default)]
 pub struct SessionPicture {
     picture: Mutex<Picture>,
+    /// The window's newest size (see [`packed`]), or 0 until it's known.
+    window: AtomicU64,
+    /// The picture is about to be worked out again, for that size.
     queued: AtomicBool,
 }
 
+fn packed((width, height): (u32, u32)) -> u64 {
+    (width as u64) << 32 | height as u64
+}
+
 impl Session {
+    /// The picture, for the window's size now.
     fn picture(&self) -> MutexGuard<'_, Picture> {
-        self.picture.picture.lock().unwrap_or_else(|e| e.into_inner())
+        let mut picture = self.picture.picture.lock().unwrap_or_else(|e| e.into_inner());
+        let window = self.picture.window.load(Ordering::Acquire);
+        picture.window = ((window >> 32) as u32, window as u32);
+        picture
     }
 
     /// Changes the picture, then hands libVLC and the UI what's new. The
@@ -339,7 +368,6 @@ impl Session {
     /// The same; `again` also sends what libVLC was already given.
     fn place_picture(&self, change: impl FnOnce(&mut Picture), again: bool) -> Shown {
         let mut picture = self.picture();
-        let before = picture.shown();
         change(&mut picture);
         let wanted = picture.wanted();
         picture.used |= wanted != (None, 0.0);
@@ -353,7 +381,8 @@ impl Session {
         picture.applied = wanted;
         let mut shown = picture.shown();
         shown.pannable &= PLACED_BY_VLC;
-        if shown != before {
+        if shown != picture.told {
+            picture.told = shown;
             self.emit("player://picture", shown);
         }
         shown
@@ -374,6 +403,16 @@ impl Session {
         self.place_picture(change, new_output);
     }
 
+    /// Another video opens, or none: the last one's size says nothing any more.
+    pub fn picture_gone(&self) {
+        self.change_picture(|p| p.source = None);
+    }
+
+    /// The picture was turned or mirrored under Effects.
+    pub fn picture_turned(&self) {
+        self.change_picture(|p| p.transform = self.effects().transform);
+    }
+
     /// The window has a new size. Called on the main thread, which mustn't
     /// wait for libVLC, so the picture follows from another one.
     pub fn window_resized(self: &Arc<Self>, size: (u32, u32)) {
@@ -381,33 +420,29 @@ impl Session {
         if size.0 == 0 || size.1 == 0 {
             return;
         }
-        let Ok(mut picture) = self.picture.picture.try_lock() else {
-            // Busy being changed: that may still use the old size.
-            let session = self.clone();
-            tauri::async_runtime::spawn_blocking(move || session.change_picture(|p| p.window = size));
-            return;
-        };
-        picture.window = size;
-        if picture.plain() || self.picture.queued.swap(true, Ordering::AcqRel) {
+        self.picture.window.store(packed(size), Ordering::Release);
+        // While it's being changed, that may still be for the old size.
+        let plain = self.picture.picture.try_lock().is_ok_and(|p| p.plain());
+        if plain || self.picture.queued.swap(true, Ordering::AcqRel) {
             return;
         }
-        drop(picture);
         let session = self.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            session.picture.queued.store(false, Ordering::Release);
+            // Before the size is read: a newer one queues another round.
+            session.picture.queued.swap(false, Ordering::AcqRel);
             session.change_picture(|_| {});
         });
     }
 
-    /// Goes from one video's `before` to another's `look`, at a zoom preset.
+    /// Goes from one video's `before` to another's `look` and `effects`.
     /// The new one's size follows with [`Self::picture_changed`].
-    pub fn place_look(&self, before: &Look, look: &Look, zoom: f32) {
+    pub fn place_look(&self, before: &Look, look: &Look, effects: &Effects) {
         if look.aspect != before.aspect {
             self.engine.set_aspect_ratio(look.aspect.as_deref().map(vlc_ratio).as_deref());
         }
         self.change_picture(|p| {
             (p.aspect, p.crop) = (look.aspect.clone(), look.crop.clone());
-            p.zoom = zoom as f64;
+            (p.zoom, p.transform) = (effects.zoom as f64, effects.transform);
             p.magnify = if PLACED_BY_VLC && look.magnify.is_finite() { look.magnify.clamp(MIN_MAGNIFY, MAX_MAGNIFY) } else { 1.0 };
             p.centre = look.centre;
         });
@@ -440,10 +475,13 @@ impl Session {
 
     /// Learns the window's size if it isn't known, and the video's.
     fn measure(&self, window: &tauri::Window) {
-        let size = window.inner_size().ok().map(|s| (s.width, s.height)).filter(|s| s.0 > 0 && s.1 > 0);
+        let known = self.picture.window.load(Ordering::Acquire);
+        if let Some(size) = window.inner_size().ok().filter(|s| s.width > 0 && s.height > 0) {
+            // Unless it was resized meanwhile.
+            let _ = self.picture.window.compare_exchange(known, packed((size.width, size.height)), Ordering::AcqRel, Ordering::Acquire);
+        }
         let source = self.engine.source();
         let mut picture = self.picture();
-        picture.window = size.unwrap_or(picture.window);
         picture.source = source.or(picture.source);
     }
 }
@@ -511,8 +549,7 @@ pub async fn pan_picture(player: Player, dx: f64, dy: f64) -> Res {
 pub async fn menu_pointer(window: tauri::Window, player: Player, x: f64, y: f64, click: bool) -> Res {
     off_main(player, move |core| {
         core.measure(&window);
-        let transform = core.effects().transform;
-        let at = core.picture().on_screen().pixel_at((x, y), transform);
+        let at = core.picture().on_screen().pixel_at((x, y));
         if let Some((x, y)) = at {
             core.engine.menu_pointer(x, y, click);
         }
@@ -563,10 +600,10 @@ mod tests {
     fn zooming_keeps_the_spot_under_the_pointer() {
         let mut p = picture((1000, 500), 2000, 1000, 1.0);
         let at = (0.25, 0.75);
-        let spot = p.pixel_at(at, Transform::None).unwrap();
+        let spot = p.pixel_at(at).unwrap();
         for magnify in [1.5, 4.0, 2.0] {
             p.magnify_to(magnify, at);
-            let now = p.pixel_at(at, Transform::None).unwrap();
+            let now = p.pixel_at(at).unwrap();
             assert!((now.0 - spot.0).abs() <= 2 && (now.1 - spot.1).abs() <= 2, "{now:?} not {spot:?} at {magnify}×");
         }
         // Going past the fitted size stops at it.
@@ -610,18 +647,20 @@ mod tests {
     fn the_pointer_finds_dvd_pixels_through_bars_crop_and_rotation() {
         // An anamorphic 16:9 PAL picture in a 4:3 window: bars above and below.
         let mut p = picture((1200, 900), 720, 576, 64.0 / 45.0);
-        assert_eq!(p.pixel_at((0.5, 0.5), Transform::None), Some((360, 288)));
-        assert_eq!(p.pixel_at((0.5, 0.05), Transform::None), None);
+        assert_eq!(p.pixel_at((0.5, 0.5)), Some((360, 288)));
+        assert_eq!(p.pixel_at((0.5, 0.05)), None);
         // 900 px high with 112.5 px bars: a quarter down the picture.
-        assert_eq!(p.pixel_at((0.0, (112.5 + 168.75) / 900.0), Transform::None), Some((0, 144)));
+        assert_eq!(p.pixel_at((0.0, (112.5 + 168.75) / 900.0)), Some((0, 144)));
         // Cropped to the window's 4:3, the picture fills it and loses its sides.
         p.crop = Some("4:3".into());
-        assert_eq!(p.pixel_at((0.0, 0.0), Transform::None), Some((90, 0)));
-        assert_eq!(p.pixel_at((0.0, 0.0), Transform::Rotate180), Some((630, 576)));
+        assert_eq!(p.pixel_at((0.0, 0.0)), Some((90, 0)));
+        p.transform = Transform::Rotate180;
+        assert_eq!(p.pixel_at((0.0, 0.0)), Some((630, 576)));
+        p.transform = Transform::None;
         // Zoomed in, only the middle is there to point at.
         p.crop = None;
         p.magnify = 4.0;
-        let (x, _) = p.pixel_at((0.0, 0.5), Transform::None).unwrap();
+        let (x, _) = p.pixel_at((0.0, 0.5)).unwrap();
         assert!((269..=271).contains(&x), "{x}");
     }
 
@@ -636,6 +675,31 @@ mod tests {
         let (w, h, x, y) = crop_of(&p);
         assert_eq!((w, h), (960, 540));
         assert_eq!((x, y), (480, 540));
+    }
+
+    /// As measured on screen with libVLC 3.0.24.
+    #[test]
+    fn a_video_turned_under_effects_is_placed_on_its_side() {
+        // A PAL DVD's pixels aren't square; it's 16:9 like the other.
+        for (w, h, sar) in [(1280, 720, 1.0), (720, 576, 64.0 / 45.0)] {
+            let mut p = picture((1280, 770), w, h, sar);
+            p.transform = Transform::Rotate90;
+            // 9:16 in the middle, so 433 pixels wide. Its top left is the video's bottom left.
+            let left = (1280.0 - 770.0 * 9.0 / 16.0) / 2.0 / 1280.0;
+            assert_eq!(p.pixel_at((left - 0.001, 0.0)), None);
+            let (x, y) = p.pixel_at((left + 0.0001, 0.0)).unwrap();
+            assert!(x == 0 && y >= h as i32 - 2, "{x},{y}");
+            // Twice that still fits across; half shows from top to bottom,
+            // which libVLC cuts from the frame as if it weren't turned.
+            p.magnify_to(2.0, (0.5, 0.5));
+            assert_eq!(crop_of(&p), (w, h / 2, 0, h / 4));
+            // The bottom of what shows is three quarters along the video.
+            let (x, y) = p.pixel_at((0.5, 0.9999)).unwrap();
+            assert!((x - w as i32 * 3 / 4).abs() <= 1 && (y - h as i32 / 2).abs() <= 1, "{x},{y}");
+            // Not turned any more, it's wide again.
+            p.transform = Transform::FlipHorizontal;
+            assert!(crop_of(&p).0 < w);
+        }
     }
 
     #[test]

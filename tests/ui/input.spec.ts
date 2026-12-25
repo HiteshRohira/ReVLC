@@ -68,6 +68,15 @@ test("each wheel axis does what its setting says", async ({ page }) => {
   expect(await calls(page, "seek_by")).toHaveLength(2);
 });
 
+test("a slow scroll the other way takes over", async ({ page }) => {
+  for (let i = 0; i < 4; i++) await scroll(page, null, notch() / 2, 0);
+  await expect.poll(() => calls(page, "seek_by")).not.toHaveLength(0);
+  const seeks = (await calls(page, "seek_by")).length;
+  for (let i = 0; i < 60; i++) await scroll(page, null, 0, -3);
+  await expect.poll(() => calls(page, "set_volume")).not.toHaveLength(0);
+  expect(await calls(page, "seek_by")).toHaveLength(seeks);
+});
+
 test("mouse gestures are off until turned on, and don't pause", async ({ page }) => {
   await drag(page, [[600, 300], [400, 300]]);
   await pauseWait(page);
@@ -86,6 +95,36 @@ test("mouse gestures are off until turned on, and don't pause", async ({ page })
   // A press that hardly moves is still a click.
   await drag(page, [[600, 300], [610, 300]]);
   await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(toggled + 1);
+});
+
+test("after a gesture or an interrupted one, the keyboard's next click counts", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setSettings({ gestures: true, gestureButton: "middle" }));
+  const next = page.getByRole("button", { name: "Next", exact: true });
+  await drag(page, [[600, 300], [400, 300]], "middle");
+  await expect.poll(() => calls(page, "seek_by")).toHaveLength(1);
+  await next.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "next")).toHaveLength(1);
+
+  // The window loses the mouse halfway: nothing is drawn any more.
+  await page.mouse.move(600, 300);
+  await page.mouse.down({ button: "middle" });
+  await page.mouse.move(400, 300, { steps: 6 });
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.mouse.up({ button: "middle" });
+  await next.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "next")).toHaveLength(2);
+  expect(await calls(page, "seek_by")).toHaveLength(1);
+});
+
+test("with music on, a drag doesn't move the last video's zoomed picture", async ({ page }) => {
+  await scroll(page, null, 0, -40, { ctrlKey: true });
+  await expect(page.locator(".app")).toHaveClass(/pannable/);
+  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
+  await expect(page.locator(".app")).not.toHaveClass(/pannable/);
+  await drag(page, [[600, 100], [500, 150]]);
+  expect(await calls(page, "pan_picture")).toHaveLength(0);
 });
 
 test("zooming in lets the picture be dragged, without pausing it", async ({ page }) => {

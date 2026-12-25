@@ -368,7 +368,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.picture.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
   <div class="stage" inert={ui.settingsOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::{AUDIO_FILTERS, Effects};
 use crate::playlist::Item;
-use crate::{Player, Res, Session, cli, file_uri, in_history, off_main, open_routed, store, unix_ms};
+use crate::{Play, Player, Res, Session, cli, file_uri, in_history, off_main, open_routed, store, unix_ms};
 
 /// How many videos are kept; past that, the ones changed longest ago go.
 const MAX: usize = 500;
@@ -288,7 +288,7 @@ impl Session {
         if look.rate != before.rate {
             engine.set_rate(look.rate);
         }
-        self.place_look(&before, &look, effects.zoom);
+        self.place_look(&before, &look, &effects);
         if look.deinterlace != before.deinterlace {
             match &look.deinterlace {
                 Some(mode) => engine.set_deinterlace(Some(mode.as_str()).filter(|m| !m.is_empty())),
@@ -503,7 +503,7 @@ pub async fn open_with_options(app: tauri::AppHandle, player: Player, uris: Vec<
         options.push(input_slave(&slave));
     }
     let (shared, here) = (player.shared()?.clone(), player.core()?.clone());
-    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, options).map(|_| ()))
+    tauri::async_runtime::spawn_blocking(move || open_routed(&app, &shared, Some(here), uris, Play::Any, options).map(|_| ()))
         .await
         .map_err(|e| e.to_string())?
 }

@@ -80,6 +80,7 @@
     <button class="icon sm" class:on={player.playlist.shuffle} data-tip={player.playlist.shuffle ? "Shuffle on" : "Shuffle off"}
       aria-label="Shuffle" aria-pressed={player.playlist.shuffle} onclick={() => player.setShuffle(!player.playlist.shuffle)}><Shuffle size={16} /></button>
     <button class="icon sm" class:on={player.playlist.repeat !== "off"} data-tip={LABEL[player.playlist.repeat]} aria-label={LABEL[player.playlist.repeat]}
+      aria-pressed={player.playlist.repeat !== "off"}
       onclick={() => player.setRepeat(NEXT[player.playlist.repeat])}>
       {#if player.playlist.repeat === "one"}<Repeat1 size={16} />{:else}<Repeat size={16} />{/if}
     </button>
@@ -171,6 +172,21 @@
   }
   .icon.on {
     color: var(--acc);
+  }
+  /* The accent can be the text's own colour, so "on" has more than that. */
+  .icon[aria-pressed="true"] {
+    position: relative;
+    background: color-mix(in srgb, currentColor 18%, transparent);
+  }
+  .icon[aria-pressed="true"]::after {
+    content: "";
+    position: absolute;
+    left: 9px;
+    right: 9px;
+    bottom: 3px;
+    height: 2px;
+    border-radius: 1px;
+    background: currentColor;
   }
   .sort {
     position: relative;
