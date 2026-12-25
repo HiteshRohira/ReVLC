@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::library::natural_cmp;
+use crate::shuffle::Round;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Item {
@@ -55,12 +56,18 @@ pub struct Playlist {
     pub current: Option<usize>,
     pub repeat: Repeat,
     pub shuffle: bool,
+    /// What has played since shuffle was turned on, and in what order.
+    #[serde(skip)]
+    round: Round,
 }
 
 /// A readable title for a path or URL until the media reports its own. Never
 /// with an address's password: titles are shown, and name files.
 pub fn title_for(uri: &str) -> String {
     let uri = &crate::network::strip_credentials(uri);
+    if let Some(name) = crate::disc::name_of(uri) {
+        return name;
+    }
     let trimmed = uri.trim_end_matches('/');
     let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let last = last.split(['?', '#']).next().unwrap_or(last);
@@ -99,6 +106,20 @@ pub fn percent_decode(s: &str) -> String {
 }
 
 impl Playlist {
+    /// Turns shuffle on or off. What's playing counts as the first of the round.
+    pub fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        self.round = Round::start(self.current);
+    }
+
+    /// Makes `index` the current item, as it starts to play.
+    pub fn play(&mut self, index: usize) {
+        if self.shuffle {
+            self.round.play(index, self.current, self.items.len());
+        }
+        self.current = Some(index);
+    }
+
     /// Appends items and returns the index of the first one added.
     pub fn add(&mut self, items: Vec<Item>) -> usize {
         let first = self.items.len();
@@ -114,7 +135,12 @@ impl Playlist {
             SortKey::Path => items.sort_by(|a, b| natural_cmp(&a.1.uri, &b.1.uri)),
             SortKey::Reverse => items.reverse(),
         }
-        self.current = self.current.and_then(|c| items.iter().position(|(i, _)| *i == c));
+        let mut places = vec![0; items.len()];
+        for (place, (was, _)) in items.iter().enumerate() {
+            places[*was] = place;
+        }
+        self.current = self.current.and_then(|c| places.get(c).copied());
+        self.round.moved(|i| places.get(i).copied());
         self.items = items.into_iter().map(|(_, item)| item).collect();
     }
 
@@ -129,6 +155,7 @@ impl Playlist {
             Some(c) if c > index => Some(c - 1),
             c => c,
         };
+        self.round.moved(|i| if i == index { None } else { Some(i - (i > index) as usize) });
         removed_current
     }
 
@@ -143,6 +170,7 @@ impl Playlist {
         if let Some(c) = self.current.filter(|&c| c > index) {
             self.current = Some(c + added - 1);
         }
+        self.round.moved(|i| if i == index { None } else { Some(if i > index { i + added - 1 } else { i }) });
     }
 
     pub fn move_item(&mut self, from: usize, to: usize) {
@@ -151,8 +179,8 @@ impl Playlist {
         }
         let item = self.items.remove(from);
         self.items.insert(to, item);
-        if let Some(c) = self.current {
-            self.current = Some(if c == from {
+        let place = |c: usize| {
+            if c == from {
                 to
             } else if from < c && to >= c {
                 c - 1
@@ -160,13 +188,16 @@ impl Playlist {
                 c + 1
             } else {
                 c
-            });
-        }
+            }
+        };
+        self.current = self.current.map(place);
+        self.round.moved(|i| Some(place(i)));
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
         self.current = None;
+        self.round = Round::default();
     }
 
     /// The item to play after the current one. `auto` is true when the
@@ -176,17 +207,15 @@ impl Playlist {
         if len == 0 {
             return None;
         }
+        if auto && self.repeat == Repeat::One && self.current.is_some() {
+            return self.current;
+        }
+        if self.shuffle {
+            // With nothing playing, "next" starts the queue again.
+            let again = self.repeat != Repeat::Off || self.current.is_none();
+            return self.round.next(len, self.current, again, &[]);
+        }
         let Some(cur) = self.current else { return Some(0) };
-        if auto && self.repeat == Repeat::One {
-            return Some(cur);
-        }
-        if self.shuffle && len > 1 {
-            let mut pick = random_index(len);
-            if pick == cur {
-                pick = (pick + 1) % len;
-            }
-            return Some(pick);
-        }
         if cur + 1 < len {
             Some(cur + 1)
         } else if self.repeat != Repeat::Off {
@@ -201,23 +230,27 @@ impl Playlist {
     /// this one included (empty when it played). An item that failed isn't
     /// repeated, and once every item has failed in a row the queue stops
     /// rather than going round for ever.
-    pub fn next_after(&self, failed: &[usize]) -> Option<usize> {
+    pub fn next_after(&mut self, failed: &[usize]) -> Option<usize> {
         if failed.is_empty() {
             return self.next_index(true);
         }
-        let left: Vec<usize> = (0..self.items.len()).filter(|i| !failed.contains(i)).collect();
-        if left.is_empty() || self.repeat == Repeat::One {
+        self.round.failed();
+        if self.repeat == Repeat::One || (0..self.items.len()).all(|i| failed.contains(&i)) {
             return None;
         }
-        // Shuffle picks among what hasn't failed yet, so every item gets its turn.
         if self.shuffle {
-            return Some(left[random_index(left.len())]);
+            return self.round.next(self.items.len(), self.current, self.repeat == Repeat::All, failed);
         }
         self.next_index(true)
     }
 
-    pub fn prev_index(&self) -> Option<usize> {
+    /// The item "previous" goes to: [`Playlist::play`] it next.
+    pub fn prev_index(&mut self) -> Option<usize> {
         let len = self.items.len();
+        if self.shuffle && len > 0 {
+            // At the first item played, start it again.
+            return self.round.back().or(self.current).or(Some(0));
+        }
         match self.current {
             _ if len == 0 => None,
             Some(0) if self.repeat != Repeat::Off => Some(len - 1),
@@ -225,11 +258,6 @@ impl Playlist {
             Some(c) => Some(c - 1),
         }
     }
-}
-
-fn random_index(len: usize) -> usize {
-    use std::hash::{BuildHasher, RandomState};
-    (RandomState::new().hash_one(std::time::SystemTime::now()) % len as u64) as usize
 }
 
 #[cfg(test)]
@@ -320,7 +348,7 @@ mod tests {
         assert_eq!(p.next_after(&[1, 2]), Some(0));
         assert_eq!(p.next_after(&[1, 2, 0]), None);
         // Shuffle picks among what hasn't failed, and stops once nothing is left.
-        p.shuffle = true;
+        p.set_shuffle(true);
         assert!(p.next_after(&[2]).is_some_and(|i| i != 2));
         assert_eq!(p.next_after(&[1, 2, 0]), None);
         // One item on repeat, or none at all.
@@ -331,19 +359,127 @@ mod tests {
         assert_eq!(Playlist::default().next_after(&[0]), None);
     }
 
+    /// Plays what comes next until the queue ends, or `most` items.
+    fn play_on(p: &mut Playlist, most: usize) -> Vec<usize> {
+        let mut order = Vec::new();
+        while order.len() < most
+            && let Some(i) = p.next_index(true)
+        {
+            p.play(i);
+            order.push(i);
+        }
+        order
+    }
+
+    fn sorted(mut order: Vec<usize>) -> Vec<usize> {
+        order.sort_unstable();
+        order
+    }
+
+    #[test]
+    fn shuffle_plays_each_item_once_and_ends() {
+        for _ in 0..20 {
+            let mut p = list(8);
+            p.play(3);
+            p.set_shuffle(true);
+            assert_eq!(sorted(play_on(&mut p, 100)), [0, 1, 2, 4, 5, 6, 7]);
+            // The next button has nothing left either.
+            assert_eq!(p.next_index(false), None);
+            // Turning Repeat on goes on with another round.
+            p.repeat = Repeat::All;
+            assert!(p.next_index(true).is_some());
+        }
+        let mut one = list(1);
+        one.play(0);
+        one.set_shuffle(true);
+        assert_eq!(one.next_index(true), None);
+    }
+
+    #[test]
+    fn shuffle_on_repeat_starts_new_rounds() {
+        let mut p = list(4);
+        p.repeat = Repeat::All;
+        p.set_shuffle(true);
+        let order = play_on(&mut p, 40);
+        for round in order.chunks(4) {
+            assert_eq!(sorted(round.to_vec()), [0, 1, 2, 3]);
+        }
+        assert!(order.windows(2).all(|w| w[0] != w[1]), "the same item twice in a row: {order:?}");
+        // One item alone does repeat.
+        let mut one = list(1);
+        one.repeat = Repeat::All;
+        one.set_shuffle(true);
+        assert_eq!(play_on(&mut one, 3), [0, 0, 0]);
+    }
+
+    #[test]
+    fn previous_goes_back_through_what_was_shuffled() {
+        let mut p = list(6);
+        p.set_shuffle(true);
+        let order = play_on(&mut p, 4);
+        for &was in order[..3].iter().rev() {
+            assert_eq!(p.prev_index(), Some(was));
+            p.play(was);
+        }
+        // The first one starts again; from there "next" comes back the same way.
+        assert_eq!(p.prev_index(), Some(order[0]));
+        p.play(order[0]);
+        assert_eq!(play_on(&mut p, 3), order[1..]);
+        // And then on to the two that are left.
+        let mut rest = play_on(&mut p, 10);
+        rest.extend(&order);
+        assert_eq!(sorted(rest), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn picking_an_item_keeps_the_shuffled_round() {
+        let mut p = list(5);
+        p.set_shuffle(true);
+        let order = play_on(&mut p, 2);
+        let picked = (0..5).find(|i| !order.contains(i)).unwrap();
+        p.play(picked);
+        assert_eq!(play_on(&mut p, 10).len(), 2);
+    }
+
+    #[test]
+    fn a_shuffled_round_follows_changes_to_the_queue() {
+        let uri = |p: &Playlist, i: usize| p.items[i].uri.clone();
+        let mut p = list(6);
+        p.set_shuffle(true);
+        let first = play_on(&mut p, 3);
+        let mut played: Vec<String> = first.iter().map(|&i| uri(&p, i)).collect();
+        // Reorder, drop one that had its turn, add two more.
+        p.move_item(0, 5);
+        p.sort(SortKey::Reverse);
+        let gone = played.remove(0);
+        p.remove(p.items.iter().position(|i| i.uri == gone).unwrap());
+        p.add(["/new/1.mkv", "/new/2.mkv"].map(Item::new).to_vec());
+        let back = p.prev_index().unwrap();
+        assert_eq!(uri(&p, back), played[0]);
+        // Only what hasn't played yet, the new ones too.
+        let rest: Vec<String> = play_on(&mut p, 100).into_iter().map(|i| uri(&p, i)).collect();
+        assert_eq!(rest.len(), 5);
+        assert!(rest.iter().all(|u| !played.contains(u)), "{played:?} then {rest:?}");
+    }
+
     #[test]
     fn shuffle_gives_every_item_a_turn_after_failures() {
-        // Two have failed: shuffle mustn't go back to one of them while the third is untried.
-        let mut p = list(3);
-        p.repeat = Repeat::All;
-        p.shuffle = true;
-        p.current = Some(1);
         for _ in 0..50 {
+            let mut p = list(4);
+            p.set_shuffle(true);
+            p.play(3);
+            p.play(0);
+            assert!(matches!(p.next_after(&[0]), Some(1 | 2)));
+            p.play(1);
             assert_eq!(p.next_after(&[0, 1]), Some(2));
+            p.play(2);
+            // "Previous" passes by the ones that couldn't play.
+            assert_eq!(p.prev_index(), Some(3));
+            // The round is over; on repeat, the one that did play is next.
+            assert_eq!(p.next_after(&[0, 1, 2]), None);
+            p.repeat = Repeat::All;
+            assert_eq!(p.next_after(&[0, 1, 2]), Some(3));
         }
-        // As with next_index, shuffle goes on under Repeat Off too.
-        p.repeat = Repeat::Off;
-        assert_eq!(p.next_after(&[0, 1]), Some(2));
     }
 
     #[test]

@@ -102,7 +102,7 @@
     if (entry.dir) return browse([...at.trail, { name: entry.name, location: entry.uri }]);
     // This file, then the rest of the folder after it.
     const from = files.findIndex((f) => f.uri === entry.uri);
-    return player.open(files.slice(from).map((f) => f.uri));
+    return player.playFrom(files.slice(from).map((f) => f.uri));
   }
 
   function connect(url = "", name = "") {
