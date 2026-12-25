@@ -364,8 +364,10 @@ impl Session {
         if was.items.is_empty() {
             return Ok(());
         }
+        let items: Vec<Item> = was.items.into_iter().map(Item::from).collect();
+        let beside = items.get(was.current).and_then(|item| self.look_beside(item));
         let _transition = self.transition();
-        let current = self.playlist().add(was.items.into_iter().map(Item::from).collect()) + was.current;
+        let current = self.playlist().add(items) + was.current;
         let options = |change: fn(&mut Vec<String>)| {
             if let Some(item) = self.playlist().items.get_mut(current).filter(|_| was.paused) {
                 change(&mut item.user_options);
@@ -373,7 +375,7 @@ impl Session {
         };
         // libVLC pauses it itself, before any sound; only this once.
         options(|o| o.push(":start-paused".into()));
-        let result = self.play_index_locked(current);
+        let result = self.play_index_locked(current, beside);
         options(|o| drop(o.pop()));
         result?;
         // Whatever Settings says about resuming: it never really stopped.
