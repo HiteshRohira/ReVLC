@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// One question at a time, whichever way out was asked for.
 static ASKING: AtomicBool = AtomicBool::new(false);
@@ -36,22 +35,34 @@ fn ask(app: &AppHandle, what: String, go: &str, then: impl FnOnce(bool) + Send +
     if ASKING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut dialog = app
-        .dialog()
-        .message(what)
-        .title(format!("{go} ReVLC?"))
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(go.into(), "Keep Going".into()));
     // On the window in front. Without one macOS shows it apart from the
-    // app, as if the system asked.
-    let windows = app.webview_windows();
-    if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(crate::roster::MAIN)).or_else(|| windows.values().next()) {
-        dialog = dialog.parent(window);
-    }
-    dialog.show(move |go| {
-        ASKING.store(false, Ordering::Release);
-        then(go);
+    // app, as if the system asked. (`webview_windows` leaves out the ones
+    // that open with a file, whose web view comes later.)
+    let windows = app.windows();
+    let window = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(crate::roster::MAIN)).or_else(|| windows.values().next()).cloned();
+    let title = format!("{go} ReVLC?");
+    let go = go.to_string();
+    let shown = app.run_on_main_thread(move || {
+        // The first button is the one Return presses.
+        let mut dialog = rfd::AsyncMessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(what)
+            .set_buttons(rfd::MessageButtons::OkCancelCustom("Keep Going".into(), go.clone()));
+        if let Some(window) = &window {
+            dialog = dialog.set_parent(window);
+        }
+        let answer = dialog.show();
+        std::thread::spawn(move || {
+            let answer = tauri::async_runtime::block_on(answer);
+            ASKING.store(false, Ordering::Release);
+            // Not when the box is only closed: that's another answer.
+            then(answer == rfd::MessageDialogResult::Custom(go));
+        });
     });
+    if shown.is_err() {
+        ASKING.store(false, Ordering::Release);
+    }
 }
 
 /// What `leaving` ("Quitting") would interrupt.
