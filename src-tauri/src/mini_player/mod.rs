@@ -243,6 +243,17 @@ fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(),
     })
 }
 
+/// Puts the window back as it was if it's a mini player, for reading its
+/// place. Not in fullscreen, where it has none of its own.
+pub fn leave(window: &Window, session: &Arc<Session>) {
+    if let Some(mini) = minis().get_mut(window.label()) {
+        mini.fullscreen = false;
+    }
+    if let Err(e) = exit(window, session, false) {
+        eprintln!("revlc: {e}");
+    }
+}
+
 /// Gives the page the keyboard back: changing what a window can do takes it
 /// away, and the shortcuts with it.
 fn focus_page(window: &Window) {

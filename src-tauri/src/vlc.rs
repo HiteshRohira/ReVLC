@@ -21,6 +21,9 @@ use crate::engine::{
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
 use crate::settings::Settings;
 
+#[path = "vlc_options.rs"]
+pub mod options;
+
 #[path = "vlc_log.rs"]
 mod log;
 
@@ -393,6 +396,8 @@ struct CoreApi {
     /// vlc_list_children and vlc_list_release.
     list_children: unsafe extern "C" fn(*mut c_void) -> *mut VlcList,
     list_release: unsafe extern "C" fn(*mut VlcList),
+    /// For the list of every option, if this libVLC can give it.
+    options: Option<options::OptionsApi>,
 }
 
 /// vlc_list_t: `count` held objects, one per 8-byte vlc_value_t.
@@ -544,12 +549,20 @@ pub struct Instance {
 unsafe impl Send for Instance {}
 unsafe impl Sync for Instance {}
 
+/// A filter chain as ReVLC set it, and with the user's own filters.
+struct SetChain {
+    own: String,
+    full: String,
+}
+
 /// One window's media player, made on the shared [`Instance`].
 pub struct VlcEngine {
     instance: Arc<Instance>,
     mp: *mut Player,
     /// Hardware decoding turned off; see [`VlcEngine::play_media`].
     software_decoding: AtomicBool,
+    /// The filter chains last set, by option name (see [`VlcEngine::set_chain`]).
+    chains: Mutex<std::collections::HashMap<&'static str, SetChain>>,
     /// Percentage of the input cache filled, from the last Buffering event.
     buffering: Arc<AtomicU32>,
     /// Another file plays along with this one (":input-slave").
@@ -713,6 +726,8 @@ impl VlcEngine {
                 instance,
                 mp,
                 software_decoding: AtomicBool::new(false),
+                // The player takes the user's own when it's made.
+                chains: Mutex::new(["video-filter", "audio-filter"].map(|o| (o, SetChain { own: String::new(), full: options::with_base_chain(o, "") })).into()),
                 buffering: Arc::default(),
                 along: AtomicBool::new(false),
                 generation: Arc::default(),
@@ -836,6 +851,7 @@ impl Instance {
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
+                options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
         sp_dl.end();
@@ -1135,6 +1151,7 @@ impl VlcEngine {
                 let o = cstr(":avcodec-hw=none");
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
+            self.refresh_chains();
             (self.api.libvlc_media_player_set_media)(self.mp, media);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -2108,16 +2125,43 @@ impl Vlc {
     /// Sets the "video-filter" chain, like "transform{type=90}:sharpen".
     /// The video on screen rebuilds its filters; new videos inherit it.
     pub fn set_video_filters(&self, chain: &str) {
-        let c = cstr(chain);
+        let c = self.set_chain("video-filter", chain);
         self.set_var(self.mp, "video-filter", &Var::Str(&c));
         self.each_child("video output", |vout| self.set_var(vout, "video-filter", &Var::Str(&c)));
+    }
+
+    /// ReVLC's own `chain` for `option` with the user's filters from
+    /// Advanced in front, remembered for [`Self::refresh_chains`].
+    fn set_chain(&self, option: &'static str, chain: &str) -> CString {
+        let full = options::with_base_chain(option, chain);
+        let c = cstr(&full);
+        self.chains.lock().unwrap_or_else(|e| e.into_inner()).insert(option, SetChain { own: chain.to_string(), full });
+        c
+    }
+
+    /// Takes up filters changed under Advanced since the chains were set:
+    /// the player's own chains would hide them from the next video.
+    fn refresh_chains(&self) {
+        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        for (option, set) in chains.iter_mut() {
+            let full = options::with_base_chain(option, &set.own);
+            if full != set.full {
+                let c = cstr(&full);
+                self.set_var(self.mp, option, &Var::Str(&c));
+                // The last video's outputs can be used again for the next.
+                for output in ["video output", "audio output"] {
+                    self.each_child(output, |o| self.set_var(o, option, &Var::Str(&c)));
+                }
+                set.full = full;
+            }
+        }
     }
 
     /// Sets the audio filters' settings, then the "audio-filter" chain. Most
     /// filters follow setting changes as they play; with `restart` the
     /// chain is rebuilt so they all start again from the settings.
     pub fn set_audio_filters(&self, chain: &str, params: &[crate::effects::AudioParam], restart: bool) {
-        let c = cstr(chain);
+        let c = self.set_chain("audio-filter", chain);
         let empty = cstr("");
         let apply = |obj: *mut c_void| {
             for p in params {
