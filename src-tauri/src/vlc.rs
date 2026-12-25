@@ -1129,6 +1129,9 @@ impl VlcEngine {
                 (self.api.libvlc_media_add_option_flag)(media, o.as_ptr(), OPTION_TRUSTED | OPTION_UNIQUE);
             }
             (self.api.libvlc_media_player_set_media)(self.mp, media);
+            if sound_file {
+                self.free_visual_window();
+            }
             self.reset_visualisation(sound_file);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
