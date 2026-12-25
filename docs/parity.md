@@ -92,7 +92,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] SMB, SFTP, FTP, NFS browsing. SMB shares are mounted by macOS (VLC 3 for macOS has no SMB of its own) or read as `\\server\share` paths on Windows; the rest go through libVLC.
 - [ ] SAP announcements. Listed under Network shares when found; not tried against a real announcer yet.
 - [x] Internet radio directory (radio-browser.info), with favourites
-- [ ] Podcast directories
+- [x] Podcasts: search Apple's directory, subscribe, add a feed by URL, import and export OPML
 
 ## Control
 - [x] Keyboard shortcuts (VLC-style) and a shortcut overlay (`?`)

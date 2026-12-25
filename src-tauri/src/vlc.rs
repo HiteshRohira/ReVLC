@@ -1086,8 +1086,11 @@ impl VlcEngine {
         self.buffering.store(0, Ordering::Relaxed);
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
-        let cached = options.iter().all(|o| !crate::webcache::is_http_option(o)).then(|| crate::webcache::wrap(uri)).flatten();
-        let location = cached.as_deref().unwrap_or(uri);
+        let plain = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o));
+        let cached = plain.then(|| crate::webcache::wrap(uri)).flatten();
+        // An audio file on the web can be behind more redirects than libVLC follows.
+        let followed = (plain && cached.is_none()).then(|| crate::webcache::follow(uri)).flatten();
+        let location = cached.as_deref().or(followed.as_deref()).unwrap_or(uri);
         let c = if location.contains("://") { cstr(location) } else { path_cstr(location) };
         unsafe {
             let media = if location.contains("://") {
