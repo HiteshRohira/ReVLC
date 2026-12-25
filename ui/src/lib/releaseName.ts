@@ -34,7 +34,9 @@ function bare(token: string) {
 
 function isTag(token: string) {
   const t = bare(token);
-  return RELEASE_TAG.test(t) || RELEASE_TAG.test(t.split("-")[0]);
+  if (RELEASE_TAG.test(t)) return true;
+  const dash = t.indexOf("-");
+  return dash > 0 && RELEASE_TAG.test(t.slice(0, dash));
 }
 
 /** Separators and release words off both ends. */

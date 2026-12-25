@@ -1,3 +1,8 @@
+<script module lang="ts">
+  // Remember last measured container width so switching views doesn't double-layout from cols=4 -> cols=N.
+  let lastWidth = 0;
+</script>
+
 <script lang="ts" generics="T">
   import { onMount, tick, type Snippet } from "svelte";
 
@@ -24,7 +29,7 @@
   } = $props();
 
   let hostEl = $state<HTMLElement>();
-  let width = $state(0);
+  let width = $state(lastWidth);
   // Signed offsets of the scroll viewport relative to this grid's top edge.
   let visibleTop = $state(0);
   let visibleBottom = $state(1200);
@@ -41,23 +46,15 @@
   });
   const totalRows = $derived(Math.ceil(items.length / cols));
   const totalHeight = $derived(totalRows * rowHeight);
-  const range = $derived.by(() => {
-    if (!virtual) return { startRow: 0, endRow: totalRows };
-    const overscanPx = rowHeight * 3;
-    // Grid is completely outside the viewport (scrolled far above or below):
-    // render no tiles while holding the exact grid height so scroll position
-    // and content below remain completely stable.
-    if (visibleBottom < -overscanPx || visibleTop > totalHeight + overscanPx) {
-      return { startRow: 0, endRow: 0 };
-    }
-    const startRow = Math.min(totalRows, Math.max(0, Math.floor(visibleTop / rowHeight) - 2));
-    const endRow = Math.min(totalRows, Math.max(startRow, Math.ceil(Math.max(0, visibleBottom) / rowHeight) + 3));
-    return { startRow, endRow };
-  });
-  const startIndex = $derived(range.startRow * cols);
-  const slice = $derived(virtual ? items.slice(startIndex, range.endRow * cols) : items);
-  const padTop = $derived(virtual ? range.startRow * rowHeight : 0);
-  const padBottom = $derived(virtual ? Math.max(0, (totalRows - range.endRow) * rowHeight) : 0);
+  const offscreen = $derived(virtual && (visibleBottom < -(rowHeight * 2) || visibleTop > totalHeight + rowHeight * 2));
+  const startRow = $derived(!virtual || offscreen ? 0 : Math.min(totalRows, Math.max(0, Math.floor(visibleTop / rowHeight) - 1)));
+  const endRow = $derived(
+    !virtual ? totalRows : offscreen ? 0 : Math.min(totalRows, Math.max(startRow, Math.ceil(Math.max(0, visibleBottom) / rowHeight) + 2)),
+  );
+  const startIndex = $derived(startRow * cols);
+  const slice = $derived(virtual ? items.slice(startIndex, endRow * cols) : items);
+  const padTop = $derived(virtual ? startRow * rowHeight : 0);
+  const padBottom = $derived(virtual ? Math.max(0, (totalRows - endRow) * rowHeight) : 0);
 
   onMount(() => {
     const el = hostEl;
@@ -95,14 +92,19 @@
 
     const measure = () => {
       raf = 0;
+      if (!virtual) return;
       const w = el.clientWidth;
       const resized = w > 0 && width > 0 && w !== width;
-      if (!resized && !restoring) readCaption();
-      if (w > 0) width = w;
+      if (!resized && !restoring && w > 0) readCaption();
+      if (w > 0) {
+        width = w;
+        lastWidth = w;
+      }
       if (!scrollEl) return;
       const hostRect = el.getBoundingClientRect();
       const scrollRect = scrollEl.getBoundingClientRect();
-      visibleTop = scrollRect.top - hostRect.top;
+      const top = scrollRect.top - hostRect.top;
+      visibleTop = top;
       visibleBottom = scrollRect.bottom - hostRect.top;
       if (resized && anchor) {
         const { index, offset } = anchor;
@@ -119,7 +121,6 @@
         );
       } else if (!resized && !restoring && scrollEl.scrollTop !== restoredAt) {
         restoredAt = null;
-        const top = viewTop();
         if (top > 0 && top < totalHeight) {
           // The first row that starts in view, or the last one if none does.
           const row = Math.min(Math.ceil(top / rowHeight - 0.001), totalRows - 1);

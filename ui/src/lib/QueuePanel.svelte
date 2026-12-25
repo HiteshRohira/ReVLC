@@ -2,8 +2,10 @@
   import { onMount } from "svelte";
   import { ArrowUpDown, Plus, Repeat, Repeat1, Save, Search, Shuffle, Trash2, X } from "@lucide/svelte";
   import { savePlaylist, withKey } from "./actions";
-  import { player, cleanTitle, type Repeat as RepeatMode, type SortKey } from "./player.svelte";
+  import { player, cleanTitle, type Playlist, type Repeat as RepeatMode, type SortKey } from "./player.svelte";
   import { ui } from "./ui.svelte";
+
+  type PlaylistItem = Playlist["items"][number];
 
   let { onadd }: { onadd: () => void } = $props();
 
@@ -15,21 +17,92 @@
 
   const SORTS: [SortKey, string][] = [["title", "Title"], ["path", "File path"], ["reverse", "Reverse order"]];
 
+  const VIRTUAL_THRESHOLD = 40;
+  const ROW_HEIGHT = 38; // px, set on the rows too, so every font gives the same
+  const PADDING = 8; // px above and below the rows
+  const OVERSCAN = 8;
+
   let query = $state("");
   let sortOpen = $state(false);
   let sortEl = $state<HTMLDivElement>();
+  let scrollTop = $state(0);
+  let viewportHeight = $state(600);
+
+  // Precompute lowercase search text once per playlist items array so typing doesn't re-lowercase N items.
+  let indexedFor: PlaylistItem[] | null = null;
+  let indexedHaystacks: string[] = [];
+  function getHaystacks(items: PlaylistItem[]): string[] {
+    if (indexedFor === items) return indexedHaystacks;
+    const out = new Array<string>(items.length);
+    for (let i = 0; i < items.length; i++) {
+      out[i] = `${items[i].title}\u0000${items[i].uri}`.toLowerCase();
+    }
+    indexedFor = items;
+    indexedHaystacks = out;
+    return out;
+  }
+
   // Items matching the search, with their real queue positions.
   const visible = $derived.by(() => {
+    const items = player.playlist.items;
     const q = query.trim().toLowerCase();
-    const all = player.playlist.items.map((item, i) => ({ item, i }));
-    return q ? all.filter(({ item }) => item.title.toLowerCase().includes(q) || item.uri.toLowerCase().includes(q)) : all;
+    if (!q) return null; // Fast path: use `items` directly without allocating wrapper objects for every track.
+    const haystacks = getHaystacks(items);
+    const out: { item: PlaylistItem; i: number }[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (haystacks[i].includes(q)) out.push({ item: items[i], i });
+    }
+    return out;
   });
 
+  const totalCount = $derived(visible ? visible.length : player.playlist.items.length);
+  const virtual = $derived(totalCount > VIRTUAL_THRESHOLD);
+  const startRow = $derived(virtual ? Math.min(totalCount, Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)) : 0);
+  const endRow = $derived(
+    virtual ? Math.min(totalCount, Math.max(startRow, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN)) : totalCount,
+  );
+  const padTop = $derived(virtual ? startRow * ROW_HEIGHT : 0);
+  const padBottom = $derived(virtual ? Math.max(0, (totalCount - endRow) * ROW_HEIGHT) : 0);
+  const windowItems = $derived.by(() => {
+    if (visible) return virtual ? visible.slice(startRow, endRow) : visible;
+    const items = player.playlist.items;
+    const end = Math.min(items.length, endRow);
+    const out: { item: PlaylistItem; i: number }[] = [];
+    for (let i = startRow; i < end; i++) out.push({ item: items[i], i });
+    return out;
+  });
+
+  let scrollEl: HTMLDivElement;
   let listEl: HTMLOListElement;
   // Opens at what's playing. After that the scrolling is the user's.
   onMount(() => {
-    const row = listEl.querySelector("li.current")?.getBoundingClientRect();
-    if (row) listEl.scrollTop += row.top - listEl.getBoundingClientRect().top - (listEl.clientHeight - row.height) / 2;
+    viewportHeight = scrollEl.clientHeight || 600;
+    const cur = player.playlist.current;
+    if (virtual && cur !== null && !query) {
+      const target = Math.max(0, PADDING + cur * ROW_HEIGHT - (viewportHeight - ROW_HEIGHT) / 2);
+      scrollEl.scrollTop = target;
+      scrollTop = target;
+    } else {
+      const row = listEl.querySelector("li.current")?.getBoundingClientRect();
+      if (row) scrollEl.scrollTop += row.top - scrollEl.getBoundingClientRect().top - (scrollEl.clientHeight - row.height) / 2;
+    }
+    let raf = 0;
+    const sync = () => {
+      raf = 0;
+      scrollTop = scrollEl.scrollTop;
+      if (scrollEl.clientHeight > 0) viewportHeight = scrollEl.clientHeight;
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(sync);
+    };
+    const ro = new ResizeObserver(onScroll);
+    ro.observe(scrollEl);
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+      scrollEl.removeEventListener("scroll", onScroll);
+    };
   });
 
   function sort(by: SortKey) {
@@ -101,20 +174,28 @@
       {#if query}<button class="clear" aria-label="Clear search" onclick={() => (query = "")}><X size={13} /></button>{/if}
     </div>
   {/if}
-  <ol class:dragging={dragFrom !== null} bind:this={listEl} style="--digits: {String(player.playlist.items.length).length}">
-    {#each visible as { item, i } (i + item.uri)}
-      <li data-index={i} class:current={i === player.playlist.current} class:target={dropAt === i && dragFrom !== i}
-        onpointerdown={(e) => onPress(e, i)}>
-        <button class="entry" data-tip={item.uri} ondblclick={() => player.playIndex(i)} onkeydown={(e) => e.key === "Enter" && player.playIndex(i)}>
-          <span class="n tnum">{i === player.playlist.current ? "▶" : i + 1}</span>
-          <span class="t">{cleanTitle(item.title)}</span>
-        </button>
-        <button class="rm" aria-label="Remove {item.title}" data-tip="Remove" onclick={() => player.remove(i)}><X size={14} /></button>
-      </li>
-    {:else}
-      <p class="empty">{query ? "Nothing matches your search." : "Drop files or playlists here, or click Add."}</p>
-    {/each}
-  </ol>
+  <div class="scroller" bind:this={scrollEl}>
+    <ol
+      class:dragging={dragFrom !== null}
+      bind:this={listEl}
+      style="--digits: {String(player.playlist.items.length).length}; --row: {ROW_HEIGHT}px"
+      style:padding-top="{padTop + PADDING}px"
+      style:padding-bottom="{padBottom + PADDING}px"
+    >
+      {#each windowItems as { item, i } (i)}
+        <li data-index={i} class:current={i === player.playlist.current} class:target={dropAt === i && dragFrom !== i}
+          onpointerdown={(e) => onPress(e, i)}>
+          <button class="entry" data-tip={item.uri} ondblclick={() => player.playIndex(i)} onkeydown={(e) => e.key === "Enter" && player.playIndex(i)}>
+            <span class="n tnum">{i === player.playlist.current ? "▶" : i + 1}</span>
+            <span class="t">{cleanTitle(item.title)}</span>
+          </button>
+          <button class="rm" aria-label="Remove {item.title}" data-tip="Remove" onclick={() => player.remove(i)}><X size={14} /></button>
+        </li>
+      {:else}
+        <p class="empty">{query ? "Nothing matches your search." : "Drop files or playlists here, or click Add."}</p>
+      {/each}
+    </ol>
+  </div>
 </aside>
 
 <style>
@@ -254,14 +335,19 @@
   .clear:hover {
     background: var(--hover-strong);
   }
-  ol {
+  .scroller {
     flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  ol {
     margin: 0;
     padding: 8px;
     list-style: none;
-    overflow-y: auto;
   }
   li {
+    box-sizing: border-box;
+    height: var(--row);
     display: flex;
     align-items: center;
     border-radius: 9px;
