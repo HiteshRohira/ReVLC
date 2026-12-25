@@ -1,15 +1,15 @@
 {
-  "version": "0.2.16",
-  "notes": "Faster everywhere: files opened from Finder or Explorer start playing in about a third of a second, Home appears straight away, and large libraries scroll smoothly with thumbnails made in parallel. Settings now opens inside the window. Also fixed: shortcuts work right after opening a file, snapshots say where they were saved, new windows no longer open on top of each other, and files that fail to play stay out of Recent.",
-  "pub_date": "2026-12-05T06:22:55Z",
+  "version": "0.2.17",
+  "notes": "Find subtitles online, follow podcasts, convert files, record or stream what's playing, and shrink the player to a small window. Also new: visualisations for music, media keys, settings kept for one video, and every libVLC option under Settings > Advanced. Fixed: scrolling a list no longer changes the volume, DVD menus can be clicked, and many smaller things.",
+  "pub_date": "2026-12-25T16:24:19Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBenhscUYraHBOSXhsZm5kVVRaYkFiaExrTEEwdkI4djgwbVZzUVRsOEhIa0RqUnkxQkJEeDdkWDRzQkMvWFVscHV1aXBoWFFqVVMwMjUyRlI3TlNBZGdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDUxNDQ0CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNgpkdzZubXRMUVFGYmx0RW9HVVZ1bWZwdEVLNkdrWWl0QXFYLzVWNEhDbEVxWi9KYlpjTlFibzZ3SnRjbi9NUHBIbWMvUU5FZmRhYnpRaEVGMnZxaU9EUT09Cg==",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.16-alpha/ReVLC-0.2.16-alpha-arm64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBeitTakVNWHJBSlBJb2JzditlVVlReWh2SDY3eHNicmN4UGEvR1d6dEMwUFdJWjFEWkpBelRlZ09PK0l0Z0JJQ2RXY2NJVjZOUnhqYS9OWUZzandKNlFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjE1NzM4CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNwoxSmc3MkdReVFoSEYxaDZmallBbThXU01DdktuRUZMRU4rOFpNeUFNczdqQTNuNXIvekFCaXlidXhRNFBtWEg1VkQvK3BwWjRYSm5MRkNlYTZvKy9DQT09Cg==",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.17-alpha/ReVLC-0.2.17-alpha-arm64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejMxOHhOVlk3dTFFQkpnZUxPNDBMaHVrMGhyT1JMNFdNL29oR2tBdjUrZFNESFBjbXZNNlpiajc0bXEwUFRTemF3RnBIWGJ0R0x3V0VKWTZqajgwTGdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDUxNzExCWZpbGU6UmVWTENfMC4yLjE2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTYKRE9WQWIwYytsdEdrVTRUd21ERlVxaFR2N0ZZOGxMc0pkQ2xPcXV0dVh2Wk5GdmpIUWhJb3VDMHdQMUU2cVBUVVQzclp1Sm9pWXVrcmluenFUdlpKQXc9PQo=",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.16-alpha/ReVLC-0.2.16-alpha-x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBenoxZTNxYlFhbEV3cmUzdk9Sbk8xcWhjVEFKRFFYbUY1Q0tIMCtrNm5PL25nbklXRmxJMERHVFRKTldMRitPWGlQVm14WEhPYUlnK1hCQmpXblRBK3dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjE1NzY3CWZpbGU6UmVWTENfMC4yLjE3X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTcKam9IMEZ4R0x1UEk1QldoTlNiZ2kwb2RrcldKSUNNNUU5MzJQZTN5M0tyYU95R3hiV2J4YjlzL1hzQmxCTnFKNXgxNklkTlpDZWZsNVFCYjRLSmJHREE9PQo=",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.17-alpha/ReVLC-0.2.17-alpha-x64-setup.exe"
     }
   }
 }
