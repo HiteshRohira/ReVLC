@@ -11,6 +11,9 @@ test.beforeEach(async ({ page }) => {
 
 const last = async (page: Page, cmd: string) => (await calls(page, cmd)).at(-1);
 
+/** What one notch of a mouse wheel scrolls, in the web view of each system. */
+const notch = () => (test.info().project.name === "windows" ? 100 : 40);
+
 /** Scrolls over the middle of `where`, or over the picture. */
 async function scroll(page: Page, where: Locator | null, dx: number, dy: number, keys: { ctrlKey?: boolean } = {}) {
   const box = where ? (await where.boundingBox())! : { x: 300, y: 200, width: 0, height: 0 };
@@ -34,7 +37,7 @@ async function drag(page: Page, path: [number, number][], button: "left" | "midd
 const pauseWait = (page: Page) => page.waitForTimeout(350);
 
 test("the wheel works over the picture, not over panels, menus or controls", async ({ page }) => {
-  await scroll(page, null, 0, -40);
+  await scroll(page, null, 0, -notch());
   await expect.poll(() => last(page, "set_volume")).toEqual({ volume: 105 });
 
   await page.getByRole("button", { name: "Up next" }).click();
@@ -52,13 +55,13 @@ test("the wheel works over the picture, not over panels, menus or controls", asy
 
 test("each wheel axis does what its setting says", async ({ page }) => {
   // VLC's defaults: up and down for the volume, sideways to seek.
-  await scroll(page, null, 40, 6);
+  await scroll(page, null, notch(), 6);
   await expect.poll(() => calls(page, "seek_by")).toEqual([{ deltaMs: 5_000 }]);
   expect(await calls(page, "set_volume")).toHaveLength(0);
 
   await page.evaluate(() => window.__mock.setSettings({ wheel: "seekreversed", wheelHorizontal: "none" }));
   await page.waitForTimeout(450);
-  await scroll(page, null, 0, -40);
+  await scroll(page, null, 0, -notch());
   await expect.poll(() => last(page, "seek_by")).toEqual({ deltaMs: -5_000 });
   await page.waitForTimeout(450);
   await scroll(page, null, 200, 0);
