@@ -221,7 +221,7 @@ fn bench_baseline_all() {
     if play_file.exists() && scrub_file.exists() {
         let frames = Arc::new(Mutex::new(None));
         vlc.set_gtk_surface(frames);
-        vlc.open(play_file.to_str().unwrap(), &[], true).unwrap();
+        vlc.open(play_file.to_str().unwrap(), &[], true, &[]).unwrap();
         let wait_start = Instant::now();
         while vlc.state() != State::Playing && wait_start.elapsed() < Duration::from_secs(10) {
             thread::sleep(Duration::from_millis(20));
@@ -404,7 +404,7 @@ fn bench_after_all() {
     if play_file.exists() && scrub_file.exists() {
         let frames = Arc::new(Mutex::new(None));
         vlc.set_gtk_surface(frames);
-        vlc.open(play_file.to_str().unwrap(), &[], true).unwrap();
+        vlc.open(play_file.to_str().unwrap(), &[], true, &[]).unwrap();
         let wait_start = Instant::now();
         while vlc.state() != State::Playing && wait_start.elapsed() < Duration::from_secs(10) {
             thread::sleep(Duration::from_millis(20));

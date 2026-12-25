@@ -1,3 +1,13 @@
+// Our own errors go to the Messages panel as well as to stderr.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        std::eprintln!("{text}");
+        $crate::messages::own($crate::messages::Level::Error, &text);
+    }};
+}
+
+mod advanced;
 mod bookmarks;
 mod capture;
 mod cli;
@@ -6,14 +16,18 @@ mod disc;
 mod effects;
 mod engine;
 mod history;
+mod kept;
 mod keyframes;
 mod library;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod machine;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menu;
+mod messages;
 mod meta;
+mod mini_player;
 mod network;
+mod now_playing;
 mod perf;
 mod playlist;
 mod playlist_file;
@@ -158,6 +172,8 @@ struct Shared {
     scrub_passes_active: Arc<(Mutex<usize>, Condvar)>,
     meta: Mutex<MetaCache>,
     bookmarks: Mutex<Bookmarks>,
+    /// The videos with settings of their own.
+    kept_store: kept::Store,
     /// The playlists the user saved.
     playlists: Mutex<Playlists>,
     /// Saved network servers.
@@ -309,6 +325,9 @@ struct Session {
     /// Equaliser, stereo mode, video effects and zoom; they stay on from
     /// one item to the next.
     effects: Mutex<Effects>,
+    /// What else this window's player is set to, and which of it is only
+    /// for the video that's open.
+    kept: Mutex<kept::Now>,
     /// `--fullscreen`: video goes fullscreen when it starts (first window only).
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
@@ -586,6 +605,7 @@ struct Snapshot {
     titles: Vec<Title>,
     bookmarks: Vec<Bookmark>,
     effects: Effects,
+    kept: Option<kept::View>,
     /// `--fullscreen` was given.
     start_fullscreen: bool,
     engine: Result<String, String>,
@@ -635,6 +655,7 @@ impl Session {
         }
         self.save_progress(false);
         self.quality().close(why);
+        now_playing::closed(&self.label);
     }
 
     /// Ends the window's player: stops it, its previews and its sleep timer,
@@ -679,7 +700,9 @@ impl Session {
                 Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
-            if self.engine.open(&item.uri, &item.options, item.trusted).is_ok() {
+            advanced::opened(&self.label);
+            self.kept_reopened();
+            if self.engine.open(&item.uri, &item.options, item.trusted, &self.user_options(&item)).is_ok() {
                 for uri in self.subtitles().iter() {
                     let _ = self.engine.add_subtitle(uri, subtitles_on);
                 }
@@ -835,6 +858,7 @@ impl Session {
 
     /// Records the current position, and grabs a thumbnail if there's video.
     fn save_progress(&self, thumbnail: bool) {
+        self.kept_save();
         let Some(uri) = self.current_uri() else { return };
         let started = match self.engine.state() {
             State::Playing | State::Paused => true,
@@ -953,7 +977,9 @@ impl Session {
     }
 
     fn emit_state(&self) {
-        self.emit("player://state", self.state());
+        let state = self.state();
+        now_playing::changed(self, &state);
+        self.emit("player://state", state);
     }
 
     fn emit_tracks(&self) {
@@ -972,16 +998,26 @@ impl Session {
             effects.clone()
         };
         self.emit("player://effects", effects.clone());
+        self.kept_changed();
         effects
     }
 
     fn emit_playlist(&self) {
         let playlist = self.playlist().clone();
         self.emit("player://playlist", playlist);
+        // Whether there's a next item, which no event tells while it's paused.
+        if self.engine.state() == State::Paused {
+            now_playing::changed(self, &self.state());
+        }
     }
 
     fn notice(&self, kind: &'static str, text: impl Into<String>) {
         let notice = Notice { kind, text: text.into() };
+        match kind {
+            "error" => messages::own(messages::Level::Error, &notice.text),
+            "info" => messages::own(messages::Level::Info, &notice.text),
+            _ => {}
+        }
         match self.early().as_mut() {
             Some(early) => early.notices.push(notice),
             None => self.emit("player://notice", notice),
@@ -1022,9 +1058,11 @@ impl Session {
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let user_options = self.kept_open(&item);
         if in_history(uri) {
-            // A start time from the command line says where to start.
-            if !item.options.iter().any(|o| o.starts_with(":start-time=")) {
+            // A start time it's opened with says where to start. One remembered
+            // for it is for when there's nowhere to resume.
+            if !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
             self.history().touch(uri, title);
@@ -1033,7 +1071,8 @@ impl Session {
         self.emit_playlist();
         self.emit_bookmarks();
         self.subtitles().clear();
-        let result = self.engine.open(uri, &item.options, item.trusted);
+        advanced::opened(&self.label);
+        let result = self.engine.open(uri, &item.options, item.trusted, &user_options);
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
@@ -1083,6 +1122,8 @@ impl Session {
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
+        advanced::closed(&self.label);
+        self.kept_end();
         self.thumbs.wake.notify_all();
         self.emit_state();
         self.ui.set_window_memory_low(&self.label, true);
@@ -1095,8 +1136,8 @@ impl Session {
         self.add_with_options(uris, play, &[])
     }
 
-    /// [`Core::add`], giving each new item the libVLC `options` (from the
-    /// command line, like ":start-time=30").
+    /// [`Core::add`], giving each new item the libVLC `options` the user gave
+    /// (on the command line or under More options, like ":start-time=30").
     fn add_with_options(&self, uris: Vec<String>, play: bool, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
         // A folder joins the library even if nothing in it, or in the rest, can play.
@@ -1113,7 +1154,7 @@ impl Session {
             self.notice("error", e);
         }
         for item in &mut items {
-            item.options.extend(options.iter().cloned());
+            item.user_options.extend(options.iter().cloned());
         }
         self.add_with_subtitles(items, subtitles, play)
     }
@@ -1184,17 +1225,23 @@ impl Session {
         if let Some(aside) = damaged {
             self.notice("error", format!("Your history couldn't be read, so it starts empty. The old file is kept at {}", aside.display()));
         }
+        // Restarted from Settings: what was playing then, not the command line's.
+        let was = (self.label == roster::MAIN).then(advanced::take_reopen).flatten();
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             self.ready.store(true, Ordering::Release);
             // Busy while its files go from waiting to playing, too.
-            if !pending.items.is_empty() {
+            if !pending.items.is_empty() || was.is_some() {
                 self.claimed.store(true, Ordering::Release);
             }
             std::mem::take(&mut *pending)
         };
-        let waited = !pending.items.is_empty();
-        if let Err(e) = self.add_with_subtitles(pending.items, pending.subtitles, true) {
+        let waited = !pending.items.is_empty() || was.is_some();
+        let result = match was {
+            Some(was) => self.reopen(was),
+            None => self.add_with_subtitles(pending.items, pending.subtitles, true),
+        };
+        if let Err(e) = result {
             self.notice("error", e);
         }
         if waited {
@@ -2121,6 +2168,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     chained = Some(core.engine.generation());
                 }
                 core.quality().followed(core.engine.generation());
+                // Its media is new to libVLC: the delays start over.
+                core.kept_reopened();
                 if let Some(uri) = core.current_uri() {
                     core.set_resume(&uri);
                 }
@@ -2135,6 +2184,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             SubitemExpansion::None if (current(EventKind::EndReached) || current(EventKind::Error)) && over != Some(generation) => {
                 over = Some(generation);
+                advanced::closed(&core.label);
                 let did_play = played == Some(generation);
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
@@ -2171,6 +2221,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 if core.play_and_exit && next.is_none() {
                     core.ui.exit(0);
                 }
+                if sleep_now || stop_after_each || next.is_none() {
+                    core.kept_end();
+                }
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
                     core.scrub_cancel();
@@ -2198,6 +2251,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // Something else was opened above: the rest of this batch belongs to
         // what was open before, so it mustn't touch the new media's resume point.
         let moved_on = core.engine.generation() != generation;
+        if current(EventKind::Playing) && !moved_on {
+            core.kept_playing();
+        }
         // The resume point belongs to what's open now: only its own start
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
@@ -2287,6 +2343,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
         if has(EventKind::TimeChanged) && !moved_on && last_progress.elapsed() >= PROGRESS_INTERVAL {
             last_progress = Instant::now();
+            core.kept_save();
             if let Some(uri) = core.current_uri() {
                 core.history().update(&uri, core.engine.time(), core.engine.length());
                 core.save_history();
@@ -2306,6 +2363,12 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 && titled != Some(generation));
         if wants_title && let Some(title) = core.engine.media_title() {
             titled = Some(generation);
+            // A stream without one reports the end of its address, query and
+            // all, which can hold a token.
+            let title = match core.current_uri() {
+                Some(uri) if uri.contains("://") && uri.ends_with(&title) => playlist::title_for(&uri),
+                _ => title,
+            };
             let title = core.better_title(title);
             let mut playlist = core.playlist();
             let changed = match playlist.current.and_then(|i| playlist.items.get_mut(i)) {
@@ -2379,6 +2442,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             titles: Vec::new(),
             bookmarks: Vec::new(),
             effects: Effects::default(),
+            kept: None,
             start_fullscreen: false,
             engine: Err(e),
             early: Early::default(),
@@ -2395,6 +2459,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
         chapters: core.engine.chapters(),
         titles: core.engine.titles(),
         effects: core.effects().clone(),
+        kept: Some(core.kept_view()),
         start_fullscreen: core.start_fullscreen,
         engine: Ok(core.engine.name_and_version()),
         early: core.early().take().unwrap_or_default(),
@@ -3389,7 +3454,9 @@ fn set_volume(player: Player, volume: i32) -> Res {
         core.engine.set_start_volume(volume);
         core.engine.set_volume(volume);
     }
-    core.shared.remember_volume(volume);
+    if !core.kept_volume() {
+        core.shared.remember_volume(volume);
+    }
     if volume > 0 && core.engine.muted() {
         core.engine.set_muted(false);
     }
@@ -3409,6 +3476,7 @@ fn set_muted(player: Player, muted: bool) -> Res {
 fn set_rate(player: Player, rate: f32) -> Res {
     let core = player.core()?;
     core.engine.set_rate(rate);
+    core.adjusted(|look| look.rate = rate);
     core.emit_state();
     Ok(())
 }
@@ -3442,6 +3510,7 @@ fn add_subtitle(player: Player, uri: String) -> Res {
 fn set_audio_delay(player: Player, ms: i64) -> Res {
     let core = player.core()?;
     core.engine.set_audio_delay(ms);
+    core.adjusted(|look| look.audio_delay = ms);
     core.emit_state();
     Ok(())
 }
@@ -3450,25 +3519,32 @@ fn set_audio_delay(player: Player, ms: i64) -> Res {
 fn set_subtitle_delay(player: Player, ms: i64) -> Res {
     let core = player.core()?;
     core.engine.set_subtitle_delay(ms);
+    core.adjusted(|look| look.subtitle_delay = ms);
     core.emit_state();
     Ok(())
 }
 
 #[tauri::command]
 fn set_aspect_ratio(player: Player, ratio: Option<String>) -> Res {
-    player.core()?.engine.set_aspect_ratio(ratio.as_deref());
+    let core = player.core()?;
+    core.engine.set_aspect_ratio(ratio.as_deref());
+    core.adjusted(|look| look.aspect = ratio);
     Ok(())
 }
 
 #[tauri::command]
 fn set_crop(player: Player, geometry: Option<String>) -> Res {
-    player.core()?.engine.set_crop(geometry.as_deref());
+    let core = player.core()?;
+    core.engine.set_crop(geometry.as_deref());
+    core.adjusted(|look| look.crop = geometry);
     Ok(())
 }
 
 #[tauri::command]
 fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
-    player.core()?.engine.set_deinterlace(mode.as_deref());
+    let core = player.core()?;
+    core.engine.set_deinterlace(mode.as_deref());
+    core.adjusted(|look| look.deinterlace = Some(mode.unwrap_or_default()));
     Ok(())
 }
 
@@ -3762,6 +3838,7 @@ async fn playlist_remove(player: Player, index: usize) -> Res {
         if was_current {
             core.quality().close("stopped");
             core.engine.stop();
+            core.kept_end();
         }
         core.emit_playlist();
     })
@@ -4150,7 +4227,7 @@ async fn radio_play(player: Player, station: Station) -> Res {
     if !radio::playable(&station.url) {
         return Err("That station has no address to play".into());
     }
-    let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false };
+    let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false, user_options: Vec::new() };
     off_main(player, move |core| core.add_items(vec![item], true)).await?
 }
 
@@ -4262,6 +4339,7 @@ impl Session {
             early: Mutex::new(Some(Early::default())),
             quality: Mutex::default(),
             effects: Mutex::default(),
+            kept: Mutex::default(),
             start_fullscreen: launch.fullscreen,
             play_and_exit: launch.play_and_exit,
         }
@@ -4366,6 +4444,9 @@ fn open_player_as(
     };
     #[cfg(windows)]
     quiet_webview(&window);
+    if label == roster::MAIN {
+        advanced::restore_window(app);
+    }
     // Files passed on the command line; they wait until the video view exists.
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
@@ -4825,7 +4906,7 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
             sp_stores.end();
 
             let sp_vlc = perf::Span::start("preload_vlc");
-            let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+            let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
             let settings = match &engine {
                 Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
                 Err(_) => settings,
@@ -5020,6 +5101,7 @@ fn start_macos_direct_playback(
         scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
         meta: Mutex::new(p.meta),
         bookmarks: Mutex::new(p.bookmarks),
+        kept_store: kept::Store::new(&data_dir),
         playlists: Mutex::new(p.playlists),
         servers: Mutex::new(p.servers),
         radio: Mutex::new(p.radio),
@@ -5074,6 +5156,7 @@ fn start_macos_direct_playback(
     let pump = session.clone();
     thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
 
+    advanced::restore_window(app.handle());
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
     }
@@ -5082,6 +5165,9 @@ fn start_macos_direct_playback(
     }
     if !shared.engine.rejected_args().is_empty() {
         session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+    }
+    if let Some(text) = advanced::take_notice() {
+        session.notice("error", text);
     }
     let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
     if let Some(d) = &p.settings_damaged {
@@ -5277,7 +5363,7 @@ fn setup(
         updater::start(app.handle());
         let languages = preferred_languages();
         let sp_vlc = perf::Span::start("setup_vlc_load");
-        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
         let settings = match &engine {
             Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
@@ -5327,6 +5413,7 @@ fn setup(
             scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
             meta: Mutex::new(meta),
             bookmarks: Mutex::new(bookmarks),
+            kept_store: kept::Store::new(&data_dir),
             playlists: Mutex::new(playlists),
             servers: Mutex::new(servers),
             radio: Mutex::new(radio),
@@ -5386,6 +5473,7 @@ fn setup(
         let pump = session.clone();
         thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
         session.engine.set_hwnd(video_hwnd);
+        advanced::restore_window(app.handle());
         if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
             session.notice("error", e);
         }
@@ -5404,6 +5492,9 @@ fn setup(
         }
         if !shared.engine.rejected_args().is_empty() {
             session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        }
+        if let Some(text) = advanced::take_notice() {
+            session.notice("error", text);
         }
         let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
         if let Some(d) = &settings_damaged {
@@ -5521,7 +5612,7 @@ fn setup(
             (settings, settings_damaged, history, args, cli, startup_volume)
         };
         let sp_vlc = perf::Span::start("setup_vlc_load");
-        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
         let sp_audio = perf::Span::start("setup_audio_device_carryover");
         let settings = match &engine {
@@ -5572,6 +5663,7 @@ fn setup(
         scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
         meta: Mutex::new(meta),
         bookmarks: Mutex::new(bookmarks),
+        kept_store: kept::Store::new(&data_dir),
         playlists: Mutex::new(playlists),
         servers: Mutex::new(servers),
         radio: Mutex::new(radio),
@@ -5629,6 +5721,9 @@ fn setup(
     }
     if !shared.engine.rejected_args().is_empty() {
         session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+    }
+    if let Some(text) = advanced::take_notice() {
+        session.notice("error", text);
     }
     // Files that couldn't be read were moved aside; say so, like the history's.
     let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
@@ -5741,6 +5836,7 @@ fn fail_to_start(error: &dyn std::fmt::Display) -> ! {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     perf::init();
+    now_playing::name_app();
     #[cfg(target_os = "linux")]
     surface_linux::init();
     let (boot_rx, preload_handle) = match spawn_preload() {
@@ -5821,6 +5917,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            mini_player::on_window_event(window, event);
             if matches!(event, WindowEvent::Destroyed) {
                 menu_not_ready(window.label());
                 MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(l, _)| l != window.label());
@@ -5993,6 +6090,22 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            advanced::advanced_options,
+            advanced::advanced_set,
+            advanced::advanced_reset,
+            advanced::advanced_resume,
+            advanced::advanced_reopen,
+            advanced::advanced_restart,
+            mini_player::mini_enter,
+            mini_player::mini_exit,
+            mini_player::mini_fit,
+            mini_player::mini_card,
+            messages::messages_read,
+            messages::messages_close,
+            messages::messages_clear,
+            messages::messages_save,
+            kept::open_with_options,
+            kept::keep_video_settings,
             podcasts::podcasts_list,
             podcasts::podcasts_search,
             podcasts::podcasts_import,
@@ -6008,6 +6121,7 @@ pub fn run() {
     {
         Ok(app) => {
             sp_build.end();
+            now_playing::start(app.handle());
             app
         }
         Err(e) => fail_to_start(&e),
@@ -6056,6 +6170,7 @@ pub fn run() {
                 shared.flush_volume();
             }
             telemetry::flush_on_exit();
+            advanced::started_well();
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
         #[cfg(target_os = "macos")]
@@ -6267,6 +6382,7 @@ mod tests {
             scrub_passes_active: Arc::new((Mutex::new(0), Condvar::new())),
             meta: Mutex::new(MetaCache::load(&dir)),
             bookmarks: Mutex::new(Bookmarks::load(&dir)),
+            kept_store: kept::Store::new(&dir),
             playlists: Mutex::new(Playlists::load(&dir)),
             servers: Mutex::new(Servers::load(&dir)),
             radio: Mutex::new(Favorites::load(&dir)),
@@ -6327,6 +6443,32 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_goes_back_to_what_was_playing() {
+        let (shared, _, _, dir) = test_shared("reopen");
+        shared.settings().resume = Resume::Never;
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
+        session.add(vec![dir.join("next.mp4").to_string_lossy().into_owned()], false).unwrap();
+        session.playlist().items[0].options = vec![":from-a-playlist".into()];
+        session.playlist().items[0].user_options = vec![":start-time=30".into()];
+        let queue = session.playlist().items.clone();
+        session.engine.set_pause(true);
+        let was = advanced::Reopen::of(&session, None);
+        // As it is read back after the restart.
+        let was: advanced::Reopen = serde_json::from_value(serde_json::to_value(was).unwrap()).unwrap();
+        session.stop();
+        let idle = advanced::Reopen::of(&session, None);
+
+        let after = test_window(&shared, mock.clone());
+        after.reopen(idle).unwrap();
+        assert_eq!(after.current_uri(), None, "nothing was playing");
+        after.reopen(was).unwrap();
+        assert_eq!((after.current_uri(), after.playlist().items.clone()), (Some(film), queue));
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused"]);
+        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn closing_the_last_window_saves_where_it_got_to() {
         let (shared, _, _, dir) = test_shared("close-last");
         let (session, mock, uri) = playing_window(&shared, &dir, "film.mp4", 52_000);
@@ -6337,6 +6479,85 @@ mod tests {
         assert!(shared.sessions().is_empty());
         assert_eq!(shared.history().resume_point(&uri), Some(52_000));
         assert_eq!(mock.stops.load(Ordering::Acquire), 0, "stopping waits for libVLC, so it's left to another thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_podcast_episode_keeps_its_place_and_its_own_speed() {
+        let (shared, _, _, dir) = test_shared("kept-episode");
+        let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        shared.settings().resume = Resume::Always;
+        let episode = |n: u32| Item { title: format!("Episode {n}"), ..Item::new(format!("https://example.com/show/ep{n}.mp3?from=feed")) };
+        session.add_items(vec![episode(1), episode(2)], true).unwrap();
+        let rate = || *mock.rate.lock().unwrap();
+        let resume = || match *session.resume.lock().unwrap() {
+            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
+            _ => None,
+        };
+        let uri = session.current_uri().unwrap();
+        session.engine.set_rate(1.5);
+        session.adjusted(|look| look.rate = 1.5);
+        session.kept_set(true, false, vec![":start-time=30".into()]).unwrap();
+        // The next episode plays at the usual speed.
+        session.play_index(2).unwrap();
+        assert_eq!((rate(), resume()), (1.0, None));
+        // Back where it was left, though it remembers where to start.
+        shared.history().update(&uri, 600_000, 3_600_000);
+        session.play_index(1).unwrap();
+        assert_eq!((rate(), resume()), (1.5, Some(600_000)));
+        assert_eq!(session.better_title("ep1.mp3".into()), "Episode 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_videos_own_settings_end_with_it() {
+        let (shared, _, _, dir) = test_shared("kept");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let other = dir.join("other.mp4").to_string_lossy().into_owned();
+        session.add(vec![other.clone()], false).unwrap();
+        let rate = || *mock.rate.lock().unwrap();
+        let set_rate = |rate: f32| {
+            session.engine.set_rate(rate);
+            session.adjusted(|look| look.rate = rate);
+        };
+        // Changed for the film, then remembered: the next one gets the usual back.
+        set_rate(1.5);
+        session.update_effects(|e| e.zoom = 2.0);
+        session.kept_set(true, false, vec![":start-time=30".into()]).unwrap();
+        // Changes made while it's on are the film's too.
+        set_rate(1.25);
+        session.play_index(1).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (1.0, 0.0));
+        // Without the switch, changes stay from one video to the next.
+        set_rate(2.0);
+        session.play_index(0).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (1.25, 2.0));
+        assert_eq!(session.user_options(&session.current_item().unwrap()), [":start-time=30"]);
+        session.play_index(1).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (2.0, 0.0));
+        // Forgotten: back to the usual at once, and from then on.
+        session.play_index(0).unwrap();
+        session.kept_set(false, false, Vec::new()).unwrap();
+        assert_eq!((rate(), session.effects().zoom), (2.0, 0.0));
+        assert_eq!(std::fs::read_to_string(dir.join("video-settings.json")).unwrap(), "{}", "{film}");
+        // A volume of its own isn't the one ReVLC starts with.
+        session.chosen_volume.store(80, Ordering::Relaxed);
+        session.play_index(0).unwrap();
+        // Lowered for this one, then remembered: the usual is as before.
+        session.chosen_volume.store(50, Ordering::Relaxed);
+        session.kept_set(true, true, Vec::new()).unwrap();
+        session.chosen_volume.store(30, Ordering::Relaxed);
+        assert!(session.kept_volume());
+        session.play_index(1).unwrap();
+        assert_eq!(session.chosen_volume.load(Ordering::Relaxed), 80);
+        session.play_index(0).unwrap();
+        assert_eq!(session.chosen_volume.load(Ordering::Relaxed), 30);
+        // Stopped: what's changed now isn't the film's.
+        session.stop();
+        assert_eq!((session.chosen_volume.load(Ordering::Relaxed), session.kept_volume()), (80, false));
+        set_rate(1.75);
+        session.play_index(0).unwrap();
+        assert_eq!((rate(), session.chosen_volume.load(Ordering::Relaxed)), (2.0, 30));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

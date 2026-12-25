@@ -3,7 +3,7 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { Captions, Cpu, Keyboard, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
+  import { Captions, Cpu, Keyboard, ListTree, MonitorPlay, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
   import { ACTIONS, FIXED_SHORTCUTS, effectiveBindings, eventBinding, formatBinding } from "./actions";
   import { settings, type Settings } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
@@ -25,6 +25,7 @@
     { id: "subtitles", label: "Subtitles", icon: Captions },
     { id: "input", label: "Input & Codecs", icon: Cpu },
     { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
+    { id: "advanced", label: "Advanced", icon: ListTree },
   ] as const;
   type Tab = (typeof TABS)[number]["id"];
   let tab = $state<Tab>("general");
@@ -47,7 +48,7 @@
   });
 
   // Keys reset by each tab's "Restore defaults".
-  const TAB_KEYS: Record<Exclude<Tab, "shortcuts">, (keyof Settings)[]> = {
+  const TAB_KEYS: Record<Exclude<Tab, "shortcuts" | "advanced">, (keyof Settings)[]> = {
     general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "autoUpdate", "analytics"],
     video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
@@ -76,7 +77,7 @@
   const info = $derived(settings.info);
   // Whether this tab differs from the defaults, so "Restore defaults" has something to do.
   const tabChanged = $derived.by(() => {
-    if (!v || !info) return false;
+    if (!v || !info || tab === "advanced") return false;
     if (tab === "shortcuts") return Object.keys(v.shortcuts).length > 0;
     return TAB_KEYS[tab].some((k) => JSON.stringify(v[k]) !== JSON.stringify(info.defaults[k]));
   });
@@ -181,7 +182,7 @@
     {/if}
   </header>
 
-  <main bind:this={mainEl}>
+  <main bind:this={mainEl} class:fill={tab === "advanced"}>
     {#if settings.error}<p class="save-error" role="alert">{settings.error}</p>{/if}
     {#if settings.loadError}
       <p class="save-error" role="alert">Settings are unavailable: {settings.loadError}</p>
@@ -370,11 +371,13 @@
           <Row {label}><span class="key fixed">{formatBinding(k)}</span></Row>
         {/each}
       </div>
+    {:else if tab === "advanced"}
+      {#await import("./AdvancedSettings.svelte") then { default: AdvancedSettings }}<AdvancedSettings ontab={(to) => (tab = to)} />{/await}
     {/if}
 
     {#if tabChanged}
       <footer>
-        <button class="btn" onclick={() => (tab === "shortcuts" ? settings.set({ shortcuts: {} }) : settings.reset(TAB_KEYS[tab]))}>
+        <button class="btn" onclick={() => (tab === "shortcuts" ? settings.set({ shortcuts: {} }) : settings.reset(TAB_KEYS[tab as keyof typeof TAB_KEYS]))}>
           <RotateCcw size={14} /> Restore {tabLabel} defaults
         </button>
       </footer>
@@ -452,6 +455,13 @@
     flex: 1;
     overflow-y: auto;
     padding: 6px 28px 24px;
+  }
+  /* The advanced tab scrolls its own list. */
+  main.fill {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 0;
   }
   h3 {
     margin: 20px 4px 8px;
