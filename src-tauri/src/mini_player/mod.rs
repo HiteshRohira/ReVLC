@@ -218,6 +218,8 @@ fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(),
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
+        // Another program can maximise it, and Windows then keeps that frame.
+        platform::unmaximize(window);
         platform::leave(window);
         let screens = platform::screens(window);
         let here = platform::frame(window).and_then(|f| geometry::screen_of(&f, &screens));
