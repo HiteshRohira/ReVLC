@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import { focusTrap } from "./focusTrap";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
 
   let {
     title,
@@ -26,7 +26,7 @@
 
   const close = () => (ui.dialog = null);
 
-  const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+  const onKey = (e: KeyboardEvent) => e.key === "Escape" && !covered(e) && close();
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
