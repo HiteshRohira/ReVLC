@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { player, STEREO_MODES, TRANSFORMS, ZOOMS } from "./player.svelte";
+  import { player, STEREO_MODES, TRANSFORMS } from "./player.svelte";
 
   // The player menu's "Remember for this video": what's kept, and forgetting it.
 
@@ -18,7 +18,7 @@
       ["Subtitle delay", s.subtitleDelay !== 0 && seconds(s.subtitleDelay)],
       ["Aspect ratio", player.aspect],
       ["Crop", player.crop],
-      ["Zoom", e.zoom !== 0 && (ZOOMS.find(([z]) => z === e.zoom)?.[1] ?? `${Math.round(e.zoom * 100)}%`)],
+      ["Zoom", player.zoomText !== "Fit to window" && player.zoomText],
       ["Deinterlace", player.deinterlaceChoice !== null && (player.deinterlaceChoice ? "On" : "Off")],
       ["Rotation", e.transform !== "none" && (TRANSFORMS.find(([t]) => t === e.transform)?.[1] ?? "On")],
       ["Colours", e.adjust.enabled && "Adjusted"],

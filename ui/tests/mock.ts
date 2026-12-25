@@ -19,6 +19,7 @@ const SECOND = "/media/Sintel.mkv";
 
 const settingsDefaults: Json = {
   resume: "ask", stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
+  wheelHorizontal: "seek", gestures: false, gestureButton: "left",
   autoUpdate: false, analytics: false,
   video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
@@ -62,6 +63,7 @@ const effects: Json = {
   transform: "none",
   filters: {},
 };
+const picture = { magnify: 1, pannable: false };
 let settings: Json = { ...settingsDefaults };
 /** A few of libVLC's options, one of each kind of place and value. */
 const advancedOption = (name: string, label: string, kind: string, value: unknown, more: Json = {}): Json => ({
@@ -393,6 +395,12 @@ const handlers: Record<string, (args: Json) => unknown> = {
   set_volume: (a) => setState({ volume: a.volume }),
   set_muted: (a) => setState({ muted: a.muted }),
   set_rate: (a) => setState({ rate: a.rate }),
+  zoom_picture: (a) => {
+    picture.magnify *= a.factor ? (a.factor as number) : (a.step as number) > 0 ? 1.25 : 0.8;
+    picture.pannable = picture.magnify > 1.001;
+    void push("player://picture", { ...picture });
+    return { ...picture };
+  },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
 };
@@ -404,9 +412,10 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "hide_cursor", "library_remove", "mini_enter", "mini_exit", "mini_fit", "navigate", "network_leave", "next", "next_frame",
-  "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index", "playlist_clear", "playlist_move", "playlist_remove", "playlist_save",
-  "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "record_toggle", "resume_at",
+  "convert_start", "convert_stop", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
+  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
+  "previous", "radio_play", "record_toggle", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
