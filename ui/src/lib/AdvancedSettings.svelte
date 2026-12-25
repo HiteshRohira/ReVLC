@@ -34,6 +34,11 @@
   const shown = $derived(
     (options ?? []).filter(({ option, text }) => (!onlyChanged || option.name in now.values) && words.every((w) => text.includes(w))).map(({ option }) => option),
   );
+  /** Tab goes straight to an option's control; one without is reached itself. */
+  const bare = (o: Option) => o.rule.is === "fixed" || (o.rule.is === "elsewhere" && (o.rule.why === "effects" || o.rule.why === "player"));
+  $effect(() => {
+    if (!changed) asking = false;
+  });
   const list = $derived(rows(shown, now.values, (id) => (filtering ? !closed.has(id) : opened.has(id))));
 
   $effect(() => {
@@ -191,8 +196,7 @@
         {:else}
           {@const o = row.option}
           <li class="option" class:selected={selected?.name === o.name} style="--depth: {row.depth}" onfocusin={() => (selected = o)}>
-            <!-- What the option is; Tab goes straight to its control, if it has one. -->
-            <button class="lab" tabindex={o.rule.is === "fixed" ? 0 : -1} onclick={() => (selected = o)}>
+            <button class="lab" tabindex={bare(o) ? 0 : -1} onclick={() => (selected = o)}>
               <span class="name">{title(o)}{#if o.name in now.values}<i class="dot" role="img" aria-label="Changed"></i>{/if}</span>
               <small>{o.name}</small>
             </button>

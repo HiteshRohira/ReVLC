@@ -76,14 +76,8 @@ impl Saved {
                 _ => Ok(()),
             };
         }
-        store::write_json_durable(&file, self, true)?;
         // Some options are passwords, which are kept as they are, like VLC does.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        store::write_json_private(&file, self, true)
     }
 
     /// The options to use: none while they're suspended, and never one that
@@ -92,7 +86,7 @@ impl Saved {
         if self.suspended {
             return BTreeMap::new();
         }
-        self.options.iter().filter(|(name, _)| matches!(rule(name), Rule::Editable)).map(|(n, v)| (n.clone(), v.clone())).collect()
+        self.options.iter().filter(|(name, _)| usable(name)).map(|(n, v)| (n.clone(), v.clone())).collect()
     }
 }
 
@@ -107,10 +101,24 @@ fn arg(name: &str, value: &Value) -> String {
     }
 }
 
-/// The option a command-line argument sets.
-fn arg_name(arg: &str) -> &str {
-    let body = arg.trim_start_matches('-').split('=').next().unwrap_or_default();
-    body.strip_prefix("no-").unwrap_or(body)
+/// The options `name` can stand for on libVLC's command line, where both
+/// "no-" and "no" in front turn one off.
+fn meanings(name: &str) -> impl Iterator<Item = &str> {
+    [Some(name), name.strip_prefix("no-"), name.strip_prefix("no")].into_iter().flatten()
+}
+
+/// Whether a command-line argument sets the option `name`.
+fn sets(arg: &str, name: &str) -> bool {
+    meanings(arg.trim_start_matches('-').split('=').next().unwrap_or_default()).any(|n| n == name)
+}
+
+/// Whether a saved option may go on libVLC's command line. The file could
+/// have been edited by hand, and libVLC also takes the start of a name for
+/// the whole of it: "extraint" is "extraintf".
+fn usable(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && meanings(name).all(|n| matches!(rule(n), Rule::Editable) && !cli::BLOCKED.iter().any(|b| b.starts_with(n)))
 }
 
 /// How a start with advanced settings may go, from the marker of earlier ones.
@@ -139,6 +147,12 @@ fn begin(dir: &Path, proven: bool) -> Start {
             Start::Unguarded
         }
     }
+}
+
+/// An option that can be changed, but wouldn't be used from the file.
+#[cfg(test)]
+pub fn refused(name: &str) -> bool {
+    matches!(rule(name), Rule::Editable) && !usable(name)
 }
 
 /// Loads libVLC with the saved advanced settings, and without them if that
@@ -171,35 +185,52 @@ pub fn load_engine(
     }
     let load = |options: &BTreeMap<String, Value>| {
         for chain in ["video-filter", "audio-filter"] {
+            // The command line's wins, here too.
+            let given = args.iter().chain(user_args).rev().find_map(|a| a.strip_prefix("--")?.strip_prefix(chain)?.strip_prefix('='));
             let own = options.get(chain).and_then(|v| if let Value::Str(s) = v { Some(s.as_str()) } else { None });
-            set_base_chain(chain, own.unwrap_or_default());
+            set_base_chain(chain, given.or(own).unwrap_or_default());
         }
         let all: Vec<String> = options.iter().map(|(n, v)| arg(n, v)).chain(args.iter().cloned()).collect();
         VlcEngine::load_with_settings(resource_dir, &all, user_args, settings, languages)
     };
     let mut engine = load(&active);
-    if !active.is_empty() && engine.as_ref().is_err_and(|e| e.stage == "init") {
-        engine = load(&BTreeMap::new());
-        if let Ok(vlc) = &engine {
-            // An option this libVLC doesn't have stops it from starting: one
-            // from an older ReVLC, or a plugin that's gone. The others are
-            // fine. With none to blame it's a value, so they all wait.
-            let instance = vlc.instance();
-            let (known, unknown): (BTreeMap<_, _>, BTreeMap<_, _>) = active.iter().map(|(n, v)| (n.clone(), v.clone())).partition(|(n, _)| instance.has_option(n));
-            if unknown.is_empty() {
-                saved.suspended = true;
-                notice = Some("libVLC didn't start with your advanced settings, so they're turned off for now. See Settings › Advanced".into());
-                active.clear();
-            } else {
-                let names: Vec<_> = unknown.keys().cloned().collect();
-                saved.options.retain(|n, _| !unknown.contains_key(n));
-                notice = Some(format!("This libVLC doesn't have the advanced settings {}, so they've been removed", names.join(", ")));
-                active = known;
-            }
-            if let Err(e) = saved.save(dir) {
-                eprintln!("revlc: {e}");
-            }
+    // One it doesn't have, or of another type (the file can be edited, or
+    // from another version), stops libVLC from starting or means something
+    // else to it. So does a bad value, though which one it doesn't say.
+    let failed = engine.as_ref().is_err_and(|e| ["init", "player"].contains(&e.stage));
+    let misfits = |engine: &Result<VlcEngine, LoadError>| engine.as_ref().ok().and_then(|vlc| vlc.instance().misfits(&active));
+    if !active.is_empty() && (failed || misfits(&engine).is_some_and(|m| !m.is_empty())) {
+        if failed {
+            engine = load(&BTreeMap::new());
         }
+        let misfits = misfits(&engine).unwrap_or_default();
+        if !misfits.is_empty() {
+            for options in [&mut active, &mut saved.options] {
+                options.retain(|n, _| !misfits.contains(n));
+            }
+            notice = Some(format!("This libVLC doesn't take the advanced settings {}, so they've been removed", misfits.join(", ")));
+            engine = load(&active);
+        }
+        // Nothing to blame, or the others fail too: they all wait.
+        if engine.is_ok() && misfits.is_empty() || engine.is_err() && !misfits.is_empty() {
+            if engine.is_err() {
+                engine = load(&BTreeMap::new());
+            }
+            active.clear();
+            saved.suspended = !saved.options.is_empty();
+            notice = Some("libVLC didn't start with your advanced settings, so they're turned off for now. See Settings › Advanced".into());
+        }
+        if let Err(e) = saved.save(dir) {
+            eprintln!("revlc: {e}");
+        }
+    }
+    if engine.is_err() {
+        active.clear();
+    }
+    // It started without them, or failed by itself: nothing to guard.
+    if guarded && active.is_empty() {
+        let _ = std::fs::remove_file(dir.join(MARKER));
+        guarded = false;
     }
     let command_line: Vec<String> = args.iter().chain(user_args).cloned().collect();
     let state_now = State {
@@ -207,15 +238,9 @@ pub fn load_engine(
         saved,
         instance: engine.as_ref().ok().map(|vlc| vlc.instance()),
         command_line,
-        started_with: active.clone(),
+        started_with: active,
         notice,
     };
-    // Any left after a start without them as arguments.
-    if engine.is_ok() {
-        for (name, value) in &active {
-            state_now.apply(name, value);
-        }
-    }
     *state() = Some(state_now);
     if guarded {
         let _ = std::thread::Builder::new().name("advanced-settle".into()).spawn(|| {
@@ -237,7 +262,7 @@ pub fn started_well() {
     let mut state = state();
     let Some(state) = state.as_mut() else { return };
     let marker = state.dir.join(MARKER);
-    if state.started_with.is_empty() || !marker.exists() {
+    if state.instance.is_none() || state.started_with.is_empty() || !marker.exists() {
         return;
     }
     let _ = std::fs::remove_file(marker);
@@ -251,7 +276,7 @@ pub fn started_well() {
 
 impl State {
     fn on_command_line(&self, name: &str) -> bool {
-        self.command_line.iter().any(|a| arg_name(a) == name)
+        self.command_line.iter().any(|a| sets(a, name))
     }
 
     /// Gives the running libVLC the value, for whatever is opened next.
@@ -550,8 +575,10 @@ mod tests {
         assert_eq!(arg("lua", &Value::Bool(false)), "--no-lua");
         assert_eq!(arg("gain", &Value::Float(1.5)), "--gain=1.5");
         assert_eq!(arg("socks", &Value::Str("a b=c".into())), "--socks=a b=c");
-        assert_eq!(arg_name("--no-lua"), "lua");
-        assert_eq!(arg_name("--socks=a=b"), "socks");
+        for (arg, name) in [("--no-lua", "lua"), ("--nolua", "lua"), ("--socks=a=b", "socks"), ("--normvol=1", "normvol")] {
+            assert!(sets(arg, name), "{arg}");
+        }
+        assert!(!sets("--socks=lua", "lua"));
     }
 
     #[test]
@@ -581,6 +608,16 @@ mod tests {
     }
 
     #[test]
+    fn names_that_reach_blocked_options_are_not_used() {
+        for name in ["gain", "video-filter", "no-such-option", "http-reconnect"] {
+            assert!(usable(name), "{name}");
+        }
+        for name in ["sout=#std{dst=x}", "sout", "no-embedded-video", "noembedded-video", "vlm-con", "extraint", "noembedded-vid", "", "-gain", "gain x"] {
+            assert!(!usable(name), "{name}");
+        }
+    }
+
+    #[test]
     fn a_start_that_never_settled_is_not_repeated() {
         let dir = dir("guard");
         // New options get one try; ones that have worked get two.
@@ -604,6 +641,8 @@ mod tests {
         let dir = dir("save");
         saved.save(&dir).unwrap();
         assert_eq!(Saved::load(&dir), (saved, None));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join(FILE)).unwrap().permissions()) & 0o777, 0o600);
         // No file at all for people who don't use it.
         Saved::default().save(&dir).unwrap();
         assert!(!dir.join(FILE).exists());
