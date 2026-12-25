@@ -61,7 +61,9 @@ test("a playlist is made, renamed, played and deleted", async ({ page }) => {
   await page.getByRole("button", { name: "Playlists", exact: true }).last().click();
   await page.getByRole("button", { name: /^Road trip/ }).click();
   await page.getByRole("list", { name: "Items in Road trip" }).getByRole("button", { name: /Sintel/ }).first().click();
-  expect(await calls(page, "playlists_play")).toEqual([{ id: "p1", index: 1 }]);
+  // The button plays all of it, from no item in particular.
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  expect(await calls(page, "playlists_play")).toEqual([{ id: "p1", index: 1 }, { id: "p1" }]);
   await page.getByRole("button", { name: "Remove Sintel from the playlist" }).click();
   await expect(page.getByRole("list", { name: "Items in Road trip" }).getByRole("listitem")).toHaveCount(1);
 

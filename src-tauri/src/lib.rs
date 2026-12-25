@@ -62,6 +62,7 @@ mod webview_windows;
 mod picture;
 mod shuffle;
 mod updater;
+mod visualisation;
 mod vlc;
 mod webcache;
 
@@ -106,6 +107,8 @@ trait UiEvents: Send + Sync {
     fn exit(&self, code: i32);
     /// Hints the platform webview to enter or leave low-memory mode (Windows WebView2).
     fn set_window_memory_low(&self, _label: &str, _low: bool) {}
+    /// Another visualisation was chosen, for the menu bar's check mark.
+    fn visualisation_changed(&self, _chosen: visualisation::Visualisation) {}
 }
 
 impl UiEvents for AppHandle {
@@ -124,6 +127,11 @@ impl UiEvents for AppHandle {
     #[cfg(windows)]
     fn set_window_memory_low(&self, label: &str, low: bool) {
         webview_windows::set_label_memory_low(self, label, low);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn visualisation_changed(&self, chosen: visualisation::Visualisation) {
+        visualisation::menu_bar::sync(self, chosen);
     }
 }
 
@@ -551,6 +559,8 @@ struct PlayerState {
     length: i64,
     seekable: bool,
     has_video: bool,
+    /// A visualisation is showing, for something without video.
+    visualising: bool,
     rate: f32,
     volume: i32,
     muted: bool,
@@ -967,6 +977,7 @@ impl Session {
             length: e.length(),
             seekable: e.seekable(),
             has_video: e.has_video(),
+            visualising: e.visualising(),
             rate: e.rate(),
             volume: self.chosen_volume.load(Ordering::Relaxed),
             muted: e.muted(),
@@ -1231,6 +1242,26 @@ impl Session {
         Ok(())
     }
 
+    /// Plays `items` in the queue's place, from `index`, or with shuffle on
+    /// from any of them when none was picked.
+    fn play_instead(&self, items: Vec<Item>, index: Option<usize>) -> Res {
+        let last = items.len().saturating_sub(1);
+        let _transition = self.transition();
+        self.stop_locked();
+        let index = {
+            let mut queue = self.playlist();
+            queue.clear();
+            queue.add(items);
+            match index {
+                Some(index) => index.min(last),
+                None if queue.shuffle => shuffle::random_index(last + 1),
+                None => 0,
+            }
+        };
+        self.emit_playlist();
+        self.play_index_locked(index)
+    }
+
     fn mark_ready(&self) {
         if self.is_closing() {
             return;
@@ -1477,6 +1508,11 @@ impl Shared {
             .collect();
         telemetry::set_enabled(settings.analytics);
         *self.settings() = settings.clone();
+        if settings.visualisation != previous.visualisation {
+            self.ui.visualisation_changed(settings.visualisation);
+            // Paused players report nothing by themselves.
+            self.sessions().iter().for_each(|s| s.emit_state());
+        }
         self.emit("settings://changed", settings);
         for session in reopen {
             thread::spawn(move || session.reload());
@@ -2408,6 +2444,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             core.emit_tracks();
         }
 
+        core.engine.update_visualisation();
+
         // Time and buffering progress arrive many times a second; throttle
         // them, but always send the moment buffering finishes.
         let minor = events.iter().all(|&e| e == EventKind::TimeChanged || e == EventKind::Buffering)
@@ -3187,6 +3225,13 @@ static MENU_INSTALLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static LAST_MENU_KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
+/// For the check mark in the menu bar. "Off" until the settings are loaded;
+/// the page has the menu bar built again after that.
+#[cfg(target_os = "macos")]
+fn chosen_visualisation(app: &AppHandle) -> visualisation::Visualisation {
+    shared_of(app).map(|shared| shared.settings().visualisation).unwrap_or_default()
+}
+
 /// Rebuilds the menu bar with the current shortcut bindings.
 #[tauri::command]
 fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
@@ -3203,7 +3248,7 @@ fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
         {
             return Ok(());
         }
-        let menu = menu::build(&app, &keys).map_err(|e| e.to_string())?;
+        let menu = menu::build(&app, &keys, chosen_visualisation(&app)).map_err(|e| e.to_string())?;
         app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())?;
         *LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
         MENU_INSTALLED.store(true, Ordering::Release);
@@ -3260,7 +3305,22 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
             });
         }
         "quit" => app.exit(0),
-        _ => return false,
+        _ => {
+            let Some(chosen) = visualisation::menu_bar::choice(id) else { return false };
+            // Off the main thread: it writes the settings file.
+            let app = app.clone();
+            thread::spawn(move || {
+                let Some(shared) = shared_of(&app) else { return };
+                let settings = Settings { visualisation: chosen, ..shared.settings().clone() };
+                if let Err(e) = shared.set_settings(settings)
+                    && let Some(session) = shared.target_session()
+                {
+                    session.notice("error", e);
+                }
+                // The click flipped the item's own check mark, even with nothing to change.
+                shared.ui.visualisation_changed(shared.settings().visualisation);
+            });
+        }
     }
     true
 }
@@ -4090,24 +4150,16 @@ async fn playlists_remove_item(player: Player, id: String, index: usize, uri: St
     .await?
 }
 
-/// Plays a saved playlist from its item `index`. It takes the queue's place.
+/// Plays a saved playlist from its item `index`, which the user picked, or
+/// all of it. It takes the queue's place.
 #[tauri::command]
-async fn playlists_play(player: Player, id: String, index: usize) -> Res {
+async fn playlists_play(player: Player, id: String, index: Option<usize>) -> Res {
     off_main(player, move |core| {
         let items = core.playlists().items(&id)?;
         if items.is_empty() {
             return Err("That playlist is empty".to_string());
         }
-        let index = index.min(items.len() - 1);
-        let _transition = core.transition();
-        core.stop_locked();
-        let first = {
-            let mut queue = core.playlist();
-            queue.clear();
-            queue.add(items)
-        };
-        core.emit_playlist();
-        core.play_index_locked(first + index)
+        core.play_instead(items, index)
     })
     .await?
 }
@@ -5011,7 +5063,7 @@ fn schedule_macos_menu_fallback(app_handle: AppHandle) {
             .into_iter()
             .map(|(a, k)| (a.to_string(), k.to_string()))
             .collect();
-            if let Ok(menu) = menu::build(&app_inner, &keys) {
+            if let Ok(menu) = menu::build(&app_inner, &keys, chosen_visualisation(&app_inner)) {
                 let _ = app_inner.set_menu(menu);
                 MENU_INSTALLED.store(true, Ordering::Release);
             }
@@ -5990,6 +6042,7 @@ pub fn run() {
             updater::update_install,
             updater::update_restart,
             snapshot,
+            visualisation::visualisations,
             perf_mark,
             scrub_prepare,
             scrub_focus,
@@ -6654,6 +6707,20 @@ mod tests {
         assert_ne!(starts(Play::Any, &files), [0; 8]);
         assert_eq!(starts(Play::First, &files), [0; 8]);
         assert_eq!(starts(Play::Any, &files[..1]), [0; 8]);
+        // A saved playlist likewise, in the queue's place.
+        let playlist = |index| -> Vec<_> {
+            (0..8)
+                .map(|_| {
+                    session.play_instead(files.iter().map(Item::new).collect(), index).unwrap();
+                    assert_eq!(session.playlist().items.len(), files.len());
+                    session.playlist().current
+                })
+                .collect()
+        };
+        assert_eq!(playlist(Some(3)), [Some(3); 8]);
+        assert_ne!(playlist(None), [Some(0); 8]);
+        session.playlist().set_shuffle(false);
+        assert_eq!(playlist(None), [Some(0); 8]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

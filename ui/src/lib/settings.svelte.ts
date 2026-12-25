@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getBootData } from "./boot";
+import type { Visualisation } from "./visualisation.svelte";
 
 export type Resume = "ask" | "always" | "never";
 
@@ -43,6 +44,8 @@ export interface Settings {
   timeStretch: boolean;
   replayGain: string;
   spdif: boolean;
+  /** Drawn while something without video plays. */
+  visualisation: Visualisation;
 
   subtitleLanguage: string | null;
   subAutodetect: boolean;
