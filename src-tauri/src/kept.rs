@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::{AUDIO_FILTERS, Effects};
 use crate::playlist::Item;
-use crate::{Play, Player, Res, Session, cli, file_uri, in_history, off_main, open_routed, store, unix_ms};
+use crate::{Play, Player, Res, Session, cli, file_uri, off_main, open_routed, store, unix_ms};
 
 /// How many videos are kept; past that, the ones changed longest ago go.
 const MAX: usize = 500;
@@ -150,6 +150,8 @@ struct Global {
 #[derive(Default)]
 pub struct Now {
     uri: String,
+    /// Whether its settings can be remembered.
+    able: bool,
     look: Look,
     /// Set while the video open now has settings of its own.
     global: Option<Global>,
@@ -189,7 +191,7 @@ impl Session {
     pub fn kept_view(&self) -> View {
         let now = self.kept();
         View {
-            available: !now.uri.is_empty() && in_history(&now.uri),
+            available: !now.uri.is_empty() && now.able,
             on: now.global.is_some(),
             volume: now.global.as_ref().is_some_and(|g| g.volume.is_some()),
             options: now.options.join(" "),
@@ -204,7 +206,7 @@ impl Session {
     /// Transition lock held.
     pub fn kept_open(&self, item: &Item) -> Vec<String> {
         self.kept_save();
-        let kept = if in_history(&item.uri) {
+        let kept = if item.in_history() {
             let (kept, damaged) = self.kept_store.with(|map| map.get(&item.uri).cloned());
             if let Some(text) = damaged {
                 self.notice("error", text);
@@ -219,7 +221,7 @@ impl Session {
             // Delays go with the video, in libVLC too.
             (now.look.audio_delay, now.look.subtitle_delay) = (0, 0);
             let mut global = now.global.take().unwrap_or_else(|| Global { look: now.look.clone(), effects, volume: None });
-            now.uri = item.uri.clone();
+            (now.uri, now.able) = (item.uri.clone(), item.in_history());
             // Read from a file, but trusted like what's typed: checked again.
             now.options = kept.iter().flat_map(|k| &k.options).filter_map(|o| parse_options(o).ok()).flatten().collect();
             now.at_open = Global { volume: None, ..global.clone() };
@@ -406,7 +408,7 @@ impl Session {
             let _transition = self.transition();
             let (reopen, back) = {
                 let mut now = self.kept();
-                if now.uri.is_empty() || !in_history(&now.uri) {
+                if now.uri.is_empty() || !now.able {
                     return Err("ReVLC can't remember settings for this".into());
                 }
                 let options = if on { options } else { Vec::new() };

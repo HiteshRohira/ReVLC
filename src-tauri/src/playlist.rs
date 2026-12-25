@@ -17,9 +17,18 @@ pub struct Item {
     /// Options the user gave for it, which are trusted whatever `options` are.
     #[serde(skip)]
     pub user_options: Vec<String>,
+    /// The id of ReVLC's own stream it plays, when it's one: over when that
+    /// is, and at an address that can be anything else's later.
+    #[serde(skip)]
+    pub stream: Option<u64>,
 }
 
 impl Item {
+    /// Whether the history is for it, and what's remembered along with it.
+    pub fn in_history(&self) -> bool {
+        self.stream.is_none() && crate::in_history(&self.uri)
+    }
+
     /// All its options, for saving it to a playlist. They come back as the
     /// playlist's own, untrusted.
     pub fn all_options(&self) -> Vec<String> {
@@ -29,7 +38,7 @@ impl Item {
     pub fn new(uri: impl Into<String>) -> Self {
         let uri = uri.into();
         let title = if uri.contains("://") { title_for(&uri) } else { crate::meta::display_title(std::path::Path::new(&uri)) };
-        Self { title, uri, options: Vec::new(), trusted: false, user_options: Vec::new() }
+        Self { title, uri, options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None }
     }
 }
 

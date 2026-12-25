@@ -1,4 +1,7 @@
-const STOPS = "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])";
+// What takes focus by itself, unless taken out of the Tab order.
+const STOPS = ["a[href]", "button", "input", "select", "textarea", "summary", "audio[controls]", "video[controls]", "[contenteditable]:not([contenteditable='false'])", "[tabindex]"]
+  .map((s) => `${s}:not([tabindex='-1'])`)
+  .join(", ");
 
 /**
  * Keeps Tab inside a modal dialog: `{@attach focusTrap}` on its element.

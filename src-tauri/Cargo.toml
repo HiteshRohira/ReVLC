@@ -1,6 +1,6 @@
 [package]
 name = "revlc"
-version = "0.2.16"
+version = "0.2.17"
 description = "A modern media player built on libVLC"
 authors = ["revlc contributors"]
 license = "GPL-3.0-or-later"
