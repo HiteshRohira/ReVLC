@@ -240,45 +240,70 @@ pub fn display_title(path: &Path) -> String {
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png"];
 
-/// Image files per folder, read once per library scan.
-#[derive(Default)]
-pub struct Images(HashMap<PathBuf, Vec<PathBuf>>);
+/// Image files per folder, read once per library scan and indexed by lowercased stem,
+/// along with cached artwork modification times to avoid repeated `stat()` syscalls.
+#[derive(Clone, Default)]
+pub struct Images {
+    dirs: HashMap<PathBuf, HashMap<String, PathBuf>>,
+    mtimes: HashMap<PathBuf, u64>,
+}
 
 impl Images {
-    /// The first image named `<name>.<jpg|jpeg|png>` in `dir`, any case.
-    fn find(&mut self, dir: &Path, names: &[String]) -> Option<PathBuf> {
-        let images = self.0.entry(dir.to_path_buf()).or_insert_with(|| {
-            std::fs::read_dir(dir)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
-        names.iter().find_map(|name| {
-            images
-                .iter()
-                .find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(name)))
-                .cloned()
+    fn dir_map(&mut self, dir: &Path) -> &HashMap<String, PathBuf> {
+        self.dirs.entry(dir.to_path_buf()).or_insert_with(|| {
+            let mut map = HashMap::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let Some(name_str) = fname.to_str() else { continue };
+                    let Some((stem, ext)) = name_str.rsplit_once('.') else { continue };
+                    if IMAGE_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(ext)) && !stem.is_empty() {
+                        map.entry(stem.to_lowercase()).or_insert_with(|| dir.join(&fname));
+                    }
+                }
+            }
+            map
         })
+    }
+
+    /// Cached modification time for an artwork source file, statting at most once per scan.
+    pub fn art_mtime(&mut self, src: &Path) -> u64 {
+        if let Some(&mt) = self.mtimes.get(src) {
+            return mt;
+        }
+        let mt = modified(src);
+        self.mtimes.insert(src.to_path_buf(), mt);
+        mt
+    }
+
+    /// The first image named `<name>.<jpg|jpeg|png>` in `dir`, any case.
+    /// Callers pass lowercased candidate stems.
+    fn find_lower(&mut self, dir: &Path, names: &[&str]) -> Option<PathBuf> {
+        let images = self.dir_map(dir);
+        if images.is_empty() {
+            return None;
+        }
+        names.iter().find_map(|&name| images.get(name).cloned())
     }
 
     /// A poster for one video: "<name>-poster.jpg" or "<name>.jpg" next to it.
     pub fn file_poster(&mut self, path: &Path) -> Option<PathBuf> {
-        let stem = path.file_stem()?.to_string_lossy();
-        self.find(path.parent()?, &[format!("{stem}-poster"), stem.to_string()])
+        let dir = path.parent()?;
+        let stem = path.file_stem()?;
+        let images = self.dir_map(dir);
+        if images.is_empty() {
+            return None;
+        }
+        let stem_lower = stem.to_string_lossy().to_lowercase();
+        let mut with_poster = String::with_capacity(stem_lower.len() + 7);
+        with_poster.push_str(&stem_lower);
+        with_poster.push_str("-poster");
+        images.get(&with_poster).or_else(|| images.get(&stem_lower)).cloned()
     }
 
     /// A poster for a folder (a movie's folder, or a show), Kodi/Plex style.
     pub fn folder_poster(&mut self, dir: &Path) -> Option<PathBuf> {
-        self.find(dir, &["poster", "folder", "cover", "show", "movie"].map(String::from))
+        self.find_lower(dir, &["poster", "folder", "cover", "show", "movie"])
     }
 
     /// The poster for the show or folder `path` belongs to. Episodes in a
@@ -288,7 +313,9 @@ impl Images {
         match dir.file_name().and_then(|n| season_folder(&n.to_string_lossy())) {
             Some(season) => {
                 let show = dir.parent()?;
-                self.find(show, &[format!("season{season:02}-poster"), format!("season{season}-poster")])
+                let padded = format!("season{season:02}-poster");
+                let plain = format!("season{season}-poster");
+                self.find_lower(show, &[padded.as_str(), plain.as_str()])
                     .or_else(|| self.folder_poster(dir))
                     .or_else(|| self.folder_poster(show))
             }
@@ -300,7 +327,7 @@ impl Images {
 impl Images {
     /// An album's cover: "cover.jpg", "folder.jpg" and the like next to its songs.
     pub fn album_cover(&mut self, path: &Path) -> Option<PathBuf> {
-        self.find(path.parent()?, &["cover", "folder", "front", "album", "albumart"].map(String::from))
+        self.find_lower(path.parent()?, &["cover", "folder", "front", "album", "albumart"])
     }
 }
 
@@ -330,20 +357,63 @@ pub fn parse_track_name(stem: &str) -> (Option<u32>, String) {
 }
 
 pub fn modified(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs())
+    std::fs::metadata(path).map_or(0, |m| modified_in(&m))
+}
+
+pub fn modified_in(metadata: &std::fs::Metadata) -> u64 {
+    metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
 /// Where the resized copy of an artwork file is cached (named after the
 /// source and its modification time, so edits make a new copy).
 pub fn art_cache_path(thumbs: &Path, src: &Path) -> PathBuf {
+    art_cache_path_with_mtime(thumbs, src, modified(src))
+}
+
+/// Same as [`art_cache_path`], reusing a known modification time.
+pub fn art_cache_path_with_mtime(thumbs: &Path, src: &Path, mtime: u64) -> PathBuf {
     let mut h = DefaultHasher::new();
     src.hash(&mut h);
-    modified(src).hash(&mut h);
+    mtime.hash(&mut h);
     thumbs.join(format!("art-{:016x}.jpg", h.finish()))
+}
+
+/// Per-refresh memoized artwork cache lookup: indexes `thumbs_dir` once and
+/// stats each unique source artwork path at most once across the whole library.
+pub struct ArtCache {
+    thumbs: PathBuf,
+    existing: std::collections::HashSet<std::ffi::OsString>,
+    resolved: HashMap<PathBuf, (PathBuf, bool)>,
+}
+
+impl ArtCache {
+    pub fn new(thumbs: PathBuf) -> Self {
+        let mut existing = std::collections::HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(&thumbs) {
+            for e in entries.flatten() {
+                existing.insert(e.file_name());
+            }
+        }
+        Self { thumbs, existing, resolved: HashMap::new() }
+    }
+
+    /// Returns `(cached_path, exists_on_disk)` for artwork source `src`, reusing
+    /// `images`'s per-scan mtime cache so repeated refreshes avoid redundant `stat()` syscalls.
+    pub fn resolve_with_images(&mut self, src: &Path, images: &mut Images) -> &(PathBuf, bool) {
+        if !self.resolved.contains_key(src) {
+            let out = art_cache_path_with_mtime(&self.thumbs, src, images.art_mtime(src));
+            let exists = out.file_name().is_some_and(|name| self.existing.contains(name));
+            self.resolved.insert(src.to_path_buf(), (out, exists));
+        }
+        &self.resolved[src]
+    }
+}
+
+/// Result of checking [`MetaCache`] with a known file modification time.
+pub enum CacheLookup<'a> {
+    Hit(&'a MediaMeta),
+    Stale,
+    Miss,
 }
 
 /// Saves a copy of `src` at most `width` pixels wide as a JPEG.
@@ -382,9 +452,20 @@ impl MetaCache {
         self.map.get(path).filter(|c| c.modified == modified(Path::new(path))).map(|c| &c.meta)
     }
 
-    /// Whether `path` was read before but has changed since.
-    pub fn is_stale(&self, path: &str) -> bool {
-        self.map.get(path).is_some_and(|c| c.modified != modified(Path::new(path)))
+    /// Looks up `path` with the modification time the scan read, which saves
+    /// reading it again. When they differ, the file may have changed and been
+    /// read again since the scan, so only then is the file's time checked.
+    pub fn lookup_with_mtime(&self, path: &str, mtime: u64) -> CacheLookup<'_> {
+        match self.map.get(path) {
+            Some(c) if c.modified == mtime || c.modified == modified(Path::new(path)) => CacheLookup::Hit(&c.meta),
+            Some(_) => CacheLookup::Stale,
+            None => CacheLookup::Miss,
+        }
+    }
+
+    /// Whether `path` was read before with a different `mtime`.
+    pub fn is_stale_with_mtime(&self, path: &str, mtime: u64) -> bool {
+        self.map.get(path).is_some_and(|c| c.modified != mtime)
     }
 
     pub fn insert(&mut self, path: &str, meta: MediaMeta) {

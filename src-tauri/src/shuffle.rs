@@ -7,11 +7,14 @@
 //! it's needed, which is the same to the user, and leaves the round as it is
 //! when items are added, removed or moved.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+
 /// Items are queue positions, kept up to date as the queue changes.
 #[derive(Clone, Debug, Default)]
 pub struct Round {
     /// What has had its turn in this round, the current item included.
-    played: Vec<usize>,
+    played: HashSet<usize>,
     /// What "previous" goes back through, the latest last.
     behind: Vec<usize>,
     /// What "next" comes forward through after going back, the nearest last.
@@ -35,16 +38,46 @@ impl Round {
     /// is over, unless `again`. None of `failed` is picked: they were just
     /// tried, one after another, and couldn't play.
     pub fn next(&self, len: usize, current: Option<usize>, again: bool, failed: &[usize]) -> Option<usize> {
-        if let Some(&i) = self.ahead.iter().rev().find(|i| !failed.contains(i)) {
+        if len == 0 {
+            return None;
+        }
+        let failed_set: Option<HashSet<usize>> = (failed.len() > 8).then(|| failed.iter().copied().collect());
+        let is_failed = |i: usize| match &failed_set {
+            Some(set) => set.contains(&i),
+            None => failed.contains(&i),
+        };
+        if let Some(&i) = self.ahead.iter().rev().find(|&&i| !is_failed(i)) {
             return Some(i);
         }
-        let fresh: Vec<usize> = (0..len).filter(|i| !self.played.contains(i) && !failed.contains(i)).collect();
+        // O(1) rejection sampling when plenty of unplayed, non-failed items remain.
+        let excluded_bound = self.played.len() + failed_set.as_ref().map_or(failed.len(), HashSet::len);
+        if excluded_bound < (len * 3) / 4 {
+            for _ in 0..16 {
+                let cand = random_index(len);
+                if !self.played.contains(&cand) && !is_failed(cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        let fresh: Vec<usize> = (0..len).filter(|&i| !self.played.contains(&i) && !is_failed(i)).collect();
         if !fresh.is_empty() {
             return Some(fresh[random_index(fresh.len())]);
         }
+        if !again {
+            return None;
+        }
         // A new round doesn't start with what the last one ended on, unless
         // there's nothing else.
-        let mut all: Vec<usize> = (0..len).filter(|i| again && !failed.contains(i)).collect();
+        let failed_count = failed_set.as_ref().map_or(failed.len(), HashSet::len);
+        if failed_count + 1 < (len * 3) / 4 && len > 1 {
+            for _ in 0..16 {
+                let cand = random_index(len);
+                if Some(cand) != current && !is_failed(cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        let mut all: Vec<usize> = (0..len).filter(|&i| !is_failed(i)).collect();
         if all.len() > 1 {
             all.retain(|&i| Some(i) != current);
         }
@@ -79,21 +112,20 @@ impl Round {
             self.ahead.clear();
             self.behind.extend(left);
             // Everything had its turn: this starts another round.
-            if (0..len).all(|i| self.played.contains(&i)) {
+            if self.played.len() >= len && (0..len).all(|i| self.played.contains(&i)) {
                 self.played.clear();
             }
         }
         if self.behind.len() > LONGEST {
             self.behind.remove(0);
         }
-        if !self.played.contains(&index) {
-            self.played.push(index);
-        }
+        self.played.insert(index);
     }
 
     /// The queue changed: `to` gives each item's new place, or `None` if it's gone.
     pub fn moved(&mut self, to: impl Fn(usize) -> Option<usize>) {
-        for list in [&mut self.played, &mut self.behind, &mut self.ahead] {
+        self.played = self.played.iter().filter_map(|&i| to(i)).collect();
+        for list in [&mut self.behind, &mut self.ahead] {
             *list = list.iter().filter_map(|&i| to(i)).collect();
         }
         // The same item twice in a row, once what was between them is gone.
@@ -104,6 +136,19 @@ impl Round {
 }
 
 pub fn random_index(len: usize) -> usize {
-    use std::hash::{BuildHasher, RandomState};
-    (RandomState::new().hash_one(std::time::SystemTime::now()) % len as u64) as usize
+    thread_local! {
+        static STATE: Cell<u64> = Cell::new({
+            use std::hash::{BuildHasher, RandomState};
+            let s = RandomState::new().hash_one(std::time::SystemTime::now());
+            if s == 0 { 0x9E37_79B9_7F4A_7C15 } else { s }
+        });
+    }
+    let next = STATE.with(|cell| {
+        let mut x = cell.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+        cell.set(x);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    });
+    (next % len as u64) as usize
 }

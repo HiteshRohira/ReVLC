@@ -1,18 +1,5 @@
-<script lang="ts">
-  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
-  import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry, type LibraryItem } from "./player.svelte";
-  import { ui } from "./ui.svelte";
-  import UpdateButton from "./UpdateButton.svelte";
-  import VirtualGrid from "./VirtualGrid.svelte";
-
-  let { onopen, onopenfolder }: { onopen: () => void; onopenfolder: () => void } = $props();
-
-  const view = $derived(ui.homeView);
-
-  const continueWatching = $derived(player.history.filter(resumable).slice(0, 4));
-  const recent = $derived(player.history.filter((e) => !resumable(e)).slice(0, 8));
-  const recentlyAdded = $derived([...player.library.items].sort((a, b) => b.modified - a.modified).slice(0, 8));
-  const isEmpty = $derived(player.history.length === 0 && player.library.items.length === 0);
+<script module lang="ts">
+  import type { LibraryItem } from "./player.svelte";
 
   interface Group {
     key: string;
@@ -26,44 +13,107 @@
     items: LibraryItem[];
   }
 
-  // Library grouped into shows (by season) and folders, in scan order.
-  const groups = $derived.by(() => {
-    const map = new Map<string, { root: string; show: string | null; folder: string; items: LibraryItem[] }>();
-    for (const item of player.library.items) {
-      const key = item.show ? `${item.root}\u0000show\u0000${item.show.toLowerCase()}` : `${item.root}\u0000${item.folder}`;
-      if (!map.has(key)) map.set(key, { root: item.root, show: item.show, folder: item.folder, items: [] });
-      map.get(key)!.items.push(item);
+  let cachedRecentFor: LibraryItem[] | null = null;
+  let cachedRecent: LibraryItem[] = [];
+  let cachedGroupsFor: LibraryItem[] | null = null;
+  let cachedGroups: Group[] = [];
+
+  /** O(N) top-k selection by `modified` descending, preserving relative order on ties. */
+  function topRecentlyAdded(items: LibraryItem[], limit = 8): LibraryItem[] {
+    if (cachedRecentFor === items) return cachedRecent;
+    const top: LibraryItem[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (top.length === limit && item.modified <= top[limit - 1].modified) continue;
+      let pos = top.length;
+      while (pos > 0 && item.modified > top[pos - 1].modified) pos--;
+      top.splice(pos, 0, item);
+      if (top.length > limit) top.pop();
     }
-    return [...map.entries()].map(([key, g]): Group => {
+    cachedRecentFor = items;
+    cachedRecent = top;
+    return top;
+  }
+
+  function computeGroups(items: LibraryItem[]): Group[] {
+    if (cachedGroupsFor === items) return cachedGroups;
+    const map = new Map<string, { root: string; show: string | null; folder: string; items: LibraryItem[] }>();
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const key = item.show ? `${item.root}\u0000show\u0000${item.show.toLowerCase()}` : `${item.root}\u0000${item.folder}`;
+      let entry = map.get(key);
+      if (!entry) {
+        entry = { root: item.root, show: item.show, folder: item.folder, items: [] };
+        map.set(key, entry);
+      }
+      entry.items.push(item);
+    }
+    const result: Group[] = [];
+    for (const [key, g] of map) {
       const art = g.items.find((i) => i.groupArt)?.groupArt ?? null;
       if (!g.show) {
-        return { key, root: g.root, title: g.folder, detail: "", art, sections: [{ label: null, items: g.items }], items: g.items };
+        result.push({ key, root: g.root, title: g.folder, detail: "", art, sections: [{ label: null, items: g.items }], items: g.items });
+        continue;
       }
       const seasons = new Map<number | null, LibraryItem[]>();
       const sorted = [...g.items].sort((a, b) => (a.season ?? 0) - (b.season ?? 0) || (a.episode ?? 0) - (b.episode ?? 0));
-      for (const item of sorted) {
-        if (!seasons.has(item.season)) seasons.set(item.season, []);
-        seasons.get(item.season)!.push(item);
+      for (let i = 0; i < sorted.length; i++) {
+        const item = sorted[i];
+        let s = seasons.get(item.season);
+        if (!s) {
+          s = [];
+          seasons.set(item.season, s);
+        }
+        s.push(item);
       }
       const n = seasons.size;
-      return {
+      result.push({
         key,
         root: g.root,
         title: g.show,
         detail: `${n > 1 ? `${n} seasons · ` : ""}${sorted.length} episode${sorted.length === 1 ? "" : "s"}`,
         art,
-        sections: [...seasons.entries()].map(([season, items]) => ({ label: season === null ? "Episodes" : season === 0 ? "Specials" : `Season ${season}`, items })),
+        sections: [...seasons.entries()].map(([season, list]) => ({ label: season === null ? "Episodes" : season === 0 ? "Specials" : `Season ${season}`, items: list })),
         items: sorted,
-      };
-    });
+      });
+    }
+    cachedGroupsFor = items;
+    cachedGroups = result;
+    return result;
+  }
+</script>
+
+<script lang="ts">
+  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
+  import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
+  import { ui } from "./ui.svelte";
+  import UpdateButton from "./UpdateButton.svelte";
+  import VirtualGrid from "./VirtualGrid.svelte";
+  import MusicView from "./MusicView.svelte";
+
+  let { onopen, onopenfolder }: { onopen: () => void; onopenfolder: () => void } = $props();
+
+  const view = $derived(ui.homeView);
+  let seenMusic = $state(false);
+  $effect(() => {
+    if (view === "music") seenMusic = true;
   });
+
+  const continueWatching = $derived(player.history.filter(resumable).slice(0, 4));
+  const recent = $derived(player.history.filter((e) => !resumable(e)).slice(0, 8));
+  const recentlyAdded = $derived(topRecentlyAdded(player.library.items, 8));
+  const isEmpty = $derived(player.history.length === 0 && player.library.items.length === 0);
+
+  // Library grouped into shows (by season) and folders, in scan order.
+  const groups = $derived(view === "videos" ? computeGroups(player.library.items) : []);
 
   const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
   const left = (e: HistoryEntry) => `${Math.max(1, Math.round((e.length - e.position) / 60000))} min left`;
 
   /** Plays a library file and the rest of its show or folder after it. */
   function playFromFolder(item: LibraryItem) {
-    const items = groups.find((g) => g.items.includes(item))?.items ?? [item];
+    const allGroups = view === "videos" ? groups : computeGroups(player.library.items);
+    const items = allGroups.find((g) => g.items.includes(item))?.items ?? [item];
     player.playFrom(items.slice(items.indexOf(item)).map((i) => i.uri));
   }
 
@@ -220,16 +270,26 @@
         {/each}
       </div>
     {/if}
-    {:else if view === "music"}{#await import("./MusicView.svelte") then { default: MusicView }}<MusicView {onopenfolder} />{/await}
     {:else if view === "playlists"}{#await import("./PlaylistsView.svelte") then { default: PlaylistsView }}<PlaylistsView />{/await}
     {:else if view === "network"}{#await import("./NetworkView.svelte") then { default: NetworkView }}<NetworkView />{/await}
     {:else if view === "podcasts"}{#await import("./PodcastsView.svelte") then { default: PodcastsView }}<PodcastsView />{/await}
-    {:else}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
+    {:else if view === "radio"}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
+    {/if}
+    {#if seenMusic}
+      <div class="keep-pane" hidden={Boolean(player.engineError) || view !== "music"}>
+        <MusicView {onopenfolder} />
+      </div>
     {/if}
   </main>
 </div>
 
 <style>
+  .keep-pane {
+    display: contents;
+  }
+  .keep-pane[hidden] {
+    display: none;
+  }
   .home {
     position: absolute;
     inset: 0;

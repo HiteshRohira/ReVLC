@@ -453,18 +453,18 @@ class Player {
   kept = $state<Kept>({ available: false, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null });
   /** `--fullscreen` was given on the command line. */
   startFullscreen = $state(false);
-  playlist = $state<Playlist>({ items: [], current: null, repeat: "off", shuffle: false });
-  #chapters = $state<Chapter[]>([]);
-  titles = $state<Title[]>([]);
-  bookmarks = $state<Bookmark[]>([]);
-  history = $state<HistoryEntry[]>(getBootData()?.history ?? []);
+  playlist = $state.raw<Playlist>({ items: [], current: null, repeat: "off", shuffle: false });
+  #chapters = $state.raw<Chapter[]>([]);
+  titles = $state.raw<Title[]>([]);
+  bookmarks = $state.raw<Bookmark[]>([]);
+  history = $state.raw<HistoryEntry[]>(getBootData()?.history ?? []);
   /** Set once `init()` has applied the initial backend snapshot. */
   initialized = $state(false);
-  library = $state<Library>(getBootData()?.library ?? { folders: [], items: [], music: [] });
+  library = $state.raw<Library>(getBootData()?.library ?? { folders: [], items: [], music: [] });
   /** The playlists the user saved. */
-  playlists = $state<SavedPlaylist[]>([]);
+  playlists = $state.raw<SavedPlaylist[]>([]);
   /** Favourite radio stations. */
-  stations = $state<Station[]>([]);
+  stations = $state.raw<Station[]>([]);
   /** Per-URI cache-buster bumped only when a thumbnail file is overwritten in place. */
   thumbVersions = $state<Record<string, number>>({});
   /** Bumped on fallback global invalidation; kept for compatibility. */
@@ -477,9 +477,13 @@ class Player {
    * Seek bar preview frames of what's playing, one every `step` ms: frame `k`
    * is the file `{prefix}{k}.jpg`, once `ready` has it.
    */
-  scrub = $state<{ run: number; prefix: string; step: number; ready: Set<number> } | null>(null);
+  scrub = $state.raw<{ run: number; prefix: string; step: number; ready: Set<number> } | null>(null);
+  #scrubWatchMin = -1;
+  #scrubWatchMax = -1;
   /** Bumped when a preview frame is made again, so the web view reloads it. */
   scrubVersion = $state(0);
+  /** Bumped when a frame the seek bar shows is first made. `ready` isn't reactive, so frames elsewhere cost nothing. */
+  #scrubArrived = $state(0);
   /** The preview frame shown over the video while the user scrubs, like YouTube. */
   scrubShown = $state<string | null>(null);
   /** Closes the seek bar's zoomed strip and plays from its chosen spot, while it's open. */
@@ -527,7 +531,12 @@ class Player {
     // `early` notices and resume offers on the backend so no event can be
     // lost between draining `early` and subscribing.
     await Promise.all([
-      listen<PlayerState>("player://state", (e) => (this.state = e.payload)),
+      listen<PlayerState>("player://state", (e) => {
+        const next = e.payload;
+        for (const k of Object.keys(next) as (keyof PlayerState)[]) {
+          if (this.state[k] !== next[k]) (this.state as unknown as Record<string, unknown>)[k] = next[k];
+        }
+      }),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
       listen<Playlist>("player://playlist", (e) => (this.playlist = e.payload)),
       listen<Chapter[]>("player://chapters", (e) => (this.#chapters = e.payload)),
@@ -545,8 +554,12 @@ class Player {
           return;
         }
         // A frame made again (it repeated its neighbour) keeps its file name.
-        if (s.ready.has(e.payload.k)) this.scrubVersion++;
-        else this.scrub = { ...s, ready: new Set(s.ready).add(e.payload.k) };
+        if (s.ready.has(e.payload.k)) {
+          this.scrubVersion++;
+        } else {
+          s.ready.add(e.payload.k);
+          if (e.payload.k >= this.#scrubWatchMin && e.payload.k <= this.#scrubWatchMax) this.#scrubArrived++;
+        }
       }),
       listen<{ run: number }>("player://scrub-failed", (e) => {
         if (this.scrub?.run === e.payload.run) this.scrub = null;
@@ -633,7 +646,7 @@ class Player {
         this.#scrubPending.clear();
         return;
       }
-      const ready = new Set(info.ready);
+      const ready = new Set<number>(info.ready);
       for (const k of this.#scrubPending.get(info.run) ?? []) ready.add(k);
       this.#scrubPending.clear();
       this.scrub = { ...info, ready };
@@ -660,6 +673,12 @@ class Player {
     invoke("scrub_focus", { from, to }).catch(() => {});
   }
 
+  /** Registers the range of preview slots the seek bar currently displays. */
+  watchScrub(min: number, max: number) {
+    this.#scrubWatchMin = min;
+    this.#scrubWatchMax = max;
+  }
+
   /**
    * The preview frame for `ms` into a video `length` ms long: the one there,
    * or the nearest made so far within about 1/120 of the video. One from
@@ -667,14 +686,14 @@ class Player {
    * so this soon finds one.
    */
   nearestScrubFrame(ms: number, length: number) {
+    void this.#scrubArrived;
     const s = this.scrub;
     if (!s) return null;
     const at = Math.round(ms / s.step);
     const reach = Math.max(1, Math.round(length / 120 / s.step));
     for (let d = 0; d <= reach; d++) {
       for (const k of [at - d, at + d]) {
-        const f = this.scrubFrame(k);
-        if (f) return f;
+        if (s.ready.has(k)) return `${s.prefix}${k}.jpg`;
       }
     }
     return null;
@@ -682,6 +701,7 @@ class Player {
 
   /** The file of preview frame `k`, if it's been made. */
   scrubFrame(k: number) {
+    void this.#scrubArrived;
     const s = this.scrub;
     return s?.ready.has(k) ? `${s.prefix}${k}.jpg` : null;
   }
@@ -1044,12 +1064,19 @@ export function isSubtitle(path: string) {
 }
 
 const MEDIA_EXT = /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|mpg|mpeg|wmv|flv|ogv|3gp|vob|mp3|m4a|aac|flac|wav|ogg|opus|wma|aiff)$/i;
+const cleanTitleCache = new Map<string, string>();
+const CLEAN_TITLE_CACHE_MAX = 20_000;
 
 /** A display title: file names lose their extension, and release names
  *  ("Anora 2024 UHD BluRay 1080p …") their tags. */
 export function cleanTitle(title: string) {
+  const hit = cleanTitleCache.get(title);
+  if (hit !== undefined) return hit;
   const name = title.replace(MEDIA_EXT, "");
-  return releaseTitle(name) ?? name;
+  const out = releaseTitle(name) ?? name;
+  if (cleanTitleCache.size >= CLEAN_TITLE_CACHE_MAX) cleanTitleCache.clear();
+  cleanTitleCache.set(title, out);
+  return out;
 }
 
 /** libVLC calls the "no track" entry "Disable". */

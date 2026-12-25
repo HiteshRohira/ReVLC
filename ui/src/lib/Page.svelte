@@ -88,6 +88,16 @@
     gap: 4px;
     border-radius: 9px;
   }
+  /* VirtualList's default rows are all as tall, whatever their text (an emoji's font is taller). */
+  .page :global(.rows.even .row) {
+    box-sizing: border-box;
+    height: 34px;
+  }
+  .page :global(.rows.even .row .main) {
+    box-sizing: border-box;
+    height: 100%;
+    padding-block: 0;
+  }
   .page :global(.row:hover),
   .page :global(.row:focus-within) {
     background: var(--hover);

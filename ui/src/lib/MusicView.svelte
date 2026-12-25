@@ -1,16 +1,5 @@
 <script module lang="ts">
-  // Kept while the player has the window, so coming back lands on the same album.
-  const at = $state({ mode: "albums" as "albums" | "songs", album: null as string | null });
-</script>
-
-<script lang="ts">
-  import { ChevronLeft, Disc3, FolderPlus, Music2, Play } from "@lucide/svelte";
-  import Page from "./Page.svelte";
-  import { player, formatTime, thumbUrl, type Song } from "./player.svelte";
-  import VirtualGrid from "./VirtualGrid.svelte";
-  import VirtualList from "./VirtualList.svelte";
-
-  let { onopenfolder }: { onopenfolder: () => void } = $props();
+  import type { Song } from "./player.svelte";
 
   interface Album {
     key: string;
@@ -22,14 +11,24 @@
     duration: number;
   }
 
-  const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-  const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  // Kept while the player has the window, so coming back lands on the same album.
+  const at = $state({ mode: "albums" as "albums" | "songs", album: null as string | null });
 
-  // Songs grouped into albums by their tags. Untagged songs make an album
-  // of their folder, which is how such music is usually kept.
-  const albums = $derived.by(() => {
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  const byName = (a: string, b: string) => collator.compare(a, b);
+  const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+
+  // Cached per `player.library.music` reference so switching views doesn't re-group or re-sort.
+  let cachedAlbumsFor: Song[] | null = null;
+  let cachedAlbums: Album[] = [];
+  let cachedSongsFor: Song[] | null = null;
+  let cachedSongs: Song[] = [];
+
+  function computeAlbums(music: Song[]): Album[] {
+    if (cachedAlbumsFor === music) return cachedAlbums;
     const map = new Map<string, Song[]>();
-    for (const song of player.library.music) {
+    for (let i = 0; i < music.length; i++) {
+      const song = music[i];
       // Without an album artist, two albums can share a title ("Greatest
       // Hits"); the folder tells them apart and keeps a compilation whole.
       const where = `${song.root}\u0000${song.folder}`;
@@ -38,30 +37,79 @@
         : song.albumArtist
           ? `a\u0000${song.albumArtist.toLowerCase()}\u0000${song.album.toLowerCase()}`
           : `t\u0000${song.album.toLowerCase()}\u0000${where}`;
-      if (!map.has(key)) map.set(key, []);
-      map.get(key)!.push(song);
+      let list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(song);
     }
-    const list = [...map.entries()].map(([key, songs]): Album => {
+    const list: Album[] = [];
+    for (const [key, songs] of map) {
       const first = songs[0];
       const sorted = [...songs].sort((a, b) => (a.disc ?? 1) - (b.disc ?? 1) || (a.track ?? 9999) - (b.track ?? 9999) || byName(a.name, b.name));
       // One artist names the album; several make it a compilation.
-      const artists = new Set(songs.map((s) => s.artist).filter(Boolean));
-      const artist = first.albumArtist ?? (artists.size === 1 ? [...artists][0]! : artists.size > 1 ? "Various artists" : "Unknown artist");
-      return {
+      let singleArtist: string | null = null;
+      let various = false;
+      let year: number | null = null;
+      let art: string | null = null;
+      let duration = 0;
+      for (let i = 0; i < songs.length; i++) {
+        const s = songs[i];
+        duration += s.duration;
+        if (year === null && s.year) year = s.year;
+        if (art === null && s.art) art = s.art;
+        if (!first.albumArtist && !various && s.artist) {
+          if (singleArtist === null) singleArtist = s.artist;
+          else if (singleArtist !== s.artist) various = true;
+        }
+      }
+      const artist = first.albumArtist ?? (various ? "Various artists" : (singleArtist ?? "Unknown artist"));
+      list.push({
         key,
         title: first.album ?? (base(first.folder) || base(first.root)),
         artist,
-        year: songs.find((s) => s.year)?.year ?? null,
-        art: songs.find((s) => s.art)?.art ?? null,
+        year,
+        art,
         songs: sorted,
-        duration: songs.reduce((total, s) => total + s.duration, 0),
-      };
-    });
-    return list.sort((a, b) => byName(a.artist, b.artist) || byName(a.title, b.title));
-  });
+        duration,
+      });
+    }
+    list.sort((a, b) => byName(a.artist, b.artist) || byName(a.title, b.title));
+    cachedAlbumsFor = music;
+    cachedAlbums = list;
+    return list;
+  }
 
-  const songs = $derived([...player.library.music].sort((a, b) => byName(a.name, b.name)));
-  const open = $derived(albums.find((a) => a.key === at.album) ?? null);
+  function computeSongs(music: Song[]): Song[] {
+    if (cachedSongsFor === music) return cachedSongs;
+    const sorted = [...music].sort((a, b) => byName(a.name, b.name));
+    cachedSongsFor = music;
+    cachedSongs = sorted;
+    return sorted;
+  }
+</script>
+
+<script lang="ts">
+  import { ChevronLeft, Disc3, FolderPlus, Music2, Play } from "@lucide/svelte";
+  import Page from "./Page.svelte";
+  import { player, formatTime, thumbUrl } from "./player.svelte";
+  import VirtualGrid from "./VirtualGrid.svelte";
+  import VirtualList from "./VirtualList.svelte";
+
+  let { onopenfolder }: { onopenfolder: () => void } = $props();
+
+  // Songs grouped into albums by their tags. Untagged songs make an album
+  // of their folder, which is how such music is usually kept.
+  const albums = $derived(computeAlbums(player.library.music));
+  const songs = $derived(computeSongs(player.library.music));
+  const open = $derived(at.album ? (albums.find((a) => a.key === at.album) ?? null) : null);
+  let seenAlbums = $state(at.mode === "albums");
+  let seenSongs = $state(at.mode === "songs");
+  $effect(() => {
+    if (at.mode === "albums") seenAlbums = true;
+    else seenSongs = true;
+  });
 
   /** Plays a song and the ones after it in its list. */
   const playFrom = (list: Song[], index: number) => player.playFrom(list.slice(index).map((s) => s.uri));
@@ -98,8 +146,8 @@
           <button class="btn pri" onclick={() => player.open(open.songs.map((s) => s.uri))}><Play size={15} fill="currentColor" />Play</button>
         </div>
       </div>
-      <ol class="rows" aria-label="Songs on {open.title}">
-        {#each open.songs as song, i (song.uri)}
+      <VirtualList items={open.songs} keyOf={(song) => song.uri} ariaLabel="Songs on {open.title}">
+        {#snippet children(song, i)}
           <li class="row">
             <button class="main" data-tip={song.uri} onclick={() => playFrom(open.songs, i)}>
               <span class="num tnum">{song.track ?? i + 1}</span>
@@ -108,8 +156,8 @@
               {#if song.duration}<span class="end tnum">{formatTime(song.duration)}</span>{/if}
             </button>
           </li>
-        {/each}
-      </ol>
+        {/snippet}
+      </VirtualList>
     </div>
   {:else}
     <div class="scroll">
@@ -117,29 +165,34 @@
         <button class="chip" class:on={at.mode === "albums"} role="radio" aria-checked={at.mode === "albums"} onclick={() => (at.mode = "albums")}>Albums</button>
         <button class="chip" class:on={at.mode === "songs"} role="radio" aria-checked={at.mode === "songs"} onclick={() => (at.mode = "songs")}>Songs</button>
       </div>
-      {#if at.mode === "albums"}
-        <VirtualGrid items={albums} keyOf={(album) => album.key} minWidth={150} gapY={22} aspectRatio={1}>
-          {#snippet children(album)}
-            <div class="tile">
-              <button class="art" aria-label="{album.title} by {album.artist}" onclick={() => (at.album = album.key)}>{@render cover(album.art, 40)}</button>
-              <div class="n" data-tip={album.title}>{album.title}</div>
-              <div class="m">{album.artist}</div>
-            </div>
-          {/snippet}
-        </VirtualGrid>
-      {:else}
-        <VirtualList items={songs} keyOf={(song) => song.uri} ariaLabel="Songs">
-          {#snippet children(song, i)}
-            <li class="row">
-              <button class="main" data-tip={song.uri} onclick={() => playFrom(songs, i)}>
-                <Music2 size={16} />
-                <span class="t">{song.name}</span>
-                <span class="d">{[song.artist, song.album].filter(Boolean).join(" · ")}</span>
-                {#if song.duration}<span class="end tnum">{formatTime(song.duration)}</span>{/if}
-              </button>
-            </li>
-          {/snippet}
-        </VirtualList>
+      {#if seenAlbums}
+        <div hidden={at.mode !== "albums"}>
+          <VirtualGrid items={albums} keyOf={(album) => album.key} minWidth={150} gapY={22} aspectRatio={1}>
+            {#snippet children(album)}
+              <div class="tile">
+                <button class="art" aria-label="{album.title} by {album.artist}" onclick={() => (at.album = album.key)}>{@render cover(album.art, 40)}</button>
+                <div class="n" data-tip={album.title}>{album.title}</div>
+                <div class="m">{album.artist}</div>
+              </div>
+            {/snippet}
+          </VirtualGrid>
+        </div>
+      {/if}
+      {#if seenSongs}
+        <div hidden={at.mode !== "songs"}>
+          <VirtualList items={songs} keyOf={(song) => song.uri} ariaLabel="Songs">
+            {#snippet children(song, i)}
+              <li class="row">
+                <button class="main" data-tip={song.uri} onclick={() => playFrom(songs, i)}>
+                  <Music2 size={16} />
+                  <span class="t">{song.name}</span>
+                  <span class="d">{[song.artist, song.album].filter(Boolean).join(" · ")}</span>
+                  {#if song.duration}<span class="end tnum">{formatTime(song.duration)}</span>{/if}
+                </button>
+              </li>
+            {/snippet}
+          </VirtualList>
+        </div>
       {/if}
     </div>
   {/if}
