@@ -856,6 +856,8 @@ fn vlc_it_converts_and_draws_subtitles() {
     let mut work = job("h264-mp4", &dir);
     work.profile.video.subtitles = true;
     work.profile.video.width = 160;
+    // More than the 250 pictures up to the encoder's second keyframe.
+    work.profile.video.fps = 60.0;
     let mut times = Vec::new();
     let done = crate::convert::convert(&vlc, &work, &Default::default(), &mut |p| times.push(p.time)).unwrap();
     assert_eq!((done.output.as_path(), done.note), (dir.join("made.mp4").as_path(), None));
@@ -864,18 +866,26 @@ fn vlc_it_converts_and_draws_subtitles() {
     assert!((5000..=6500).contains(&length), "{length} ms");
     assert_eq!(tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ["audio", "video"]);
     assert_eq!(tracks[1].1, "h264");
-    // White letters on black, in a picture half the size.
+    // White letters on black, in a picture half the size, from the start.
     let (player, frames) = video_player();
-    play(&player, &done.output);
-    let (px, w, _) = frame(&frames, Duration::from_millis(500));
-    assert_eq!(w, 160);
-    assert!(px.iter().any(|p| p[0] > 150), "no subtitles in the picture");
-    player.stop();
+    let mut mov = work.clone();
+    mov.profile.container = crate::convert::profiles::Container::Mov;
+    let mov = crate::convert::convert(&vlc, &mov, &Default::default(), &mut |_| {}).unwrap();
+    for made in [&done.output, &mov.output] {
+        play(&player, made);
+        let (_, w, _) = frame(&frames, Duration::from_millis(500));
+        assert!(player.time() < 2000, "{}: no picture until {} ms", made.display(), player.time());
+        assert_eq!(w, 160);
+        // libVLC may read the first subtitle a moment after the first picture.
+        wait("subtitles in the picture", 4, || frame(&frames, Duration::from_millis(100)).0.iter().any(|p| p[0] > 150).then_some(()));
+        player.stop();
+        frames.lock().unwrap().take();
+    }
     // The next one with the same name doesn't replace it, and nothing else is left.
     crate::convert::convert(&vlc, &job("mp3", &dir), &Default::default(), &mut |_| {}).unwrap();
     let again = crate::convert::convert(&vlc, &work, &Default::default(), &mut |_| {}).unwrap();
     assert_eq!(again.output, dir.join("made (2).mp4"));
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
 }
 
 #[test]
