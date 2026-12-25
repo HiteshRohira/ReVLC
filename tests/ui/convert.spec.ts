@@ -80,4 +80,7 @@ test("shows progress and how conversions ended", async ({ page }) => {
   expect(await calls(page, "open")).toMatchObject([{ uris: ["/Users/me/Movies/Big Buck Bunny.mp3"] }]);
   // Looked at, so the corner is clear again.
   await expect(page.getByRole("button", { name: "Conversion failed" })).toHaveCount(0);
+  // The menu still has the list.
+  await menu(page, "conversions");
+  await expect(dialog.getByText("The disk is full")).toBeVisible();
 });
