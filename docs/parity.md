@@ -29,13 +29,13 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Open network URL: HTTP(S), HLS, DASH, RTSP, RTMP, UDP *(engine)*
 - [x] Vimeo, Dailymotion and similar via VLC's Lua scripts *(engine)*. YouTube is out: VLC 3.0.24 removed its broken youtube.lua.
 - [x] Open folder (recursive, natural sort)
-- [x] Open disc: DVD with menus, Blu-ray (unencrypted; no BD-J menus), audio CD, VCD, ISO *(engine)*
+- [x] Open disc: DVD with menus (arrow keys or mouse), Blu-ray (unencrypted; no BD-J menus), audio CD, VCD, ISO *(engine)*
 - [x] Capture devices: webcam, microphone, screen *(engine)*
 
 ## Playlist
 - [x] Queue, double-click to play, remove, clear
 - [x] Drag to reorder
-- [x] Repeat (off / all / one), shuffle
+- [x] Repeat (off / all / one), shuffle (each item once, then the queue ends, or starts another round with Repeat all)
 - [x] Save / load M3U, XSPF, PLS
 - [x] Search and sort
 - [x] Library folders with thumbnails, grouped by subfolder
@@ -71,7 +71,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Deinterlace
 - [x] Snapshot (saved to the Desktop on macOS, Pictures on Windows)
 - [x] Fullscreen
-- [ ] Zoom and pan
+- [x] Zoom and pan: ⌘= and ⌘− (Ctrl on Windows), a pinch, or ⌘ and the wheel; drag the picture or press ⌥ and an arrow to move it, ⇧Z to reset. Not on Linux yet: libVLC draws to memory there and ignores zoom and crop.
 - [x] Rotate / flip
 - [x] Colour adjustments (brightness, contrast, hue, saturation, gamma)
 - [x] Sharpen and other effects
@@ -99,7 +99,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Keyboard shortcuts (VLC-style) and a shortcut overlay (`?`)
 - [x] Configurable shortcuts
 - [x] macOS menu bar (File, Playback, Audio, Video, Subtitles, Window, Help)
-- [ ] Mouse wheel and gesture actions
+- [x] Mouse wheel (up and down, sideways) and gesture actions, with VLC's defaults and gestures (Settings → General → Mouse and trackpad)
 - [x] Media keys and the system's player controls on macOS (Now Playing) and Windows (media flyout), with title, artist and cover, also in the background
 - [ ] The same on Linux (MPRIS)
 - [ ] Web interface and remote control

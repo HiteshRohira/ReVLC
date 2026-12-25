@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::natural_cmp;
 use crate::playlist::{Item, title_for};
-use crate::playlist_file::file_uri;
+use crate::playlist_file::{file_uri, file_uri_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,7 +142,22 @@ fn disc_name(path: &Path) -> String {
     } else {
         path
     };
-    p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| title_for(&p.to_string_lossy()))
+    // Only an image has an extension: a folder can be called "Vol. 2".
+    let image = p.extension().is_some_and(|e| ["iso", "img", "udf"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let name = if image { p.file_stem() } else { p.file_name() };
+    name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| title_for(&p.to_string_lossy()))
+}
+
+/// The name of the disc at an address like "dvd:///Films/Heat/VIDEO_TS", as
+/// [`items`] gives it; `None` if it isn't a disc's. libVLC reports the
+/// address as the title of a disc that has none.
+pub fn name_of(address: &str) -> Option<String> {
+    let (scheme, path) = address.split_once("://")?;
+    if !["dvd", "dvdsimple", "bluray", "cdda"].contains(&scheme) {
+        return None;
+    }
+    let path = file_uri_path(&format!("file://{}", path.split('#').next()?))?;
+    Some(disc_name(Path::new(&path))).filter(|n| !n.is_empty())
 }
 
 /// Playlist items for the disc at `path` (a mounted volume, a folder or a
@@ -204,6 +219,12 @@ mod tests {
         let items = items(DiscKind::Dvd, &dvd.to_string_lossy(), true).unwrap();
         assert!(items[0].uri.starts_with("dvd:///") && items[0].uri.ends_with("/MY%20MOVIE"));
         assert_eq!(items[0].title, "MY MOVIE");
+        // The same from its address, whichever folder was opened.
+        assert_eq!(name_of(&items[0].uri).as_deref(), Some("MY MOVIE"));
+        assert_eq!(title_for(&format!("{}/VIDEO_TS", items[0].uri)), "MY MOVIE");
+        assert_eq!(name_of("bluray:///Films/Heat%20Vol.%202/BDMV").as_deref(), Some("Heat Vol. 2"));
+        assert_eq!(name_of("dvd:///Films/HEAT.ISO").as_deref(), Some("HEAT"));
+        assert_eq!(name_of("https://example.com/VIDEO_TS"), None);
         let tracks = super::items(DiscKind::Cd, &cd.to_string_lossy(), true).unwrap();
         assert_eq!(tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["2 Audio Track.aiff", "10 Audio Track.aiff"]);
     }
