@@ -76,9 +76,29 @@
     untrack(() => (player.scrubShown = shown));
     return () => untrack(() => (player.scrubShown = null));
   });
-  // Have the frames under the pointer made next.
+  // Which frames can be on screen, so that others arriving change nothing here.
   $effect(() => {
-    if (hoverK !== null && !player.scrub?.ready.has(hoverK)) untrack(() => player.focusScrub(hoverK - 1, hoverK + 1));
+    const scrub = player.scrub;
+    const spot = fineOpen ? position : (drag ?? hover);
+    if (!scrub || spot === null || length <= 0) return player.watchScrub(-1, -1);
+    const at = Math.round(spot / scrub.step);
+    const reach = Math.max(1, Math.round(length / 120 / scrub.step));
+    player.watchScrub(Math.min(at - reach, fineFrames[0]?.k ?? at), Math.max(at + reach, fineFrames.at(-1)?.k ?? at));
+  });
+
+  // Have the frames under the pointer made next, without re-sending for the same hovered slot.
+  let lastFocused: { run: number; k: number } | null = null;
+  $effect(() => {
+    const s = player.scrub;
+    if (!s || hoverK === null) {
+      lastFocused = null;
+      return;
+    }
+    if (lastFocused?.run === s.run && lastFocused.k === hoverK) return;
+    if (!untrack(() => s.ready.has(hoverK))) {
+      lastFocused = { run: s.run, k: hoverK };
+      untrack(() => player.focusScrub(hoverK - 1, hoverK + 1));
+    }
   });
 
   // Dragging up off the bar opens a strip of close-up frames, like YouTube's
