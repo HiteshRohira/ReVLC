@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::Manager;
 
 use crate::convert::files;
 use crate::engine::{Recording, State};
@@ -46,7 +45,7 @@ pub fn wait_saved(at_most: Duration) {
 /// Starts recording, or ends the recording there is.
 #[tauri::command]
 pub async fn record_toggle(app: tauri::AppHandle, player: Player) -> Res {
-    let videos = app.path().video_dir().or_else(|_| app.path().home_dir()).map_err(|e| e.to_string())?;
+    let videos = files::videos(&app)?;
     let session = player.core()?.clone();
     off_main(player, move |core| {
         if core.recorder.is_on() {

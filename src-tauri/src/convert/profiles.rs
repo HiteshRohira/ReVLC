@@ -363,7 +363,9 @@ impl Profile {
                         x264 = x264.number("crf", video.quality);
                     }
                     if live {
-                        x264 = x264.word("preset", "veryfast");
+                        // A picture can only start at a keyframe, and x264's
+                        // default is up to 250 frames for who joins to wait.
+                        x264 = x264.word("preset", "veryfast").number("keyint", 50);
                     }
                     if video.baseline { x264.word("profile", "baseline") } else { x264 }
                 }),
