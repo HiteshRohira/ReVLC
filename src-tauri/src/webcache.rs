@@ -13,6 +13,10 @@
 //! it lacks with range requests over kept-alive connections and reading
 //! ahead of the playhead. How much it keeps grows with the file's size.
 //! A server that doesn't answer range requests is passed through as is.
+//!
+//! Audio files aren't cached, but [`follow`] looks up where their address
+//! leads: libVLC gives up after five redirects, and podcasts often go
+//! through more (one per company counting the downloads).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -73,10 +77,27 @@ const VIDEO_EXTS: &[&str] = &[
     "mkv", "mk3d", "webm", "mp4", "m4v", "mov", "avi", "wmv", "asf", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "3gp",
 ];
 
+/// File types podcasts come in. A radio station's address can end the same
+/// way, so these are only ever redirected, never read here.
+const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav"];
+
 /// The address libVLC should play `uri` from: the cache's, for a video file
 /// on the web; `None` to play it directly.
 pub fn wrap(uri: &str) -> Option<String> {
-    if !ENABLED.load(Ordering::Relaxed) || VLC_HTTP_ARGS.load(Ordering::Relaxed) || !crate::container::source::is_http(uri) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    local_address(uri, VIDEO_EXTS, false)
+}
+
+/// For an audio file on the web, a local address that sends libVLC straight
+/// to where `uri`'s redirects end. Nothing is fetched until libVLC asks.
+pub fn follow(uri: &str) -> Option<String> {
+    local_address(uri, AUDIO_EXTS, true)
+}
+
+fn local_address(uri: &str, exts: &[&str], follow: bool) -> Option<String> {
+    if VLC_HTTP_ARGS.load(Ordering::Relaxed) || !crate::container::source::is_http(uri) {
         return None;
     }
     let path = uri.split(['?', '#']).next()?;
@@ -87,7 +108,7 @@ pub fn wrap(uri: &str) -> Option<String> {
     }
     let name = after_host.rsplit('/').next().filter(|n| !n.is_empty())?;
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    if !VIDEO_EXTS.contains(&ext.as_str()) {
+    if !exts.contains(&ext.as_str()) {
         return None;
     }
     let server = server()?;
@@ -105,7 +126,7 @@ pub fn wrap(uri: &str) -> Option<String> {
                 sources.remove(&oldest);
             }
             let id = server.next_id.fetch_add(1, Ordering::Relaxed);
-            sources.insert(id, Arc::new(Remote::new(uri)));
+            sources.insert(id, Arc::new(Remote { follow, ..Remote::new(uri) }));
             id
         }
     };
@@ -119,7 +140,7 @@ pub fn wrap(uri: &str) -> Option<String> {
     Some(format!("{}{id}/{name}", server.prefix()))
 }
 
-/// The web address behind one of [`wrap`]'s, for showing to the user.
+/// The web address behind one of [`wrap`]'s or [`follow`]'s, for showing to the user.
 pub fn original(location: &str) -> Option<String> {
     let server = SERVER.get()?.as_ref()?;
     let id: u64 = location.strip_prefix(&server.prefix())?.split('/').next()?.parse().ok()?;
@@ -191,6 +212,8 @@ struct Store {
 /// One video on the web and the blocks of it kept so far.
 struct Remote {
     url: String,
+    /// Only its redirects are followed here (see [`follow`]).
+    follow: bool,
     /// Where `url` redirects to, once known: later requests skip the redirect.
     resolved: Mutex<Option<String>>,
     /// `None` until the first block arrives; then the file's size, or
@@ -217,6 +240,7 @@ impl Remote {
     fn new(url: &str) -> Self {
         Self {
             url: url.to_string(),
+            follow: false,
             resolved: Mutex::default(),
             info: Mutex::default(),
             store: Mutex::default(),
@@ -519,6 +543,9 @@ fn serve(stream: TcpStream) {
         let _ = out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
+    if remote.follow {
+        return send_on(&mut out, &remote.url);
+    }
     match remote.info() {
         Ok(info) => serve_cached(&mut out, &remote, &info, &req),
         Err(_) => pass_through(&mut out, &remote.url, &req),
@@ -577,6 +604,16 @@ fn serve_cached(out: &mut TcpStream, remote: &Arc<Remote>, info: &Info, req: &Re
         }
         pos = index * BLOCK + to as u64;
     }
+}
+
+/// Sends libVLC on to where `url` ends up. Asked anew each time, since such
+/// addresses expire; and on a failure libVLC gets `url` itself, to report it.
+fn send_on(out: &mut TcpStream, url: &str) {
+    // Not a HEAD request: some of the counting services refuse those. The
+    // answer is dropped once its headers are here.
+    let landed = client().ok().and_then(|c| c.get(url).timeout(Duration::from_secs(15)).send().ok()).filter(|r| r.status().is_success()).map(|r| r.url().to_string());
+    let to = landed.as_deref().unwrap_or(url);
+    let _ = write!(out, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
 
 /// For a server without range requests: hands its answer over unchanged.
@@ -767,6 +804,46 @@ mod tests {
         let (head, body) = get(&local, Some(&format!("bytes={at}-{}", at + 99)));
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert_eq!(body, &data[at..at + 100]);
+    }
+
+    #[test]
+    fn audio_is_sent_on_to_where_its_redirects_end() {
+        // `/7/a.mp3` redirects to `/6/a.mp3` and so on; `/0/a.mp3` is the file.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    header.clear();
+                }
+                let left: u32 = first.split('/').nth(1).unwrap().parse().unwrap();
+                let head = match left {
+                    0 => "200 OK\r\n".to_string(),
+                    9 => "404 Not Found\r\n".to_string(),
+                    n => format!("302 Found\r\nLocation: /{}/a.mp3\r\n", n - 1),
+                };
+                let _ = write!(stream, "HTTP/1.1 {head}Content-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let url = format!("http://{addr}/7/a.mp3?from=feed");
+        assert_eq!(wrap(&url), None);
+        let local = follow(&url).unwrap();
+        assert_eq!(original(&local), Some(url));
+        let (head, _) = get(&local, Some("bytes=0-"));
+        assert!(head.starts_with("HTTP/1.1 302") && head.contains(&format!("Location: http://{addr}/0/a.mp3\r\n")), "{head}");
+
+        // One that can't be had goes to libVLC as it is.
+        let gone = format!("http://{addr}/9/a.mp3");
+        let (head, _) = get(&follow(&gone).unwrap(), None);
+        assert!(head.contains(&format!("Location: {gone}\r\n")), "{head}");
+
+        assert!(follow("https://example.com/a.mkv").is_none());
+        assert!(follow("https://me:secret@example.com/a.mp3").is_none());
+        assert!(follow(r"C:\music\a.mp3").is_none());
     }
 
     #[test]
