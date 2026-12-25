@@ -765,8 +765,11 @@ fn vlc_it_remuxes() {
 #[test]
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_records_until_a_seek_and_the_end() {
-    let (player, _frames) = video_player();
-    let source = media("record.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-t", "30", "-c:v", "mpeg4", "-g", "12", "-q:v", "3"]);
+    // Only what plays is recorded, so the sound goes to a file, not nowhere.
+    let sound = format!("--audiofile-file={}", work().join("record.wav").display());
+    let player = load(&["--no-videotoolbox", "--aout=afile", &sound, "--audiofile-wav"][usize::from(!cfg!(target_os = "macos"))..]);
+    player.set_gtk_surface(Frames::default());
+    let source = media("record-sound.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=440", "-t", "30", "-c:v", "mpeg4", "-g", "12", "-q:v", "3", "-c:a", "aac"]);
     let dir = odd_folder("record");
     let files = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
     play(&player, &source);
@@ -781,7 +784,7 @@ fn vlc_it_records_until_a_seek_and_the_end() {
     assert_eq!(made.len(), 1, "{made:?}");
     decodes(&made[0]);
     let (length, tracks) = kinds(&player, &made[0]);
-    assert!((1500..=4500).contains(&length) && tracks.len() == 1, "{length} ms, {tracks:?}");
+    assert!((1500..=4500).contains(&length) && tracks.len() == 2, "{length} ms, {tracks:?}");
     // Again, to the end of the video.
     let recording = player.record_start(&dir).unwrap();
     assert!(recording.over(Duration::from_secs(15)));
