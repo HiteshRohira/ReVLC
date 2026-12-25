@@ -175,6 +175,11 @@ const folders: Record<string, Json[]> = {
   "ftp://nas.local/films": [{ uri: "ftp://nas.local/films/Trailer.mp4", name: "Trailer.mp4", dir: false }],
 };
 
+const subtitles = (fileId: number, language: string, release: string, more: Json = {}): Json => ({
+  fileId, language, release, title: "Big Buck Bunny (2008)", downloads: 22_643, rating: 0, hashMatch: false, hearingImpaired: false, trusted: false, machine: false, foreignParts: false, ...more,
+});
+/** What OpenSubtitles has, and who's signed in to it. */
+let subtitleAccount: Json = { user: null, lastUser: null, ownKey: false, builtIn: params.get("key") !== "none", place: "ReVLC's data folder", keepsPassword: false };
 const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
 const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
 const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
@@ -196,7 +201,7 @@ const calls: { cmd: string; args: unknown }[] = [];
 /** Commands the mock doesn't know: a test fails on any. */
 const unknown: string[] = [];
 /** Commands made to fail, by name, with the error text. */
-const failing: Record<string, string> = {};
+const failing: Record<string, unknown> = {};
 /** Delays for a command's next replies, in ms, used up in call order: for
  *  answers that arrive late or out of order. */
 const delays: Record<string, number[]> = {};
@@ -302,6 +307,25 @@ const handlers: Record<string, (args: Json) => unknown> = {
     favorites = [...favorites.filter((f) => f.id !== s.id), ...(a.on ? [s] : [])];
     return favorites;
   },
+  subtitle_search_start: () => ({
+    uri: VIDEO, title: "Big Buck Bunny", season: null, episode: null, languages: ["en"], allLanguages: [["en", "English"], ["fr", "French"], ["de", "German"]],
+    exact: true, account: subtitleAccount,
+  }),
+  subtitle_search: (a) => {
+    const q = a.query as { exact: boolean; title: string; languages: string[]; page: number };
+    if (q.exact) return { items: [subtitles(1, "en", "Big.Buck.Bunny.1080p", { hashMatch: true, trusted: true, hearingImpaired: true, rating: 8.3 })], pages: 1, exact: true };
+    if (!q.title.toLowerCase().includes("bunny")) return { items: [], pages: 0, exact: false };
+    const all = [subtitles(2, "en", "big_buck_bunny"), subtitles(3, "fr", "Le gros lapin", { machine: true })].filter((i) => q.languages.includes(i.language as string));
+    return { items: q.page > 1 ? [...all, subtitles(4, "en", "Another page")] : all, pages: 2, exact: false };
+  },
+  subtitle_download: () => ({ name: "Big Buck Bunny.en.srt", besideVideo: true, loaded: true, already: false, remaining: 4 }),
+  subtitle_account: () => subtitleAccount,
+  subtitle_sign_in: (a) => {
+    if (a.password !== "secret") throw { kind: "login", text: "Wrong user name or password" };
+    return (subtitleAccount = { ...subtitleAccount, user: a.user });
+  },
+  subtitle_sign_out: () => (subtitleAccount = { ...subtitleAccount, user: null }),
+  subtitle_set_key: (a) => (subtitleAccount = { ...subtitleAccount, ownKey: a.key !== "" }),
   advanced_options: () => ({ options: advancedOptions, ...advanced }),
   advanced_set: (a) => {
     const { [a.name as string]: _, ...rest } = advanced.values;
@@ -419,7 +443,7 @@ const NO_ANSWER = new Set([
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
-  "set_subtitle_track", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
+  "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
   "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
@@ -449,7 +473,7 @@ declare global {
     __mock: {
       calls: typeof calls;
       unknown: string[];
-      failing: Record<string, string>;
+      failing: Record<string, unknown>;
       delays: Record<string, number[]>;
       maxInFlight: Record<string, number>;
       windowTitle(): string;

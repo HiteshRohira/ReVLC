@@ -54,6 +54,8 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
       - name: Build the Mint / Ubuntu package
+        env:
+          REVLC_OPENSUBTITLES_KEY: ${{ secrets.REVLC_OPENSUBTITLES_KEY }}
         run: bash scripts/build-linux.sh
       - name: Collect package and checksum
         run: |

@@ -339,6 +339,10 @@
         {#if v.subAutodetect}<Row label="Match">{@render choice("subAutodetectFuzzy", FUZZY)}</Row>{/if}
         <Row label="Text encoding" help="For text subtitle files that show garbled characters.">{@render choice("subEncoding", ENCODINGS.map((e) => [e, e || "Automatic"]))}</Row>
       </div>
+      <h3>Find subtitles online</h3>
+      <div class="group">
+        {#await import("./SubtitleAccount.svelte") then { default: SubtitleAccount }}<SubtitleAccount />{/await}
+      </div>
       <h3>Appearance</h3>
       <div class="group">
         <Row label="Font">{@render choice("font", (info.fonts.length ? info.fonts : [v.font]).map((f) => [f, f]))}</Row>

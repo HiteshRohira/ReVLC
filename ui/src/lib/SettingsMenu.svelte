@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Repeat, Rows3, Save, Settings2, SlidersVertical, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, X } from "@lucide/svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import { effectiveBindings, formatBinding } from "./actions";
@@ -176,6 +176,7 @@
       {/each}
     </div>
     <button class="it" onclick={loadSubtitle}><FileUp size={18} /><span class="lab">Add from file…</span></button>
+    <button class="it" onclick={() => { ui.dialog = "subtitles"; onclose(); }}><Search size={18} /><span class="lab">Find online…</span><em>{key("findSubtitles")}</em></button>
     {#if t.teletext}
       <hr />
       <button class="it" role="menuitemcheckbox" aria-checked={t.teletextOn} onclick={() => player.setTeletext(t.teletextOn ? 0 : 100)}>

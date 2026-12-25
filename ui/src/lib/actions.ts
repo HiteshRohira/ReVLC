@@ -31,7 +31,7 @@ export const REPEATABLE = new Set([
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
-export const NEEDS_ROOM = new Set(["convert", "conversions", "stream", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
+export const NEEDS_ROOM = new Set(["convert", "conversions", "stream", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "findSubtitles", "help"]);
 
 function cycle<T>(list: T[], current: T): T {
   return list[(list.indexOf(current) + 1) % list.length];
@@ -111,6 +111,10 @@ export const ACTIONS: Action[] = [
       const file = await openDialog({ multiple: false, title: "Add subtitles", filters: [{ name: "Subtitles", extensions: SUBTITLE_EXTENSIONS }] });
       if (typeof file === "string") player.addSubtitle(file);
     },
+  },
+  {
+    id: "findSubtitles", label: "Find subtitles online…", group: "Subtitles", keys: "Shift+V",
+    run: () => { if (player.active) ui.dialog = "subtitles"; else player.notify("info", "Nothing is playing"); },
   },
   { id: "subtitleDelayUp", label: "Increase subtitle delay", group: "Subtitles", keys: "H", run: () => player.setSubtitleDelay(s().subtitleDelay + 50) },
   { id: "subtitleDelayDown", label: "Decrease subtitle delay", group: "Subtitles", keys: "G", run: () => player.setSubtitleDelay(s().subtitleDelay - 50) },
