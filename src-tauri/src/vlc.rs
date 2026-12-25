@@ -7,7 +7,7 @@ use std::ffi::{CStr, CString, c_char, c_float, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -567,6 +567,9 @@ pub struct VlcEngine {
     buffering: Arc<AtomicU32>,
     /// Another file plays along with this one (":input-slave").
     along: AtomicBool,
+    /// This one's title, once it's been read by itself: libVLC reports the
+    /// other file's for both.
+    title_alone: Mutex<Arc<OnceLock<String>>>,
     /// Bumped whenever this player gets new media, and sent with each event,
     /// so a late event from the previous media can be told apart. Bumped once
     /// the previous media has stopped: libVLC sends events from the input's
@@ -730,6 +733,7 @@ impl VlcEngine {
                 chains: Mutex::new(["video-filter", "audio-filter"].map(|o| (o, SetChain { own: String::new(), full: options::with_base_chain(o, "") })).into()),
                 buffering: Arc::default(),
                 along: AtomicBool::new(false),
+                title_alone: Mutex::default(),
                 generation: Arc::default(),
                 subscription: AtomicPtr::new(std::ptr::null_mut()),
                 start_volume: AtomicI32::new(-1),
@@ -1099,7 +1103,10 @@ impl VlcEngine {
     /// after the others, so they win.
     pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
         self.buffering.store(0, Ordering::Relaxed);
-        self.along.store(user_options.iter().any(|o| o.starts_with(":input-slave=")), Ordering::Relaxed);
+        let along = user_options.iter().any(|o| o.starts_with(":input-slave="));
+        self.along.store(along, Ordering::Relaxed);
+        let title = Arc::new(OnceLock::new());
+        *self.title_alone.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
         // A video file on the web plays through the local cache, unless its
         // options set HTTP details (a referrer, say) only libVLC would send.
         let plain = options.iter().chain(user_options).all(|o| !crate::webcache::is_http_option(o));
@@ -1138,6 +1145,14 @@ impl VlcEngine {
             if result != 0 {
                 return Err(format!("could not play {uri}: {}", errmsg(&self.api)));
             }
+        }
+        if along && !uri.contains("://") {
+            let (instance, path) = (self.instance.clone(), uri.to_string());
+            std::thread::spawn(move || {
+                if let Some(t) = instance.parse(&path, 5000).ok().and_then(|meta| meta.title) {
+                    let _ = title.set(t);
+                }
+            });
         }
         Ok(())
     }
@@ -1533,6 +1548,9 @@ impl VlcEngine {
         unsafe { (self.api.libvlc_media_player_navigate)(self.mp, action as c_uint) }
     }
 
+}
+
+impl Instance {
     /// Reads a local file's tags, embedded artwork and duration. Blocks for
     /// up to `timeout_ms`; doesn't touch playback.
     pub fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
@@ -1611,9 +1629,14 @@ impl VlcEngine {
             result
         }
     }
+}
 
+impl VlcEngine {
     /// The title reported by the current media (e.g. a stream's title).
     pub fn media_title(&self) -> Option<String> {
+        if self.along.load(Ordering::Relaxed) {
+            return self.title_alone.lock().unwrap_or_else(|e| e.into_inner()).get().cloned();
+        }
         unsafe {
             let media = (self.api.libvlc_media_player_get_media)(self.mp);
             if media.is_null() {
@@ -3090,7 +3113,7 @@ impl Engine for VlcEngine {
     }
 
     fn parse(&self, path: &str, timeout_ms: i32) -> Result<MediaMeta, String> {
-        VlcEngine::parse(self, path, timeout_ms)
+        Instance::parse(self, path, timeout_ms)
     }
 
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
