@@ -63,6 +63,24 @@ const effects: Json = {
   filters: {},
 };
 let settings: Json = { ...settingsDefaults };
+/** A few of libVLC's options, one of each kind of place and value. */
+const advancedOption = (name: string, label: string, kind: string, value: unknown, more: Json = {}): Json => ({
+  name, label, kind, default: value, module: "core", moduleName: "core", category: 4, subcategory: 401, help: `Help for ${label}.`,
+  min: null, max: null, choices: [], rule: { is: "editable" }, commandLine: false, ...more,
+});
+const advancedOptions = [
+  advancedOption("gain", "Audio gain", "float", 1, { category: 2, subcategory: 201, min: 0, max: 8 }),
+  advancedOption("audio-filter", "Audio filters", "modules", "", { category: 2, subcategory: 203, choices: [["compressor", "Dynamic range compressor"], ["karaoke", "Simple Karaoke filter"]] }),
+  advancedOption("compressor-ratio", "Ratio", "float", 4, { category: 2, subcategory: 203, module: "compressor", moduleName: "Compressor", min: 1, max: 20 }),
+  advancedOption("http-reconnect", "Auto re-connect", "bool", false, { subcategory: 402, module: "http", moduleName: "HTTP(S)" }),
+  advancedOption("ftp-pwd", "FTP password", "password", "anonymous@example.com", { subcategory: 402, module: "ftp", moduleName: "FTP" }),
+  advancedOption("clock-synchro", "Clock synchronisation", "int", -1, { choices: [[-1, "Default"], [0, "Disable"], [1, "Enable"]] }),
+  advancedOption("network-caching", "Network caching (ms)", "int", 1000, { rule: { is: "elsewhere", why: "input" } }),
+  advancedOption("vout", "Video output module", "module", "", { category: 3, subcategory: 302, rule: { is: "fixed", why: "It would take the picture out of ReVLC's window" } }),
+  // Enough for the list to be drawn a screen at a time.
+  ...Array.from({ length: 200 }, (_, i) => advancedOption(`x264-${i}`, `Encoder option ${i}`, "int", i, { category: 5, subcategory: 501 })),
+];
+let advanced = { values: {} as Json, suspended: false, restart: false, reopen: false };
 /** What's remembered for the video playing. */
 let kept: Json = { available: playing, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null };
 const history = [
@@ -266,6 +284,16 @@ const handlers: Record<string, (args: Json) => unknown> = {
     favorites = [...favorites.filter((f) => f.id !== s.id), ...(a.on ? [s] : [])];
     return favorites;
   },
+  advanced_options: () => ({ options: advancedOptions, ...advanced }),
+  advanced_set: (a) => {
+    const { [a.name as string]: _, ...rest } = advanced.values;
+    const o = advancedOptions.find((o) => o.name === a.name)!;
+    const value = typeof a.value === "number" ? Math.min((o.max as number | null) ?? Infinity, a.value) : a.value;
+    return (advanced = { ...advanced, values: value === null || value === o.default ? rest : { ...rest, [a.name as string]: value }, restart: true, reopen: true });
+  },
+  advanced_reset: () => (advanced = { ...advanced, values: {}, suspended: false, restart: false }),
+  advanced_reopen: () => (advanced = { ...advanced, reopen: false }),
+  advanced_resume: () => (advanced = { ...advanced, suspended: false }),
   keep_video_settings: (a) => {
     kept = { ...kept, on: a.on, volume: a.volume, options: a.options };
     void push("player://kept", kept);
@@ -334,7 +362,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
+  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "hide_cursor",
   "library_remove", "mini_enter", "mini_exit", "mini_fit", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",

@@ -7,6 +7,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod advanced;
 mod bookmarks;
 mod capture;
 mod cli;
@@ -689,6 +690,7 @@ impl Session {
                 Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
+            advanced::opened(&self.label);
             self.kept_reopened();
             if self.engine.open(&item.uri, &item.options, item.trusted, &self.user_options(&item)).is_ok() {
                 for uri in self.subtitles().iter() {
@@ -1058,6 +1060,7 @@ impl Session {
         self.emit_playlist();
         self.emit_bookmarks();
         self.subtitles().clear();
+        advanced::opened(&self.label);
         let result = self.engine.open(uri, &item.options, item.trusted, &user_options);
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
@@ -1108,6 +1111,7 @@ impl Session {
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
         self.engine.stop();
+        advanced::closed(&self.label);
         self.kept_end();
         self.thumbs.wake.notify_all();
         self.emit_state();
@@ -1210,17 +1214,23 @@ impl Session {
         if let Some(aside) = damaged {
             self.notice("error", format!("Your history couldn't be read, so it starts empty. The old file is kept at {}", aside.display()));
         }
+        // Restarted from Settings: what was playing then, not the command line's.
+        let was = (self.label == roster::MAIN).then(advanced::take_reopen).flatten();
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             self.ready.store(true, Ordering::Release);
             // Busy while its files go from waiting to playing, too.
-            if !pending.items.is_empty() {
+            if !pending.items.is_empty() || was.is_some() {
                 self.claimed.store(true, Ordering::Release);
             }
             std::mem::take(&mut *pending)
         };
-        let waited = !pending.items.is_empty();
-        if let Err(e) = self.add_with_subtitles(pending.items, pending.subtitles, true) {
+        let waited = !pending.items.is_empty() || was.is_some();
+        let result = match was {
+            Some(was) => self.reopen(was),
+            None => self.add_with_subtitles(pending.items, pending.subtitles, true),
+        };
+        if let Err(e) = result {
             self.notice("error", e);
         }
         if waited {
@@ -2158,6 +2168,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             SubitemExpansion::None if (current(EventKind::EndReached) || current(EventKind::Error)) && over != Some(generation) => {
                 over = Some(generation);
+                advanced::closed(&core.label);
                 let did_play = played == Some(generation);
                 if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
@@ -4393,6 +4404,9 @@ fn open_player_as(
     };
     #[cfg(windows)]
     quiet_webview(&window);
+    if label == roster::MAIN {
+        advanced::restore_window(app);
+    }
     // Files passed on the command line; they wait until the video view exists.
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
@@ -4852,7 +4866,7 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
             sp_stores.end();
 
             let sp_vlc = perf::Span::start("preload_vlc");
-            let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+            let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
             let settings = match &engine {
                 Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
                 Err(_) => settings,
@@ -5102,6 +5116,7 @@ fn start_macos_direct_playback(
     let pump = session.clone();
     thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
 
+    advanced::restore_window(app.handle());
     if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
         session.notice("error", e);
     }
@@ -5110,6 +5125,9 @@ fn start_macos_direct_playback(
     }
     if !shared.engine.rejected_args().is_empty() {
         session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+    }
+    if let Some(text) = advanced::take_notice() {
+        session.notice("error", text);
     }
     let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
     if let Some(d) = &p.settings_damaged {
@@ -5305,7 +5323,7 @@ fn setup(
         updater::start(app.handle());
         let languages = preferred_languages();
         let sp_vlc = perf::Span::start("setup_vlc_load");
-        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
         let settings = match &engine {
             Ok(vlc) => carry_over_audio_device(vlc, settings, &data_dir),
@@ -5415,6 +5433,7 @@ fn setup(
         let pump = session.clone();
         thread::Builder::new().name(format!("vlc-events-{label}")).spawn(move || pump_events(pump, rx))?;
         session.engine.set_hwnd(video_hwnd);
+        advanced::restore_window(app.handle());
         if let Err(e) = session.add_with_options(launch.files, true, &launch.media_options) {
             session.notice("error", e);
         }
@@ -5433,6 +5452,9 @@ fn setup(
         }
         if !shared.engine.rejected_args().is_empty() {
             session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        }
+        if let Some(text) = advanced::take_notice() {
+            session.notice("error", text);
         }
         let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
         if let Some(d) = &settings_damaged {
@@ -5550,7 +5572,7 @@ fn setup(
             (settings, settings_damaged, history, args, cli, startup_volume)
         };
         let sp_vlc = perf::Span::start("setup_vlc_load");
-        let engine = VlcEngine::load_with_settings(resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
+        let engine = advanced::load_engine(&data_dir, resource_dir.as_deref(), &args, &cli.vlc_args, &settings, &languages);
         sp_vlc.end();
         let sp_audio = perf::Span::start("setup_audio_device_carryover");
         let settings = match &engine {
@@ -5659,6 +5681,9 @@ fn setup(
     }
     if !shared.engine.rejected_args().is_empty() {
         session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+    }
+    if let Some(text) = advanced::take_notice() {
+        session.notice("error", text);
     }
     // Files that couldn't be read were moved aside; say so, like the history's.
     let kept = |d: &store::Damaged| d.aside.as_ref().map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
@@ -6024,6 +6049,12 @@ pub fn run() {
             radio_favorites,
             radio_favorite,
             radio_play,
+            advanced::advanced_options,
+            advanced::advanced_set,
+            advanced::advanced_reset,
+            advanced::advanced_resume,
+            advanced::advanced_reopen,
+            advanced::advanced_restart,
             mini_player::mini_enter,
             mini_player::mini_exit,
             mini_player::mini_fit,
@@ -6098,6 +6129,7 @@ pub fn run() {
                 shared.flush_volume();
             }
             telemetry::flush_on_exit();
+            advanced::started_well();
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
         #[cfg(target_os = "macos")]
@@ -6367,6 +6399,32 @@ mod tests {
         session.add(vec![uri.clone()], true).unwrap();
         mock.time.store(ms, Ordering::Release);
         (session, mock, uri)
+    }
+
+    #[test]
+    fn a_restart_goes_back_to_what_was_playing() {
+        let (shared, _, _, dir) = test_shared("reopen");
+        shared.settings().resume = Resume::Never;
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
+        session.add(vec![dir.join("next.mp4").to_string_lossy().into_owned()], false).unwrap();
+        session.playlist().items[0].options = vec![":from-a-playlist".into()];
+        session.playlist().items[0].user_options = vec![":start-time=30".into()];
+        let queue = session.playlist().items.clone();
+        session.engine.set_pause(true);
+        let was = advanced::Reopen::of(&session, None);
+        // As it is read back after the restart.
+        let was: advanced::Reopen = serde_json::from_value(serde_json::to_value(was).unwrap()).unwrap();
+        session.stop();
+        let idle = advanced::Reopen::of(&session, None);
+
+        let after = test_window(&shared, mock.clone());
+        after.reopen(idle).unwrap();
+        assert_eq!(after.current_uri(), None, "nothing was playing");
+        after.reopen(was).unwrap();
+        assert_eq!((after.current_uri(), after.playlist().items.clone()), (Some(film), queue));
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused"]);
+        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
