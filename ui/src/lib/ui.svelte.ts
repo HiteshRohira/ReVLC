@@ -25,3 +25,7 @@ export const ui = $state({
   /** Goes up when Podcasts is picked in the sidebar while it's on show: back to its list. */
   podcastsPicked: 0,
 });
+
+/** Whether a key isn't a dialog's own: Settings or the shortcut list is over
+ *  it, or Escape has just closed one of those. */
+export const covered = (e: KeyboardEvent) => e.defaultPrevented || ui.settingsOpen || ui.helpOpen;

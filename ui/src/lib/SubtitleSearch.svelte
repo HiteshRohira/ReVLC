@@ -16,16 +16,19 @@
     /** Downloads left today, as of the last one. */
     remaining: null as number | null,
   });
+  /** The newest search: an answer to an older one, or to one from before the
+   *  window was closed, is dropped. */
+  let request = 0;
 </script>
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { BadgeCheck, Check, Download, Ear, Languages, Search, X } from "@lucide/svelte";
   import Select from "./Select.svelte";
   import SubtitleForm from "./SubtitleForm.svelte";
   import { player } from "./player.svelte";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
   import { hasKey, problem, type Account, type Added, type Problem, type Results } from "./opensubtitles";
 
   let loading = $state<"search" | "more" | null>(null);
@@ -35,8 +38,8 @@
   /** Signing in, or replacing a key of the user's that was turned down. */
   let form = $state<"login" | "key" | null>(null);
   let another = $state("");
-  /** The newest search: an answer to an older one is dropped. */
-  let request = 0;
+  /** Closed: what's still on its way isn't for the next window's results. */
+  let closed = false;
 
   const names = $derived(new Map(at.start?.allLanguages ?? []));
   const languages = $derived(at.languages ?? []);
@@ -54,11 +57,16 @@
     const before = document.activeElement as HTMLElement | null;
     closeButton.focus();
     void open();
-    return () => before?.focus();
+    return () => {
+      closed = true;
+      request++;
+      before?.focus();
+    };
   });
 
   // Escape closes; Tab stays inside the dialog, not on the player behind it.
   function onKey(e: KeyboardEvent) {
+    if (covered(e)) return;
     if (e.key === "Escape") return close();
     if (e.key !== "Tab") return;
     const stops = [...dialog.querySelectorAll<HTMLElement>("button, input")].filter((el) => !el.matches(":disabled"));
@@ -80,7 +88,9 @@
   async function open() {
     try {
       const start = await invoke<Start>("subtitle_search_start");
+      if (closed) return;
       const same = at.start?.uri === start.uri;
+      if (at.start?.account.user !== start.account.user) at.remaining = null;
       at.start = start;
       at.languages ??= start.languages;
       if (!same) {
@@ -135,29 +145,41 @@
     if (adding !== null || !at.start) return;
     adding = item.fileId;
     failed = null;
+    const { uri, account } = at.start;
     try {
-      const added = await invoke<Added>("subtitle_download", { uri: at.start.uri, fileId: item.fileId, language: item.language });
-      if (!at.added.includes(item.fileId)) at.added = [...at.added, item.fileId];
-      at.remaining = added.remaining;
+      const added = await invoke<Added>("subtitle_download", { uri, fileId: item.fileId, language: item.language });
+      // Meanwhile the window may have been closed, and opened for another
+      // video or after signing in as someone else.
+      if (at.start.uri === uri && !at.added.includes(item.fileId)) at.added = [...at.added, item.fileId];
+      if (at.start.account.user === account.user) at.remaining = added.remaining;
       const where = added.besideVideo ? "" : ", kept in ReVLC's data folder";
       player.notify("info", added.already ? "You already have these: pick them in the Subtitles menu" : added.loaded ? `Subtitles added${where}` : `Saved as ${added.name} for the video you searched for`);
-      if (ui.dialog === "subtitles") close();
+      if (!closed) close();
     } catch (e) {
-      fail(e);
+      // Asked for, so it's said even with the window closed.
+      if (closed) player.notify("error", problem(e).text);
+      else fail(e);
     } finally {
       adding = null;
     }
   }
 
-  function changed(account: Account) {
+  async function changed(account: Account) {
+    if (closed) return;
     const newKey = !ready || form === "key";
     at.start!.account = account;
-    form = null;
+    // It was the other account's.
+    at.remaining = null;
     failed = null;
-    if (newKey) {
-      titleInput?.focus();
-      void search(at.start!.exact);
-    }
+    if (newKey) void search(at.start!.exact);
+    await closeForm();
+  }
+
+  /** Focus was in the form: it goes to the search, not to the page behind. */
+  async function closeForm() {
+    form = null;
+    await tick();
+    titleInput?.focus();
   }
 
   const count = new Intl.NumberFormat();
@@ -199,7 +221,7 @@
         </p>
       {/if}
       {#if form}
-        <SubtitleForm mode={form} account={at.start.account} ondone={changed} oncancel={() => (form = null)} />
+        <SubtitleForm mode={form} account={at.start.account} ondone={changed} oncancel={closeForm} />
       {/if}
 
       <div class="results" aria-busy={loading !== null}>
@@ -267,6 +289,8 @@
     flex-direction: column;
     width: min(680px, calc(100vw - 48px));
     max-height: min(640px, calc(100vh - 80px));
+    /* The results scroll by themselves; all of it does in a short window. */
+    overflow-y: auto;
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--border);

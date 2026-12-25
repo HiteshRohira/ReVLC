@@ -67,9 +67,16 @@ test("problems are explained, and the daily limit offers signing in", async ({ p
   await d.getByRole("textbox", { name: "Password" }).fill("wrong");
   await page.keyboard.press("Enter");
   await expect(d.getByText("Wrong user name or password")).toBeVisible();
+  // In a short window all of it can still be reached.
+  const size = page.viewportSize()!;
+  await page.setViewportSize({ width: size.width, height: 450 });
+  expect(await d.evaluate((el) => el.scrollHeight - el.clientHeight - (el.scrollTo(0, el.scrollHeight), el.scrollTop))).toBeLessThan(1);
+  await expect(d.locator("footer")).toBeInViewport({ ratio: 0.9 });
+  await page.setViewportSize(size);
   await d.getByRole("textbox", { name: "Password" }).fill("secret");
   await page.keyboard.press("Enter");
   await expect(d.locator("footer")).toContainText("me");
+  await expect(d.getByRole("textbox", { name: "Title" })).toBeFocused();
 });
 
 test("a build without an API key asks for one, then searches", async ({ page }) => {
@@ -86,6 +93,7 @@ test("a build without an API key asks for one, then searches", async ({ page }) 
   await d.getByRole("textbox", { name: "API key" }).fill("abc124");
   await d.getByRole("button", { name: "Save key" }).click();
   await expect(d.getByRole("listitem")).toHaveCount(1);
+  await expect(d.getByRole("textbox", { name: "Title" })).toBeFocused();
 });
 
 test("Settings signs in to OpenSubtitles and out again", async ({ page }) => {
@@ -98,4 +106,47 @@ test("Settings signs in to OpenSubtitles and out again", async ({ page }) => {
   await expect(page.getByText("Signed in as me")).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("button", { name: "Sign in…" })).toBeVisible();
+});
+
+test("closing the search drops what was still on its way", async ({ page }) => {
+  await open(page, "playing");
+  await page.evaluate(() => {
+    window.__mock.delays.subtitle_search = [400, 1500];
+    window.__mock.delays.subtitle_download = [400];
+  });
+  const d = dialog(page);
+  await page.keyboard.press("Shift+V");
+  await expect(d.getByText("Searching OpenSubtitles…")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Shift+V");
+  // The first search is answered by now, the second isn't.
+  await page.waitForTimeout(700);
+  await expect(d.getByText("Searching OpenSubtitles…")).toBeVisible();
+  const row = d.getByRole("button", { name: /Big\.Buck\.Bunny\.1080p/ });
+  // A download goes on, but doesn't close the window opened after it.
+  await row.click();
+  await page.keyboard.press("Escape");
+  await expect(d).toBeHidden();
+  await page.keyboard.press("Shift+V");
+  await expect(page.getByText("Subtitles added")).toBeVisible();
+  await expect(row).toContainText("Added");
+});
+
+test("Settings and the shortcut list over the search have the keys to themselves", async ({ page }) => {
+  await open(page, "playing");
+  await page.keyboard.press("Shift+V");
+  const d = dialog(page);
+  await expect(d.getByRole("listitem")).toHaveCount(1);
+  for (const [event, payload, name] of [["ui://open-settings", null, "Settings"], ["menu://action", "help", "Keyboard shortcuts"]] as const) {
+    await page.evaluate(([event, payload]) => window.__mock.emit(event!, payload), [event, payload]);
+    const over = page.getByRole("dialog", { name });
+    await expect(over).toBeVisible();
+    await page.keyboard.press("Tab");
+    expect(await d.evaluate((el) => el.contains(document.activeElement))).toBe(false);
+    await page.keyboard.press("Escape");
+    await expect(over).toBeHidden();
+    await expect(d).toBeVisible();
+  }
+  await page.keyboard.press("Escape");
+  await expect(d).toBeHidden();
 });

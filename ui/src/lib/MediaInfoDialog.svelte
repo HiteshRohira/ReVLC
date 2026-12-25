@@ -3,7 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { X } from "@lucide/svelte";
   import { player, type MediaInfo, type Stats, type TrackInfo } from "./player.svelte";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
   import { shownLocation } from "./location";
   import { isWindows } from "./platform";
 
@@ -29,6 +29,7 @@
 
   // Escape closes; Tab stays inside the dialog, not on the player behind it.
   function onKey(e: KeyboardEvent) {
+    if (covered(e)) return;
     if (e.key === "Escape") return close();
     if (e.key !== "Tab") return;
     const stops = [...dialog.querySelectorAll<HTMLElement>("button")].filter((el) => !el.matches(":disabled"));
