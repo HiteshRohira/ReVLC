@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::container;
 use crate::convert::files;
-use crate::engine::{Recording, State};
+use crate::engine::{Engine, Recording, State};
 use crate::{Player, Res, Session, off_main, unix_ms};
 
 const FOLDER: &str = ".revlc-recording-";
@@ -28,7 +28,8 @@ const WINDOW_WAITS: Duration = Duration::from_secs(4);
 const QUIT_WAITS: Duration = Duration::from_secs(5);
 /// How far libVLC reads ahead of what's on screen: what it records is that.
 const READ_AHEAD_MS: i64 = 1400;
-/// A video without a length is empty. Bigger ones are kept all the same.
+/// A recording may be empty if it's this small, or stopped while it was
+/// still waiting for a keyframe. Others are kept without looking.
 const EMPTY_BELOW: u64 = 64 * 1024;
 
 /// A window's recording.
@@ -233,6 +234,9 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
             stop(session);
         }
     }
+    // Stopped before the first keyframe. One stopped at once can be over
+    // before it's known where that is.
+    let waiting = !begun && begins_at.or_else(|| told.recv_timeout(Duration::from_millis(500)).ok().flatten()).is_some();
     let result = save(work, &name);
     if let Some(now) = session.recorder.now().as_mut() {
         now.on = false;
@@ -242,7 +246,7 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
         session.notice("error", problem);
     }
     match result {
-        Some(Ok(path)) if is_empty(session, &path) => {
+        Some(Ok(path)) if is_empty(&*session.engine, &path, waiting) => {
             let _ = std::fs::remove_file(&path);
             session.notice("error", "Nothing was recorded: it was stopped before the recording could begin. This video can only be recorded from certain points.");
         }
@@ -272,11 +276,23 @@ fn save(work: &Work, name: &str) -> Option<Result<PathBuf, String>> {
     result
 }
 
-/// Whether there's nothing in a recording but the start of a file: it was
-/// stopped before the first keyframe. Sound begins at once, and not every
-/// format of it says how long it is.
-fn is_empty(session: &Session, path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.len() < EMPTY_BELOW) && session.engine.inspect(&path.to_string_lossy(), &[], 1000, &|| false).is_ok_and(|(length, tracks)| length == 0 && tracks.iter().any(|t| t.kind == "video"))
+/// Whether a recording of a video has no picture: it was stopped before the
+/// first keyframe, while it was still `waiting` or just about to begin. The
+/// sound begins at once, so there's some of that, with an empty video track or
+/// with none at all. Not every format of sound says how long it is.
+fn is_empty(engine: &dyn Engine, path: &Path, waiting: bool) -> bool {
+    if !waiting && path.metadata().is_ok_and(|m| m.len() >= EMPTY_BELOW) {
+        return false;
+    }
+    if let Ok(media) = container::index_video(path)
+        && !media.video_tracks.is_empty()
+    {
+        return media.video_tracks.iter().all(|t| t.keyframes.is_empty());
+    }
+    engine.inspect(&path.to_string_lossy(), &[], 1000, &|| false).is_ok_and(|(length, tracks)| {
+        let video = tracks.iter().any(|t| t.kind == "video");
+        if video { length == 0 } else { waiting }
+    })
 }
 
 fn extension(file: &Path) -> String {
