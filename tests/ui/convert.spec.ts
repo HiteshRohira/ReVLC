@@ -26,7 +26,7 @@ test("converts what's playing with a changed profile", async ({ page }) => {
   await dialog.getByRole("textbox", { name: "Width" }).fill("640");
   await dialog.getByRole("textbox", { name: "Width" }).blur();
   await dialog.getByRole("textbox", { name: "Frame rate (fps)" }).fill("25");
-  await expect(dialog.getByRole("combobox", { name: "Profile" })).toHaveText("Custom (from Video - H.264 + MP3 (MP4))");
+  await expect(dialog.getByRole("combobox", { name: "Profile" })).toHaveText("Custom (from Video - H.264 + AAC (MP4))");
 
   // Saved, it's in the list; Return in the name saves it and doesn't convert.
   await dialog.getByRole("button", { name: "Save as a profile…" }).click();

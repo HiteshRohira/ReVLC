@@ -336,8 +336,17 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     if cancelled() {
         return Err(Failure::Cancelled);
     }
-    let (made_length, made) =
-        looked.map_err(|_| Failure::Error(if ended { "Nothing could be converted".into() } else { "It was stopped before there was anything to keep".into() }))?;
+    // Nothing in it before, and nothing now: it was no video or song at all.
+    let unread = || (source.is_none() && ended && !crate::is_capture(&item.uri)).then(|| Failure::Error("It can't be read. It may be damaged, or not a video or audio file".into()));
+    let (made_length, made) = looked.map_err(|_| {
+        unread().unwrap_or_else(|| Failure::Error(if ended { "Nothing could be converted".into() } else { "It was stopped before there was anything to keep".into() }))
+    })?;
+    if made.is_empty()
+        && profile.container != Container::Ps
+        && let Some(unread) = unread()
+    {
+        return Err(unread);
+    }
     // An encoder or muxer that can't take a track leaves it out without a word.
     let missing = |what: &str, mode| match mode {
         Mode::Keep => format!("{container} can't hold this {what} as it is. Convert the {what} instead of keeping it, or choose another format."),

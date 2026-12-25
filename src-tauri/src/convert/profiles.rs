@@ -354,7 +354,10 @@ impl Profile {
         if video.mode == Mode::Encode {
             m = m.word("vcodec", video.codec.fourcc());
             if video.bitrate > 0 {
-                m = m.number("vb", video.bitrate);
+                // libVLC takes a number under 16000 as kb/s, and any other as
+                // bits a second. (For sound that starts at 4000, which no
+                // bitrate here reaches.)
+                m = m.number("vb", if video.bitrate < 16_000 { video.bitrate } else { video.bitrate * 1000 });
             }
             let encoder = match video.codec {
                 VideoCodec::H264 => Some({
@@ -411,6 +414,11 @@ impl Profile {
             if audio.bitrate > 0 && !audio.codec.lossless() {
                 m = m.number("ab", audio.bitrate);
             }
+            if audio.codec == AudioCodec::Aac {
+                // The encoder's default way takes seconds to settle in
+                // libVLC, and can be heard until then.
+                m = m.chain("aenc", &[Module::new("avcodec").text("options", "{aac_coder=fast}")]);
+            }
             if audio.channels > 0 {
                 m = m.number("channels", audio.channels);
             }
@@ -465,8 +473,8 @@ impl Profile {
     }
 }
 
-/// VLC's profiles, in its order. Its "MP3" ones ask for a codec that comes
-/// out as MP2; these really are MP3.
+/// The default, then VLC's profiles, in its order. Its "MP3" ones ask for a
+/// codec that comes out as MP2; these really are MP3.
 pub fn builtin() -> Vec<Named> {
     use Container as C;
     let video = |codec, bitrate| Video { codec, bitrate, ..Video::default() };
@@ -479,6 +487,9 @@ pub fn builtin() -> Vec<Named> {
         (container, video, Audio { mode: Mode::Keep, ..Audio::default() })
     };
     let list: Vec<(&str, &str, (Container, Video, Audio))> = vec![
+        // VLC's own default is the next one, but Apple's players have no sound
+        // for MP3 in an MP4 file, and don't open one with only that.
+        ("h264-aac-mp4", "Video - H.264 + AAC (MP4)", (C::Mp4, video(VideoCodec::H264, 0), Audio { rate: 48_000, ..audio(AudioCodec::Aac, 192) })),
         ("h264-mp4", "Video - H.264 + MP3 (MP4)", (C::Mp4, video(VideoCodec::H264, 0), mp3(128))),
         ("vp8-webm", "Video - VP8 + Vorbis (WebM)", (C::Webm, video(VideoCodec::Vp8, 2000), audio(AudioCodec::Vorbis, 128))),
         ("h264-ts", "Video - H.264 + MP3 (TS)", (C::Ts, video(VideoCodec::H264, 800), mp3(128))),
@@ -546,6 +557,10 @@ mod tests {
     #[test]
     fn writes_transcoding() {
         let of = |id: &str| written(&builtin().into_iter().find(|n| n.id == id).unwrap().profile);
+        assert_eq!(
+            of("h264-aac-mp4"),
+            r"transcode{vcodec=h264,venc='x264',acodec=mp4a,ab=192,aenc='avcodec{options=\'{aac_coder=fast}\'}',channels=2,samplerate=48000}"
+        );
         assert_eq!(of("h264-mp4"), "transcode{vcodec=h264,venc='x264',acodec=mp3,ab=128,channels=2,samplerate=44100}");
         assert_eq!(of("vp8-webm"), "transcode{vcodec=VP80,vb=2000,venc='vpx{quality-mode=1}',acodec=vorb,ab=128,channels=2,samplerate=44100}");
         assert_eq!(
@@ -554,6 +569,12 @@ mod tests {
         );
         assert_eq!(of("flac"), "transcode{acodec=flac,channels=2,samplerate=44100}");
         assert_eq!(of("keep-mkv"), "");
+        // What's typed is always kb/s, on both sides of where libVLC changes its mind.
+        for (typed, vb) in [(15_999, "vb=15999,"), (16_000, "vb=16000000,"), (200_000, "vb=200000000,")] {
+            let mut p = Profile::default();
+            p.video.bitrate = typed;
+            assert!(written(&p.check().unwrap()).contains(vb), "{typed}");
+        }
         let mut p = Profile::default();
         p.video = Video { quality: 20, scale: 0.5, deinterlace: true, denoise: true, sharpen: true, subtitles: true, ..p.video };
         p.audio.mode = Mode::Keep;

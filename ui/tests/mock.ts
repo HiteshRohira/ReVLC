@@ -184,6 +184,7 @@ const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
 const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
 const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
 const profiles = [
+  { id: "h264-aac-mp4", name: "Video - H.264 + AAC (MP4)", profile: { container: "mp4", video: videoSettings({}), audio: audioSettings({ codec: "aac", bitrate: 192, rate: 48_000 }) } },
   { id: "h264-mp4", name: "Video - H.264 + MP3 (MP4)", profile: { container: "mp4", video: videoSettings({}), audio: audioSettings({}) } },
   { id: "h264-ts", name: "Video - H.264 + MP3 (TS)", profile: { container: "ts", video: videoSettings({ bitrate: 800 }), audio: audioSettings({}) } },
   { id: "mp3", name: "Audio - MP3", profile: { container: "mp3", video: videoSettings({ mode: "off" }), audio: audioSettings({}) } },
