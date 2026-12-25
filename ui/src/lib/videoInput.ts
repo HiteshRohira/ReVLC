@@ -3,6 +3,7 @@ import { ACTION_BY_ID, type Host } from "./actions";
 import { isWindows } from "./platform";
 import { player } from "./player.svelte";
 import { settings, type Wheel } from "./settings.svelte";
+import { ui } from "./ui.svelte";
 import { closedMenu } from "./videoClick";
 
 // What the mouse and trackpad do over the picture, beyond clicking it
@@ -17,6 +18,13 @@ function onPicture(target: EventTarget | null) {
 
 /** The strip with the title is over the picture too, except its buttons. */
 const onTitle = (target: EventTarget | null) => !!(target as Element | null)?.closest?.(".player [data-tauri-drag-region]") && !(target as Element).closest("button");
+
+/** The mini player's picture or cover. Dragging that moves the window, so
+ *  there only the wheel does something, as in the full window. */
+function onMini(target: EventTarget | null) {
+  const el = target as Element | null;
+  return !!el?.matches?.(".mini") || !!el?.closest?.("[data-backdrop]");
+}
 
 /** Disc menus have buttons all over, so between the controls counts as well. */
 const onDiscMenu = (target: EventTarget | null) =>
@@ -90,14 +98,14 @@ export function videoInput(host: Host, wake: () => void) {
   let scroll = { sideways: false, total: 0, at: -Infinity };
 
   function onWheel(e: WheelEvent) {
-    if (!onPicture(e.target) && !onTitle(e.target)) return;
+    if (ui.mini ? !onMini(e.target) : !onPicture(e.target) && !onTitle(e.target)) return;
     const lines = e.deltaMode === 1 ? WHEEL_STEP : e.deltaMode === 2 ? 400 : 1;
     const [dx, dy] = [e.deltaX * lines, e.deltaY * lines];
     // Ctrl (⌘ on a Mac) and the wheel zoom, and WebView2 reports a trackpad
     // pinch that way. A notch is one tenth, as VLC's zoom keys.
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      if (dy) void zoomBy({ factor: Math.exp(-Math.max(-10, Math.min(10, dy)) / 100), ...spot(e) });
+      if (dy && !ui.mini) void zoomBy({ factor: Math.exp(-Math.max(-10, Math.min(10, dy)) / 100), ...spot(e) });
       return;
     }
     wake();
@@ -127,7 +135,7 @@ export function videoInput(host: Host, wake: () => void) {
   function onPinch(event: Event) {
     const e = event as MouseEvent & { scale: number };
     if (e.type === "gestureend") return void (pinch = null);
-    if (e.type === "gesturestart") pinch = onPicture(e.target) || onTitle(e.target) ? { scale: 1 } : null;
+    if (e.type === "gesturestart") pinch = !ui.mini && (onPicture(e.target) || onTitle(e.target)) ? { scale: 1 } : null;
     if (!pinch) return;
     e.preventDefault();
     if (e.scale > 0 && e.scale !== pinch.scale) {
@@ -158,7 +166,7 @@ export function videoInput(host: Host, wake: () => void) {
   function onPointerDown(e: PointerEvent) {
     dragged = false;
     release();
-    if (!onPicture(e.target)) return;
+    if (ui.mini || !onPicture(e.target)) return;
     const trigger = { left: 0, middle: 1, right: 2 }[settings.value?.gestureButton ?? "left"];
     // A picture larger than the window is there to be moved, so with the
     // left button that comes before gestures.

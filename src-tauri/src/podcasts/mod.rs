@@ -5,7 +5,8 @@
 //! first time it opens, and feeds are only fetched while it's on show. What
 //! was fetched is kept in the cache folder, so a show opens at once, and
 //! offline. What's sent is the search itself, or a request to the feed's own
-//! server; no account or id.
+//! server; no account or id. While something from the web plays, the kept
+//! feeds are also looked through for what it's called.
 
 mod feed;
 mod opml;
@@ -170,6 +171,31 @@ fn write_cached(cache_dir: &Path, cached: &Cached) -> Res {
     static WRITING: Mutex<()> = Mutex::new(());
     let _turn = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     store::write_json(&feed_file(cache_dir, &cached.url), cached, false)
+}
+
+/// What's known of an episode that plays.
+pub(crate) struct Playing {
+    pub title: String,
+    pub show: String,
+    /// The show's artwork, if the page has fetched it.
+    pub artwork: Option<PathBuf>,
+}
+
+/// The episode at the address `url`, if one of the kept feeds has it. Reads files.
+pub(crate) fn episode(core: &Shared, url: &str) -> Option<Playing> {
+    episode_in(cache_dir(core), &core.thumbs_dir, url)
+}
+
+fn episode_in(cache_dir: &Path, thumbs_dir: &Path, url: &str) -> Option<Playing> {
+    // Feeds can be large: only one that has the address in it is read properly.
+    let written = serde_json::to_string(url).ok()?;
+    let feeds = std::fs::read_dir(cache_dir.join("podcasts")).ok()?.flatten();
+    feeds.filter_map(|file| std::fs::read_to_string(file.path()).ok()).filter(|text| text.contains(&written)).find_map(|text| {
+        let feed = serde_json::from_str::<Cached>(&text).ok()?.feed;
+        let episode = feed.episodes.into_iter().find(|e| e.url == url)?;
+        let artwork = Some(artwork_file(thumbs_dir, &feed.image)).filter(|file| file.is_file());
+        Some(Playing { title: episode.title, show: feed.title, artwork })
+    })
 }
 
 /// Deletes feeds and artwork that aren't subscribed to and haven't been
@@ -523,7 +549,7 @@ pub(crate) struct Pick {
 
 impl Pick {
     fn item(self) -> Item {
-        Item { uri: self.url, title: feed::one_line(&self.title, 300), options: Vec::new(), trusted: false }
+        Item { uri: self.url, title: feed::one_line(&self.title, 300), options: Vec::new(), trusted: false, user_options: Vec::new() }
     }
 }
 
@@ -660,6 +686,18 @@ mod tests {
         assert!(read_cached(&dir, url).is_none());
         write_cached(&dir, &Cached { url: url.into(), feed: Feed { title: "Show B".into(), ..Default::default() }, ..Default::default() }).unwrap();
         assert_eq!(read_cached(&dir, url).unwrap().feed.title, "Show B");
+
+        // What plays is found in it by its address.
+        let episode = |n: u32| feed::Episode { url: format!("https://example.org/{n}.mp3?a=\"b\""), title: format!("Part {n}"), ..Default::default() };
+        let feed = Feed { title: "Show A".into(), image: "https://example.org/a.png".into(), episodes: vec![episode(1), episode(2)], ..Default::default() };
+        write_cached(&dir, &Cached { url: "https://example.org/a".into(), feed, ..Default::default() }).unwrap();
+        let found = episode_in(&dir, &dir, &episode(2).url).unwrap();
+        assert_eq!((found.title.as_str(), found.show.as_str(), found.artwork), ("Part 2", "Show A", None));
+        let artwork = artwork_file(&dir, "https://example.org/a.png");
+        std::fs::write(&artwork, b"").unwrap();
+        assert_eq!(episode_in(&dir, &dir, &episode(1).url).unwrap().artwork, Some(artwork));
+        assert!(episode_in(&dir, &dir, "https://example.org/").is_none());
+
         std::fs::write(feed_file(&dir, url), b"{\"url\": tru").unwrap();
         assert!(read_cached(&dir, url).is_none());
         let _ = std::fs::remove_dir_all(&dir);

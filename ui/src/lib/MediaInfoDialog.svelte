@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { X } from "@lucide/svelte";
   import { player, type MediaInfo, type Stats, type TrackInfo } from "./player.svelte";
@@ -12,6 +12,8 @@
 
   let info = $state<MediaInfo | null>(null);
   let stats = $state<Stats | null>(null);
+  // The input bitrate over the last minute, newest last, for VLC's graph.
+  let bitrates = $state<number[]>([]);
   let failed = $state(false);
 
   const close = () => (ui.dialog = null);
@@ -38,7 +40,16 @@
   // Statistics refresh live while their tab shows.
   $effect(() => {
     if (ui.infoTab !== "stats") return;
-    const load = () => invoke<Stats | null>("media_stats").then((s) => (stats = s), () => (stats = null));
+    uri;
+    bitrates = [];
+    const load = () =>
+      invoke<Stats | null>("media_stats").then(
+        (s) => {
+          stats = s;
+          if (s) bitrates = [...untrack(() => bitrates), s.inputBitrate].slice(-60);
+        },
+        () => (stats = null),
+      );
     load();
     const timer = setInterval(load, 1000);
     return () => clearInterval(timer);
@@ -69,13 +80,15 @@
   const kb = (bytes: number) => `${Math.round(bytes / 1024).toLocaleString()} KiB`;
   const rate = (kbps: number) => `${Math.round(kbps).toLocaleString()} kb/s`;
   const n = (v: number) => v.toLocaleString();
+  const peak = $derived(Math.max(...bitrates, 1));
+  const graph = $derived(bitrates.map((b, i) => `${(60 - bitrates.length + i) * (300 / 59)},${39 - (b / peak) * 37}`).join(" "));
   const STAT_GROUPS = $derived<[string, [string, string][]][]>(
     stats
       ? [
           ["Input", [["Read from media", kb(stats.readBytes)], ["Input bitrate", rate(stats.inputBitrate)]]],
           ["Demuxer", [
             ["Demuxed", kb(stats.demuxReadBytes)], ["Content bitrate", rate(stats.demuxBitrate)],
-            ["Corrupted", n(stats.demuxCorrupted)], ["Discontinuities", n(stats.demuxDiscontinuity)],
+            ["Discarded (corrupted)", n(stats.demuxCorrupted)], ["Dropped (discontinued)", n(stats.demuxDiscontinuity)],
           ]],
           ["Video", [["Decoded frames", n(stats.decodedVideo)], ["Displayed frames", n(stats.displayedPictures)], ["Lost frames", n(stats.lostPictures)]]],
           ["Audio", [["Decoded blocks", n(stats.decodedAudio)], ["Played buffers", n(stats.playedAbuffers)], ["Lost buffers", n(stats.lostAbuffers)]]],
@@ -120,6 +133,10 @@
         {#each STAT_GROUPS as [group, rows]}
           <h3>{group}</h3>
           <dl>{#each rows as [k, v]}<dt>{k}</dt><dd class="tnum">{v}</dd>{/each}</dl>
+          {#if group === "Input" && bitrates.length > 1}
+            <svg class="graph" viewBox="0 0 300 40" preserveAspectRatio="none" role="img" aria-label="Input bitrate over the last minute, up to {rate(peak)}"><polyline points={graph} /></svg>
+            <p class="peak"><span>Last minute</span><span class="tnum">up to {rate(peak)}</span></p>
+          {/if}
         {/each}
       {/if}
     </div>
@@ -127,6 +144,27 @@
 </div>
 
 <style>
+  .graph {
+    display: block;
+    width: 100%;
+    height: 44px;
+    margin-top: 8px;
+    border-radius: 6px;
+    background: rgb(255 255 255 / 0.04);
+  }
+  .graph polyline {
+    fill: none;
+    stroke: var(--acc);
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+  }
+  .peak {
+    display: flex;
+    justify-content: space-between;
+    margin: 4px 0 0;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
   .backdrop {
     position: fixed;
     inset: 0;
