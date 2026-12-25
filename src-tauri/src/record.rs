@@ -18,9 +18,14 @@ const SPARE_SPACE: u64 = 100_000_000;
 /// libVLC holds back the start of a recording, to know all its tracks, for
 /// up to 30 s or 20 MB. No file after this long means it can't be recorded.
 const FILE_WITHIN: Duration = Duration::from_secs(45);
-/// libVLC says when a recording is over, unless it never got to it or what
-/// was playing ended just before. Long enough for it to finish the file.
-const SAID_WITHIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
+// The waits when a recording ends, each longer than the one before, as it
+// waits for that. libVLC says when it's over, unless it never got to it or
+// what was playing ended just before; after SAID_WITHIN the file is saved
+// anyway. A closing window waits for that before its player is taken down,
+// which can need the main thread. The quit, on the main thread, waits last.
+const SAID_WITHIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
+const WINDOW_WAITS: Duration = Duration::from_secs(4);
+const QUIT_WAITS: Duration = Duration::from_secs(5);
 /// How far libVLC reads ahead of what's on screen: what it records is that.
 const READ_AHEAD_MS: i64 = 1400;
 /// A video without a length is empty. Bigger ones are kept all the same.
@@ -39,35 +44,33 @@ struct Now {
     /// Whether it's still going; kept afterwards for `dir`, which has to
     /// stay the same for as long as the media is open.
     on: bool,
-    /// Whether it was asked to end.
-    stopping: bool,
+    /// When it was asked to end.
+    stopping: Option<Instant>,
 }
 
 /// The folders of recordings that aren't saved yet, in any window.
 static UNSAVED: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
 /// Waits for recordings to be saved, as the app quits.
-pub fn wait_saved(at_most: Duration) {
+pub fn wait_saved() {
     let unsaved = UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = UNSAVED.1.wait_timeout_while(unsaved, at_most, |dirs| !dirs.is_empty());
+    let _ = UNSAVED.1.wait_timeout_while(unsaved, QUIT_WAITS, |dirs| !dirs.is_empty());
 }
 
 /// Asks for a window's recording to end, if there is one. Doesn't wait.
 pub fn stop(session: &Session) {
     if let Some(now) = session.recorder.now().as_mut() {
-        now.stopping = true;
+        now.stopping.get_or_insert_with(Instant::now);
     }
     session.engine.record_stop();
 }
 
-/// Ends a window's recording and waits a moment for it to be saved: before
-/// its player is taken down, which can need the main thread, while that
-/// waits for the recording as the app quits.
+/// Ends the recording of a window that's closing, and waits for it to be saved.
 pub fn finish(session: &Session) {
     stop(session);
     let Some(dir) = session.recorder.now().as_ref().map(|n| n.dir.clone()) else { return };
     let unsaved = UNSAVED.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = UNSAVED.1.wait_timeout_while(unsaved, Duration::from_secs(3), |dirs| dirs.contains(&dir));
+    let _ = UNSAVED.1.wait_timeout_while(unsaved, WINDOW_WAITS, |dirs| dirs.contains(&dir));
 }
 
 /// Starts recording, or ends the recording there is.
@@ -129,7 +132,7 @@ pub fn start(session: &Arc<Session>, folder: PathBuf) -> Res {
         let _ = std::fs::remove_dir(&work.dir);
         saved(&work.dir);
     })?;
-    *now = Some(Now { generation, dir: work.dir.clone(), on: true, stopping: false });
+    *now = Some(Now { generation, dir: work.dir.clone(), on: true, stopping: None });
     drop(now);
     show(session, true, None);
     let session = session.clone();
@@ -191,7 +194,8 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
         let _ = tell.send(begins(&uri?, from));
         Some(())
     });
-    while !recording.over(Duration::from_millis(250)) {
+    let left = |ending: Option<Instant>| ending.map_or(SAID_WITHIN, |at| SAID_WITHIN.saturating_sub(at.elapsed()));
+    while !recording.over(left(ending).min(Duration::from_millis(250))) {
         let state = session.engine.state();
         let file = !made(dir, &work.kept).is_empty();
         if !begun {
@@ -208,9 +212,10 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
         // What was recorded is gone, or it was asked to end: if libVLC
         // doesn't say it's over, it won't any more.
         let playing = matches!(state, State::Opening | State::Buffering | State::Playing | State::Paused);
-        let stopping = session.recorder.now().as_ref().is_some_and(|n| n.stopping);
-        if stopping || !playing || session.engine.generation() != work.generation {
-            if ending.get_or_insert_with(Instant::now).elapsed() > SAID_WITHIN {
+        let stopping = session.recorder.now().as_ref().and_then(|n| n.stopping);
+        if stopping.is_some() || !playing || session.engine.generation() != work.generation {
+            ending = ending.or(stopping).or_else(|| Some(Instant::now()));
+            if left(ending).is_zero() {
                 session.engine.record_stop();
                 break;
             }
@@ -271,7 +276,7 @@ fn save(work: &Work, name: &str) -> Option<Result<PathBuf, String>> {
 /// stopped before the first keyframe. Sound begins at once, and not every
 /// format of it says how long it is.
 fn is_empty(session: &Session, path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.len() < EMPTY_BELOW) && session.engine.inspect(&path.to_string_lossy(), &[], 3000, &|| false).is_ok_and(|(length, tracks)| length == 0 && tracks.iter().any(|t| t.kind == "video"))
+    path.metadata().is_ok_and(|m| m.len() < EMPTY_BELOW) && session.engine.inspect(&path.to_string_lossy(), &[], 1000, &|| false).is_ok_and(|(length, tracks)| length == 0 && tracks.iter().any(|t| t.kind == "video"))
 }
 
 fn extension(file: &Path) -> String {
@@ -313,12 +318,22 @@ fn recover(folder: &Path) {
             continue;
         }
         let back = files.iter().all(|(_, file)| {
-            let stem = file.file_stem().unwrap_or_default().to_string_lossy().replacen("vlc-record", "revlc-record", 1);
-            files::place(file, folder, &files::safe_name(stem.trim_end_matches('-')), &extension(file)).is_ok()
+            files::place(file, folder, &recovered_name(file), &extension(file)).is_ok()
         });
         if back {
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+/// The name for a recovered recording: libVLC's own without the title, which
+/// can be an address with a password in it.
+fn recovered_name(file: &Path) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let time = stem.strip_prefix("vlc-record-").and_then(|s| s.get(..stamp(&[0; 6]).len()));
+    match time.filter(|t| t.bytes().all(|b| b.is_ascii_digit() || b"-hms".contains(&b))) {
+        Some(time) => format!("revlc-record-{time}"),
+        None => "revlc-record".into(),
     }
 }
 
@@ -381,14 +396,14 @@ mod tests {
         for (dir, age) in [("old", 3600), ("new", 1)] {
             let dir = folder.join(format!("{FOLDER}{dir}"));
             std::fs::create_dir_all(&dir).unwrap();
-            let file = std::fs::File::create(dir.join("vlc-record-2026-01-02-03h04m05s-News-.ts")).unwrap();
+            let file = std::fs::File::create(dir.join("vlc-record-2026-01-02-03h04m05s-rtsp___me_secret@cam-.ts")).unwrap();
             std::io::Write::write_all(&mut &file, b"data").unwrap();
             file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
         }
         recover(&folder);
         let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, [".revlc-recording-new", "revlc-record-2026-01-02-03h04m05s-News.ts"]);
+        assert_eq!(left, [".revlc-recording-new", "revlc-record-2026-01-02-03h04m05s.ts"]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

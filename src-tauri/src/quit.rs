@@ -131,5 +131,5 @@ pub fn end(app: &AppHandle) {
     }
     app.state::<crate::stream::Streams>().end();
     app.state::<crate::convert::Jobs>().end();
-    crate::record::wait_saved(std::time::Duration::from_secs(5));
+    crate::record::wait_saved();
 }
