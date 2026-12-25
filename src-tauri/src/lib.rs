@@ -68,6 +68,7 @@ mod system_windows;
 #[cfg(windows)]
 mod webview_windows;
 mod picture;
+mod shortcut_recording;
 mod shuffle;
 mod updater;
 mod visualisation;
@@ -296,6 +297,8 @@ struct Session {
     active_playback: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
+    /// The address last looked for in the podcast feeds, and its title there.
+    episode: Mutex<Option<(String, Option<String>)>>,
     /// Serializes `scrub_prepare` and `scrub_cancel` so two concurrent calls can
     /// never share a run ID or cancel token.
     scrub_lock: Mutex<()>,
@@ -676,12 +679,19 @@ impl Session {
     /// Whether something is playing, paused or loading in this window, or
     /// is about to: an open routed here that hasn't started yet counts.
     fn is_busy(&self) -> bool {
+        self.has_open()
+            || self.claimed.load(Ordering::Acquire)
+            || !self.pending.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty()
+    }
+
+    /// Whether something is playing, paused or loading, so subtitles have
+    /// something to go into. What was stopped or has ended is still the
+    /// current item, but takes none.
+    fn has_open(&self) -> bool {
         let state = self.engine.state();
         matches!(state, State::Playing | State::Paused | State::Opening | State::Buffering)
             // Just opened: libVLC reports Opening only once its input starts.
             || (state == State::Idle && self.playlist().current.is_some())
-            || self.claimed.load(Ordering::Acquire)
-            || !self.pending.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty()
     }
 
     /// This window has left the network view.
@@ -1214,6 +1224,7 @@ impl Session {
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.picture_gone();
         let user_options = self.kept_open(&item);
         if item.in_history() {
@@ -1364,8 +1375,8 @@ impl Session {
             }
         }
         for uri in subtitles {
-            let Some(video) = self.current_item() else {
-                self.notice("error", "Open a video first, then its subtitles");
+            let Some(video) = self.current_item().filter(|_| opened_now || self.has_open()) else {
+                self.notice("error", NO_VIDEO_FOR_SUBTITLES);
                 break;
             };
             // libVLC loads it with the video already; adding it lists it twice.
@@ -1430,7 +1441,8 @@ impl Session {
         }
     }
 
-    /// The current item's title, given the one libVLC reports. For a web file
+    /// The current item's title, given the one libVLC reports. An episode of a
+    /// podcast goes by what its feed says, as in Now Playing. For a web file
     /// without a title that's the end of its address: the name it was opened
     /// under (a podcast episode's, say), now or last time, says more.
     fn better_title(&self, reported: String) -> String {
@@ -1442,12 +1454,26 @@ impl Session {
         if !container::source::is_http(&uri) {
             return reported;
         }
+        if let Some(episode) = self.episode_title(&uri) {
+            return episode;
+        }
         let given = |t: &String| !t.trim().is_empty() && !playlist::named_by_address(&uri, t);
         match Some(title).filter(given).or_else(|| self.history().title(&uri).filter(given)) {
             // Old tags (ID3v1) cut a title off after 30 characters.
             Some(name) if playlist::named_by_address(&uri, &reported) || name.starts_with(&reported) => name,
             _ => reported,
         }
+    }
+
+    /// The feed's title for the podcast episode at `uri`, if it is one. Looked
+    /// for once for what's playing, as it reads files.
+    fn episode_title(&self, uri: &str) -> Option<String> {
+        let mut known = self.episode.lock().unwrap_or_else(|e| e.into_inner());
+        if known.as_ref().is_none_or(|(of, _)| of != uri) {
+            let title = podcasts::episode(self, uri).map(|e| e.title).filter(|t| !t.trim().is_empty());
+            *known = Some((uri.to_string(), title));
+        }
+        known.as_ref().and_then(|(_, title)| title.clone())
     }
 
     /// Replaces the current item (a playlist URL) with what it lists, and
@@ -2588,10 +2614,14 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 _ => false,
             };
             drop(playlist);
-            if changed {
-                if let Some(uri) = core.current_in_history() {
-                    core.history().set_title(&uri, &title);
+            if let Some(uri) = core.current_in_history() {
+                // The history can have an older one than the queue.
+                let mut history = core.history();
+                if history.title(&uri).is_some_and(|t| t != title) {
+                    history.set_title(&uri, &title);
                 }
+            }
+            if changed {
                 core.emit_playlist();
             }
         }
@@ -3411,6 +3441,7 @@ fn set_menu_shortcuts(app: AppHandle, keys: HashMap<String, String>) -> Res {
         }
         let menu = menu::build(&app, &keys, chosen_visualisation(&app)).map_err(|e| e.to_string())?;
         app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())?;
+        shortcut_recording::menu_replaced();
         *LAST_MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
         MENU_INSTALLED.store(true, Ordering::Release);
         Ok(())
@@ -3716,10 +3747,12 @@ fn set_subtitle_track(player: Player, id: i32) -> Res {
     Ok(())
 }
 
+const NO_VIDEO_FOR_SUBTITLES: &str = "Open a video first, then add subtitles";
+
 #[tauri::command]
 async fn add_subtitle(player: Player, uri: String) -> Res {
     let uri = if uri.contains("://") { uri } else { file_uri(&uri) };
-    off_main(player, move |core| core.add_subtitle(uri)).await?
+    off_main(player, move |core| if core.has_open() { core.add_subtitle(uri) } else { Err(NO_VIDEO_FOR_SUBTITLES.into()) }).await?
 }
 
 #[tauri::command]
@@ -3910,32 +3943,42 @@ async fn take_snapshot(app: AppHandle, player: Player) -> Res {
     let dir = player.core()?.settings().snapshot_dir(default.ok()).ok_or("no snapshot folder")?;
     // The engine waits for the video to hand over a frame.
     off_main(player, move |core| {
-        // One at a time, so each finds only the file it made.
-        static TAKING: Mutex<()> = Mutex::new(());
-        let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-        let format = core.settings().snapshot_format.clone();
-        let before = snapshot_pngs(&dir);
-        core.engine.snapshot(&dir, 0)?;
-        // libVLC's snapshot call always writes PNG, whatever the format setting.
-        // Its name comes from the prefix setting, cleaned of characters a file
-        // name can't have, so the new file is found by what wasn't there before.
-        let made: Vec<PathBuf> = snapshot_pngs(&dir).difference(&before).cloned().collect();
-        let mut saved = made.first().cloned();
-        if format != "png" {
-            for png in &made {
-                saved = Some(convert_snapshot(png, &format)?);
-            }
-        }
+        let saved = save_snapshot(core, &dir)?;
         // Says where it went, as VLC does.
-        let name = saved.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-        let folder = dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-        core.notice("info", match name {
-            Some(name) => format!("Snapshot saved: {name} in {folder}"),
-            None => format!("Snapshot saved in {folder}"),
-        });
+        let name = saved.file_name().unwrap_or_default().to_string_lossy();
+        core.notice("info", format!("Snapshot saved: {name} in {}", folder_name(&dir)));
         Ok(())
     })
     .await?
+}
+
+fn folder_name(dir: &Path) -> String {
+    dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// Saves the frame on show as a picture in `dir`, and returns its file.
+fn save_snapshot(core: &Session, dir: &Path) -> Result<PathBuf, String> {
+    // One at a time, so each finds only the file it made.
+    static TAKING: Mutex<()> = Mutex::new(());
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    // libVLC takes a folder that isn't there for the picture's own name.
+    std::fs::create_dir_all(dir)
+        .map_err(|_| format!("Couldn't save the snapshot: the folder “{}” is missing and can't be made. Choose another in Settings", folder_name(dir)))?;
+    let format = core.settings().snapshot_format.clone();
+    let before = snapshot_pngs(dir);
+    core.engine.snapshot(dir, 0)?;
+    // libVLC's snapshot call always writes PNG, whatever the format setting.
+    // Its name comes from the prefix setting, cleaned of characters a file
+    // name can't have, so the new file is found by what wasn't there before.
+    // It doesn't say when it couldn't write one.
+    let made: Vec<PathBuf> = snapshot_pngs(dir).difference(&before).cloned().collect();
+    let mut saved = made.first().cloned().ok_or_else(|| format!("Couldn't save the snapshot in “{}”. Check that you can add files to that folder", folder_name(dir)))?;
+    if format != "png" {
+        for png in &made {
+            saved = convert_snapshot(png, &format)?;
+        }
+    }
+    Ok(saved)
 }
 
 /// The PNG files in `dir`.
@@ -4486,6 +4529,7 @@ impl Session {
             claimed: AtomicBool::new(false),
             active_playback: AtomicBool::new(false),
             resume: Mutex::default(),
+            episode: Mutex::default(),
             scrub_lock: Mutex::default(),
             scrub_cache: Arc::new(preview::cache::ScrubCache::default()),
             scrub_priority: Mutex::new(None),
@@ -5202,6 +5246,7 @@ fn schedule_macos_menu_fallback(app_handle: AppHandle) {
             .collect();
             if let Ok(menu) = menu::build(&app_inner, &keys, chosen_visualisation(&app_inner)) {
                 let _ = app_inner.set_menu(menu);
+                shortcut_recording::menu_replaced();
                 MENU_INSTALLED.store(true, Ordering::Release);
             }
         });
@@ -6093,6 +6138,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             mini_player::on_window_event(window, event);
+            shortcut_recording::on_window_event(window, event);
             if matches!(event, WindowEvent::Destroyed) {
                 menu_not_ready(window.label());
                 MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(l, _)| l != window.label());
@@ -6196,6 +6242,7 @@ pub fn run() {
             resume_at,
             open_settings,
             set_menu_shortcuts,
+            shortcut_recording::shortcut_recording,
             app_menu_item,
             library_list,
             library_rescan,
@@ -6757,6 +6804,27 @@ mod tests {
         session.play_index(1).unwrap();
         assert_eq!((rate(), resume()), (1.5, Some(600_000)));
         assert_eq!(session.better_title("ep1.mp3".into()), "Episode 1");
+        // The feed's title wins over the file's own tag, once there's a feed.
+        assert_eq!(session.better_title("Song A".into()), "Song A");
+        let feed = serde_json::json!({ "feed": { "episodes": [{ "url": uri, "title": "Episode 1" }] } });
+        std::fs::create_dir_all(dir.join("podcasts")).unwrap();
+        std::fs::write(dir.join("podcasts/show.json"), feed.to_string()).unwrap();
+        session.play_index(1).unwrap();
+        assert_eq!(session.better_title("Song A".into()), "Episode 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_is_only_saved_when_there_is_a_picture() {
+        let (shared, _, _, dir) = test_shared("snapshot-folder");
+        let (session, _, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        // The folder was deleted: it's made again. The mock writes no picture.
+        let folder = dir.join("Pictures/Snapshots");
+        assert!(save_snapshot(&session, &folder).unwrap_err().contains("Couldn't save the snapshot"));
+        assert!(folder.is_dir());
+        // It can't be made where there's a file.
+        std::fs::write(dir.join("stray"), b"").unwrap();
+        assert!(save_snapshot(&session, &dir.join("stray")).unwrap_err().contains("can't be made"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

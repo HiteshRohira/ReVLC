@@ -558,6 +558,19 @@
   .modules input {
     accent-color: var(--acc);
   }
+  /* In a short window the list gets the room, and the text scrolls. */
+  @media (max-height: 560px) {
+    .top {
+      padding: 8px 20px;
+    }
+    .note {
+      margin-top: 6px;
+    }
+    .about {
+      height: 76px;
+      padding: 8px 20px;
+    }
+  }
   @media (prefers-reduced-motion: reduce) {
     .group :global(svg),
     .switch,
