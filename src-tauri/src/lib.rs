@@ -386,7 +386,7 @@ fn unix_ms() -> u64 {
 
 /// Inputs that are live devices rather than media.
 fn is_capture(uri: &str) -> bool {
-    ["avcapture://", "avaudiocapture://", "screen://", "dshow://"].iter().any(|s| uri.starts_with(s))
+    ["avcapture://", "avaudiocapture://", "screen://", "dshow://", "v4l2://", "pulse://", "alsa://"].iter().any(|s| uri.starts_with(s))
 }
 
 /// How long after media starts playing its remembered tracks are held:

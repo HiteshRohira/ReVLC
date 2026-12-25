@@ -78,6 +78,10 @@ impl Source {
                         item.title.push_str(&format!(" {n}"));
                     }
                 }
+                // libVLC reads a whole CD as a list, which can't be converted.
+                if disc == DiscKind::Cd && items[0].uri.starts_with("cdda://") {
+                    return disc::cd_tracks(&items[0], &path);
+                }
                 Ok(items)
             }
         }
@@ -238,8 +242,12 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
     let Work { item, profile, folder, .. } = work;
     let container = profile.container.info().name;
     // Without a look at the source (a stream that takes a while, say) it's
-    // still worth trying.
-    let looked = engine.inspect(&item.uri, &item.options, INSPECT_MS).ok().filter(|(_, tracks)| !tracks.is_empty());
+    // still worth trying. A camera has nothing to look at before it's on.
+    let looked = if crate::is_capture(&item.uri) {
+        None
+    } else {
+        engine.inspect(&item.uri, &item.options, INSPECT_MS, &|| control.asked(Duration::ZERO) != Asked::Nothing).ok().filter(|(_, tracks)| !tracks.is_empty())
+    };
     if control.asked(Duration::ZERO) != Asked::Nothing {
         return Err(Failure::Cancelled);
     }
@@ -322,9 +330,13 @@ pub fn convert(engine: &dyn Engine, work: &Work, control: &Control, report: &mut
         eprintln!("revlc: the converted file's keyframes can't be put right: {e}");
     }
 
-    let (made_length, made) = engine
-        .inspect(&part.0.to_string_lossy(), &[], INSPECT_MS)
-        .map_err(|_| Failure::Error(if ended { "Nothing could be converted".into() } else { "It was stopped before there was anything to keep".into() }))?;
+    let cancelled = || control.asked(Duration::ZERO) == Asked::Cancel;
+    let looked = engine.inspect(&part.0.to_string_lossy(), &[], INSPECT_MS, &cancelled);
+    if cancelled() {
+        return Err(Failure::Cancelled);
+    }
+    let (made_length, made) =
+        looked.map_err(|_| Failure::Error(if ended { "Nothing could be converted".into() } else { "It was stopped before there was anything to keep".into() }))?;
     // An encoder or muxer that can't take a track leaves it out without a word.
     let missing = |what: &str, mode| match mode {
         Mode::Keep => format!("{container} can't hold this {what} as it is. Convert the {what} instead of keeping it, or choose another format."),
@@ -524,12 +536,31 @@ impl Jobs {
     }
 }
 
+/// A saved profile. One that isn't understood (a newer ReVLC's, or edited by
+/// hand) stays in the file but isn't offered, rather than taking the others
+/// with it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Known(Box<Named>),
+    Other(serde_json::Value),
+}
+
+impl Saved {
+    fn known(&self) -> Option<&Named> {
+        match self {
+            Self::Known(named) => Some(named),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// What the dialog remembers, in `convert.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Remembered {
     /// The profiles the user made.
-    profiles: Vec<Named>,
+    profiles: Vec<Saved>,
     /// The profile and folder used last.
     last: Option<String>,
     folder: Option<String>,
@@ -538,13 +569,23 @@ struct Remembered {
 /// Held while reading and writing `convert.json`.
 static REMEMBERED: Mutex<()> = Mutex::new(());
 
-fn remembered(shared: &Shared) -> Remembered {
-    store::read_json(&shared.data_dir.join("convert.json")).ok().flatten().unwrap_or_default()
+/// What was remembered, and what to tell the user when it can't be read.
+fn remembered(dir: &Path) -> (Remembered, Option<String>) {
+    match store::read_json(&dir.join("convert.json")) {
+        Ok(saved) => (saved.unwrap_or_default(), None),
+        Err(damaged) => {
+            let kept = damaged.aside.map(|p| format!(" The old file is kept at {}", p.display())).unwrap_or_default();
+            (Remembered::default(), Some(format!("Your saved conversion profiles couldn't be read.{kept}")))
+        }
+    }
 }
 
 fn remember(shared: &Shared, change: impl FnOnce(&mut Remembered)) -> Result<Remembered, String> {
     let _lock = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut saved = remembered(shared);
+    let (mut saved, damaged) = remembered(&shared.data_dir);
+    if let (Some(text), Some(session)) = (damaged, shared.sessions().first()) {
+        session.notice("error", text);
+    }
     change(&mut saved);
     store::write_json(&shared.data_dir.join("convert.json"), &saved, true)?;
     Ok(saved)
@@ -562,9 +603,15 @@ pub struct Options {
 #[tauri::command]
 pub async fn convert_options(app: tauri::AppHandle, player: Player) -> Result<Options, String> {
     let videos = files::videos(&app)?;
+    let session = player.core().ok().cloned();
     crate::off_shared(player, move |shared| {
         let _lock = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
-        let Remembered { profiles: saved, last, folder } = remembered(shared);
+        let (Remembered { profiles: saved, last, folder }, damaged) = remembered(&shared.data_dir);
+        if let (Some(text), Some(session)) = (damaged, session) {
+            session.notice("error", text);
+        }
+        // Checked like when they're saved: the file can be edited.
+        let saved = saved.iter().filter_map(Saved::known).filter_map(|p| Some(Named { profile: p.profile.clone().check().ok()?, ..p.clone() })).collect();
         Options {
             containers: profiles::CONTAINERS.iter().map(|c| c.info()).collect(),
             profiles: profiles::builtin(),
@@ -587,12 +634,13 @@ pub async fn convert_profile_save(player: Player, name: String, profile: Profile
     crate::off_shared(player, move |shared| {
         let mut named = Named { id: format!("my-{}", uuid::Uuid::new_v4().simple()), name, profile };
         remember(shared, |saved| {
-            match saved.profiles.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&named.name)) {
+            let same = saved.profiles.iter_mut().find(|p| p.known().is_some_and(|p| p.name.eq_ignore_ascii_case(&named.name)));
+            match same {
                 Some(old) => {
-                    named.id = old.id.clone();
-                    *old = named.clone();
+                    named.id = old.known().map(|p| p.id.clone()).unwrap_or_default();
+                    *old = Saved::Known(Box::new(named.clone()));
                 }
-                None => saved.profiles.push(named.clone()),
+                None => saved.profiles.push(Saved::Known(Box::new(named.clone()))),
             }
         })?;
         Ok(named)
@@ -602,7 +650,7 @@ pub async fn convert_profile_save(player: Player, name: String, profile: Profile
 
 #[tauri::command]
 pub async fn convert_profile_delete(player: Player, id: String) -> Res {
-    crate::off_shared(player, move |shared| remember(shared, |saved| saved.profiles.retain(|p| p.id != id)).map(|_| ())).await?
+    crate::off_shared(player, move |shared| remember(shared, |saved| saved.profiles.retain(|p| p.known().is_none_or(|p| p.id != id))).map(|_| ())).await?
 }
 
 #[derive(Serialize)]
@@ -629,7 +677,7 @@ pub async fn convert_inspect(player: Player, source: Source) -> Result<Inspected
         if crate::is_capture(&item.uri) {
             return Ok(Inspected { length: 0, tracks: Vec::new() });
         }
-        shared.engine.inspect(&item.uri, &item.options, INSPECT_MS).map(|(length, tracks)| Inspected { length, tracks })
+        shared.engine.inspect(&item.uri, &item.options, INSPECT_MS, &|| false).map(|(length, tracks)| Inspected { length, tracks })
     })
     .await?
 }
@@ -744,6 +792,22 @@ mod tests {
         assert!(Source::Current.items(Some(item.clone())).unwrap()[0].options.is_empty());
         item.trusted = true;
         assert_eq!(Source::Current.items(Some(item.clone())).unwrap(), [item]);
+    }
+
+    #[test]
+    fn a_profile_that_isnt_understood_leaves_the_others() {
+        let dir = std::env::temp_dir().join(format!("revlc-profiles-{}", uuid::Uuid::new_v4().simple()));
+        let good = serde_json::json!(profiles::builtin()[0]);
+        let mut newer = good.clone();
+        newer["profile"]["video"]["codec"] = "av1".into();
+        let file = serde_json::json!({ "profiles": [newer, good], "folder": "/a" });
+        store::write_json(&dir.join("convert.json"), &file, true).unwrap();
+        let (saved, damaged) = remembered(&dir);
+        assert_eq!((damaged, saved.profiles.len(), saved.profiles.iter().filter_map(Saved::known).count()), (None, 2, 1));
+        assert_eq!(serde_json::json!(saved)["profiles"][0], newer);
+        std::fs::write(dir.join("convert.json"), "{").unwrap();
+        assert!(remembered(&dir).1.unwrap().contains("convert-damaged-"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

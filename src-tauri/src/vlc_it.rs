@@ -843,7 +843,7 @@ fn job(profile: &str, folder: &Path) -> crate::convert::Work {
 }
 
 fn kinds(vlc: &Vlc, path: &Path) -> (i64, Vec<(&'static str, String)>) {
-    let (length, tracks) = vlc.inspect(path.to_str().unwrap(), &[], 10_000).unwrap();
+    let (length, tracks) = vlc.inspect(path.to_str().unwrap(), &[], 10_000, &|| false).unwrap();
     let mut kinds: Vec<_> = tracks.into_iter().map(|t| (t.kind, t.codec)).collect();
     kinds.sort();
     (length, kinds)
