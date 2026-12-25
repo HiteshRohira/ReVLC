@@ -28,7 +28,7 @@ export const REPEATABLE = new Set([
 ]);
 
 /** Actions that open something the mini player has no room for: it becomes the full window first. */
-export const NEEDS_ROOM = new Set(["convert", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
+export const NEEDS_ROOM = new Set(["convert", "conversions", "jumpToTime", "effects", "messages", "openUrl", "openDisc", "openCapture", "queue", "mediaInfo", "codecInfo", "help"]);
 
 function cycle<T>(list: T[], current: T): T {
   return list[(list.indexOf(current) + 1) % list.length];
@@ -110,6 +110,7 @@ export const ACTIONS: Action[] = [
   { id: "openDisc", label: "Open disc", group: "App", keys: "Cmd+D", run: () => (ui.dialog = "disc") },
   { id: "openCapture", label: "Open capture device", group: "App", keys: "", run: () => (ui.dialog = "capture") },
   { id: "convert", label: "Convert or save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },
+  { id: "conversions", label: "Conversions", group: "App", keys: "", run: () => (ui.dialog = "jobs") },
   { id: "savePlaylist", label: "Save playlist", group: "App", keys: "Cmd+S", run: () => savePlaylist() },
   { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => (ui.playlistOpen = !ui.playlistOpen) },
   { id: "mediaInfo", label: "Media information", group: "App", keys: "Cmd+I", run: () => openInfo("general") },
