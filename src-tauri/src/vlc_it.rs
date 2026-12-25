@@ -788,7 +788,7 @@ fn vlc_it_messages_reach_the_panel() {
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_only_the_users_options_are_trusted() {
     let film = media("one-track.mp4", &["-f", "lavfi", "-i", "color=c=red:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "20", "-c:v", "mpeg4", "-c:a", "aac"]);
-    let sound = media("along.m4a", &["-f", "lavfi", "-i", "sine=frequency=880", "-t", "20", "-c:a", "aac"]);
+    let sound = media("along.m4a", &["-f", "lavfi", "-i", "sine=frequency=880", "-t", "20", "-c:a", "aac", "-metadata", "title=Someone's song"]);
     let along = [format!(":input-slave={}", crate::playlist_file::file_uri(sound.to_str().unwrap()))];
     let vlc = load(&["--aout=dummy", "--vout=dummy"]);
     let tracks = |options: &[String], user_options: &[String]| {
@@ -798,6 +798,8 @@ fn vlc_it_only_the_users_options_are_trusted() {
     };
     assert_eq!(tracks(&along, &[]), 1);
     assert_eq!(tracks(&[], &along), 2);
+    // The film keeps its own name, not the other file's.
+    assert_eq!(wait("the film's name", 5, || vlc.media_title()), "one-track.mp4");
     // Picked, it's heard too.
     let played = || vlc.stats().map_or(0, |s| s.played_abuffers);
     vlc.set_audio_track(vlc.audio_tracks().last().unwrap().id);
