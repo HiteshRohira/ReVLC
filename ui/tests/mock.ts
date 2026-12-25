@@ -127,6 +127,15 @@ let servers: Json[] = [{ url: "ftp://nas.local/films", name: "Films", user: "me"
 const station = (id: string, name: string, tags: string[]): Json => ({ id, name, url: `https://radio.example/${id}`, country: "GB", tags, codec: "MP3", bitrate: 128 });
 const directory = [station("s1", "BBC World Service", ["news", "talk"]), station("s2", "Jazz FM", ["jazz"]), station("s3", "Radio Paradise", ["eclectic"])];
 let favorites: Json[] = [];
+const show = (id: string, title: string): Json => ({ url: `https://podcasts.example/${id}`, title, author: "Ann Host", image: "", genre: "Science" });
+const shows = [show("space", "Space Hour"), show("cooking", "Cooking Together")];
+const episodes: Json[] = Array.from({ length: 2000 }, (_, i) => ({
+  url: `https://cdn.example/${2000 - i}.mp3`, title: `Episode ${2000 - i}`, summary: "About <b>something</b>.",
+  published: 1_790_000_000_000 - i * 86_400_000, duration: 1_800_000, video: false,
+}));
+// The one the history has part-way through.
+episodes[1].url = VIDEO;
+let subscribed: Json[] = [];
 /** Folders the network view can open, by location. */
 const folders: Record<string, Json[]> = {
   "/Volumes/films": [
@@ -265,6 +274,26 @@ const handlers: Record<string, (args: Json) => unknown> = {
     favorites = [...favorites.filter((f) => f.id !== s.id), ...(a.on ? [s] : [])];
     return favorites;
   },
+  podcasts_list: () => subscribed,
+  podcasts_search: (a) => shows.filter((s) => String(s.title).toLowerCase().includes(String(a.query).toLowerCase())),
+  podcasts_import: () => (subscribed = shows.map((s) => ({ ...s, latest: null, episodes: 0 }))),
+  podcast_open: (a) => {
+    const s = shows.find((s) => s.url === a.url);
+    return s ? { ...s, description: "All about <script>space</script>.", serial: false, episodes } : null;
+  },
+  podcast_refresh: () => false,
+  podcast_subscribe: (a) => {
+    const s = shows.find((s) => s.url === a.url)!;
+    subscribed = [...subscribed.filter((x) => x.url !== a.url), ...(a.on ? [{ ...s, latest: 1_790_000_000_000, episodes: episodes.length }] : [])];
+    return subscribed;
+  },
+  podcast_add: (a) => {
+    const s = shows.find((s) => s.url === a.address);
+    if (!s) throw "That address isn't a podcast feed";
+    handlers.podcast_subscribe({ url: s.url, on: true });
+    return s.url;
+  },
+  podcast_artwork: () => null,
   filter_specs: () => ({
     video: [
       { id: "invert", label: "Invert colours", module: "invert", params: [] },
@@ -313,7 +342,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
 const NO_ANSWER = new Set([
   "add_subtitle", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal", "convert_start", "convert_stop", "hide_cursor",
   "library_remove", "navigate", "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "perf_mark", "play_index",
-  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "previous", "radio_play", "resume_at",
+  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export", "previous", "radio_play", "resume_at",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
