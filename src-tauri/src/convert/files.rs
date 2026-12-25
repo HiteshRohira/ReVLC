@@ -54,6 +54,15 @@ pub fn sweep(dir: &Path) {
     }
 }
 
+/// The user's folder for videos: Movies on macOS, Videos elsewhere. Made if
+/// it's missing, as no one chose it.
+pub fn videos(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = app.path().video_dir().or_else(|_| app.path().home_dir()).map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(&dir);
+    Ok(dir)
+}
+
 /// Whether files can be made in `dir`.
 pub fn check_folder(dir: &Path) -> Result<(), String> {
     temporary(dir).map(|path| {
