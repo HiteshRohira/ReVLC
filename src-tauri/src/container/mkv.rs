@@ -541,6 +541,7 @@ fn parse_tracks(b: &[u8]) -> Vec<VideoTrackIndex> {
                 "V_MPEGH/ISO/HEVC" => VideoCodec::Hevc,
                 "V_AV1" => VideoCodec::Av1,
                 "V_VP9" => VideoCodec::Vp9,
+                "V_MPEG2" => VideoCodec::Mpeg2,
                 other => VideoCodec::Other(other.to_string()),
             }
         };

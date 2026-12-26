@@ -807,7 +807,7 @@ fn parse_stsd(b: &[u8]) -> Option<(VideoCodec, u32, u32, Vec<u8>)> {
         VideoCodec::Hevc => Some(b"hvcC"),
         VideoCodec::Av1 => Some(b"av1C"),
         VideoCodec::Vp9 => Some(b"vpcC"),
-        VideoCodec::Other(_) => None,
+        VideoCodec::Mpeg2 | VideoCodec::Other(_) => None,
     };
 
     let mut extradata = Vec::new();
