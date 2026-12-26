@@ -3070,7 +3070,10 @@ impl Session {
         cancel: Arc<keyframes::CancelToken>,
     ) {
         // Bound active preview runs to 1 across rapid track/video switches.
-        {
+        // Not a web video's: one whose server stops answering can wait 20 s
+        // for it, doing nothing, and would hold up the next video's previews.
+        let web = grid.uri.contains("://");
+        if !web {
             let (lock, cvar) = &*self.scrub_passes_active;
             let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
             while *active >= 1 {
@@ -3093,7 +3096,7 @@ impl Session {
                 cvar.notify_all();
             }
         }
-        let _guard = PassGuard(Arc::clone(&self.scrub_passes_active));
+        let _guard = (!web).then(|| PassGuard(Arc::clone(&self.scrub_passes_active)));
         background_priority();
 
         // Primary path: warm OS hardware decoder session (zero subprocesses, zero disk I/O).
