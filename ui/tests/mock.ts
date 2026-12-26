@@ -306,8 +306,8 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   addon_sources: () => addonList.filter((x) => x.enabled).map((x) => ({ id: x.id, name: x.name })),
   addon_streams: (a) => [
-    { name: "1080p", detail: "WEB · English", file: "movie.mkv", size: 1_400_000_000, url: `https://cdn.example/${a.id}.mkv`, headers: [["Referer", "https://ref.example/"]], why: null },
-    { name: "4K", detail: "", file: "", size: 0, url: "", headers: [], why: "torrent" },
+    { name: "1080p", detail: "WEB · English", file: "movie.mkv", size: 1_400_000_000, url: `https://cdn.example/${a.id}.mkv`, headers: [["Referer", "https://ref.example/"]], why: null, group: "g1" },
+    { name: "4K", detail: "", file: "", size: 0, url: "", headers: [], why: "torrent", group: "" },
   ],
   addon_picture: () => null,
   history_list: () => history,

@@ -27,7 +27,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{LogicalSize, Manager, Window, WindowEvent};
 
-use crate::{Player, Session, Shared, now_playing, roster, shared_of, store};
+use crate::{Player, Session, Shared, now_playing, roster, shared_of, store, web_art};
 use geometry::{Corner, Rect, Screen};
 
 /// The shape of the window for music, and while a video's own isn't known.
@@ -166,9 +166,13 @@ pub async fn mini_fit(window: Window, player: Player, aspect: Option<f64>) -> Re
     blocking(player, move |session| fit(&window, session, aspect)).await
 }
 
-/// What the mini player shows for what has no picture.
+/// What the player and the mini player show for what has no picture.
 #[tauri::command]
 pub async fn mini_card(player: Player) -> Result<Option<now_playing::Card>, String> {
+    let session = player.core()?.clone();
+    if let Some(uri) = session.current_uri() {
+        web_art::ready(session.shared.clone(), uri).await;
+    }
     blocking(player, |session| Ok(now_playing::card(session))).await
 }
 

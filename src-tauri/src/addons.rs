@@ -20,7 +20,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::playlist::Item;
-use crate::{Player, Res, off_main, off_shared, open_externally, store};
+use crate::{Player, Res, Session, Shared, off_main, off_shared, open_externally, store};
 
 const MAX_ANSWER: usize = 32 * 1024 * 1024;
 const MAX_PICTURE: usize = 20 * 1024 * 1024;
@@ -33,6 +33,8 @@ const KEEP_PICTURES: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const FRESH: u64 = 6 * 60 * 60;
 /// Titles remembered for links played.
 const MAX_TITLES: usize = 200;
+/// When the next episode is looked for, after one starts: again if that failed.
+const LOOK_AFTER: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(20), Duration::from_secs(120)];
 
 /// An add-on the user added.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,11 +80,34 @@ struct Saves {
     rows: Vec<Row>,
 }
 
+/// What a link was played as.
 #[derive(Clone, Serialize, Deserialize)]
 struct Title {
     /// A hash of the link, which can hold keys.
     link: String,
     title: String,
+    /// The address of a picture of it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    art: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    episode: Option<Episode>,
+}
+
+/// Which episode a link is, and what it was picked as, to find the next one like it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Episode {
+    kind: String,
+    series: String,
+    video: String,
+    /// The add-on the link came from.
+    #[serde(default)]
+    addon: String,
+    /// The add-on's own mark for links that go together (the same release, say).
+    #[serde(default)]
+    group: String,
+    /// What the add-on called the link, often its quality.
+    #[serde(default)]
+    name: String,
 }
 
 struct State {
@@ -155,22 +180,31 @@ impl Addons {
 
     /// What the link `url` was played as, if it came from an add-on.
     pub fn title(&self, url: &str) -> Option<String> {
+        self.played(url).map(|t| t.title)
+    }
+
+    /// The address of a picture for the link `url`, if it came from an add-on.
+    pub fn art(&self, url: &str) -> Option<String> {
+        self.played(url).map(|t| t.art).filter(|art| on_the_web(art))
+    }
+
+    fn played(&self, url: &str) -> Option<Title> {
         // Links played before the first add-on was added aren't from one.
         if self.state.lock().unwrap_or_else(|e| e.into_inner()).is_none() && !self.titles.exists() {
             return None;
         }
         let link = hashed(url);
-        self.state().titles.iter().find(|t| t.link == link).map(|t| t.title.clone())
+        self.state().titles.iter().find(|t| t.link == link).cloned()
     }
 
-    fn remember(&self, url: &str, title: &str) {
+    fn remember(&self, url: &str, title: &str, art: &str, episode: Option<Episode>) {
         let mut state = self.state();
         let link = hashed(url);
         state.titles.retain(|t| t.link != link);
-        state.titles.insert(0, Title { link, title: title.into() });
+        state.titles.insert(0, Title { link, title: title.into(), art: art.into(), episode });
         state.titles.truncate(MAX_TITLES);
         // Without it, the link goes by its own title next time.
-        let _ = store::write_json(&self.titles, &state.titles, false);
+        let _ = store::write_json_private(&self.titles, &state.titles, false);
     }
 }
 
@@ -471,6 +505,8 @@ pub struct Stream {
     headers: Vec<(String, String)>,
     /// "torrent" or "page" when there's no link to play.
     why: Option<&'static str>,
+    /// The add-on's own mark for links that go together.
+    group: String,
 }
 
 /// Trims lines, and drops empty ones and the invisible characters add-ons pad them with.
@@ -503,7 +539,43 @@ fn stream(s: &Value) -> Option<Stream> {
         url: if playable { url } else { String::new() },
         headers: headers.into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
         why,
+        group: text(hints, "bingeGroup"),
     })
+}
+
+/// The episode after `video` that's out by `today` (an ISO date). A special
+/// is only followed by specials: they come before the first season.
+fn following<'a>(videos: &'a [Video], video: &str, today: &str) -> Option<&'a Video> {
+    let at = videos.iter().position(|v| v.id == video)?;
+    let next = videos.get(at + 1)?;
+    let same = videos[at].season == next.season || !matches!(videos[at].season, None | Some(0));
+    let out = next.released.get(..10).is_none_or(|day| day <= today);
+    (same && out).then_some(next)
+}
+
+/// The link most like the one `last` was played from: from the same release,
+/// else of the same name, else the add-on's first.
+fn alike(streams: Vec<Stream>, last: &Episode) -> Option<Stream> {
+    let mut links: Vec<Stream> = streams.into_iter().filter(|s| s.why.is_none()).collect();
+    let at = links
+        .iter()
+        .position(|s| !s.group.is_empty() && s.group == last.group)
+        .or_else(|| links.iter().position(|s| s.name == last.name))
+        .unwrap_or(0);
+    (at < links.len()).then(|| links.swap_remove(at))
+}
+
+/// Today's date (UTC) as ISO 8601 writes it.
+fn today() -> String {
+    // Days since 1 March of year 0, in 400-year eras (Howard Hinnant's algorithm).
+    let days = (now() / 86_400) as i64 + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let date = day - (153 * month + 2) / 5 + 1;
+    let (month, turned) = if month < 10 { (month + 3, 0) } else { (month - 9, 1) };
+    format!("{:04}-{month:02}-{date:02}", era * 400 + year + turned)
 }
 
 /// libVLC's options for the headers a link's server wants. It can send these
@@ -783,11 +855,15 @@ pub async fn addon_details(player: Player, kind: String, id: String) -> Result<D
     let shared = player.shared()?.clone();
     let (of_kind, of_id) = (kind.clone(), id.clone());
     let addons = off_shared(player, move |_| shared.addons.offering("meta", &of_kind, &of_id)).await?;
+    details_from(addons, &kind, &id).await
+}
+
+async fn details_from(addons: Vec<Saved>, kind: &str, id: &str) -> Result<Details, String> {
     let mut problem = "None of your add-ons has details for this".to_string();
     for addon in addons {
-        match ask(&addon, &["meta", &kind, &id], &[]).await {
+        match ask(&addon, &["meta", kind, id], &[]).await {
             Ok(answer) => {
-                if let Some(found) = answer.get("meta").and_then(|m| details(m, &kind)) {
+                if let Some(found) = answer.get("meta").and_then(|m| details(m, kind)) {
                     return Ok(found);
                 }
             }
@@ -817,15 +893,70 @@ pub async fn addon_streams(player: Player, addon: String, kind: String, id: Stri
     Ok(list(&answer, "streams").iter().filter_map(stream).collect())
 }
 
+/// Lines up the episode after the one that has just started, if an add-on's
+/// is playing and nothing else comes after it. Then it follows by itself, and
+/// with the Next button, like anything in the queue.
+pub(crate) fn line_up_next(session: &Session, url: &str) {
+    let Some(last) = session.addons.played(url).and_then(|t| t.episode) else { return };
+    let (label, shared, url) = (session.label.clone(), session.shared.clone(), url.to_string());
+    tauri::async_runtime::spawn(async move {
+        for wait in LOOK_AFTER {
+            tokio::time::sleep(wait).await;
+            let Some(session) = shared.session(&label).filter(|s| s.ends_with(&url)) else { return };
+            // Tried again only after a failure: there may be no next one.
+            match next_of(&shared, &last).await {
+                Ok(None) => return,
+                Ok(Some((link, title, art, episode))) => {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        session.addons.remember(&link.url, &title, &art, Some(episode));
+                        session.line_up(&url, Item { title, options: options(&link.headers), ..Item::new(link.url) });
+                    })
+                    .await;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    });
+}
+
+/// The episode after `last`: its link, title, picture and which it is.
+async fn next_of(shared: &Shared, last: &Episode) -> Result<Option<(Stream, String, String, Episode)>, String> {
+    let details = details_from(shared.addons.offering("meta", &last.kind, &last.series), &last.kind, &last.series).await?;
+    let Some(video) = following(&details.videos, &last.video, &today()) else { return Ok(None) };
+    let mut sources = shared.addons.offering("stream", &last.kind, &video.id);
+    sources.sort_by_key(|a| a.id() != last.addon);
+    let mut problem = None;
+    for addon in sources {
+        let answer = match ask(&addon, &["stream", &last.kind, &video.id], &[]).await {
+            Ok(answer) => answer,
+            Err(why) => {
+                problem = Some(why);
+                continue;
+            }
+        };
+        let Some(link) = alike(list(&answer, "streams").iter().filter_map(stream).collect(), last) else { continue };
+        // As Discover names them.
+        let code = video.season.zip(video.episode).map(|(s, e)| format!(" S{s:02}E{e:02}")).unwrap_or_default();
+        let name = if video.title.is_empty() { String::new() } else { format!(" · {}", video.title) };
+        let title = format!("{}{code}{name}", details.preview.name);
+        let art = [&video.thumbnail, &details.preview.background, &details.preview.poster].into_iter().find(|a| !a.is_empty()).cloned().unwrap_or_default();
+        let episode = Episode { video: video.id.clone(), addon: addon.id(), group: link.group.clone(), name: link.name.clone(), ..last.clone() };
+        return Ok(Some((link, title, art, episode)));
+    }
+    problem.map_or(Ok(None), Err)
+}
+
 /// Plays a stream's link, or adds it to the queue, under the title's name.
 #[tauri::command]
-pub async fn addon_play(player: Player, url: String, title: String, headers: Vec<(String, String)>, play: bool) -> Res {
+pub async fn addon_play(player: Player, url: String, title: String, headers: Vec<(String, String)>, play: bool, art: String, episode: Option<Episode>) -> Res {
     // Only links from the web, whatever an add-on sends.
     if stream(&serde_json::json!({ "url": url })).is_none_or(|s| s.url.is_empty()) {
         return Err("That stream has no link to play".into());
     }
     off_main(player, move |core| {
-        core.addons.remember(&url, &title);
+        core.addons.remember(&url, &title, &art, episode);
+        core.drop_lined_up();
         core.add_items(vec![Item { title, options: options(&headers), ..Item::new(url) }], play)
     })
     .await?
@@ -835,13 +966,26 @@ pub async fn addon_play(player: Player, url: String, title: String, headers: Vec
 /// page itself can't load pictures from the web.
 #[tauri::command]
 pub async fn addon_picture(player: Player, url: String) -> Result<Option<String>, String> {
+    picture(&player.shared()?.thumbs_dir, url).await
+}
+
+/// Where [`picture`] keeps its copy of `url`.
+pub(crate) fn picture_kept(thumbs_dir: &Path, url: &str) -> PathBuf {
+    picture_file(thumbs_dir, &sized(url))
+}
+
+/// TMDB's originals are many times the size they're shown at.
+fn sized(url: &str) -> String {
+    if url.contains("//image.tmdb.org/") { url.replace("/t/p/original/", "/t/p/w1280/") } else { url.into() }
+}
+
+pub(crate) async fn picture(thumbs_dir: &Path, url: String) -> Result<Option<String>, String> {
     // Scalable pictures aren't drawn: they can hold more than a picture.
     if !on_the_web(&url) || url.split(['?', '#']).next().is_some_and(|u| u.to_ascii_lowercase().ends_with(".svg")) {
         return Ok(None);
     }
-    // TMDB's originals are many times the size they're shown at.
-    let url = if url.contains("//image.tmdb.org/") { url.replace("/t/p/original/", "/t/p/w1280/") } else { url };
-    let out = picture_file(&player.shared()?.thumbs_dir, &url);
+    let url = sized(&url);
+    let out = picture_file(thumbs_dir, &url);
     let there = out.clone();
     let path = out.to_string_lossy().into_owned();
     let exists = tauri::async_runtime::spawn_blocking(move || there.exists()).await.map_err(|e| e.to_string())?;
@@ -962,6 +1106,31 @@ mod tests {
     }
 
     #[test]
+    fn the_next_episode_follows_from_a_link_like_the_last() {
+        let episode = |season, n, released: &str| json!({ "id": format!("tt1:{season}:{n}"), "season": season, "episode": n, "released": released });
+        let show = json!({ "id": "tt1", "type": "series", "name": "Show", "videos": [
+            episode(0, 1, ""), episode(1, 1, "2020-01-01T00:00:00Z"), episode(1, 2, "2020-01-08T00:00:00Z"), episode(2, 1, "2021-01-01T00:00:00Z"), episode(2, 2, "2030-01-01T00:00:00Z")] });
+        let videos = details(&show, "series").unwrap().videos;
+        let next = |id: &str| following(&videos, id, "2026-12-26").map(|v| v.id.as_str());
+        assert_eq!((next("tt1:1:1"), next("tt1:1:2")), (Some("tt1:1:2"), Some("tt1:2:1")));
+        // Not out yet, after a special, and not one of its episodes.
+        assert_eq!((next("tt1:2:1"), next("tt1:0:1"), next("tt9:1:1")), (None, None, None));
+        assert!(today().as_str() > "2026-01-01" && today().len() == 10);
+
+        let links = || -> Vec<Stream> {
+            [("4K", "a", "https://x/1"), ("1080p", "b", "https://x/2"), ("1080p", "c", "https://x/3"), ("720p", "d", "")]
+                .iter()
+                .filter_map(|(name, group, url)| stream(&json!({ "name": name, "url": url, "behaviorHints": { "bingeGroup": group } })))
+                .collect()
+        };
+        let like = |name: &str, group: &str| {
+            let last = Episode { kind: "series".into(), series: "tt1".into(), video: "tt1:1:1".into(), addon: String::new(), group: group.into(), name: name.into() };
+            alike(links(), &last).map(|s| s.url)
+        };
+        assert_eq!((like("1080p", "c").as_deref(), like("1080p", "z").as_deref(), like("720p", "d").as_deref()), (Some("https://x/3"), Some("https://x/2"), Some("https://x/1")));
+    }
+
+    #[test]
     fn the_list_and_titles_are_kept() {
         let dir = std::env::temp_dir().join(format!("revlc-addons-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -972,7 +1141,7 @@ mod tests {
         std::fs::write(dir.join("addons.json"), r#"{"addons":[{"url":"https://secret.example.org/key/manifest.json"}]}"#).unwrap();
         let shown = serde_json::to_string(&addons.views()).unwrap();
         assert!(shown.contains("secret.example.org") && !shown.contains("key/"), "{shown}");
-        addons.remember("https://example.org/a", "Show S01E01");
+        addons.remember("https://example.org/a", "Show S01E01", "", None);
         assert!(!std::fs::read_to_string(dir.join("addon-titles.json")).unwrap().contains("example.org"));
         let again = Addons::new(&dir);
         assert_eq!(again.title("https://example.org/a").as_deref(), Some("Show S01E01"));

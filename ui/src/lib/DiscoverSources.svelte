@@ -6,7 +6,8 @@
   import { player } from "./player.svelte";
 
   // Where a film or an episode can be played from, as each add-on answers.
-  let { kind, id, name }: { kind: string; id: string; name: string } = $props();
+  // `art`: a picture of it. `series`: whose episode it is, so the next one can follow.
+  let { kind, id, name, art, series = null }: { kind: string; id: string; name: string; art: string; series?: string | null } = $props();
 
   interface Asked {
     id: string;
@@ -51,10 +52,10 @@
   const notes = (a: Asked) => (a.streams ?? []).filter((s) => s.why === "page").map((s) => [s.name, s.detail].filter(Boolean).join("\n"));
   const size = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e10 ? 1 : 2)} GB` : n ? `${Math.max(1, Math.round(n / 1e6))} MB` : "");
 
-  async function play(s: Stream, now: boolean) {
+  async function play(addon: string, s: Stream, now: boolean) {
     if (now) opening = s.url;
     try {
-      await invoke("addon_play", { url: s.url, title: name, headers: s.headers, play: now });
+      await invoke("addon_play", { url: s.url, title: name, headers: s.headers, play: now, art, episode: series && { kind, series, video: id, addon, group: s.group, name: s.name } });
       if (!now) player.notify("info", "Added to the queue");
     } catch (e) {
       player.notify("error", String(e));
@@ -93,7 +94,7 @@
       <ul aria-label="Sources from {a.name}">
         {#each list as s, i (i)}
           <li class:opening={opening === s.url}>
-            <button class="main" onclick={() => play(s, true)} aria-label="Play {s.file || s.name.split('\n')[0]}">
+            <button class="main" onclick={() => play(a.id, s, true)} aria-label="Play {s.file || s.name.split('\n')[0]}">
               <span class="go"><Play size={15} fill="currentColor" /></span>
               <span class="n">{s.name || "Stream"}</span>
               <span class="text">
@@ -102,7 +103,7 @@
               </span>
               {#if s.size}<span class="size tnum">{size(s.size)}</span>{/if}
             </button>
-            <button class="act" aria-label="Add to the queue" data-tip="Add to the queue" onclick={() => play(s, false)}><ListPlus size={16} /></button>
+            <button class="act" aria-label="Add to the queue" data-tip="Add to the queue" onclick={() => play(a.id, s, false)}><ListPlus size={16} /></button>
             <button class="act" aria-label="Copy link" data-tip="Copy link" onclick={() => copy(s)}><Link size={15} /></button>
           </li>
         {/each}

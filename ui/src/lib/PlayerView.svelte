@@ -1,9 +1,8 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
+  import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
-  import { jobs } from "./jobs.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
@@ -91,10 +90,8 @@
 >
   {#if !player.showsVideo}
     <div class="audio" data-backdrop>
-      {#if !spinner}
-        <Music2 size={56} strokeWidth={1.5} />
-        <h1>{cleanTitle(player.current?.title ?? "")}</h1>
-      {/if}
+      <!-- Not while it opens: it may yet have a picture. -->
+      {#if !spinner || s.time > 0}{#await import("./AudioView.svelte") then { default: AudioView }}<AudioView />{/await}{/if}
     </div>
   {/if}
 
@@ -131,8 +128,6 @@
         </button>
       </div>
       <div class="grp">
-        <button class="icon record" class:on={jobs.recording.on} data-tip={withKey(jobs.recording.on ? "Stop recording" : "Record", "record")}
-          aria-label="Record" aria-pressed={jobs.recording.on} onclick={() => jobs.record()}><span></span></button>
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
@@ -253,16 +248,6 @@
   .play {
     width: 40px;
   }
-  .record span {
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: #ff453a;
-    transition: border-radius 0.15s;
-  }
-  .record.on span {
-    border-radius: 3px;
-  }
   .cc {
     position: relative;
   }
@@ -367,20 +352,8 @@
   }
   .audio {
     position: absolute;
-    inset: 0 0 100px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    color: var(--muted);
+    inset: 0;
+    isolation: isolate;
     background: radial-gradient(ellipse at 50% 40%, #1d1d21, #0d0d0f 70%);
-  }
-  .audio h1 {
-    margin: 0;
-    max-width: 70%;
-    text-align: center;
-    font-size: 20px;
-    color: var(--text);
   }
 </style>

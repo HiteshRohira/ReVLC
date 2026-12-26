@@ -151,7 +151,7 @@ fn feed_file(cache_dir: &Path, url: &str) -> PathBuf {
 }
 
 /// Next to the thumbnails, which is the folder pages may show pictures from.
-fn artwork_file(thumbs_dir: &Path, image: &str) -> PathBuf {
+pub(crate) fn artwork_file(thumbs_dir: &Path, image: &str) -> PathBuf {
     thumbs_dir.join(format!("pod-{}.jpg", hashed(image)))
 }
 
@@ -179,6 +179,8 @@ pub(crate) struct Playing {
     pub show: String,
     /// The show's artwork, if the page has fetched it.
     pub artwork: Option<PathBuf>,
+    /// The artwork's address, or empty.
+    pub image: String,
 }
 
 /// The episode at the address `url`, if one of the kept feeds has it. Reads files.
@@ -194,7 +196,7 @@ fn episode_in(cache_dir: &Path, thumbs_dir: &Path, url: &str) -> Option<Playing>
         let feed = serde_json::from_str::<Cached>(&text).ok()?.feed;
         let episode = feed.episodes.into_iter().find(|e| e.url == url)?;
         let artwork = Some(artwork_file(thumbs_dir, &feed.image)).filter(|file| file.is_file());
-        Some(Playing { title: episode.title, show: feed.title, artwork })
+        Some(Playing { title: episode.title, show: feed.title, artwork, image: feed.image })
     })
 }
 
@@ -567,10 +569,14 @@ pub(crate) async fn podcast_play(player: Player, episodes: Vec<Pick>) -> Res {
 /// itself can't load pictures from the web.
 #[tauri::command]
 pub(crate) async fn podcast_artwork(player: Player, url: String) -> Result<Option<String>, String> {
+    artwork(&player.shared()?.thumbs_dir, url).await
+}
+
+pub(crate) async fn artwork(thumbs_dir: &Path, url: String) -> Result<Option<String>, String> {
     if !radio::playable(&url) {
         return Ok(None);
     }
-    let out = artwork_file(&player.shared()?.thumbs_dir, &url);
+    let out = artwork_file(thumbs_dir, &url);
     let path = out.to_string_lossy().into_owned();
     if blocking({
         let out = out.clone();

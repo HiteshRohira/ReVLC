@@ -20,6 +20,10 @@ first that has them), and choose which rows Discover shows and in what order.
 - Details, seasons and episodes, from the first add-on that has them.
 - Sources that are direct links. They play in the normal player, with the
   headers the add-on asks for, and can be queued or copied.
+- The next episode. Soon after one starts, the one after it goes into the
+  queue, from the same release if there is one, so it follows by itself and
+  with the Next button. That works from Continue watching too. It's not
+  added when something else is queued already.
 
 Torrents aren't played: set up a debrid service in the add-on, which turns
 them into links. Subtitles from add-ons aren't used yet; the player's own

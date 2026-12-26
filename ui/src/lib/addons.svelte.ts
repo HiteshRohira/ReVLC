@@ -78,6 +78,8 @@ export interface Stream {
   url: string;
   headers: [string, string][];
   why: "torrent" | "page" | null;
+  /** The add-on's own mark for links that go together. */
+  group: string;
 }
 
 export interface Listed {

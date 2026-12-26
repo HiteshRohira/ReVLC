@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, X } from "@lucide/svelte";
+  import { jobs } from "./jobs.svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import { effectiveBindings, formatBinding } from "./actions";
@@ -107,6 +108,9 @@
     </button>
     <button class="it" onclick={() => { player.snapshot(); onclose(); }}>
       <Camera size={18} /><span class="lab">Take snapshot</span><em>{key("snapshot")}</em>
+    </button>
+    <button class="it" onclick={() => { void jobs.record(); onclose(); }}>
+      {#if jobs.recording.on}<CircleStop size={18} />{:else}<CircleDot size={18} />{/if}<span class="lab">{jobs.recording.on ? "Stop recording" : "Record"}</span><em>{key("record")}</em>
     </button>
     <hr />
     <button class="it" onclick={() => { ui.effectsOpen = true; onclose(); }}>

@@ -3325,6 +3325,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tokio",
  "uuid",
  "webkit2gtk",
  "webview2-com",

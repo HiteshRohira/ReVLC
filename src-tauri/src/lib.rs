@@ -8,6 +8,7 @@ macro_rules! eprintln {
 }
 
 mod addons;
+mod web_art;
 mod advanced;
 mod beside;
 mod bookmarks;
@@ -280,6 +281,8 @@ struct Session {
     label: String,
     /// This window's player.
     engine: Arc<dyn Engine>,
+    /// The add-on's next episode, added to the queue by itself.
+    lined_up: Mutex<Option<String>>,
     /// The volume set for this window, else the saved one, else the
     /// player's own (100 unless a startup option says otherwise). It's what's shown, and what each new audio output is set to:
     /// libVLC has none while stopped, a new output starts at the volume
@@ -1320,6 +1323,7 @@ impl Session {
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
+            addons::line_up_next(self, uri);
         } else {
             self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
@@ -1568,6 +1572,38 @@ impl Session {
         self.save_history();
         // The lock is held, and these are rarely local files.
         self.play_index_locked(index, None)
+    }
+
+    /// Whether `uri` plays and nothing comes after it.
+    fn ends_with(&self, uri: &str) -> bool {
+        let playlist = self.playlist();
+        playlist.current.is_some_and(|i| i + 1 == playlist.items.len() && playlist.items[i].uri == uri)
+    }
+
+    /// Adds `item`, found for after `uri`, if that's still the last.
+    fn line_up(&self, uri: &str, item: Item) {
+        {
+            let mut playlist = self.playlist();
+            if !playlist.current.is_some_and(|i| i + 1 == playlist.items.len() && playlist.items[i].uri == uri) {
+                return;
+            }
+            *self.lined_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(item.uri.clone());
+            playlist.add(vec![item]);
+        }
+        self.emit_playlist();
+    }
+
+    /// Takes the episode [`Session::line_up`] added back out, if it hasn't
+    /// played: another was picked instead.
+    fn drop_lined_up(&self) {
+        let Some(uri) = self.lined_up.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        {
+            let mut playlist = self.playlist();
+            let after = playlist.current.map_or(0, |i| i + 1);
+            let Some(at) = playlist.items.iter().skip(after).position(|i| i.uri == uri) else { return };
+            playlist.remove(after + at);
+        }
+        self.emit_playlist();
     }
 
     /// Moves to the next item; `auto` means the current one just finished.
@@ -3396,11 +3432,17 @@ async fn off_shared<T: Send + 'static>(player: Player, work: impl FnOnce(&Shared
 
 #[tauri::command]
 async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
-    off_shared(player, history_entries).await
+    let shared = player.shared()?.clone();
+    let list = off_shared(player, history_entries).await?;
+    web_art::fetch_missing(shared, list.iter().filter(|e| e.thumb.is_none()).map(|e| e.entry.uri.clone()).collect());
+    Ok(list)
 }
 
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
-    let list = core.history().list();
+    let mut list = core.history().list();
+    for entry in list.iter_mut().filter(|e| e.thumb.is_none()) {
+        entry.thumb = web_art::kept(core, &entry.entry.uri);
+    }
     // Fill in thumbnails that are missing, e.g. because the app quit first.
     let missing: Vec<_> = list
         .iter()
@@ -4630,6 +4672,7 @@ impl Session {
             shared,
             label,
             engine,
+            lined_up: Mutex::default(),
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),

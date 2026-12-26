@@ -19,7 +19,8 @@ test("a film is found, looked at and played from an add-on's link", async ({ pag
   await expect(page.getByText("1 more is a torrent")).toBeVisible();
   await page.getByRole("button", { name: "Play movie.mkv" }).click();
   expect(await calls(page, "addon_play")).toEqual([
-    { url: "https://cdn.example/tt1.mkv", title: "Big Buck Bunny (2008)", headers: [["Referer", "https://ref.example/"]], play: true },
+    { url: "https://cdn.example/tt1.mkv", title: "Big Buck Bunny (2008)", headers: [["Referer", "https://ref.example/"]], play: true,
+      art: "https://img.example/b.jpg", episode: null },
   ]);
   // Back to the search, then out of it.
   await page.keyboard.press("Escape");
@@ -38,7 +39,8 @@ test("a series' episode is picked by season and queued", async ({ page }) => {
   await episodes.getByRole("button", { name: /Chapter 1/ }).click();
   await page.getByRole("button", { name: "Add to the queue" }).click();
   expect(await calls(page, "addon_play")).toEqual([
-    { url: "https://cdn.example/tt3:2:1.mkv", title: "Caminandes S02E01 · Chapter 1", headers: [["Referer", "https://ref.example/"]], play: false },
+    { url: "https://cdn.example/tt3:2:1.mkv", title: "Caminandes S02E01 · Chapter 1", headers: [["Referer", "https://ref.example/"]], play: false,
+      art: "https://img.example/b.jpg", episode: { kind: "series", series: "tt3", video: "tt3:2:1", addon: "a1", group: "g1", name: "1080p" } },
   ]);
 });
 

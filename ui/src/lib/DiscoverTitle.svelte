@@ -72,7 +72,7 @@
       {#if episode.overview}<p class="plot">{episode.overview}</p>{/if}
     </div>
   </div>
-  <DiscoverSources kind={title.kind} id={episode.id} name={watching} />
+  <DiscoverSources kind={title.kind} id={episode.id} name={watching} art={episode.thumbnail || title.background || title.poster} series={title.id} />
 {:else}
   <div class="head">
     <div class="poster"><AddonPicture url={about.poster}><Clapperboard size={34} strokeWidth={1.4} /></AddonPicture></div>
@@ -116,7 +116,7 @@
       </ul>
     {/if}
   {:else}
-    <DiscoverSources kind={title.kind} id={details?.video ?? title.id} name={watching} />
+    <DiscoverSources kind={title.kind} id={details?.video ?? title.id} name={watching} art={about.background || about.poster} />
   {/if}
 {/if}
 
