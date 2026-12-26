@@ -20,6 +20,14 @@ test("Home shows the library from the last launch, so the scan landing moves not
   expect(await foot.boundingBox()).toEqual(before);
 });
 
+test("a library too big for the boot data shows as last listed until the scan lands", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("mock.lateScan", "1"));
+  await open(page, "large-library");
+  // The scan takes 1.5 s: this is before it lands.
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible({ timeout: 1000 });
+  await expect(page.getByRole("button", { name: /^Videos/ })).toContainText("44");
+});
+
 test("removing a history entry asks the backend", async ({ page }) => {
   await open(page, "home");
   await page.getByRole("button", { name: "Remove Big Buck Bunny from history" }).click();

@@ -810,13 +810,31 @@ class Player {
     return s?.ready.has(k) ? `${s.prefix}${k}.jpg` : null;
   }
 
+  /** Set once the library has been listed since launch. */
+  #listed = false;
+
+  /**
+   * Shows the library as it was last listed while the first listing is on
+   * its way: that goes through every folder, which takes a while on a
+   * network drive. (Boot data has it already unless the library is big or a
+   * file was opened.)
+   */
+  async #showLastLibrary() {
+    if (this.#listed || this.library.folders.length) return;
+    const last = await invoke<Library | null>("library_last").catch(() => null);
+    if (last && !this.#listed) this.library = last;
+  }
+
   /** Lists the library; `rescan` looks for new files instead of reusing the last scan. */
   async loadLibrary(rescan = true) {
     try {
-      this.library = await invoke<Library>(rescan ? "library_rescan" : "library_list");
+      const listing = invoke<Library>(rescan ? "library_rescan" : "library_list");
+      void this.#showLastLibrary();
+      this.library = await listing;
     } catch {
       this.library = { folders: [], items: [], music: [] };
     }
+    this.#listed = true;
   }
 
   async loadPlaylists() {
@@ -881,6 +899,7 @@ class Player {
   async addFolder(path: string) {
     try {
       this.library = await invoke<Library>("library_add", { path });
+      this.#listed = true;
     } catch (e) {
       this.notify("error", String(e));
     }
@@ -889,6 +908,7 @@ class Player {
   async removeFolder(path: string) {
     try {
       this.library = await invoke<Library>("library_remove", { path });
+      this.#listed = true;
     } catch (e) {
       this.notify("error", String(e));
     }
