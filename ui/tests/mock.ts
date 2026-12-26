@@ -92,8 +92,18 @@ const song = (file: string, name: string, track: number | null, album: string | 
   uri: `/media/Music/${file}`, name, root: "/media", folder: "Music/Mezzanine", modified: 1_790_000_000, artist, album, albumArtist: artist,
   genre: null, track, disc: null, year: album ? 1998 : null, duration, art: null,
 });
+/** 150 folders of up to 30 films, one in three with a poster and one with a very long name. */
+const manyFolders = Array.from({ length: 150 }, (_, f) =>
+  Array.from({ length: f % 50 === 7 ? 30 : 1 + (f % 3) }, (_, i) => ({
+    uri: `/Films/Folder ${f}/${i}.mkv`, title: `${i}`, root: "/Films", folder: f === 3 ? `Folder 3 ${"with a very long name ".repeat(12)}` : `Folder ${f}`,
+    modified: 1_790_000_000, thumb: null, name: `Film ${f}-${i}`, year: 2020, show: null, season: null, episode: null, duration: 600_000,
+    art: null, groupArt: f % 3 === 0 ? `/art/${f}.jpg` : null,
+  })),
+).flat() as Json[];
 const library =
-  scenario === "large-library"
+  scenario === "many-folders"
+  ? { folders: ["/Films"], items: manyFolders, music: [] as Json[] }
+  : scenario === "large-library"
     ? {
         folders: ["/Movies", "/Archive"],
         items: [
@@ -451,6 +461,8 @@ const NO_ANSWER = new Set([
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");
+// Every picture is the same blank one.
+Object.assign((window as unknown as { __TAURI_INTERNALS__: Json }).__TAURI_INTERNALS__, { convertFileSrc: (path: string) => `/tests/blank.svg?file=${encodeURIComponent(path)}` });
 mockIPC(
   async (cmd, args) => {
     calls.push({ cmd, args });

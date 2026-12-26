@@ -54,7 +54,8 @@
   const startIndex = $derived(startRow * cols);
   const slice = $derived(virtual ? items.slice(startIndex, endRow * cols) : items);
   const padTop = $derived(virtual ? startRow * rowHeight : 0);
-  const padBottom = $derived(virtual ? Math.max(0, (totalRows - endRow) * rowHeight) : 0);
+  // With no row drawn, the gap below the last one goes too, as in a drawn grid.
+  const padBottom = $derived(virtual ? Math.max(0, (totalRows - endRow) * rowHeight - (endRow > startRow ? 0 : gapY)) : 0);
 
   // Small grids show everything, so they have nothing to follow.
   $effect(() => {
