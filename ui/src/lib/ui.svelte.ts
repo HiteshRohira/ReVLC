@@ -9,7 +9,7 @@ export const ui = $state({
   /** The open player popover, if any. */
   menu: null as "settings" | "subtitles" | null,
   /** The open modal dialog, if any. */
-  dialog: null as "url" | "jump" | "disc" | "capture" | "info" | "playlist" | "server" | "podcast" | "subtitles" | "convert" | "jobs" | "stream" | "streams" | null,
+  dialog: null as "url" | "jump" | "disc" | "capture" | "info" | "playlist" | "server" | "podcast" | "subtitles" | "convert" | "jobs" | "stream" | "streams" | "extensions" | null,
   /** The media information dialog's tab. */
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
@@ -17,6 +17,8 @@ export const ui = $state({
   messagesOpen: false,
   helpOpen: false,
   settingsOpen: false,
+  /** The tab Settings opens on, when something asks for one. */
+  settingsTab: null as string | null,
   fullscreen: false,
   /** This window is the mini player now (see mini.svelte.ts). */
   mini: false,

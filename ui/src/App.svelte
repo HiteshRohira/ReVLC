@@ -18,6 +18,7 @@
   import { theme } from "./lib/theme.svelte";
   import { ui } from "./lib/ui.svelte";
   import { updater } from "./lib/updater.svelte";
+  import { extensions } from "./lib/extensions.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
   import { gestureList, videoInput } from "./lib/videoInput";
   import { focusTrap } from "./lib/focusTrap";
@@ -357,6 +358,7 @@
         updater.start();
         unlisteners.push(
           jobs.start(),
+          extensions.start(),
           getCurrentWebview().onDragDropEvent(({ payload }) => {
             if (payload.type === "enter" || payload.type === "over") dragOver();
             else if (payload.type === "leave") dragEnd();
@@ -480,7 +482,12 @@
   {:else if ui.dialog === "convert"}{#await import("./lib/ConvertDialog.svelte") then { default: ConvertDialog }}<ConvertDialog />{/await}
   {:else if ui.dialog === "stream"}{#await import("./lib/StreamDialog.svelte") then { default: StreamDialog }}<StreamDialog />{/await}
   {:else if ui.dialog === "streams"}{#await import("./lib/StreamsDialog.svelte") then { default: StreamsDialog }}<StreamsDialog />{/await}
-  {:else if ui.dialog === "jobs"}{#await import("./lib/JobsDialog.svelte") then { default: JobsDialog }}<JobsDialog />{/await}{/if}
+  {:else if ui.dialog === "jobs"}{#await import("./lib/JobsDialog.svelte") then { default: JobsDialog }}<JobsDialog />{/await}
+  {:else if ui.dialog === "extensions"}{#await import("./lib/ExtensionsPanel.svelte") then { default: ExtensionsPanel }}<ExtensionsPanel />{/await}{/if}
+
+  {#if Object.keys(extensions.dialogs).length}
+    {#await import("./lib/ExtensionDialogs.svelte") then { default: ExtensionDialogs }}<ExtensionDialogs />{/await}
+  {/if}
   </div>
 
   {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}

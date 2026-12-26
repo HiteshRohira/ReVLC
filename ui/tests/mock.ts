@@ -196,6 +196,25 @@ const containers = [
   { id: "ts", name: "MPEG-TS", video: ["h264", "h265", "mpeg4", "mpeg2", "dirac"], audio: ["aac", "mp3", "mp2", "ac3"], http: true, network: true },
   { id: "mp3", name: "MP3", video: [], audio: ["mp3"], http: true, network: false },
 ];
+/** The extensions folder: one with a menu, one run each time, one not allowed. */
+const extension = (name: string, title: string, more: Json = {}): Json => ({
+  name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
+  trigger: false, allowed: true, changed: false, active: false, error: null, hash: `hash-${name}`, ...more,
+});
+const extensionList: Json[] = [
+  extension("now_playing.lua", "Now Playing", { active: true }),
+  extension("note_timestamp.lua", "Note Timestamp", { trigger: true }),
+  extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
+];
+const extensionMenus: Record<string, [number, string][]> = { "now_playing.lua": [[1, "Show details"], [2, "Show on video"]] };
+function setExtension(name: unknown, patch: Json) {
+  const x = extensionList.find((e) => e.name === name);
+  if (!x) throw `No extension called ${name}`;
+  Object.assign(x, patch);
+  // Taking the permission back turns it off; a changed file leaves it running.
+  if (patch.allowed === false && !patch.changed) x.active = false;
+  void push("extensions://changed", null);
+}
 
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];
@@ -429,6 +448,15 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
+  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "broken.lua:3: unexpected symbol" }] }),
+  extensions_menus: () =>
+    extensionList
+      .filter((x) => x.allowed)
+      .map((x) => ({ name: x.name, title: x.title, trigger: x.trigger, active: x.active, entries: x.active ? (extensionMenus[x.name as string] ?? []) : [], error: null })),
+  extensions_log: () => [{ extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
+  extensions_dialogs: () => [],
+  extension_allow: (a) => setExtension(a.name, { allowed: a.allowed }),
+  extension_set_active: (a) => setExtension(a.name, { active: a.active }),
 };
 
 /**
@@ -438,7 +466,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extensions_open_folder", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle", "resume_at",
@@ -484,6 +512,8 @@ declare global {
       setState: typeof setState;
       /** Settings changed elsewhere (the Settings window), as the app announces it. */
       setSettings(patch: Json): Promise<void>;
+      /** An extension changed outside this window (its file, or another window). */
+      setExtension(name: string, patch: Json): void;
       callsTo(cmd: string): unknown[];
     };
   }
@@ -503,6 +533,7 @@ window.__mock = {
     settings = { ...settings, ...patch };
     return push("settings://changed", settings);
   },
+  setExtension,
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };
 

@@ -17,6 +17,8 @@ mod convert;
 mod disc;
 mod effects;
 mod engine;
+mod extension_host;
+mod extensions;
 mod history;
 mod kept;
 mod keyframes;
@@ -232,6 +234,8 @@ struct Shared {
     network_users: Mutex<HashSet<String>>,
     /// Files other copies of ReVLC handed over, waiting to be opened in turn.
     hand_overs: Mutex<Option<mpsc::Sender<HandOver>>>,
+    /// VLC-style Lua extensions, acting on the window menu actions go to.
+    extensions: extension_host::Extensions,
 }
 
 /// Whether a libVLC option sets an audio output's volume, like
@@ -2684,6 +2688,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // can come after the start of playback, and when depends on timing,
         // so it's looked for until found: otherwise two windows playing the
         // same file could end up with different titles.
+        let mut title_changed = false;
         let wants_title = has(EventKind::Playing)
             || ([EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged, EventKind::TimeChanged]
                 .iter()
@@ -2716,6 +2721,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             if changed {
                 core.emit_playlist();
+                title_changed = true;
             }
         }
         if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
@@ -2729,6 +2735,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
 
         core.engine.update_visualisation();
+        extension_host::player_events(&core, &events, title_changed);
 
         // Time and buffering progress arrive many times a second; throttle
         // them, but always send the moment buffering finishes.
@@ -3790,7 +3797,12 @@ fn next_frame(player: Player) -> Res {
 
 #[tauri::command]
 fn set_volume(player: Player, volume: i32) -> Res {
-    let core = player.core()?;
+    set_volume_now(player.core()?, volume);
+    Ok(())
+}
+
+/// Sets the window's volume, in percent, and remembers it for new players.
+fn set_volume_now(core: &Session, volume: i32) {
     let volume = volume.clamp(0, 200);
     {
         let _setting = core.volume_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3805,7 +3817,6 @@ fn set_volume(player: Player, volume: i32) -> Res {
         core.engine.set_muted(false);
     }
     core.emit_state();
-    Ok(())
 }
 
 #[tauri::command]
@@ -5399,9 +5410,11 @@ fn start_macos_direct_playback(
 
     let (history_saves, history_rx) = mpsc::channel();
     let app_handle = app.handle().clone();
-    let shared = Arc::new(Shared {
+    let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         engine: Arc::new(vlc),
-        ui: Arc::new(app_handle.clone()),
+        extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        ui,
         history: Mutex::new(p.history),
         settings: Mutex::new(p.settings),
         languages: p.languages,
@@ -5494,6 +5507,10 @@ fn start_macos_direct_playback(
     if let Some(d) = shared.library().damaged.take() {
         session.notice("error", format!("Your library folders couldn't be read, so the library starts empty.{}", kept(&d)));
     }
+
+    // The extensions that were on, now that there is a window for them.
+    let restoring = shared.clone();
+    thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
 
     // Start libVLC decoding immediately on a worker thread before app.run()!
     let ready_session = session.clone();
@@ -5963,9 +5980,11 @@ fn setup(
     };
     let (history_saves, history_rx) = mpsc::channel();
     let app_handle = app.handle().clone();
-    let shared = Arc::new(Shared {
+    let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         engine,
-        ui: Arc::new(app_handle.clone()),
+        extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        ui,
         history: Mutex::new(history),
         settings: Mutex::new(settings.clone()),
         languages,
@@ -6032,6 +6051,9 @@ fn setup(
     // opened before now.
     let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit, shuffle: cli.shuffle, repeat: cli.repeat };
     let session = open_player_with_engine(&app_handle, &shared, launch, first_player)?;
+    // The extensions that were on, now that there is a window for them.
+    let restoring = shared.clone();
+    thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
     if !cli.ignored.is_empty() {
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
     }
@@ -6271,7 +6293,15 @@ pub fn run() {
             }
             match event {
                 WindowEvent::Focused(true) => {
-                    shared.registry().windows.focus(window.label());
+                    let mut registry = shared.registry();
+                    let before = registry.windows.target().map(String::from);
+                    registry.windows.focus(window.label());
+                    let moved = registry.windows.target() != before.as_deref();
+                    drop(registry);
+                    // Extensions follow the window menu actions go to.
+                    if moved {
+                        shared.extensions.input_changed();
+                    }
                     #[cfg(windows)]
                     webview_windows::on_focused(window, true, active_playback);
                 }
@@ -6467,6 +6497,16 @@ pub fn run() {
             podcasts::podcast_add,
             podcasts::podcast_play,
             podcasts::podcast_artwork,
+            extension_host::extensions_list,
+            extension_host::extension_allow,
+            extension_host::extension_set_active,
+            extension_host::extension_trigger,
+            extension_host::extensions_menus,
+            extension_host::extension_menu_item,
+            extension_host::extension_dialog_event,
+            extension_host::extensions_dialogs,
+            extension_host::extensions_log,
+            extension_host::extensions_open_folder,
         ])
         .build(context)
     {
@@ -6520,6 +6560,9 @@ pub fn run() {
                 // Now, rather than on the history thread, which quitting doesn't wait for.
                 let _ = shared.write_history(true);
                 shared.flush_volume();
+                if matches!(event, RunEvent::Exit) {
+                    shared.extensions.shutdown();
+                }
             }
             quit::end(handle);
             telemetry::flush_on_exit();
@@ -6722,8 +6765,9 @@ mod tests {
         let mock = Arc::new(engine::mock::MockEngine::default());
         let ui = TestUi::new();
         let (history_saves, _rx) = mpsc::channel();
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|me| Shared {
             engine: mock.clone(),
+            extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &dir),
             ui: ui.clone(),
             history: Mutex::new(History::load(dir.clone(), dir.clone())),
             settings: Mutex::new(Settings { analytics: false, ..Settings::default() }),
