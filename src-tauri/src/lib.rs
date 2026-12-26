@@ -1184,6 +1184,14 @@ impl Session {
         self.emit_state();
     }
 
+    /// Notes whether the output device chosen in Settings is still there.
+    fn watch_output(&self) {
+        let device = self.settings().audio_device.clone();
+        if !device.is_empty() {
+            self.engine.watch_output(&device);
+        }
+    }
+
     /// Sets a new audio output to this window's volume. False while there
     /// is no output yet.
     fn restore_volume(&self) -> bool {
@@ -2752,6 +2760,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             volume_due = Some(Some(Instant::now()));
         }
         if has(EventKind::Paused) {
+            core.watch_output();
             core.save_progress(true);
         }
         if has(EventKind::TimeChanged) {
@@ -2789,6 +2798,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
         if has(EventKind::TimeChanged) && !moved_on && last_progress.elapsed() >= PROGRESS_INTERVAL {
             last_progress = Instant::now();
+            // Windows takes a while to list its devices.
+            if cfg!(target_os = "macos") {
+                core.watch_output();
+            }
             core.kept_save();
             if let Some(uri) = core.current_in_history() {
                 core.history().update(&uri, core.engine.time(), core.engine.length());

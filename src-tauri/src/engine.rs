@@ -435,6 +435,9 @@ pub trait Engine: Send + Sync {
     fn visualising(&self) -> bool;
     /// Reapplies settings/effects that the backend resets when a new stream starts playing.
     fn on_playing(&self, settings: &Settings, effects: &Effects);
+    /// Notes whether the chosen output device `device` is still there, so
+    /// that [`Engine::on_playing`] goes back to it once it returns.
+    fn watch_output(&self, _device: &str) {}
     fn equalizer_info(&self) -> EqualizerInfo;
     fn equalizer_preset(&self, index: u32) -> Option<(f32, Vec<f32>)>;
     fn apply_equalizer(&self, effects: &Effects);
@@ -953,6 +956,11 @@ impl Engine for LazyEngine {
     fn on_playing(&self, settings: &Settings, effects: &Effects) {
         if let Some(e) = self.live.get() {
             e.on_playing(settings, effects);
+        }
+    }
+    fn watch_output(&self, device: &str) {
+        if let Some(e) = self.live.get() {
+            e.watch_output(device);
         }
     }
     fn visualisations(&self) -> Vec<Visualisation> {
