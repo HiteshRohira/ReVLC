@@ -5776,9 +5776,12 @@ fn setup(
 
         let (history_saves, history_rx) = mpsc::channel();
         let app_handle = app.handle().clone();
-        let shared = Arc::new(Shared {
+        let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+        let shared = Arc::new_cyclic(|me| Shared {
             engine,
-            ui: Arc::new(app_handle.clone()),
+            extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+            addons: addons::Addons::new(&data_dir),
+            ui,
             history: Mutex::new(history),
             settings: Mutex::new(settings.clone()),
             languages,
@@ -5866,6 +5869,9 @@ fn setup(
             }
         });
         attach_windows_direct_webview(win, config.width, config.height, init_script);
+        // The extensions that were on, now that there is a window for them.
+        let restoring = shared.clone();
+        thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
 
         if !cli.ignored.is_empty() {
             session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
