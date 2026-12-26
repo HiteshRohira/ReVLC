@@ -3,7 +3,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 /** Opens the UI on a mocked backend scenario (see ui/tests/mock.ts). */
 export async function open(
   page: Page,
-  scenario: "home" | "playing" | "engine-error" | "settings-error" | "large-library",
+  scenario: "home" | "playing" | "engine-error" | "settings-error" | "large-library" | "many-folders",
   opts: { settings?: boolean; onboarded?: boolean; boot?: boolean; noKey?: boolean } = {},
 ) {
   const onboarded = opts.onboarded ?? true;

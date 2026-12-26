@@ -90,6 +90,51 @@ test("scrolling past a large virtualized library folder reaches the next folder"
   expect(afterHeight).toBeLessThanOrEqual(initialHeight + 250);
 });
 
+test("a library of many folders keeps only those near the view in the page, and its place on resize", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, "many-folders");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  await expect(page.getByText("Film 0-0", { exact: true })).toBeVisible();
+  const scroll = page.locator(".scroll");
+  expect(await page.locator(".tile").count()).toBeLessThan(80);
+  const settle = () => page.evaluate(async () => { for (let i = 0; i < 6; i++) await new Promise((r) => requestAnimationFrame(r)); });
+  // The folders in view, and where they are.
+  const inView = () =>
+    scroll.evaluate((el) => {
+      const view = el.getBoundingClientRect();
+      return [...el.querySelectorAll("h3")]
+        .map((h) => ({ name: h.textContent!.trim().slice(0, 12), y: Math.round(h.getBoundingClientRect().top - view.top) }))
+        .filter((h) => h.y > -20 && h.y < view.height);
+    });
+  // Every folder comes by, in order, on the way down.
+  const seen: string[] = [];
+  const height = await scroll.evaluate((el) => el.scrollHeight);
+  for (let y = 0; y < height + 1000; y += 2000) {
+    await scroll.evaluate((el, y) => (el.scrollTop = y), y);
+    await settle();
+    for (const h of await page.locator(".scroll h3").allTextContents()) if (!seen.includes(h)) seen.push(h);
+  }
+  expect(seen.map((h) => Number(/Folder (\d+)/.exec(h)![1]))).toEqual(Array.from({ length: 150 }, (_, i) => i));
+  await expect(page.getByText("Film 149-0", { exact: true })).toBeVisible();
+  // The estimate was right, but for the name on several lines.
+  expect(Math.abs((await scroll.evaluate((el) => el.scrollHeight)) - height)).toBeLessThan(60);
+
+  await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight / 2));
+  await settle();
+  const before = await inView();
+  expect(before.length).toBeGreaterThan(0);
+  for (let trip = 0; trip < 3; trip++) {
+    await page.setViewportSize({ width: 760, height: 800 });
+    await settle();
+    expect((await inView()).map((h) => h.name)).toContain(before[0].name);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await settle();
+    const after = await inView();
+    expect(after[0].name).toBe(before[0].name);
+    expect(Math.abs(after[0].y - before[0].y)).toBeLessThanOrEqual(2);
+  }
+});
+
 test("a library grid keeps its place when a resize changes the columns", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await open(page, "large-library");
