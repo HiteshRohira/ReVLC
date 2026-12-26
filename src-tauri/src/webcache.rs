@@ -153,6 +153,22 @@ pub fn original(location: &str) -> Option<String> {
     server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|s| s.url.clone())
 }
 
+/// The size of a video opened through the cache, and its first and last `n`
+/// bytes: from what's kept, or over the connections it already has. `None` if
+/// it isn't cached (or is smaller).
+pub fn ends(uri: &str, n: u64) -> Option<(u64, [Vec<u8>; 2])> {
+    let server = SERVER.get()?.as_ref()?;
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri && !s.follow).cloned()?;
+    let len = remote.info.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.as_ref().ok()?.len;
+    let last = len.checked_sub(n)?;
+    let (first, last) = thread::scope(|s| {
+        let first = s.spawn(|| remote.bytes(0, n));
+        let last = remote.bytes(last, n);
+        (first.join().ok().flatten(), last)
+    });
+    Some((len, [first?, last?]))
+}
+
 struct Server {
     port: u16,
     /// A random first part for every address, so they can't be guessed.
@@ -427,6 +443,21 @@ impl Remote {
             self.ended(index, &fetch, Err(Failure::Other(e.to_string())));
         }
         Piece::Coming(fetch)
+    }
+
+    /// `n` bytes from `start`, without keeping them or getting in the way of
+    /// what's being played.
+    fn bytes(&self, start: u64, n: u64) -> Option<Vec<u8>> {
+        let (index, from) = (start / BLOCK, (start % BLOCK) as usize);
+        let kept = self.store().blocks.get(&index).map(|(block, _)| block.clone());
+        if let Some(bytes) = kept.and_then(|b| b.bytes.get(from.checked_sub(b.from)?..from - b.from + n as usize).map(<[u8]>::to_vec)) {
+            return Some(bytes);
+        }
+        let fetch = Fetch { from: 0, rest: None, state: Mutex::default(), changed: Condvar::new(), dropped: AtomicBool::new(false) };
+        let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.request(resolved.as_deref().unwrap_or(&self.url), start, start + n - 1, &fetch).ok()?;
+        let bytes = std::mem::take(&mut fetch.state.lock().unwrap_or_else(|e| e.into_inner()).bytes);
+        (bytes.len() as u64 == n).then_some(bytes)
     }
 
     fn fetch(&self, index: u64, fetch: &Arc<Fetch>) {
@@ -1019,6 +1050,19 @@ mod tests {
         assert!(matches!(remote.piece(0, 0), Piece::Here(_)));
         let ranges: Vec<_> = asked.lock().unwrap().iter().map(|a| (a.0, a.1)).collect();
         assert_eq!(ranges, [(BLOCK / 2, BLOCK - 1), (0, BLOCK / 2 - 1)]);
+    }
+
+    #[test]
+    fn a_playing_videos_ends_are_read_without_the_rest() {
+        let data = some_bytes(3);
+        let (url, asked) = serve_slowly(data.clone());
+        assert_eq!(ends(&url, 1000), None);
+        get(&wrap(&url).unwrap(), Some(&format!("bytes=0-{}", BLOCK - 1)));
+        let (len, [first, last]) = ends(&url, 1000).unwrap();
+        assert_eq!((len, &first[..], &last[..]), (data.len() as u64, &data[..1000], &data[data.len() - 1000..]));
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|a| a.0 == 0).count(), 1, "{asked:?}");
+        assert_eq!(ends(&url, len + 1), None);
     }
 
     #[test]
