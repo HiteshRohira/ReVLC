@@ -46,6 +46,8 @@ const FETCHES: usize = AHEAD as usize + 1;
 const STEP: usize = 64 * 1024;
 /// How often a wait for the server checks that libVLC still wants the answer.
 const CHECK: Duration = Duration::from_millis(100);
+/// How long a server that didn't answer isn't asked again.
+const SILENT: Duration = Duration::from_secs(3);
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// libVLC was started with HTTP options (a referrer, a user agent, a proxy)
@@ -197,7 +199,10 @@ fn tick() -> u64 {
 enum Failure {
     /// The server answers without ranges (`200 OK`, a 4xx): pass it through.
     NoRanges(String),
-    /// Anything else (a timeout, a dropped connection, a 503): try again later.
+    /// No answer at all in the time a request gets.
+    Silent,
+    /// Anything else (a dropped connection, a 503): try again later.
+    #[allow(dead_code, reason = "says why when debugging")]
     Other(String),
 }
 
@@ -312,6 +317,8 @@ struct Remote {
     /// `Err` when the server doesn't answer range requests.
     info: Mutex<Option<Result<Info, String>>>,
     store: Mutex<Store>,
+    /// When the server was last given up on for not answering.
+    silent: Mutex<Option<Instant>>,
     /// Blocks to ask for ahead so the connection is never idle: one, or more
     /// when waiting for the server's answer takes longer than the block.
     depth: AtomicU64,
@@ -339,6 +346,7 @@ impl Remote {
             resolved: Mutex::default(),
             info: Mutex::default(),
             store: Mutex::default(),
+            silent: Mutex::default(),
             depth: AtomicU64::new(1),
             used: AtomicU64::new(tick()),
         }
@@ -353,10 +361,15 @@ impl Remote {
     }
 
     /// The file's size and type, which come with the start of its first block.
-    fn info(self: &Arc<Self>) -> Result<Info, String> {
-        let known = || self.info.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    fn info(self: &Arc<Self>) -> Result<Info, Failure> {
+        let known = || self.info.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|info| info.map_err(Failure::NoRanges));
         if let Some(known) = known() {
             return known;
+        }
+        // libVLC asks again right after a failure, in another way: that would
+        // only make the wait for the error twice as long.
+        if self.silent.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < SILENT) {
+            return Err(Failure::Silent);
         }
         if let Piece::Coming(fetch) = self.piece(0, 0) {
             let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -371,13 +384,18 @@ impl Remote {
                         }
                         break;
                     }
-                    Some(Err(Failure::Other(e))) => return Err(e.clone()),
+                    Some(Err(e)) => {
+                        if matches!(e, Failure::Silent) {
+                            *self.silent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        }
+                        return Err(e.clone());
+                    }
                     Some(Ok(_)) => break,
                     None => state = fetch.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
                 }
             }
         }
-        known().unwrap_or_else(|| Err("no answer".into()))
+        known().unwrap_or_else(|| Err(Failure::Other("no answer".into())))
     }
 
     /// Block `index` from `from` on: from memory, or being fetched, by one
@@ -484,7 +502,7 @@ impl Remote {
         match self.request(resolved.as_deref().unwrap_or(&self.url), start, end, fetch) {
             // Once more, from the original address: a connection can drop,
             // and a redirect's target can expire (often as a 403 or 410).
-            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || matches!(e, Failure::Other(_))) => {
+            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_))) => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.request(&self.url, start, end, fetch)
             }
@@ -524,7 +542,7 @@ impl Remote {
             .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
-            .map_err(|e| Failure::Other(e.to_string()))?;
+            .map_err(|e| if e.is_timeout() { Failure::Silent } else { Failure::Other(e.to_string()) })?;
         let status = response.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             // `200 OK` (no ranges) or a 4xx is the server's answer, not a
@@ -700,6 +718,10 @@ fn serve(stream: TcpStream) {
     place.at(0);
     match remote.info() {
         Ok(info) => serve_cached(&mut out, &place, &info, &req),
+        // There's no answer to pass on.
+        Err(Failure::Silent) => {
+            let _ = out.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
         Err(_) => pass_through(&mut out, &remote.url, &req),
     }
 }
@@ -1196,6 +1218,17 @@ Host: attacker.example:{}
         let (head, body) = get(&first, Some("bytes=10-"));
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert_eq!(body, vec![3; 8990]);
+    }
+
+    #[test]
+    fn a_silent_server_is_not_asked_again_at_once() {
+        let url = "http://127.0.0.1:9/silent.mkv";
+        let remote = Arc::new(Remote::new(url));
+        *remote.silent.lock().unwrap() = Some(Instant::now());
+        assert!(matches!(remote.info(), Err(Failure::Silent)));
+        // Later it is: nothing listens there, which is another failure.
+        *remote.silent.lock().unwrap() = Instant::now().checked_sub(SILENT);
+        assert!(matches!(remote.info(), Err(Failure::Other(_))));
     }
 
     #[test]
