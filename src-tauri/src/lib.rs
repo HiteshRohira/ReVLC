@@ -2458,6 +2458,16 @@ fn make_thumbnails(core: Arc<Shared>) {
         if job.uri.contains("://") {
             continue;
         }
+        // Deleted, or on a drive that isn't there: libVLC would wait 20 s for
+        // a frame. Not counted as tried, for when the drive is back.
+        if matches!(job.kind, JobKind::Frame(_)) && !Path::new(&job.uri).exists() {
+            // Going missing while it waits for the libVLC worker, it frees that too.
+            let _queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.out) {
+                core.thumbs.fallback_busy.store(false, Ordering::Release);
+            }
+            continue;
+        }
         core.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).insert(job.key());
         let result = match job.kind {
             JobKind::Frame(at) => {
