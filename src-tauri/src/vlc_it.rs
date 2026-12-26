@@ -77,10 +77,13 @@ fn play(vlc: &Vlc, path: &Path) {
     wait("playback to start", 15, || (vlc.state() == State::Playing && vlc.time() > 0).then_some(()));
 }
 
-/// A frame shown after `after`: filter changes take a frame or two.
+/// The frame on screen after `after`: filter changes take a frame or two.
+/// Left there, as a picture that stays the same is only handed over once.
 fn frame(frames: &Frames, after: Duration) -> (Vec<[u8; 3]>, i32, i32) {
     std::thread::sleep(after);
-    let f = wait("a frame", 10, || frames.lock().unwrap().take());
+    wait("a frame", 10, || frames.lock().unwrap().is_some().then_some(()));
+    let shown = frames.lock().unwrap();
+    let f = shown.as_ref().unwrap();
     let mut px = Vec::with_capacity((f.width * f.height) as usize);
     for y in 0..f.height {
         let row = &f.pixels[(y * f.stride) as usize..];
@@ -1142,4 +1145,24 @@ fn vlc_it_jobs_ignore_the_advanced_settings() {
     drop(load("{}"));
     let (length, _) = kinds(&vlc, &done.unwrap().output);
     assert!((5000..=6500).contains(&length), "{length} ms");
+}
+
+/// libVLC shows a paused picture again every 80 ms, which had Linux drawing
+/// the whole window each time.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_a_paused_picture_is_handed_over_once() {
+    let (vlc, frames) = video_player();
+    play(&vlc, &pattern());
+    vlc.set_pause(true);
+    wait("the pause", 5, || (vlc.state() == State::Paused).then_some(()));
+    std::thread::sleep(Duration::from_millis(300));
+    frames.lock().unwrap().take();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(frames.lock().unwrap().is_none(), "the same picture again");
+    // What does change it still shows, paused or not.
+    vlc.next_frame();
+    wait("the next frame", 5, || frames.lock().unwrap().take());
+    vlc.set_pause(false);
+    wait("playing again", 5, || frames.lock().unwrap().take());
 }
