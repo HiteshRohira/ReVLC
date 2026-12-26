@@ -46,6 +46,7 @@ mod roster;
 mod scrub;
 mod secrets;
 mod settings;
+mod snapshot;
 mod store;
 mod stream;
 mod subtitle_search;
@@ -4234,13 +4235,15 @@ fn folder_name(dir: &Path) -> String {
 
 /// Saves the frame on show as a picture in `dir`, and returns its file.
 fn save_snapshot(core: &Session, dir: &Path) -> Result<PathBuf, String> {
-    // One at a time, so each finds only the file it made.
-    static TAKING: Mutex<()> = Mutex::new(());
-    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     // libVLC takes a folder that isn't there for the picture's own name.
     std::fs::create_dir_all(dir)
         .map_err(|_| format!("Couldn't save the snapshot: the folder “{}” is missing and can't be made. Choose another in Settings", folder_name(dir)))?;
     let format = core.settings().snapshot_format.clone();
+    if let Some(saved) = snapshot::save(core, dir, &format) {
+        return saved;
+    }
+    // libVLC couldn't hand over the frame itself: it saves a PNG.
+    let _taking = snapshot::TAKING.lock().unwrap_or_else(|e| e.into_inner());
     let before = snapshot_pngs(dir);
     core.engine.snapshot(dir, 0)?;
     // libVLC's snapshot call always writes PNG, whatever the format setting.
@@ -4271,28 +4274,13 @@ fn convert_snapshot(png: &Path, format: &str) -> Result<PathBuf, String> {
     let free = |p: &Path| !p.exists() && !p.with_extension("png").exists();
     let mut out = png.with_extension(ext);
     if out.exists() {
-        // A name from an earlier run: sequential names take the next free
-        // number, others a suffix.
         let stem = png.file_stem().and_then(|s| s.to_str()).unwrap_or("snapshot");
-        let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        let (base, first) = match stem.split_at(stem.len() - digits) {
-            (base, num) if digits > 0 => (base.to_string(), num.parse::<u64>().unwrap_or(0) + 1),
-            _ => (format!("{stem}-"), 1),
-        };
-        out = (first..)
-            .map(|n| png.with_file_name(format!("{base}{n:0digits$}.{ext}")))
+        out = snapshot::next_names(stem)
+            .map(|name| png.with_file_name(format!("{name}.{ext}")))
             .find(|p| free(p))
             .ok_or("no free snapshot name")?;
     }
-    let bytes = if ext == "tiff" {
-        tiff_rgb(image.width(), image.height(), image.as_raw())
-    } else {
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
-            .encode_image(&image)
-            .map_err(|e| format!("could not save the snapshot: {e}"))?;
-        bytes
-    };
+    let bytes = snapshot::encode(image.width(), image.height(), image.as_raw(), ext).map_err(|e| format!("could not save the snapshot: {e}"))?;
     std::fs::write(&out, bytes).map_err(|e| format!("could not save the snapshot: {e}"))?;
     let _ = std::fs::remove_file(png);
     Ok(out)

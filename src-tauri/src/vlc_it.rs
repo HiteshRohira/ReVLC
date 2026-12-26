@@ -1166,3 +1166,24 @@ fn vlc_it_a_paused_picture_is_handed_over_once() {
     vlc.set_pause(false);
     wait("playing again", 5, || frames.lock().unwrap().take());
 }
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_raw_snapshots_have_the_pixels_of_a_png() {
+    let (vlc, _frames) = video_player();
+    play(&vlc, &pattern());
+    vlc.set_pause(true);
+    wait("the pause", 5, || (vlc.state() == State::Paused).then_some(()));
+    std::thread::sleep(Duration::from_millis(300));
+    let dir = work().join("raw-snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    vlc.snapshot(&dir, 0).unwrap();
+    vlc.snapshot_raw(&dir);
+    let file = |ext: &str| std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == ext)).unwrap();
+    let png = image::open(file("png")).unwrap().to_rgb8();
+    let raw = std::fs::read(file("ppm")).unwrap();
+    assert_eq!((png.width(), png.height()), (320, 180));
+    assert!(raw.starts_with(b"P6\n320 180\n255\n"));
+    assert!(raw.ends_with(png.as_raw()), "the colours differ");
+}

@@ -413,6 +413,8 @@ pub trait Engine: Send + Sync {
     /// Leaves deinterlacing to the settings again, after [`Engine::set_deinterlace`].
     fn reset_deinterlace(&self, _settings: &crate::settings::Settings) {}
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String>;
+    /// The same at the video's own size, but uncompressed, as a PPM.
+    fn snapshot_raw(&self, _dir: &Path) {}
     /// Saves what's playing from here on, as it is, into a file it names in
     /// `dir`. Seeking, another title and the end of the media end it, and
     /// `dir` has to stay the same for as long as the media is open.
@@ -918,6 +920,11 @@ impl Engine for LazyEngine {
         match self.live.get() {
             Some(e) => e.snapshot(path, width),
             None => Err("nothing is playing".into()),
+        }
+    }
+    fn snapshot_raw(&self, dir: &Path) {
+        if let Some(e) = self.live.get() {
+            e.snapshot_raw(dir);
         }
     }
     fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
