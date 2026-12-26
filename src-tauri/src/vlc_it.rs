@@ -77,10 +77,13 @@ fn play(vlc: &Vlc, path: &Path) {
     wait("playback to start", 15, || (vlc.state() == State::Playing && vlc.time() > 0).then_some(()));
 }
 
-/// A frame shown after `after`: filter changes take a frame or two.
+/// The frame on screen after `after`: filter changes take a frame or two.
+/// Left there, as a picture that stays the same is only handed over once.
 fn frame(frames: &Frames, after: Duration) -> (Vec<[u8; 3]>, i32, i32) {
     std::thread::sleep(after);
-    let f = wait("a frame", 10, || frames.lock().unwrap().take());
+    wait("a frame", 10, || frames.lock().unwrap().is_some().then_some(()));
+    let shown = frames.lock().unwrap();
+    let f = shown.as_ref().unwrap();
     let mut px = Vec::with_capacity((f.width * f.height) as usize);
     for y in 0..f.height {
         let row = &f.pixels[(y * f.stride) as usize..];
@@ -435,7 +438,10 @@ fn vlc_it_equalizer_presets_change_the_level() {
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_tracks_chapters_and_subtitles() {
     let srt = work().join("line.srt");
-    std::fs::write(&srt, "1\n00:00:00,000 --> 00:01:00,000\nSUBTITLE\n").unwrap();
+    // More lines before the current one than libVLC takes at once, and one
+    // after it: libVLC is done with a file once it has read the last.
+    let old: String = (0..200).map(|i| format!("{}\n00:00:00,{i:03} --> 00:00:00,{:03}\nold\n\n", i + 1, i + 1)).collect();
+    std::fs::write(&srt, old + "201\n00:00:05,000 --> 00:01:00,000\nSUBTITLE\n\n202\n00:01:00,000 --> 00:02:00,000\nlater\n").unwrap();
     let meta = work().join("chapters.txt");
     std::fs::write(&meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=10000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=10000\nEND=20000\ntitle=Two\n").unwrap();
     let file = media("tracks.mkv", &[
@@ -447,6 +453,7 @@ fn vlc_it_tracks_chapters_and_subtitles() {
     let vlc = load(&["--aout=dummy"]);
     let frames: Frames = Arc::default();
     vlc.set_gtk_surface(frames.clone());
+    vlc.subscribe(std::sync::mpsc::channel().0);
     play(&vlc, &file);
     wait("tracks", 5, || (vlc.audio_tracks().len() >= 2).then_some(()));
     let audio: Vec<i32> = vlc.audio_tracks().iter().map(|t| t.id).filter(|&id| id >= 0).collect();
@@ -458,17 +465,25 @@ fn vlc_it_tracks_chapters_and_subtitles() {
     assert_eq!(chapters.iter().map(|c| c.name.trim()).collect::<Vec<_>>(), ["One", "Two"]);
     vlc.set_chapter(1);
     wait("chapter two", 5, || (vlc.time() >= 9_500).then_some(()));
-    // An external subtitle, selected and drawn into the frame.
+    // An external subtitle, selected and drawn into the frame in the middle of its line.
+    vlc.set_time(10_000);
+    wait("the middle of the line", 5, || (vlc.time() > 10_300).then_some(()));
     // As ReVLC does: libVLC takes subtitles by URI, not path.
     vlc.add_subtitle(&crate::playlist_file::file_uri(srt.to_str().unwrap()), true).unwrap();
     wait("the subtitle track", 5, || (vlc.subtitle_track() >= 0).then_some(()));
-    let white = wait("subtitle text in the frame", 10, || {
+    let text = || wait("subtitle text in the frame", 10, || {
         let (px, w, h) = frame(&frames, Duration::from_millis(200));
         let n = (h * 2 / 3..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px[(y * w + x) as usize].iter().all(|&c| c > 180)).count();
         // The background (dark blue) has none; small text has a few dozen.
         (n > 15).then_some(n)
     });
-    assert!(white > 15);
+    text();
+    // Off, and on again in the middle of its line.
+    let track = vlc.subtitle_track();
+    vlc.set_subtitle_track(-1);
+    std::thread::sleep(Duration::from_millis(500));
+    vlc.set_subtitle_track(track);
+    text();
 }
 
 #[test]
@@ -1142,4 +1157,45 @@ fn vlc_it_jobs_ignore_the_advanced_settings() {
     drop(load("{}"));
     let (length, _) = kinds(&vlc, &done.unwrap().output);
     assert!((5000..=6500).contains(&length), "{length} ms");
+}
+
+/// libVLC shows a paused picture again every 80 ms, which had Linux drawing
+/// the whole window each time.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_a_paused_picture_is_handed_over_once() {
+    let (vlc, frames) = video_player();
+    play(&vlc, &pattern());
+    vlc.set_pause(true);
+    wait("the pause", 5, || (vlc.state() == State::Paused).then_some(()));
+    std::thread::sleep(Duration::from_millis(300));
+    frames.lock().unwrap().take();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(frames.lock().unwrap().is_none(), "the same picture again");
+    // What does change it still shows, paused or not.
+    vlc.next_frame();
+    wait("the next frame", 5, || frames.lock().unwrap().take());
+    vlc.set_pause(false);
+    wait("playing again", 5, || frames.lock().unwrap().take());
+}
+
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_raw_snapshots_have_the_pixels_of_a_png() {
+    let (vlc, _frames) = video_player();
+    play(&vlc, &pattern());
+    vlc.set_pause(true);
+    wait("the pause", 5, || (vlc.state() == State::Paused).then_some(()));
+    std::thread::sleep(Duration::from_millis(300));
+    let dir = work().join("raw-snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    vlc.snapshot(&dir, 0).unwrap();
+    vlc.snapshot_raw(&dir);
+    let file = |ext: &str| std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == ext)).unwrap();
+    let png = image::open(file("png")).unwrap().to_rgb8();
+    let raw = std::fs::read(file("ppm")).unwrap();
+    assert_eq!((png.width(), png.height()), (320, 180));
+    assert!(raw.starts_with(b"P6\n320 180\n255\n"));
+    assert!(raw.ends_with(png.as_raw()), "the colours differ");
 }

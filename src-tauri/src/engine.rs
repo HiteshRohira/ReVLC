@@ -347,6 +347,13 @@ pub trait Engine: Send + Sync {
     /// `user_options` are trusted even when `options` aren't.
     fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String>;
     fn stop(&self);
+    /// Keeps what's open from being closed for as long as the answer lives, or
+    /// `None` while it's being closed. libVLC makes everyone who asks about
+    /// it wait for that, which takes as long as the drive it's on, and
+    /// closing can need the main thread: that one asks here first.
+    fn hold(&self) -> Option<Hold<'_>> {
+        Some(Hold(None))
+    }
     fn set_pause(&self, pause: bool);
     fn state(&self) -> State;
     fn time(&self) -> i64;
@@ -406,6 +413,8 @@ pub trait Engine: Send + Sync {
     /// Leaves deinterlacing to the settings again, after [`Engine::set_deinterlace`].
     fn reset_deinterlace(&self, _settings: &crate::settings::Settings) {}
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String>;
+    /// The same at the video's own size, but uncompressed, as a PPM.
+    fn snapshot_raw(&self, _dir: &Path) {}
     /// Saves what's playing from here on, as it is, into a file it names in
     /// `dir`. Seeking, another title and the end of the media end it, and
     /// `dir` has to stay the same for as long as the media is open.
@@ -426,6 +435,9 @@ pub trait Engine: Send + Sync {
     fn visualising(&self) -> bool;
     /// Reapplies settings/effects that the backend resets when a new stream starts playing.
     fn on_playing(&self, settings: &Settings, effects: &Effects);
+    /// Notes whether the chosen output device `device` is still there, so
+    /// that [`Engine::on_playing`] goes back to it once it returns.
+    fn watch_output(&self, _device: &str) {}
     fn equalizer_info(&self) -> EqualizerInfo;
     fn equalizer_preset(&self, index: u32) -> Option<(f32, Vec<f32>)>;
     fn apply_equalizer(&self, effects: &Effects);
@@ -465,6 +477,9 @@ pub trait Engine: Send + Sync {
     fn discovery_stop(&self);
     fn discovered(&self) -> Vec<Found>;
 }
+
+/// See [`Engine::hold`].
+pub struct Hold<'a>(#[allow(dead_code)] pub Option<std::sync::RwLockReadGuard<'a, ()>>);
 
 struct LazyPending {
     settings: Settings,
@@ -670,6 +685,9 @@ impl Engine for LazyEngine {
         if let Some(e) = self.live.get() {
             e.stop();
         }
+    }
+    fn hold(&self) -> Option<Hold<'_>> {
+        self.live.get().map_or(Some(Hold(None)), |e| e.hold())
     }
     fn set_pause(&self, pause: bool) {
         if let Some(e) = self.live.get() {
@@ -907,6 +925,11 @@ impl Engine for LazyEngine {
             None => Err("nothing is playing".into()),
         }
     }
+    fn snapshot_raw(&self, dir: &Path) {
+        if let Some(e) = self.live.get() {
+            e.snapshot_raw(dir);
+        }
+    }
     fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
         match self.live.get() {
             Some(e) => e.record_start(dir),
@@ -933,6 +956,11 @@ impl Engine for LazyEngine {
     fn on_playing(&self, settings: &Settings, effects: &Effects) {
         if let Some(e) = self.live.get() {
             e.on_playing(settings, effects);
+        }
+    }
+    fn watch_output(&self, device: &str) {
+        if let Some(e) = self.live.get() {
+            e.watch_output(device);
         }
     }
     fn visualisations(&self) -> Vec<Visualisation> {
@@ -1087,6 +1115,8 @@ pub mod mock {
         pub record_stops: AtomicU64,
         pub source: Mutex<Option<Source>>,
         pub crops: Mutex<Vec<Option<String>>>,
+        /// Held for writing by a test: what's open is being closed.
+        pub closing: std::sync::RwLock<()>,
     }
 
     impl Default for MockEngine {
@@ -1137,6 +1167,7 @@ pub mod mock {
                 record_stops: AtomicU64::new(0),
                 source: Mutex::new(None),
                 crops: Mutex::new(Vec::new()),
+                closing: Default::default(),
             }
         }
     }
@@ -1203,6 +1234,9 @@ pub mod mock {
             self.stops.fetch_add(1, Ordering::AcqRel);
             self.generation.fetch_add(1, Ordering::AcqRel);
             *self.state.lock().unwrap() = State::Stopped;
+        }
+        fn hold(&self) -> Option<Hold<'_>> {
+            self.closing.try_read().ok().map(|held| Hold(Some(held)))
         }
         fn set_pause(&self, pause: bool) {
             self.pauses.lock().unwrap().push(pause);

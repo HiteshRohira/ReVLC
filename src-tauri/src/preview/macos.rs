@@ -4,6 +4,7 @@
 //! and reuses it across all keyframe decodes for H.264, HEVC, VP9, and AV1.
 //! Decoded frames are converted in hardware to 32-bit BGRA, downscaled in
 //! memory, and JPEG-encoded without touching the filesystem or spawning FFmpeg.
+//! AV1 on Macs that can't decode it goes through [`av1_still`].
 
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -11,15 +12,15 @@ use std::sync::Mutex;
 
 use crate::container::{VideoCodec, VideoTrackIndex};
 
-use super::scale;
+use super::{av1_still, scale};
 
 type OSStatus = i32;
 type CFAllocatorRef = *const c_void;
-type CFTypeRef = *const c_void;
-type CFStringRef = *const c_void;
+pub(super) type CFTypeRef = *const c_void;
+pub(super) type CFStringRef = *const c_void;
 type CFDataRef = *const c_void;
 type CFNumberRef = *const c_void;
-type CFDictionaryRef = *const c_void;
+pub(super) type CFDictionaryRef = *const c_void;
 type CMFormatDescriptionRef = *const c_void;
 type CMBlockBufferRef = *mut c_void;
 type CMSampleBufferRef = *mut c_void;
@@ -29,12 +30,13 @@ type VTDecompressionSessionRef = *mut c_void;
 type CMVideoCodecType = u32;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+pub(super) const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CV_PIXEL_FORMAT_32BGRA: i32 = 0x4247_5241; // 'BGRA'
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 
 const CODEC_H264: CMVideoCodecType = u32::from_be_bytes(*b"avc1");
 const CODEC_HEVC: CMVideoCodecType = u32::from_be_bytes(*b"hvc1");
+const CODEC_MPEG2: CMVideoCodecType = u32::from_be_bytes(*b"mp2v");
 const CODEC_VP9: CMVideoCodecType = u32::from_be_bytes(*b"vp09");
 const CODEC_AV1: CMVideoCodecType = u32::from_be_bytes(*b"av01");
 
@@ -73,8 +75,8 @@ struct VTDecompressionOutputCallbackRecord {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
+    pub(super) static kCFTypeDictionaryKeyCallBacks: c_void;
+    pub(super) static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRelease(cf: CFTypeRef);
     fn CFStringCreateWithBytes(
         alloc: CFAllocatorRef,
@@ -83,9 +85,9 @@ unsafe extern "C" {
         encoding: u32,
         is_external: u8,
     ) -> CFStringRef;
-    fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
-    fn CFNumberCreate(alloc: CFAllocatorRef, the_type: isize, value_ptr: *const c_void) -> CFNumberRef;
-    fn CFDictionaryCreate(
+    pub(super) fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
+    pub(super) fn CFNumberCreate(alloc: CFAllocatorRef, the_type: isize, value_ptr: *const c_void) -> CFNumberRef;
+    pub(super) fn CFDictionaryCreate(
         allocator: CFAllocatorRef,
         keys: *const CFTypeRef,
         values: *const CFTypeRef,
@@ -114,6 +116,23 @@ unsafe extern "C" {
         codec_type: CMVideoCodecType,
         width: i32,
         height: i32,
+        extensions: CFDictionaryRef,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        sets: *const *const u8,
+        sizes: *const usize,
+        nal_length_size: i32,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        sets: *const *const u8,
+        sizes: *const usize,
+        nal_length_size: i32,
         extensions: CFDictionaryRef,
         format_description_out: *mut CMFormatDescriptionRef,
     ) -> OSStatus;
@@ -183,10 +202,10 @@ fn register_supplemental_decoder(codec: CMVideoCodecType) {
 }
 
 /// RAII wrapper around a retained CoreFoundation object.
-struct CfGuard(CFTypeRef);
+pub(super) struct CfGuard(pub(super) CFTypeRef);
 
 impl CfGuard {
-    fn new(ptr: CFTypeRef) -> Result<Self, String> {
+    pub(super) fn new(ptr: CFTypeRef) -> Result<Self, String> {
         if ptr.is_null() { Err("CoreFoundation allocation failed".into()) } else { Ok(Self(ptr)) }
     }
 }
@@ -198,6 +217,28 @@ impl Drop for CfGuard {
             unsafe { CFRelease(self.0) };
         }
     }
+}
+
+/// The format of H.264 or HEVC given as parameter sets with start codes.
+fn parameter_sets(track: &VideoTrackIndex) -> Result<CMFormatDescriptionRef, String> {
+    let data = scale::annex_b_to_length_prefixed(&track.extradata);
+    let (mut sets, mut sizes, mut at) = (Vec::new(), Vec::new(), 0);
+    while let Some(len) = data.get(at..at + 4) {
+        let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        sets.push(data[at + 4..].as_ptr());
+        sizes.push(len);
+        at += 4 + len;
+    }
+    let mut desc: CMFormatDescriptionRef = null();
+    // SAFETY: the pointers are into `data`, which outlives the calls.
+    let status = unsafe {
+        if track.codec == VideoCodec::H264 {
+            CMVideoFormatDescriptionCreateFromH264ParameterSets(null(), sets.len(), sets.as_ptr(), sizes.as_ptr(), 4, &mut desc)
+        } else {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(null(), sets.len(), sets.as_ptr(), sizes.as_ptr(), 4, null(), &mut desc)
+        }
+    };
+    if status != 0 || desc.is_null() { Err(format!("unusable parameter sets ({status})")) } else { Ok(desc) }
 }
 
 struct DecodeTarget {
@@ -252,6 +293,9 @@ unsafe extern "C" fn on_decoded_frame(
 pub struct NativeDecoder {
     session: VTDecompressionSessionRef,
     format_desc: CMFormatDescriptionRef,
+    /// Set, with no session, for AV1 this Mac has no decoder for: the track's
+    /// `av1C` record and size.
+    still: Option<(Vec<u8>, u32, u32)>,
     codec: VideoCodec,
     nal_len_size: Option<usize>,
     rotation: u16,
@@ -264,7 +308,9 @@ unsafe impl Send for NativeDecoder {}
 
 impl NativeDecoder {
     pub fn open(track: &VideoTrackIndex) -> Result<Self, String> {
-        if track.width == 0 || track.height == 0 {
+        // A transport stream's parameter sets, which give the size too.
+        let annex_b = matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc) && scale::is_annex_b(&track.extradata);
+        if !annex_b && (track.width == 0 || track.height == 0) {
             return Err("unknown video dimensions".into());
         }
         let (codec_type, atom_name): (CMVideoCodecType, &[u8]) = match track.codec {
@@ -278,12 +324,13 @@ impl NativeDecoder {
                 register_supplemental_decoder(CODEC_AV1);
                 (CODEC_AV1, b"av1C")
             }
+            VideoCodec::Mpeg2 => (CODEC_MPEG2, b""),
             VideoCodec::Other(ref name) => return Err(format!("codec {name} not supported by VideoToolbox previewer")),
         };
 
         // Build CMFormatDescription extensions dictionary with the codec atom.
-        let format_desc = unsafe {
-            let extensions = if !track.extradata.is_empty() {
+        let format_desc = if annex_b { parameter_sets(track)? } else { unsafe {
+            let extensions = if !track.extradata.is_empty() && !atom_name.is_empty() {
                 let atom_key = CfGuard::new(CFStringCreateWithBytes(
                     null(),
                     atom_name.as_ptr(),
@@ -313,7 +360,7 @@ impl NativeDecoder {
                     &kCFTypeDictionaryKeyCallBacks,
                     &kCFTypeDictionaryValueCallBacks,
                 ))?)
-            } else if matches!(track.codec, VideoCodec::Vp9 | VideoCodec::Av1) {
+            } else if matches!(track.codec, VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Mpeg2) {
                 None
             } else {
                 return Err("missing avcC/hvcC extradata for VideoToolbox".into());
@@ -332,7 +379,7 @@ impl NativeDecoder {
                 return Err(format!("CMVideoFormatDescriptionCreate failed ({status})"));
             }
             desc
-        };
+        } };
 
         let session = unsafe {
             let pix_fmt = K_CV_PIXEL_FORMAT_32BGRA;
@@ -365,11 +412,15 @@ impl NativeDecoder {
             let mut session: VTDecompressionSessionRef = null_mut();
             let status = VTDecompressionSessionCreate(null(), format_desc, null(), dest_attrs.0, &cb, &mut session);
             if status != 0 || session.is_null() {
-                CFRelease(format_desc);
-                return Err(format!("VTDecompressionSessionCreate failed ({status})"));
+                if track.codec != VideoCodec::Av1 || track.extradata.is_empty() {
+                    CFRelease(format_desc);
+                    return Err(format!("VTDecompressionSessionCreate failed ({status})"));
+                }
+                session = null_mut();
             }
             session
         };
+        let still = session.is_null().then(|| (track.extradata.clone(), track.width, track.height));
 
         let nal_len_size = match track.codec {
             VideoCodec::H264 => scale::nal_length_size_from_extradata(false, &track.extradata),
@@ -380,6 +431,7 @@ impl NativeDecoder {
         Ok(Self {
             session,
             format_desc,
+            still,
             codec: track.codec.clone(),
             nal_len_size,
             rotation: track.rotation,
@@ -390,6 +442,9 @@ impl NativeDecoder {
     pub fn decode_keyframe(&mut self, packet: &[u8], target_width: u32) -> Result<Vec<u8>, String> {
         if packet.is_empty() {
             return Err("empty keyframe packet".into());
+        }
+        if let Some((av1c, width, height)) = &self.still {
+            return av1_still::to_jpeg(packet, av1c, *width, *height, self.rotation, target_width);
         }
         // Standard MP4 and MKV H.264/HEVC tracks are already length-prefixed;
         // only convert Annex B when length-prefix framing is absent or invalid,
@@ -488,9 +543,11 @@ impl Drop for NativeDecoder {
     fn drop(&mut self) {
         // SAFETY: `self.session` and `self.format_desc` are valid owned handles.
         unsafe {
-            let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
-            VTDecompressionSessionInvalidate(self.session);
-            CFRelease(self.session as CFTypeRef);
+            if !self.session.is_null() {
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session as CFTypeRef);
+            }
             CFRelease(self.format_desc as CFTypeRef);
         }
     }

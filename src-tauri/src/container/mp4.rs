@@ -40,6 +40,7 @@ fn parse_internal(path: &Path, art_dir: Option<&Path>, build_keyframes: bool) ->
 
 fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -> Result<IndexedMedia, String> {
     let file_len = source.len();
+    let local = source.is_file();
     if file_len < 8 {
         return Err("MP4 file too small".into());
     }
@@ -195,8 +196,11 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
         let mut moov = vec![0u8; moov_len as usize];
         reader.read_exact(&mut moov).map_err(|e| e.to_string())?;
 
+        let mut clocks = Vec::new();
+        let mut defaults = Vec::new();
         for (kind, payload) in BoxIter::new(&moov) {
             match &kind {
+                b"mvex" => defaults = parse_mvex(payload),
                 b"mvhd" => {
                     if let Some((ts, dur_ms)) = parse_mvhd(payload) {
                         movie_timescale = ts;
@@ -210,13 +214,19 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
                     parse_meta_box(payload, &mut out.meta, art_dir, &mut saw_unparsed_mdta);
                 }
                 b"trak" if out.video_tracks.len() < MAX_VIDEO_TRACKS => {
-                    if let Some(track) = parse_video_trak(payload, movie_timescale, file_len, video_track_ordinal, &mut remaining_entries) {
+                    if let Some((track, clock)) = parse_video_trak(payload, movie_timescale, file_len, video_track_ordinal, &mut remaining_entries) {
+                        clocks.push(clock);
                         video_track_ordinal += 1;
                         out.video_tracks.push(track);
                     }
                 }
                 _ => {}
             }
+        }
+        // A fragmented file lists its frames piece by piece after the `moov`.
+        // On the web, reading each piece's list would be a request each.
+        if !defaults.is_empty() && local && out.video_tracks.iter().all(|t| t.keyframes.is_empty()) {
+            index_fragments(&mut reader, moov_start + moov_len, file_len, &defaults, &clocks, &mut out.video_tracks);
         }
     }
 
@@ -562,7 +572,7 @@ fn parse_video_trak(
     file_len: u64,
     ordinal: usize,
     remaining_entries: &mut usize,
-) -> Option<VideoTrackIndex> {
+) -> Option<(VideoTrackIndex, Clock)> {
     let mut track_id: u64 = 0;
     let mut rotation: u16 = 0;
     let mut tkhd_width: u32 = 0;
@@ -731,7 +741,7 @@ fn parse_video_trak(
         )
     };
 
-    Some(VideoTrackIndex {
+    let track = VideoTrackIndex {
         index: ordinal,
         track_id,
         container: ContainerKind::Mp4,
@@ -743,7 +753,143 @@ fn parse_video_trak(
         header_strip: Vec::new(),
         keyframes,
         data_end_ms,
-    })
+    };
+    Some((track, Clock { timescale, edit_offset_ms }))
+}
+
+/// How a track's times turn into milliseconds on screen.
+struct Clock {
+    timescale: u32,
+    edit_offset_ms: i64,
+}
+
+/// A track's `trex`: what its fragments leave out.
+struct Defaults {
+    track_id: u64,
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+fn parse_mvex(b: &[u8]) -> Vec<Defaults> {
+    BoxIter::new(b)
+        .filter(|(kind, _)| kind == b"trex")
+        .filter_map(|(_, p)| Some(Defaults { track_id: be_u32(p, 4)? as u64, duration: be_u32(p, 12)?, size: be_u32(p, 16)?, flags: be_u32(p, 20)? }))
+        .collect()
+}
+
+/// Fills in the keyframes of a fragmented file from its `moof` boxes. Stops
+/// at the first damaged one: a recording cut short ends there.
+fn index_fragments(reader: &mut BufReader<Source>, from: u64, file_len: u64, defaults: &[Defaults], clocks: &[Clock], tracks: &mut [VideoTrackIndex]) {
+    let mut pos = from;
+    let mut next_dts = vec![0i64; tracks.len()];
+    for _ in 0..MAX_TABLE_ENTRIES {
+        let mut head = [0u8; 16];
+        if pos + 8 > file_len || reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut head[..8]).is_err() {
+            break;
+        }
+        let size = match be_u32(&head, 0) {
+            Some(1) if reader.read_exact(&mut head[8..]).is_ok() => be_u64(&head, 8).unwrap_or(0),
+            Some(0) => file_len - pos,
+            size => size.unwrap_or(0) as u64,
+        };
+        let Some(end) = pos.checked_add(size).filter(|_| size >= 8) else { break };
+        if &head[4..8] == b"moof" {
+            if end > file_len || size > MAX_MOOV_BYTES {
+                break;
+            }
+            let mut moof = vec![0u8; size as usize - 8];
+            if reader.read_exact(&mut moof).is_err() {
+                break;
+            }
+            index_fragment(&moof, pos, file_len, defaults, clocks, &mut next_dts, tracks);
+        }
+        pos = end;
+    }
+    for track in tracks {
+        track.keyframes.sort_by_key(|k| k.pts_ms);
+    }
+}
+
+fn index_fragment(moof: &[u8], at: u64, file_len: u64, defaults: &[Defaults], clocks: &[Clock], next_dts: &mut [i64], tracks: &mut [VideoTrackIndex]) {
+    // Without a base of its own, a track's data follows the one before.
+    let mut follows = at;
+    for (_, traf) in BoxIter::new(moof).filter(|(kind, _)| kind == b"traf") {
+        let Some((_, tfhd)) = BoxIter::new(traf).find(|(kind, _)| kind == b"tfhd") else { return };
+        let (Some(has), Some(track_id)) = (be_u32(tfhd, 0), be_u32(tfhd, 4)) else { return };
+        let Some(d) = defaults.iter().find(|d| d.track_id == track_id as u64) else { return };
+        let mut off = 8;
+        let mut base = if has & 0x2_0000 != 0 { at } else { follows };
+        if has & 1 != 0 {
+            base = be_u64(tfhd, off).unwrap_or(base);
+            off += 8;
+        }
+        if has & 2 != 0 {
+            off += 4;
+        }
+        let mut field = |bit: u32, otherwise: u32| {
+            if has & bit == 0 {
+                return otherwise;
+            }
+            off += 4;
+            be_u32(tfhd, off - 4).unwrap_or(otherwise)
+        };
+        let (duration, size, flags) = (field(8, d.duration), field(0x10, d.size), field(0x20, d.flags));
+        let which = tracks.iter().position(|t| t.track_id == track_id as u64);
+        let mut dts = which.map_or(0, |i| next_dts[i]);
+        let mut data = base;
+        for (kind, p) in BoxIter::new(traf) {
+            if &kind == b"tfdt" {
+                dts = if p.first() == Some(&1) { be_i64(p, 4) } else { be_u32(p, 4).map(i64::from) }.unwrap_or(dts);
+            }
+            if &kind != b"trun" {
+                continue;
+            }
+            let (Some(has), Some(count)) = (be_u32(p, 0), be_u32(p, 4)) else { return };
+            let mut off = 8;
+            if has & 1 != 0 {
+                data = base.saturating_add_signed(be_i32(p, off).unwrap_or(0) as i64);
+                off += 4;
+            }
+            let first_flags = if has & 4 != 0 { be_u32(p, off) } else { None };
+            off += if has & 4 != 0 { 4 } else { 0 };
+            let each = [0x100, 0x200, 0x400, 0x800].iter().filter(|&&bit| has & bit != 0).count() * 4;
+            if each > 0 && (p.len().saturating_sub(off)) / each < count as usize {
+                return;
+            }
+            for n in 0..count {
+                let mut field = |bit: u32, otherwise: u32| {
+                    if has & bit == 0 {
+                        return otherwise;
+                    }
+                    off += 4;
+                    be_u32(p, off - 4).unwrap_or(otherwise)
+                };
+                let (duration, size) = (field(0x100, duration), field(0x200, size));
+                let own = field(0x400, flags);
+                let flags = first_flags.filter(|_| n == 0).unwrap_or(own);
+                let shift = field(0x800, 0) as i32 as i64;
+                if let Some(i) = which {
+                    let whole = data.checked_add(size as u64).is_some_and(|end| end <= file_len);
+                    let clock = &clocks[i];
+                    let ms = (dts.saturating_add(shift) as i128 * 1000 / clock.timescale as i128 + clock.edit_offset_ms as i128).clamp(0, i64::MAX as i128) as i64;
+                    // `sample_is_non_sync_sample` clear: it decodes by itself.
+                    if flags & 0x1_0000 == 0 && whole && size > 0 && size as usize <= MAX_PACKET_BYTES && tracks[i].keyframes.len() < MAX_TABLE_ENTRIES {
+                        tracks[i].keyframes.push(KeyframeEntry { pts_ms: ms, offset: data, size, cluster_rel_offset: None, block_number: None });
+                    }
+                    if !whole && tracks[i].data_end_ms.is_none() {
+                        tracks[i].data_end_ms = Some(ms);
+                    }
+                }
+                data = data.saturating_add(size as u64);
+                dts = dts.saturating_add(duration as i64);
+            }
+        }
+        follows = data;
+        if let Some(i) = which {
+            next_dts[i] = dts;
+        }
+    }
 }
 
 /// Parses the leading edit-list entries to compute the presentation-time shift
@@ -807,7 +953,7 @@ fn parse_stsd(b: &[u8]) -> Option<(VideoCodec, u32, u32, Vec<u8>)> {
         VideoCodec::Hevc => Some(b"hvcC"),
         VideoCodec::Av1 => Some(b"av1C"),
         VideoCodec::Vp9 => Some(b"vpcC"),
-        VideoCodec::Other(_) => None,
+        VideoCodec::Mpeg2 | VideoCodec::Other(_) => None,
     };
 
     let mut extradata = Vec::new();
@@ -1284,8 +1430,43 @@ mod tests {
         let mdia = mp4_box(b"mdia", &[mp4_box(b"mdhd", &mdhd), mp4_box(b"hdlr", &hdlr), minf].concat());
         let trak_payload = [mp4_box(b"tkhd", &tkhd), mdia].concat();
         let mut remaining = 10_000usize;
-        let track = parse_video_trak(&trak_payload, 1000, 10_000, 0, &mut remaining).expect("video trak parsed");
+        let (track, _) = parse_video_trak(&trak_payload, 1000, 10_000, 0, &mut remaining).expect("video trak parsed");
         assert_eq!(track.codec, VideoCodec::Other("multi-stsd".into()));
         assert!(track.keyframes.is_empty());
+    }
+
+    /// Engine-integration test, like `preview_it_…` in the parent module.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[ignore = "needs FFmpeg; run via engine-tests.yml or REVLC_TEST_FFMPEG=... cargo test -- --ignored preview_it"]
+    fn preview_it_decodes_fragmented_mp4() {
+        let ffmpeg = std::env::var_os("REVLC_TEST_FFMPEG").map(std::path::PathBuf::from).or_else(crate::keyframes::ffmpeg).expect("FFmpeg");
+        let dir = std::env::temp_dir().join(format!("revlc-preview-decodes-fragmented-mp4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Six seconds of green, then six of blue.
+        let source = ["-f", "lavfi", "-i", "color=c=green:s=640x360:d=6:r=25", "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=6:r=25"];
+        let join = ["-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]", "-map", "[v]"];
+        let kinds: &[(&str, &[&str])] = &[
+            ("fragmented.mp4", &["-c:v", "libx264", "-g", "20", "-bf", "2", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]),
+        ];
+        for (name, encode) in kinds {
+            let file = dir.join(name);
+            let made = std::process::Command::new(&ffmpeg).args(["-hide_banner", "-loglevel", "error", "-y"]).args(source).args(join).args(*encode).arg(&file).status();
+            // An FFmpeg without that encoder can't make it.
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("skipped {name}");
+                continue;
+            }
+            let mut session = crate::preview::WarmSession::open(&file, 0).unwrap_or_else(|e| panic!("open {name}: {e}"));
+            for (at, channel) in [(11_000, 2), (1_000, 1), (9_000, 2), (4_000, 1)] {
+                let (pts, jpeg) = session.decode_nearest(at, 320).unwrap_or_else(|e| panic!("{name} at {at}: {e}"));
+                assert!((pts - at).abs() <= 1_500, "{name}: {at} gave {pts}");
+                let picture = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+                assert_eq!(picture.dimensions(), (320, 180), "{name}");
+                let p = picture.get_pixel(160, 90);
+                assert!(p[channel] > 100 && p[3 - channel] < 40, "{name} at {at}: {p:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

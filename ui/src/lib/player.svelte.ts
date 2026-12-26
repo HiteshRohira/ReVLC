@@ -349,10 +349,22 @@ export interface Kept {
   deinterlace: boolean | null;
 }
 
+interface PlaylistSnapshot extends Playlist {
+  rev: number;
+}
+
+type PlaylistDelta =
+  | { op: "current"; base: number; rev: number; current: number | null }
+  | { op: "title"; base: number; rev: number; index: number; title: string }
+  | { op: "flags"; base: number; rev: number; repeat: Repeat; shuffle: boolean }
+  | { op: "remove"; base: number; rev: number; index: number; current: number | null }
+  | { op: "move"; base: number; rev: number; from: number; to: number; current: number | null };
+
 interface Snapshot {
   state: PlayerState | null;
   tracks: Tracks | null;
   playlist: Playlist | null;
+  playlistRev: number;
   chapters: Chapter[];
   titles: Title[];
   bookmarks: Bookmark[];
@@ -454,6 +466,10 @@ class Player {
   /** `--fullscreen` was given on the command line. */
   startFullscreen = $state(false);
   playlist = $state.raw<Playlist>({ items: [], current: null, repeat: "off", shuffle: false });
+  #playlistRev = 0;
+  /** The newest queue change heard of, applied or not. */
+  #playlistSeen = 0;
+  #resyncingPlaylist = false;
   #chapters = $state.raw<Chapter[]>([]);
   titles = $state.raw<Title[]>([]);
   bookmarks = $state.raw<Bookmark[]>([]);
@@ -478,6 +494,8 @@ class Player {
    * is the file `{prefix}{k}.jpg`, once `ready` has it.
    */
   scrub = $state.raw<{ run: number; prefix: string; step: number; ready: Set<number> } | null>(null);
+  /** What `scrub` is for (see SeekBar), while the backend still has it. */
+  scrubKey: string | null = null;
   #scrubWatchMin = -1;
   #scrubWatchMax = -1;
   /** Bumped when a preview frame is made again, so the web view reloads it. */
@@ -526,6 +544,70 @@ class Player {
   resumeOffer = $state<ResumeOffer | null>(null);
   #resumeTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /** Shows the whole queue as it was at `rev`, unless a newer one is shown: they can arrive out of order. */
+  #setPlaylist(playlist: Playlist, rev: number) {
+    if (rev < this.#playlistRev) return;
+    this.#playlistRev = rev;
+    this.#playlistSeen = Math.max(this.#playlistSeen, rev);
+    this.playlist = playlist;
+  }
+
+  #applyPlaylistDelta(d: PlaylistDelta) {
+    if (d.rev <= this.#playlistRev) return;
+    this.#playlistSeen = Math.max(this.#playlistSeen, d.rev);
+    if (d.base !== this.#playlistRev) {
+      void this.#resyncPlaylist();
+      return;
+    }
+    this.#playlistRev = d.rev;
+    const p = this.playlist;
+    switch (d.op) {
+      case "current":
+        this.playlist = { ...p, current: d.current };
+        break;
+      case "flags":
+        this.playlist = { ...p, repeat: d.repeat, shuffle: d.shuffle };
+        break;
+      case "title": {
+        const items = p.items.slice();
+        items[d.index] = { ...items[d.index], title: d.title };
+        this.playlist = { ...p, items };
+        break;
+      }
+      case "remove": {
+        const items = p.items.slice();
+        items.splice(d.index, 1);
+        this.playlist = { ...p, items, current: d.current };
+        break;
+      }
+      case "move": {
+        // The backend leaves the queue as it was then.
+        if (d.from >= p.items.length || d.to >= p.items.length) return;
+        const items = p.items.slice();
+        const [moved] = items.splice(d.from, 1);
+        items.splice(d.to, 0, moved);
+        this.playlist = { ...p, items, current: d.current };
+        break;
+      }
+    }
+  }
+
+  async #resyncPlaylist() {
+    if (this.#resyncingPlaylist) return;
+    this.#resyncingPlaylist = true;
+    try {
+      // Again if a change was missed while it was on its way.
+      do {
+        const { rev, ...playlist } = await invoke<PlaylistSnapshot>("playlist_snapshot");
+        this.#setPlaylist(playlist, rev);
+      } while (this.#playlistRev < this.#playlistSeen);
+    } catch {
+      // Ignored if player is closing.
+    } finally {
+      this.#resyncingPlaylist = false;
+    }
+  }
+
   async init() {
     // Register event listeners before requesting `snapshot`, which drains
     // `early` notices and resume offers on the backend so no event can be
@@ -538,7 +620,11 @@ class Player {
         }
       }),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
-      listen<Playlist>("player://playlist", (e) => (this.playlist = e.payload)),
+      listen<PlaylistSnapshot>("player://playlist", (e) => {
+        const { rev, ...playlist } = e.payload;
+        this.#setPlaylist(playlist, rev);
+      }),
+      listen<PlaylistDelta>("player://playlist-delta", (e) => this.#applyPlaylistDelta(e.payload)),
       listen<Chapter[]>("player://chapters", (e) => (this.#chapters = e.payload)),
       listen<Title[]>("player://titles", (e) => (this.titles = e.payload)),
       listen<Bookmark[]>("player://bookmarks", (e) => (this.bookmarks = e.payload)),
@@ -574,6 +660,20 @@ class Player {
         }
         this.#refreshLibrarySoon();
       }),
+      listen("library://folders-changed", () => {
+        void this.loadLibrary(true);
+      }),
+      listen<{ uri: string; thumb: string }>("history://thumb", (e) => {
+        const { uri, thumb } = e.payload;
+        this.thumbVersions[uri] = (this.thumbVersions[uri] ?? 0) + 1;
+        const idx = this.history.findIndex((h) => h.uri === uri);
+        if (idx < 0) this.loadHistory();
+        else if (this.history[idx].thumb !== thumb) {
+          const next = this.history.slice();
+          next[idx] = { ...next[idx], thumb };
+          this.history = next;
+        }
+      }),
       listen<{ kind: "info" | "error"; text: string }>("player://notice", (e) =>
         this.notify(e.payload.kind, e.payload.text),
       ),
@@ -591,7 +691,7 @@ class Player {
     if (snap.settings) settings.sync(snap.settings);
     if (snap.state) this.state = snap.state;
     if (snap.tracks) this.tracks = snap.tracks;
-    if (snap.playlist) this.playlist = snap.playlist;
+    if (snap.playlist) this.#setPlaylist(snap.playlist, snap.playlistRev);
     this.#chapters = snap.chapters;
     this.titles = snap.titles;
     this.bookmarks = snap.bookmarks;
@@ -632,9 +732,10 @@ class Player {
   #scrubFailed: number | null = null;
 
   /** Starts making seek bar preview frames for what's playing (none when off or not a local video). */
-  async prepareScrub() {
+  async prepareScrub(key: string | null = null) {
     const epoch = ++this.#scrubEpoch;
     this.scrub = null;
+    this.scrubKey = key;
     this.#scrubPreparing = true;
     this.#scrubPending.clear();
     this.#scrubFailed = null;
@@ -644,6 +745,7 @@ class Player {
       this.#scrubPreparing = false;
       if (!info || info.run === this.#scrubFailed) {
         this.#scrubPending.clear();
+        this.scrubKey = null;
         return;
       }
       const ready = new Set<number>(info.ready);
@@ -654,6 +756,7 @@ class Player {
       if (epoch === this.#scrubEpoch) {
         this.#scrubPreparing = false;
         this.#scrubPending.clear();
+        this.scrubKey = null;
       }
       // No previews; the seek bar works without them.
     }
@@ -665,6 +768,7 @@ class Player {
     this.#scrubPreparing = false;
     this.#scrubPending.clear();
     this.scrub = null;
+    this.scrubKey = null;
     invoke("scrub_cancel").catch(() => {});
   }
 
@@ -706,13 +810,31 @@ class Player {
     return s?.ready.has(k) ? `${s.prefix}${k}.jpg` : null;
   }
 
+  /** Set once the library has been listed since launch. */
+  #listed = false;
+
+  /**
+   * Shows the library as it was last listed while the first listing is on
+   * its way: that goes through every folder, which takes a while on a
+   * network drive. (Boot data has it already unless the library is big or a
+   * file was opened.)
+   */
+  async #showLastLibrary() {
+    if (this.#listed || this.library.folders.length) return;
+    const last = await invoke<Library | null>("library_last").catch(() => null);
+    if (last && !this.#listed) this.library = last;
+  }
+
   /** Lists the library; `rescan` looks for new files instead of reusing the last scan. */
   async loadLibrary(rescan = true) {
     try {
-      this.library = await invoke<Library>(rescan ? "library_rescan" : "library_list");
+      const listing = invoke<Library>(rescan ? "library_rescan" : "library_list");
+      void this.#showLastLibrary();
+      this.library = await listing;
     } catch {
       this.library = { folders: [], items: [], music: [] };
     }
+    this.#listed = true;
   }
 
   async loadPlaylists() {
@@ -777,6 +899,7 @@ class Player {
   async addFolder(path: string) {
     try {
       this.library = await invoke<Library>("library_add", { path });
+      this.#listed = true;
     } catch (e) {
       this.notify("error", String(e));
     }
@@ -785,6 +908,7 @@ class Player {
   async removeFolder(path: string) {
     try {
       this.library = await invoke<Library>("library_remove", { path });
+      this.#listed = true;
     } catch (e) {
       this.notify("error", String(e));
     }

@@ -42,6 +42,7 @@
   }
   let idle = $state(false);
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleDeadline = 0;
 
   const showPlayer = $derived(theme.onboarded && player.active);
   // On direct file launches (CLI/Finder), avoid flashing Home for a frame before
@@ -108,12 +109,25 @@
   });
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
+  const actionByBinding = $derived.by(() => {
+    const map = new Map<string, Action>();
+    for (const a of ACTIONS) {
+      const b = bindings[a.id];
+      if (b && !map.has(b)) map.set(b, a);
+    }
+    return map;
+  });
   const host: Host = { openFiles: () => openFiles(), openFolder: () => openFolder(), toggleFullscreen: () => toggleFullscreen() };
 
   // Defer menu bar sync and non-critical window setup until after first paint.
   let readyForChrome = $state(false);
+  let lastSyncedShortcuts = "";
   $effect(() => {
-    if (readyForChrome && settings.value) syncMenu(bindings);
+    if (!readyForChrome || !settings.value) return;
+    const key = JSON.stringify(settings.value.shortcuts ?? {});
+    if (key === lastSyncedShortcuts) return;
+    lastSyncedShortcuts = key;
+    syncMenu(bindings);
   });
 
   let appliedAlwaysOnTop = false;
@@ -157,10 +171,20 @@
   // Only for what's playing: an offer for an item since replaced is stale.
   const resumePrompt = $derived(player.resumeOffer && player.resumeOffer.uri === currentUri ? player.resumeOffer.ms : null);
 
+  function scheduleIdle() {
+    const remaining = idleDeadline - performance.now();
+    if (remaining <= 0) {
+      idleTimer = undefined;
+      idle = true;
+      return;
+    }
+    idleTimer = setTimeout(scheduleIdle, remaining);
+  }
+
   function wake() {
-    idle = false;
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => (idle = true), IDLE_HIDE_MS);
+    idleDeadline = performance.now() + IDLE_HIDE_MS;
+    if (idle) idle = false;
+    if (!idleTimer) idleTimer = setTimeout(scheduleIdle, IDLE_HIDE_MS);
   }
 
   async function openFiles() {
@@ -175,8 +199,8 @@
   async function openFolder() {
     const dir = await openDialog({ directory: true, title: "Add a folder" });
     if (typeof dir !== "string") return;
+    // The backend says when the folder has joined the library, which refreshes it.
     await player.open([dir]);
-    await player.loadLibrary();
   }
 
   async function toggleFullscreen() {
@@ -217,7 +241,7 @@
         // Ctrl shortcuts are menu commands: they work over Settings as the
         // macOS menu bar's do, closing it first. Other keys stay with it.
         const binding = eventBinding(e);
-        const action = binding?.includes("Cmd") ? ACTIONS.find((a) => bindings[a.id] === binding) : undefined;
+        const action = binding?.includes("Cmd") ? actionByBinding.get(binding) : undefined;
         if (action) {
           e.preventDefault();
           runMenuAction(action.id);
@@ -245,7 +269,7 @@
     const menuKey = MENU_KEYS[e.key];
     const primary = isMac ? e.metaKey : e.ctrlKey;
     const binding = eventBinding(e);
-    const action = binding ? ACTIONS.find((a) => bindings[a.id] === binding) : undefined;
+    const action = binding ? actionByBinding.get(binding) : undefined;
     if (player.inMenu && menuKey && !primary && !e.shiftKey && !e.altKey) {
       // DVD and Blu-ray menus take the arrow keys and Return.
       player.navigate(menuKey);
@@ -369,10 +393,8 @@
               }
               if (!theme.onboarded) theme.finishOnboarding();
               // Together, so subtitles go with the video dropped along with them.
-              const media = payload.paths.some((p) => !isSubtitle(p));
-              player.open(payload.paths).then(() => {
-                if (media) player.loadLibrary();
-              });
+              // If any dropped path is a folder, the backend emits `library://folders-changed`.
+              void player.open(payload.paths);
             }
           }),
           // The native video view eats mouse moves, so the app forwards them.
@@ -390,6 +412,8 @@
       cancelAnimationFrame(raf);
       clearTimeout(chromeTimer);
       clearTimeout(dropTimer);
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
       unlisteners.forEach((p) => p.then((off) => off()));
     };
   });

@@ -85,6 +85,8 @@ const advancedOptions = [
 let advanced = { values: {} as Json, suspended: false, restart: false, reopen: false };
 /** What's remembered for the video playing. */
 let kept: Json = { available: playing, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null };
+/** A library too big for the boot data, whose scan lands late. */
+const lateScan = localStorage.getItem("mock.lateScan") === "1";
 const history = [
   { uri: VIDEO, title: "Big Buck Bunny.mp4", position: 120_000, length: 596_000, updated: 1_790_000_000, finished: false, thumb: null },
 ];
@@ -92,8 +94,18 @@ const song = (file: string, name: string, track: number | null, album: string | 
   uri: `/media/Music/${file}`, name, root: "/media", folder: "Music/Mezzanine", modified: 1_790_000_000, artist, album, albumArtist: artist,
   genre: null, track, disc: null, year: album ? 1998 : null, duration, art: null,
 });
+/** 150 folders of up to 30 films, one in three with a poster and one with a very long name. */
+const manyFolders = Array.from({ length: 150 }, (_, f) =>
+  Array.from({ length: f % 50 === 7 ? 30 : 1 + (f % 3) }, (_, i) => ({
+    uri: `/Films/Folder ${f}/${i}.mkv`, title: `${i}`, root: "/Films", folder: f === 3 ? `Folder 3 ${"with a very long name ".repeat(12)}` : `Folder ${f}`,
+    modified: 1_790_000_000, thumb: null, name: `Film ${f}-${i}`, year: 2020, show: null, season: null, episode: null, duration: 600_000,
+    art: null, groupArt: f % 3 === 0 ? `/art/${f}.jpg` : null,
+  })),
+).flat() as Json[];
 const library =
-  scenario === "large-library"
+  scenario === "many-folders"
+  ? { folders: ["/Films"], items: manyFolders, music: [] as Json[] }
+  : scenario === "large-library"
     ? {
         folders: ["/Movies", "/Archive"],
         items: [
@@ -222,11 +234,12 @@ function setState(patch: Json) {
 }
 
 const handlers: Record<string, (args: Json) => unknown> = {
+  playlist_snapshot: () => ({ rev: 20, ...playlist }),
   snapshot: () =>
     scenario === "engine-error"
       ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, kept, startFullscreen: false,
           engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [], resume: null } }
-      : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null,
+      : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null, playlistRev: 10,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
           titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
   settings_get: () => {
@@ -245,6 +258,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     const i = history.findIndex((h) => h.uri === a.uri);
     if (i >= 0) history.splice(i, 1);
   },
+  library_last: () => (lateScan ? library : null),
   library_list: () => library,
   library_rescan: () => library,
   library_add: () => library,
@@ -450,6 +464,8 @@ const NO_ANSWER = new Set([
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");
+// Every picture is the same blank one.
+Object.assign((window as unknown as { __TAURI_INTERNALS__: Json }).__TAURI_INTERNALS__, { convertFileSrc: (path: string) => `/tests/blank.svg?file=${encodeURIComponent(path)}` });
 mockIPC(
   async (cmd, args) => {
     calls.push({ cmd, args });
@@ -505,6 +521,8 @@ window.__mock = {
   },
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };
+
+if (lateScan) delays.library_list = [1500];
 
 // `boot=1`: the app's boot data carries the library as the last launch listed
 // it, and this launch's scan lands late.

@@ -12,11 +12,12 @@
 //! `windows.rs`), and sends what the user pressed to [`pressed`]. Linux has
 //! none yet: its MPRIS would need a D-Bus service of its own.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tauri::AppHandle;
 
@@ -503,11 +504,45 @@ fn covers(shared: &Shared, path: &Path, video: bool, tags: &MediaMeta) -> Vec<Pa
     [images.file_poster(path), inside, images.group_poster(path)].into_iter().flatten().chain(thumbs).collect()
 }
 
+/// The covers used last, ready for the system: an album's tracks share one,
+/// and a large picture takes a while to shrink.
+type CoverKey = (PathBuf, u64, Option<SystemTime>);
+
+type Covers = VecDeque<(CoverKey, Arc<Vec<u8>>)>;
+
+fn cover_cache() -> std::sync::MutexGuard<'static, Covers> {
+    static CACHE: Mutex<Covers> = Mutex::new(VecDeque::new());
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A picture file as a JPEG small enough for the system's controls.
 fn load_cover(path: &Path) -> Option<Arc<Vec<u8>>> {
-    if !small_enough(path) {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > COVER_MAX_BYTES {
         return None;
     }
+    let key: CoverKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    {
+        let mut cache = cover_cache();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos).unwrap();
+            let arc = entry.1.clone();
+            cache.push_back(entry);
+            return Some(arc);
+        }
+    }
+    let arc = encoded_cover(path)?;
+    {
+        let mut cache = cover_cache();
+        if cache.len() >= 16 {
+            cache.pop_front();
+        }
+        cache.push_back((key, arc.clone()));
+    }
+    Some(arc)
+}
+
+fn encoded_cover(path: &Path) -> Option<Arc<Vec<u8>>> {
     let image = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
     let image = if image.width().max(image.height()) > COVER_SIZE { image.thumbnail(COVER_SIZE, COVER_SIZE) } else { image };
     let mut jpeg = Vec::new();
@@ -520,7 +555,7 @@ fn video_frame(path: &Path) -> Option<Arc<Vec<u8>>> {
     #[cfg(any(target_os = "macos", windows))]
     {
         let out = std::env::temp_dir().join(format!("revlc-now-playing-{}.jpg", std::process::id()));
-        let cover = crate::preview::extract_thumbnail(path, &out, 0.3, COVER_SIZE).ok().and_then(|()| load_cover(&out));
+        let cover = crate::preview::extract_thumbnail(path, &out, 0.3, COVER_SIZE).ok().and_then(|()| encoded_cover(&out));
         let _ = std::fs::remove_file(&out);
         cover
     }

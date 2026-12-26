@@ -46,6 +46,7 @@ mod roster;
 mod scrub;
 mod secrets;
 mod settings;
+mod snapshot;
 mod store;
 mod stream;
 mod subtitle_search;
@@ -283,6 +284,11 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
+    /// Monotonic revision bumped under `playlist` on every full or delta emit.
+    playlist_rev: AtomicU64,
+    /// Playback is being stopped, which can take libVLC seconds with a
+    /// network stream. The UI is told it has stopped already.
+    stopping: AtomicBool,
     /// Set once the video view exists; opens before that are queued so
     /// libVLC never falls back to its own window.
     ready: AtomicBool,
@@ -323,6 +329,10 @@ struct Session {
     /// Held while changing what plays, so a finished item can't advance
     /// the queue while the user is picking another.
     transition: Mutex<()>,
+    /// What the window was last told, for while libVLC closes a video.
+    last_state: Mutex<Option<PlayerState>>,
+    /// What the user asked for meanwhile, in order (see [`Session::once_open`]).
+    once_open: Mutex<VecDeque<OnceOpen>>,
     /// Bumped by each settings change that reopens the video; only the last
     /// one of a burst does it.
     reloads: AtomicU64,
@@ -364,6 +374,9 @@ struct LibraryScan {
     at: Instant,
     found: library::Scan,
     images: meta::Images,
+    /// What `found` was made from, so adding or removing a folder doesn't
+    /// mean going through the others again.
+    files: library::FolderFiles,
 }
 
 /// How long a library scan is reused. Refreshes come every couple of
@@ -447,6 +460,22 @@ fn item_path(item: &Item) -> String {
     playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone())
 }
 
+/// Reads the start and end of a file, for the system to keep in its cache.
+fn read_ends(path: &Path) {
+    use std::io::{Read, Seek, SeekFrom};
+    const START: u64 = 4 * 1024 * 1024;
+    const END: u64 = 1024 * 1024;
+    if !path.is_file() {
+        return;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let _ = std::io::copy(&mut (&mut file).take(START), &mut std::io::sink());
+    if file.seek(SeekFrom::Start(len.saturating_sub(END).max(START))).is_ok() {
+        let _ = std::io::copy(&mut file, &mut std::io::sink());
+    }
+}
+
 /// Whether to remember `uri` in the history: not devices, and not URLs
 /// with a password in them (history is a plain file). An item says it for
 /// itself: [`Item::in_history`].
@@ -458,10 +487,26 @@ fn in_history(uri: &str) -> bool {
     !is_capture(uri) && !has_password
 }
 
+/// Whether `uri` names a video or audio file, here or on the web. Not an HLS
+/// or DASH playlist: libVLC takes four times as long to start those part-way
+/// as to seek in them.
+fn is_one_file(uri: &str) -> bool {
+    let path = if uri.contains("://") { uri.split(['?', '#']).next().unwrap_or(uri) } else { uri };
+    let path = Path::new(path);
+    library::is_media(path)
+}
+
+/// Whether a libVLC option counts from where a video starts, so starting it
+/// part-way would change what it does.
+fn from_the_start(option: &str) -> bool {
+    [":stop-time=", ":run-time=", ":input-repeat="].iter().any(|o| option.starts_with(o))
+}
+
 #[derive(Clone, Copy)]
 enum PendingSeek {
-    /// Jump there, optionally with a "Resuming from…" message.
-    Seek { ms: i64, announce: bool },
+    /// Jump there, optionally with a "Resuming from…" message, unless it was
+    /// opened there.
+    Seek { ms: i64, announce: bool, opened_there: bool },
     /// Offer to resume (the "Ask" setting).
     Ask(i64),
 }
@@ -648,6 +693,8 @@ impl<'de, R: tauri::Runtime> tauri::ipc::CommandArg<'de, R> for Player {
     }
 }
 
+type OnceOpen = Box<dyn FnOnce(&Session) + Send>;
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlayerState {
@@ -718,6 +765,7 @@ struct Snapshot {
     state: Option<PlayerState>,
     tracks: Option<Tracks>,
     playlist: Option<Playlist>,
+    playlist_rev: u64,
     chapters: Vec<Chapter>,
     titles: Vec<Title>,
     bookmarks: Vec<Bookmark>,
@@ -730,6 +778,23 @@ struct Snapshot {
     early: Early,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<Settings>,
+}
+
+#[derive(Clone, Serialize)]
+struct PlaylistSnapshot {
+    rev: u64,
+    #[serde(flatten)]
+    playlist: Playlist,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+enum PlaylistDelta {
+    Current { base: u64, rev: u64, current: Option<usize> },
+    Title { base: u64, rev: u64, index: usize, title: String },
+    Flags { base: u64, rev: u64, repeat: Repeat, shuffle: bool },
+    Remove { base: u64, rev: u64, index: usize, current: Option<usize> },
+    Move { base: u64, rev: u64, from: usize, to: usize, current: Option<usize> },
 }
 
 impl Session {
@@ -823,7 +888,7 @@ impl Session {
                 return;
             }
             *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
+                Some(PendingSeek::Seek { ms: self.engine.time(), announce: false, opened_there: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
             advanced::opened(&self.label);
@@ -985,6 +1050,14 @@ impl Session {
             } else {
                 user_options.push(":no-sub-autodetect-file".into());
                 add.splice(0..0, found.iter().map(|(_, f)| (file_uri(&f.to_string_lossy()), beside::same(f, &shown))));
+            }
+        }
+        // libVLC goes there itself before it plays anything, rather than
+        // starting from 0 and seeking once that has loaded.
+        if let Some(PendingSeek::Seek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
+            *opened_there = is_one_file(&item.uri) && !item.options.iter().chain(&user_options).any(|o| from_the_start(o));
+            if *opened_there {
+                user_options.push(format!(":start-time={}.{:03}", *ms / 1000, *ms % 1000));
             }
         }
         self.engine.open(&item.uri, &item.options, item.trusted, &user_options)?;
@@ -1151,6 +1224,14 @@ impl Session {
         self.emit_state();
     }
 
+    /// Notes whether the output device chosen in Settings is still there.
+    fn watch_output(&self) {
+        let device = self.settings().audio_device.clone();
+        if !device.is_empty() {
+            self.engine.watch_output(&device);
+        }
+    }
+
     /// Sets a new audio output to this window's volume. False while there
     /// is no output yet.
     fn restore_volume(&self) -> bool {
@@ -1173,8 +1254,16 @@ impl Session {
             let sleep = self.sleep();
             (sleep.at, sleep.after_item)
         };
+        // Asking libVLC now would wait for it to close what was open.
+        let held = e.hold();
+        if held.is_none()
+            && let Some(last) = self.last_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        {
+            let volume = self.chosen_volume.load(Ordering::Relaxed);
+            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, ..last };
+        }
         PlayerState {
-            state: e.state(),
+            state: if self.stopping.load(Ordering::Acquire) { State::Stopped } else { e.state() },
             time: e.time(),
             length: e.length(),
             seekable: e.seekable(),
@@ -1195,12 +1284,40 @@ impl Session {
         }
     }
 
+    /// Does what the user asked of the video that's open. While libVLC closes
+    /// one, on another thread once that's over: this is for commands, which
+    /// run on the main thread, and that would freeze every window.
+    fn once_open(self: &Arc<Self>, work: impl FnOnce(&Session) + Send + 'static) {
+        let mut waiting = self.once_open.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.is_empty()
+            && let Some(_held) = self.engine.hold()
+        {
+            drop(waiting);
+            return work(self);
+        }
+        waiting.push_back(Box::new(work));
+        if waiting.len() > 1 {
+            return;
+        }
+        let session = self.clone();
+        thread::spawn(move || {
+            // Whoever closes the video holds this until the next one is open.
+            let _transition = session.transition();
+            loop {
+                let next = session.once_open.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some(work) = next else { return };
+                work(&session);
+            }
+        });
+    }
+
     fn tracks(&self) -> Tracks {
         self.engine.tracks()
     }
 
     fn emit_state(&self) {
         let state = self.state();
+        *self.last_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
         now_playing::changed(self, &state);
         self.emit("player://state", state);
     }
@@ -1225,10 +1342,31 @@ impl Session {
         effects
     }
 
+    /// Changes the queue as a whole. Its number changes along with it, under
+    /// the same lock: whoever reads both never gets one without the other.
+    /// [`Self::emit_playlist`] then tells the UI.
+    fn change_playlist<T>(&self, change: impl FnOnce(&mut Playlist) -> T) -> T {
+        let mut playlist = self.playlist();
+        let done = change(&mut playlist);
+        self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        done
+    }
+
     fn emit_playlist(&self) {
-        let playlist = self.playlist().clone();
-        self.emit("player://playlist", playlist);
+        let (rev, playlist) = {
+            let playlist = self.playlist();
+            let rev = self.playlist_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            (rev, playlist.clone())
+        };
+        self.emit("player://playlist", PlaylistSnapshot { rev, playlist });
         // Whether there's a next item, which no event tells while it's paused.
+        if self.engine.state() == State::Paused {
+            now_playing::changed(self, &self.state());
+        }
+    }
+
+    fn emit_playlist_delta(&self, delta: PlaylistDelta) {
+        self.emit("player://playlist-delta", delta);
         if self.engine.state() == State::Paused {
             now_playing::changed(self, &self.state());
         }
@@ -1279,11 +1417,12 @@ impl Session {
         }
         self.scrub_cancel();
         self.save_progress(true);
-        let item = {
+        let (item, delta) = {
             let mut playlist = self.playlist();
             let item = playlist.items.get(index).ok_or("no such playlist item")?.clone();
             playlist.play(index);
-            item
+            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            (item, PlaylistDelta::Current { base, rev: base + 1, current: playlist.current })
         };
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
@@ -1300,7 +1439,7 @@ impl Session {
             self.history().touch(uri, title);
             self.save_history();
         }
-        self.emit_playlist();
+        self.emit_playlist_delta(delta);
         self.emit_bookmarks();
         let (_, picked, files) = if item.in_history() { self.history().tracks(uri) } else { (None, None, Vec::new()) };
         let shown = match &picked {
@@ -1339,7 +1478,7 @@ impl Session {
     fn set_resume(&self, uri: &str) {
         let point = self.history().resume_point(uri);
         let pending = match (self.settings().resume, point) {
-            (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true }),
+            (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true, opened_there: false }),
             (Resume::Ask, Some(ms)) => Some(PendingSeek::Ask(ms)),
             _ => None,
         };
@@ -1349,15 +1488,22 @@ impl Session {
     /// Stops playback, remembering where we were.
     fn stop(&self) {
         let _transition = self.transition();
-        self.stop_locked();
+        self.stop_locked(true);
     }
 
-    fn stop_locked(&self) {
+    /// `home`: nothing else is about to play, so Home shows while libVLC
+    /// takes its time.
+    fn stop_locked(&self, home: bool) {
         self.scrub_cancel();
         self.save_progress(true);
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
+        if home {
+            self.stopping.store(true, Ordering::Release);
+            self.emit_state();
+        }
         self.engine.stop();
+        self.stopping.store(false, Ordering::Release);
         advanced::closed(&self.label);
         self.picture_gone();
         self.kept_end();
@@ -1378,10 +1524,16 @@ impl Session {
     fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
         // A folder joins the library even if nothing in it, or in the rest, can play.
+        let mut added_folders = false;
         for folder in folders {
             if let Err(e) = self.library().add(&folder) {
                 self.notice("error", e);
+            } else {
+                added_folders = true;
             }
+        }
+        if added_folders {
+            self.shared.emit("library://folders-changed", ());
         }
         // Nothing at all could be opened: that's the caller's error to show.
         if items.is_empty() && subtitles.is_empty() && !failed.is_empty() {
@@ -1431,7 +1583,7 @@ impl Session {
         let opened_now = !items.is_empty() && play != Play::No;
         if !items.is_empty() {
             let count = items.len();
-            let first = self.playlist().add(items);
+            let first = self.change_playlist(|p| p.add(items));
             self.emit_playlist();
             if play != Play::No {
                 let any = play == Play::Any && self.playlist().shuffle;
@@ -1463,7 +1615,7 @@ impl Session {
         };
         let beside = items.get(index).and_then(|item| self.look_beside(item));
         let _transition = self.transition();
-        self.stop_locked();
+        self.stop_locked(false);
         {
             let mut queue = self.playlist();
             queue.clear();
@@ -1555,12 +1707,30 @@ impl Session {
                 item
             })
             .collect();
-        self.playlist().replace(index, items);
+        self.change_playlist(|p| p.replace(index, items));
+        self.emit_playlist();
         // Its entries get their own history; the list itself wasn't watched.
         self.history().remove(&uri);
         self.save_history();
         // The lock is held, and these are rarely local files.
         self.play_index_locked(index, None)
+    }
+
+    /// Reads what opening the next item takes ahead of time, so it starts at
+    /// once from a slow server or drive too. Not with shuffle, which only
+    /// picks it when it's time.
+    fn prepare_next(&self) {
+        let item = {
+            let playlist = self.playlist();
+            let next = playlist.next_index(true).filter(|i| !playlist.shuffle && Some(*i) != playlist.current);
+            next.and_then(|i| playlist.items.get(i)).cloned()
+        };
+        let Some(item) = item.filter(|i| i.stream.is_none() && !i.options.iter().chain(&i.user_options).any(|o| webcache::is_http_option(o))) else { return };
+        if item.uri.contains("://") {
+            webcache::prepare(&item.uri);
+        } else {
+            let _ = thread::Builder::new().name("read-next".into()).spawn(move || read_ends(Path::new(&item.uri)));
+        }
     }
 
     /// Moves to the next item; `auto` means the current one just finished.
@@ -1762,16 +1932,21 @@ impl Shared {
                 Some(c) => (c.found.clone(), std::mem::take(&mut c.images), c.at, false),
                 None => {
                     let sp_walk = perf::Span::start("library_scan_folders");
-                    let found = library::scan_folders(&folders);
+                    // With other folders than last time, only the new ones are
+                    // gone through, and the listing is as old as its oldest part.
+                    let last = cache.take().filter(|c| c.folders != folders && c.folders.iter().any(|f| folders.contains(f)));
+                    let (last_at, images, mut files) = last.map(|c| (Some(c.at), c.images, c.files)).unwrap_or_default();
+                    let found = library::scan_folders(&folders, &mut files);
                     sp_walk.end_with(serde_json::json!({ "videos": found.videos.len(), "music": found.music.len(), "folders": folders.len() }));
-                    let at = Instant::now();
+                    let at = last_at.unwrap_or_else(Instant::now);
                     *cache = Some(LibraryScan {
                         folders: folders.clone(),
                         at,
                         found: found.clone(),
                         images: meta::Images::default(),
+                        files,
                     });
-                    (found, meta::Images::default(), at, true)
+                    (found, images, at, true)
                 }
             }
         };
@@ -2307,6 +2482,16 @@ fn make_thumbnails(core: Arc<Shared>) {
         if job.uri.contains("://") {
             continue;
         }
+        // Deleted, or on a drive that isn't there: libVLC would wait 20 s for
+        // a frame. Not counted as tried, for when the drive is back.
+        if matches!(job.kind, JobKind::Frame(_)) && !Path::new(&job.uri).exists() {
+            // Going missing while it waits for the libVLC worker, it frees that too.
+            let _queue = core.thumbs.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if core.thumbs.needs_fallback.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.out) {
+                core.thumbs.fallback_busy.store(false, Ordering::Release);
+            }
+            continue;
+        }
         core.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).insert(job.key());
         let result = match job.kind {
             JobKind::Frame(at) => {
@@ -2344,7 +2529,15 @@ fn make_thumbnails(core: Arc<Shared>) {
         };
         match result {
             Ok(()) => {
-                if job.replaced {
+                if job.is_resume {
+                    core.emit(
+                        "history://thumb",
+                        serde_json::json!({
+                            "uri": job.uri,
+                            "thumb": job.out.to_string_lossy(),
+                        }),
+                    );
+                } else if job.replaced {
                     // Overwritten in place: tell the UI which specific URI to cache-bust.
                     core.emit("library://thumb", job.uri);
                 } else {
@@ -2374,6 +2567,10 @@ fn make_thumbnails(core: Arc<Shared>) {
 fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     const TIME_INTERVAL: Duration = Duration::from_millis(250);
     const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+    /// When the next item is read ahead, in ms: this far into the current one
+    /// (its own reading ahead comes first) or this close to its end.
+    const PREPARE_AFTER: i64 = 60_000;
+    const PREPARE_BEFORE_END: i64 = 30_000;
 
     let mut last_time_emit = Instant::now() - TIME_INTERVAL;
     let mut last_progress = Instant::now();
@@ -2397,6 +2594,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // The media the queue moved on to by itself. Failures only add up while
     // it does: whatever the user starts next begins a fresh count.
     let mut chained = None;
+    // The media whose successor has been read ahead.
+    let mut prepared = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -2583,8 +2782,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
             match core.resume.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some(PendingSeek::Seek { ms, announce }) => {
-                    core.engine.set_time(ms);
+                Some(PendingSeek::Seek { ms, announce, opened_there }) => {
+                    if !opened_there {
+                        core.engine.set_time(ms);
+                    }
                     if announce {
                         core.notice("osd", format!("Resuming from {}", format_time(ms)));
                     }
@@ -2634,6 +2835,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             volume_due = Some(Some(Instant::now()));
         }
         if has(EventKind::Paused) {
+            core.watch_output();
             core.save_progress(true);
         }
         if has(EventKind::TimeChanged) {
@@ -2669,8 +2871,20 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 }
             }
         }
+        // Once it's being watched, or soon over: not while flicking through the queue.
+        if prepared != Some(generation) && current(EventKind::TimeChanged) && !moved_on {
+            let (time, length) = (core.engine.time(), core.engine.length());
+            if time >= PREPARE_AFTER || (length > 0 && length - time <= PREPARE_BEFORE_END) {
+                prepared = Some(generation);
+                core.prepare_next();
+            }
+        }
         if has(EventKind::TimeChanged) && !moved_on && last_progress.elapsed() >= PROGRESS_INTERVAL {
             last_progress = Instant::now();
+            // Windows takes a while to list its devices.
+            if cfg!(target_os = "macos") {
+                core.watch_output();
+            }
             core.kept_save();
             if let Some(uri) = core.current_in_history() {
                 core.history().update(&uri, core.engine.time(), core.engine.length());
@@ -2698,15 +2912,17 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 _ => title,
             };
             let title = core.better_title(title);
-            let mut playlist = core.playlist();
-            let changed = match playlist.current.and_then(|i| playlist.items.get_mut(i)) {
-                Some(item) if item.title != title => {
-                    item.title = title.clone();
-                    true
+            let title_delta = {
+                let mut playlist = core.playlist();
+                match playlist.current.and_then(|i| playlist.items.get_mut(i).map(|item| (i, item))) {
+                    Some((index, item)) if item.title != title => {
+                        item.title = title.clone();
+                        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+                        Some(PlaylistDelta::Title { base, rev: base + 1, index, title: title.clone() })
+                    }
+                    _ => None,
                 }
-                _ => false,
             };
-            drop(playlist);
             if let Some(uri) = core.current_in_history() {
                 // The history can have an older one than the queue.
                 let mut history = core.history();
@@ -2714,8 +2930,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     history.set_title(&uri, &title);
                 }
             }
-            if changed {
-                core.emit_playlist();
+            if let Some(delta) = title_delta {
+                core.emit_playlist_delta(delta);
             }
         }
         if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
@@ -2770,6 +2986,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             state: None,
             tracks: None,
             playlist: None,
+            playlist_rev: 0,
             chapters: Vec::new(),
             titles: Vec::new(),
             bookmarks: Vec::new(),
@@ -2783,23 +3000,38 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
         });
     }
     // Discs can take a while to list their titles and chapters.
-    off_main(player, |core| Snapshot {
-        // Before the playlist lock below, which lasts for this whole expression.
-        bookmarks: core.current_bookmarks(),
-        state: Some(core.state()),
-        tracks: Some(core.tracks()),
-        playlist: Some(core.playlist().clone()),
-        chapters: core.engine.chapters(),
-        titles: core.engine.titles(),
-        effects: core.effects().clone(),
-        kept: Some(core.kept_view()),
-        picture: Some(core.picture_shown()),
-        start_fullscreen: core.start_fullscreen,
-        engine: Ok(core.engine.name_and_version()),
-        early: core.early().take().unwrap_or_default(),
-        settings: Some(core.settings().clone()),
+    off_main(player, |core| {
+        let bookmarks = core.current_bookmarks();
+        let (playlist, playlist_rev) = {
+            let p = core.playlist();
+            (p.clone(), core.playlist_rev.load(Ordering::Acquire))
+        };
+        Snapshot {
+            bookmarks,
+            state: Some(core.state()),
+            tracks: Some(core.tracks()),
+            playlist: Some(playlist),
+            playlist_rev,
+            chapters: core.engine.chapters(),
+            titles: core.engine.titles(),
+            effects: core.effects().clone(),
+            kept: Some(core.kept_view()),
+            picture: Some(core.picture_shown()),
+            start_fullscreen: core.start_fullscreen,
+            engine: Ok(core.engine.name_and_version()),
+            early: core.early().take().unwrap_or_default(),
+            settings: Some(core.settings().clone()),
+        }
     })
     .await
+}
+
+#[tauri::command]
+fn playlist_snapshot(player: Player) -> Result<PlaylistSnapshot, String> {
+    let core = player.core()?;
+    let playlist = core.playlist();
+    let rev = core.playlist_rev.load(Ordering::Acquire);
+    Ok(PlaylistSnapshot { rev, playlist: playlist.clone() })
 }
 
 /// Seek bar preview frames of what's playing: one every `step` ms through
@@ -2853,6 +3085,17 @@ struct ScrubJob {
     exact: bool,
 }
 
+/// Moves the jobs for slots `from..=to` to the front, the middle first.
+fn scrub_first(queue: &Mutex<VecDeque<ScrubJob>>, from: i64, to: i64) {
+    let (from, to) = (from.min(to), from.max(to));
+    let mid = (from + to) / 2;
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut wanted, rest): (Vec<ScrubJob>, Vec<ScrubJob>) = queue.drain(..).partition(|j| (from..=to).contains(&j.k));
+    wanted.sort_by_key(|j| (j.k - mid).abs());
+    queue.extend(wanted);
+    queue.extend(rest);
+}
+
 impl Session {
     /// What previews are made from, if they can be. See [`ScrubSource`].
     fn scrub_source(&self) -> Option<ScrubSource> {
@@ -2884,7 +3127,12 @@ impl Session {
     /// children, clears pending queues, and drops cached frames from memory.
     fn scrub_cancel(&self) {
         let _guard = self.scrub_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.scrub_cancel_locked();
+        let had = self.scrub_priority.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let (next, _) = self.scrub_cancel_locked();
+        // The seek bar keeps them while the mini player hides it.
+        if had {
+            self.emit("player://scrub-failed", serde_json::json!({ "run": next - 1 }));
+        }
     }
 
     fn scrub_cancel_locked(&self) -> (u64, Arc<keyframes::CancelToken>) {
@@ -2972,7 +3220,10 @@ impl Session {
         cancel: Arc<keyframes::CancelToken>,
     ) {
         // Bound active preview runs to 1 across rapid track/video switches.
-        {
+        // Not a web video's: one whose server stops answering can wait 20 s
+        // for it, doing nothing, and would hold up the next video's previews.
+        let web = grid.uri.contains("://");
+        if !web {
             let (lock, cvar) = &*self.scrub_passes_active;
             let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
             while *active >= 1 {
@@ -2995,7 +3246,7 @@ impl Session {
                 cvar.notify_all();
             }
         }
-        let _guard = PassGuard(Arc::clone(&self.scrub_passes_active));
+        let _guard = (!web).then(|| PassGuard(Arc::clone(&self.scrub_passes_active)));
         background_priority();
 
         // Primary path: warm OS hardware decoder session (zero subprocesses, zero disk I/O).
@@ -3157,6 +3408,11 @@ impl Session {
             .filter(|k| !have.contains(k))
             .map(|k| ScrubJob { at: scrub::time_at(grid.length, grid.step, k), k, exact: false })
             .collect();
+        // Pointed at before this queue was there: that spot goes first.
+        let asked = self.scrub_priority.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.asked());
+        if let Some((from, to)) = asked {
+            scrub_first(&grid.queue, from, to);
+        }
         let plan = Arc::new(scrub::Plan::new());
         let mut workers = Vec::with_capacity(WORKERS);
         for worker_id in 0..WORKERS {
@@ -3232,15 +3488,8 @@ impl Session {
         }
 
         let (from, to) = (from.min(to), from.max(to));
-        let mid = (from + to) / 2;
         let queue = Arc::clone(&self.scrub_jobs.lock().unwrap_or_else(|e| e.into_inner()));
-        {
-            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut wanted, rest): (Vec<ScrubJob>, Vec<ScrubJob>) = queue.drain(..).partition(|j| (from..=to).contains(&j.k));
-            wanted.sort_by_key(|j| (j.k - mid).abs());
-            queue.extend(wanted);
-            queue.extend(rest);
-        }
+        scrub_first(&queue, from, to);
 
         // Immediate hover priority during an active FFmpeg fallback pass.
         let active = self.scrub_active.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3392,9 +3641,15 @@ async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
     let list = core.history().list();
     // Fill in thumbnails that are missing, e.g. because the app quit first.
+    // Not for audio files: there's no frame to find, and looking takes up to 30 s.
     let missing: Vec<_> = list
         .iter()
-        .filter(|e| e.thumb.is_none() && e.entry.length > 0 && !e.entry.uri.contains("://"))
+        .filter(|e| {
+            e.thumb.is_none()
+                && e.entry.length > 0
+                && !e.entry.uri.contains("://")
+                && !library::has_ext(Path::new(&e.entry.uri), library::AUDIO_EXTENSIONS)
+        })
         .map(|e| ThumbJob {
             uri: e.entry.uri.clone(),
             out: core.history().thumb_path(&e.entry.uri),
@@ -3452,9 +3707,10 @@ async fn settings_set(player: Player, settings: Settings) -> Res {
 /// Seeks to a resume point the user accepted.
 #[tauri::command]
 fn resume_at(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
-    core.seeking(ms, "resume");
-    core.engine.set_time(ms);
+    player.core()?.once_open(move |core| {
+        core.seeking(ms, "resume");
+        core.engine.set_time(ms);
+    });
     Ok(())
 }
 
@@ -3696,6 +3952,18 @@ async fn library_list(player: Player) -> Result<LibraryList, String> {
     off_shared(player, Shared::library_list).await
 }
 
+/// The library as it was last listed, to show until a scan has gone through
+/// the folders; null when it was for other folders.
+#[tauri::command]
+async fn library_last(player: Player) -> Result<tauri::ipc::Response, String> {
+    off_shared(player, |core| {
+        let folders = core.library().folders.clone();
+        let last = core.thumbs_dir.parent().and_then(|dir| last_library(dir, &folders));
+        tauri::ipc::Response::new(last.unwrap_or_else(|| "null".into()))
+    })
+    .await
+}
+
 /// Lists the library from a fresh scan, picking up new files.
 #[tauri::command]
 async fn library_rescan(player: Player) -> Result<LibraryList, String> {
@@ -3735,7 +4003,7 @@ async fn history_remove(player: Player, uri: String) -> Res {
 
 #[tauri::command]
 fn seek(player: Player, ms: i64) -> Res {
-    seek_now(player.core()?, ms);
+    player.core()?.once_open(move |core| seek_now(core, ms));
     Ok(())
 }
 
@@ -3747,13 +4015,14 @@ fn seek_now(core: &Session, ms: i64) {
 
 #[tauri::command]
 fn seek_by(player: Player, delta_ms: i64) -> Res {
-    let core = player.core()?;
-    let target = core.engine.time() + delta_ms;
-    let length = core.engine.length();
-    let target = if length > 0 { target.min(length - 500) } else { target };
-    core.seeking(target, "skip");
-    core.engine.set_time(target);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        let target = core.engine.time() + delta_ms;
+        let length = core.engine.length();
+        let target = if length > 0 { target.min(length - 500) } else { target };
+        core.seeking(target, "skip");
+        core.engine.set_time(target);
+        core.emit_state();
+    });
     Ok(())
 }
 
@@ -3782,9 +4051,10 @@ fn previous_now(core: &Session) -> Res {
 
 #[tauri::command]
 fn next_frame(player: Player) -> Res {
-    let core = player.core()?;
-    core.engine.next_frame();
-    core.emit_state();
+    player.core()?.once_open(|core| {
+        core.engine.next_frame();
+        core.emit_state();
+    });
     Ok(())
 }
 
@@ -3818,28 +4088,31 @@ fn set_muted(player: Player, muted: bool) -> Res {
 
 #[tauri::command]
 fn set_rate(player: Player, rate: f32) -> Res {
-    let core = player.core()?;
-    core.engine.set_rate(rate);
-    core.adjusted(|look| look.rate = rate);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_rate(rate);
+        core.adjusted(|look| look.rate = rate);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_audio_track(player: Player, id: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_audio_track(id);
-    core.remember_track(TrackKind::Audio, id);
-    core.emit_tracks();
+    player.core()?.once_open(move |core| {
+        core.engine.set_audio_track(id);
+        core.remember_track(TrackKind::Audio, id);
+        core.emit_tracks();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_subtitle_track(player: Player, id: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_subtitle_track(id);
-    core.remember_track(TrackKind::Subtitle, id);
-    core.emit_tracks();
+    player.core()?.once_open(move |core| {
+        core.engine.set_subtitle_track(id);
+        core.remember_track(TrackKind::Subtitle, id);
+        core.emit_tracks();
+    });
     Ok(())
 }
 
@@ -3853,35 +4126,39 @@ async fn add_subtitle(player: Player, uri: String) -> Res {
 
 #[tauri::command]
 fn set_audio_delay(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
-    core.engine.set_audio_delay(ms);
-    core.adjusted(|look| look.audio_delay = ms);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_audio_delay(ms);
+        core.adjusted(|look| look.audio_delay = ms);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_subtitle_delay(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
-    core.engine.set_subtitle_delay(ms);
-    core.adjusted(|look| look.subtitle_delay = ms);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_subtitle_delay(ms);
+        core.adjusted(|look| look.subtitle_delay = ms);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
-    let core = player.core()?;
-    core.engine.set_deinterlace(mode.as_deref());
-    core.adjusted(|look| look.deinterlace = Some(mode.unwrap_or_default()));
+    player.core()?.once_open(move |core| {
+        core.engine.set_deinterlace(mode.as_deref());
+        core.adjusted(|look| look.deinterlace = Some(mode.unwrap_or_default()));
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_video_track(player: Player, id: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_video_track(id);
-    core.emit_tracks();
+    player.core()?.once_open(move |core| {
+        core.engine.set_video_track(id);
+        core.emit_tracks();
+    });
     Ok(())
 }
 
@@ -4054,13 +4331,15 @@ fn folder_name(dir: &Path) -> String {
 
 /// Saves the frame on show as a picture in `dir`, and returns its file.
 fn save_snapshot(core: &Session, dir: &Path) -> Result<PathBuf, String> {
-    // One at a time, so each finds only the file it made.
-    static TAKING: Mutex<()> = Mutex::new(());
-    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     // libVLC takes a folder that isn't there for the picture's own name.
     std::fs::create_dir_all(dir)
         .map_err(|_| format!("Couldn't save the snapshot: the folder “{}” is missing and can't be made. Choose another in Settings", folder_name(dir)))?;
     let format = core.settings().snapshot_format.clone();
+    if let Some(saved) = snapshot::save(core, dir, &format) {
+        return saved;
+    }
+    // libVLC couldn't hand over the frame itself: it saves a PNG.
+    let _taking = snapshot::TAKING.lock().unwrap_or_else(|e| e.into_inner());
     let before = snapshot_pngs(dir);
     core.engine.snapshot(dir, 0)?;
     // libVLC's snapshot call always writes PNG, whatever the format setting.
@@ -4091,28 +4370,13 @@ fn convert_snapshot(png: &Path, format: &str) -> Result<PathBuf, String> {
     let free = |p: &Path| !p.exists() && !p.with_extension("png").exists();
     let mut out = png.with_extension(ext);
     if out.exists() {
-        // A name from an earlier run: sequential names take the next free
-        // number, others a suffix.
         let stem = png.file_stem().and_then(|s| s.to_str()).unwrap_or("snapshot");
-        let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        let (base, first) = match stem.split_at(stem.len() - digits) {
-            (base, num) if digits > 0 => (base.to_string(), num.parse::<u64>().unwrap_or(0) + 1),
-            _ => (format!("{stem}-"), 1),
-        };
-        out = (first..)
-            .map(|n| png.with_file_name(format!("{base}{n:0digits$}.{ext}")))
+        out = snapshot::next_names(stem)
+            .map(|name| png.with_file_name(format!("{name}.{ext}")))
             .find(|p| free(p))
             .ok_or("no free snapshot name")?;
     }
-    let bytes = if ext == "tiff" {
-        tiff_rgb(image.width(), image.height(), image.as_raw())
-    } else {
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
-            .encode_image(&image)
-            .map_err(|e| format!("could not save the snapshot: {e}"))?;
-        bytes
-    };
+    let bytes = snapshot::encode(image.width(), image.height(), image.as_raw(), ext).map_err(|e| format!("could not save the snapshot: {e}"))?;
     std::fs::write(&out, bytes).map_err(|e| format!("could not save the snapshot: {e}"))?;
     let _ = std::fs::remove_file(png);
     Ok(out)
@@ -4166,13 +4430,18 @@ fn hide_cursor(app: AppHandle) {
 async fn playlist_remove(player: Player, index: usize) -> Res {
     off_main(player, move |core| {
         let _transition = core.transition();
-        let was_current = core.playlist().remove(index);
+        let (was_current, delta) = {
+            let mut playlist = core.playlist();
+            let was_current = playlist.remove(index);
+            let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
+        };
         if was_current {
             core.quality().close("stopped");
             core.engine.stop();
             core.kept_end();
         }
-        core.emit_playlist();
+        core.emit_playlist_delta(delta);
     })
     .await
 }
@@ -4180,8 +4449,13 @@ async fn playlist_remove(player: Player, index: usize) -> Res {
 #[tauri::command]
 fn playlist_move(player: Player, from: usize, to: usize) -> Res {
     let core = player.core()?;
-    core.playlist().move_item(from, to);
-    core.emit_playlist();
+    let delta = {
+        let mut playlist = core.playlist();
+        playlist.move_item(from, to);
+        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        PlaylistDelta::Move { base, rev: base + 1, from, to, current: playlist.current }
+    };
+    core.emit_playlist_delta(delta);
     Ok(())
 }
 
@@ -4192,31 +4466,41 @@ async fn playlist_clear(player: Player) -> Res {
 
 fn playlist_clear_now(core: &Session) {
     let _transition = core.transition();
-    core.stop_locked();
-    core.playlist().clear();
+    core.stop_locked(true);
+    core.change_playlist(Playlist::clear);
     core.emit_playlist();
 }
 
 #[tauri::command]
 fn set_repeat(player: Player, repeat: Repeat) -> Res {
     let core = player.core()?;
-    core.playlist().repeat = repeat;
-    core.emit_playlist();
+    let delta = {
+        let mut playlist = core.playlist();
+        playlist.repeat = repeat;
+        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        PlaylistDelta::Flags { base, rev: base + 1, repeat: playlist.repeat, shuffle: playlist.shuffle }
+    };
+    core.emit_playlist_delta(delta);
     Ok(())
 }
 
 #[tauri::command]
 fn set_shuffle(player: Player, shuffle: bool) -> Res {
     let core = player.core()?;
-    core.playlist().set_shuffle(shuffle);
-    core.emit_playlist();
+    let delta = {
+        let mut playlist = core.playlist();
+        playlist.set_shuffle(shuffle);
+        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        PlaylistDelta::Flags { base, rev: base + 1, repeat: playlist.repeat, shuffle: playlist.shuffle }
+    };
+    core.emit_playlist_delta(delta);
     Ok(())
 }
 
 #[tauri::command]
 fn playlist_sort(player: Player, by: SortKey) -> Res {
     let core = player.core()?;
-    core.playlist().sort(by);
+    core.change_playlist(|p| p.sort(by));
     core.emit_playlist();
     Ok(())
 }
@@ -4249,57 +4533,65 @@ fn set_sleep_timer(player: Player, minutes: Option<u32>, after_item: bool) -> Re
 
 #[tauri::command]
 fn set_title(player: Player, index: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_title(index);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_title(index);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_chapter(player: Player, index: i32) -> Res {
-    let core = player.core()?;
-    if let Some(chapter) = core.engine.chapters().get(index.max(0) as usize) {
-        core.seeking(chapter.start, "chapter");
-    }
-    core.engine.set_chapter(index);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        if let Some(chapter) = core.engine.chapters().get(index.max(0) as usize) {
+            core.seeking(chapter.start, "chapter");
+        }
+        core.engine.set_chapter(index);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn navigate(player: Player, action: Navigate) -> Res {
-    player.core()?.engine.navigate(action);
+    player.core()?.once_open(move |core| core.engine.navigate(action));
     Ok(())
 }
 
 /// Bookmarks the current position.
 #[tauri::command]
-fn bookmark_add(player: Player, name: Option<String>) -> Res {
-    let core = player.core()?;
-    let uri = core.current_uri().ok_or("Nothing is playing")?;
-    let time = core.engine.time();
-    core.bookmarks().add(&uri, time, name)?;
-    core.emit_bookmarks();
-    core.notice("osd", format!("Bookmark added at {}", format_time(time)));
-    Ok(())
+async fn bookmark_add(player: Player, name: Option<String>) -> Res {
+    off_main(player, move |core| {
+        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        let time = core.engine.time();
+        core.bookmarks().add(&uri, time, name)?;
+        core.emit_bookmarks();
+        core.notice("osd", format!("Bookmark added at {}", format_time(time)));
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
-fn bookmark_remove(player: Player, time: i64) -> Res {
-    let core = player.core()?;
-    let uri = core.current_uri().ok_or("Nothing is playing")?;
-    core.bookmarks().remove(&uri, time)?;
-    core.emit_bookmarks();
-    Ok(())
+async fn bookmark_remove(player: Player, time: i64) -> Res {
+    off_main(player, move |core| {
+        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        core.bookmarks().remove(&uri, time)?;
+        core.emit_bookmarks();
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
-fn bookmark_rename(player: Player, time: i64, name: String) -> Res {
-    let core = player.core()?;
-    let uri = core.current_uri().ok_or("Nothing is playing")?;
-    core.bookmarks().rename(&uri, time, &name)?;
-    core.emit_bookmarks();
-    Ok(())
+async fn bookmark_rename(player: Player, time: i64, name: String) -> Res {
+    off_main(player, move |core| {
+        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        core.bookmarks().rename(&uri, time, &name)?;
+        core.emit_bookmarks();
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -4619,6 +4911,8 @@ impl Session {
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
+            playlist_rev: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             pending: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -4636,6 +4930,8 @@ impl Session {
             ab_loop: Mutex::default(),
             sleep: Mutex::default(),
             transition: Mutex::default(),
+            last_state: Mutex::default(),
+            once_open: Mutex::default(),
             reloads: AtomicU64::new(0),
             subtitles: Mutex::new(Vec::new()),
             track_restore: Mutex::new(None),
@@ -5092,16 +5388,28 @@ struct BootData {
 /// when there's no library, the folders have changed since, or it's too big
 /// to inline.
 fn boot_library(cache_dir: &Path, folders: &[String]) -> Option<serde_json::Value> {
+    if std::fs::metadata(cache_dir.join(LIBRARY_LIST_CACHE)).ok()?.len() > BOOT_LIBRARY_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_str(&last_library(cache_dir, folders)?).ok()
+}
+
+/// The saved library listing (a [`LibraryList`] as JSON) if it was made for
+/// these folders, whatever its size.
+fn last_library(cache_dir: &Path, folders: &[String]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Saved {
+        folders: Vec<String>,
+        #[serde(rename = "items")]
+        _items: Vec<serde::de::IgnoredAny>,
+        #[serde(rename = "music")]
+        _music: Vec<serde::de::IgnoredAny>,
+    }
     if folders.is_empty() {
         return None;
     }
-    let path = cache_dir.join(LIBRARY_LIST_CACHE);
-    if std::fs::metadata(&path).ok()?.len() > BOOT_LIBRARY_MAX_BYTES {
-        return None;
-    }
-    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-    let saved: Vec<String> = serde_json::from_value(list.get("folders")?.clone()).ok()?;
-    (saved == folders && list.get("items")?.is_array() && list.get("music")?.is_array()).then_some(list)
+    let json = std::fs::read_to_string(cache_dir.join(LIBRARY_LIST_CACHE)).ok()?;
+    (serde_json::from_str::<Saved>(&json).ok()?.folders == folders).then_some(json)
 }
 
 /// Background startup preload either still running or already joined (e.g. when
@@ -6323,6 +6631,7 @@ pub fn run() {
             updater::update_install,
             updater::update_restart,
             snapshot,
+            playlist_snapshot,
             visualisation::visualisations,
             perf_mark,
             scrub_prepare,
@@ -6342,6 +6651,7 @@ pub fn run() {
             shortcut_recording::shortcut_recording,
             app_menu_item,
             library_list,
+            library_last,
             library_rescan,
             library_add,
             library_remove,
@@ -6830,6 +7140,29 @@ mod tests {
         assert_eq!((after.current_uri(), after.playlist().items.clone()), (Some(film), queue));
         assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused", ":sub-language=,"], "with its subtitles");
         assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_left_part_way_opens_there() {
+        let (shared, _, _, dir) = test_shared("open-there");
+        shared.settings().resume = Resume::Always;
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
+        let opened_at = |uri: &str, own: &str| {
+            session.stop();
+            shared.history().touch(uri, "Film");
+            shared.history().update(uri, 65_250, 600_000);
+            let item = Item { user_options: Some(own.to_string()).filter(|o| !o.is_empty()).into_iter().collect(), ..Item::new(uri) };
+            session.play_instead(vec![item], None).unwrap();
+            let there = matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 65_250, opened_there: true, .. }));
+            assert_eq!(there, mock.user_options.lock().unwrap().iter().any(|o| o == ":start-time=65.250"));
+            there
+        };
+        assert!(opened_at(&film, ""));
+        assert!(opened_at("https://example.com/film.mkv?token=1", ""));
+        // These start where they did, and are sought in once they play.
+        assert!(!opened_at("https://example.com/live/index.m3u8", ""));
+        assert!(!opened_at(&film, ":run-time=100"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7435,9 +7768,11 @@ mod tests {
         core.add(vec![path_a.clone(), path_b.clone()], true).unwrap();
         assert_eq!(mock.opened_uris.lock().unwrap().as_slice(), [path_a.as_str()]);
 
-        // Playing event triggers pending resume seek.
+        // It opens at its resume point, so there's nothing to seek to once it plays.
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=42.000"]);
         mock.send_event(EventKind::Playing, 100.0, -1);
-        assert!(wait_until(Duration::from_secs(2), || mock.seeks.lock().unwrap().as_slice() == [42_000]));
+        assert!(wait_until(Duration::from_secs(2), || core.resume.lock().unwrap().is_none()));
+        assert!(mock.seeks.lock().unwrap().is_empty());
 
         // A-B loop jumps back to A when playback passes B.
         *core.ab_loop() = (Some(10_000), Some(20_000));
@@ -7589,6 +7924,29 @@ mod tests {
     }
 
     #[test]
+    fn a_spot_pointed_at_before_the_fallback_starts_goes_first() {
+        let (core, mock, _ui, dir) = test_core("scrub-asked");
+        let (run, cancel) = core.scrub_cancel_locked();
+        *core.scrub_priority.lock().unwrap() = Some(preview::PriorityQueue::new(200));
+        core.scrub_focus(136, 138);
+        let grid = ScrubGrid {
+            run,
+            uri: Arc::new("/media/a.avi".into()),
+            length: 400_000,
+            track: 0,
+            libvlc: true,
+            step: 2_000,
+            count: 200,
+            queue: Arc::default(),
+        };
+        core.scrub_fill(grid, &HashSet::new(), cancel);
+        // Four workers take jobs at once, so its place among the first is theirs to say.
+        let calls = mock.thumbnail_calls.lock().unwrap();
+        assert!(calls.iter().take(4).any(|(_, at, ..)| *at == 274_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scrub_protocol_and_cancel_isolate_runs_without_spawning_children() {
         let (core, _mock, ui, dir) = test_core("scrub-proto-iso");
         let (run1, _tok1) = {
@@ -7639,6 +7997,33 @@ mod tests {
     }
 
     #[test]
+    fn adding_or_removing_a_folder_goes_through_no_other() {
+        let (shared, _mock, _ui, dir) = test_shared("library-folders");
+        let folder = |name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("poster.jpg"), b"x").unwrap();
+            std::fs::write(dir.join(name).join("1.mkv"), b"x").unwrap();
+            dir.join(name).to_string_lossy().into_owned()
+        };
+        let (a, b, inner) = (folder("a"), folder("b"), folder("a/inner"));
+        let listed = || shared.library_list().items.iter().map(|i| (Path::new(&i.uri).strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), i.root.clone())).collect::<Vec<_>>();
+        let item = |uri: &str, root: &String| (uri.to_string(), root.clone());
+        shared.library().add(&a).unwrap();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &a)]);
+        // Shows up with the next scan of `a`, which these aren't.
+        std::fs::write(dir.join("a/2.mkv"), b"x").unwrap();
+        shared.library().add(&b).unwrap();
+        shared.library().add(&inner).unwrap();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &inner), item("b/1.mkv", &b)]);
+        shared.library().remove(&inner).unwrap();
+        shared.library().remove(&b).unwrap();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &a)]);
+        shared.rescan_library();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/2.mkv", &a), item("a/inner/1.mkv", &a)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_next_launch_gets_the_last_library_listing_for_the_same_folders() {
         let (shared, _mock, _ui, dir) = test_shared("boot-library");
         let cache_dir = shared.thumbs_dir.parent().unwrap().to_path_buf();
@@ -7666,6 +8051,13 @@ mod tests {
         assert_eq!(boot_library(&cache_dir, &folders), None);
         std::fs::write(&path, vec![b' '; BOOT_LIBRARY_MAX_BYTES as usize + 1]).unwrap();
         assert_eq!(boot_library(&cache_dir, &folders), None);
+        assert_eq!(last_library(&cache_dir, &folders), None);
+        // An oversized listing is still there to ask for.
+        let big = format!("{}{}", serde_json::to_string(&listed).unwrap(), " ".repeat(BOOT_LIBRARY_MAX_BYTES as usize));
+        std::fs::write(&path, &big).unwrap();
+        assert_eq!(boot_library(&cache_dir, &folders), None);
+        assert_eq!(last_library(&cache_dir, &folders), Some(big));
+        assert_eq!(last_library(&cache_dir, &[]), None);
         // The next listing writes it again.
         shared.library_list();
         assert_eq!(boot_library(&cache_dir, &folders), Some(listed));
@@ -7920,6 +8312,39 @@ mod tests {
         shared.remember_volume(33);
         shared.flush_volume();
         assert_eq!(load_volume(&dir), 150);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// libVLC makes whoever asks about a video wait while it closes it, for as
+    /// long as a stalled drive takes, and can need the main thread for it.
+    #[test]
+    fn keys_pressed_while_a_video_closes_dont_wait_for_it() {
+        let (core, mock, ui, dir) = test_core("closing-keys");
+        core.add(vec![dir.join("a.mp4").to_string_lossy().into_owned()], true).unwrap();
+        mock.time.store(5_000, Ordering::Release);
+        core.emit_state();
+        let changing = core.transition();
+        let closing = mock.closing.write().unwrap();
+        // libVLC has let go of it, so it says there's nothing.
+        mock.time.store(0, Ordering::Release);
+        mock.has_video.store(false, Ordering::Release);
+        core.chosen_volume.store(40, Ordering::Relaxed);
+        mock.muted.store(true, Ordering::Release);
+        core.emit_state();
+        let sent = ui.events().last().unwrap().1.clone();
+        assert_eq!((&sent["volume"], &sent["muted"], &sent["time"], &sent["hasVideo"]), (&40.into(), &true.into(), &5_000.into(), &true.into()));
+        for rate in [1.25, 1.5, 1.75] {
+            core.once_open(move |core| core.engine.set_rate(rate));
+        }
+        core.once_open(|core| seek_now(core, 9_000));
+        assert_eq!((core.engine.rate(), mock.seeks.lock().unwrap().len()), (1.0, 0), "not yet");
+        drop(closing);
+        drop(changing);
+        assert!(wait_until(Duration::from_secs(2), || *mock.seeks.lock().unwrap() == [9_000]));
+        assert_eq!(core.engine.rate(), 1.75, "in the order they were pressed");
+        assert!(wait_until(Duration::from_secs(2), || core.once_open.lock().unwrap().is_empty()));
+        core.once_open(|core| core.engine.set_rate(1.0));
+        assert_eq!(core.engine.rate(), 1.0, "at once when nothing is closing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

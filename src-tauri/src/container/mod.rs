@@ -9,6 +9,8 @@ pub mod audio;
 pub mod mkv;
 pub mod mp4;
 pub mod source;
+#[cfg(target_os = "macos")]
+pub mod ts;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -28,12 +30,18 @@ pub enum VideoCodec {
     Hevc,
     Av1,
     Vp9,
+    Mpeg2,
     Other(String),
 }
 
 impl VideoCodec {
     pub fn is_hw_preview_supported(&self) -> bool {
-        matches!(self, Self::H264 | Self::Hevc | Self::Av1 | Self::Vp9)
+        match self {
+            Self::H264 | Self::Hevc | Self::Av1 | Self::Vp9 => true,
+            // macOS decodes it itself; Windows needn't have a decoder.
+            Self::Mpeg2 => cfg!(target_os = "macos"),
+            Self::Other(_) => false,
+        }
     }
 }
 
@@ -41,6 +49,9 @@ impl VideoCodec {
 pub enum ContainerKind {
     Mp4,
     Mkv,
+    /// Read by [`ts::TsReader`], without a keyframe table.
+    #[cfg(target_os = "macos")]
+    Ts,
 }
 
 /// One indexed video keyframe inside a container.
@@ -148,6 +159,8 @@ impl PacketReader {
                 Ok(buf)
             }
             ContainerKind::Mkv => mkv::read_keyframe_packet(&mut self.file, self.file_len, track, kf),
+            #[cfg(target_os = "macos")]
+            ContainerKind::Ts => Err("transport streams have no keyframe table".into()),
         }
     }
 }

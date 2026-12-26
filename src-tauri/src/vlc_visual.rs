@@ -175,6 +175,7 @@ impl VlcEngine {
             self.visual.switching.store(true, Ordering::Release);
             // Not with the lock held: closing the output can wait for the
             // main thread, which may be asking whether one is showing.
+            let _closing = self.closing();
             // SAFETY: the player lives as long as the engine.
             unsafe { (self.api.libvlc_media_player_stop)(self.mp) };
         }

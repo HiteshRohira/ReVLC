@@ -496,19 +496,25 @@ fn subtitle_text(mut bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str), Problem>
 /// small to have one or that can't be read.
 pub fn movie_hash(video: &mut Source) -> Option<(u64, String)> {
     let size = video.len();
-    if size < HASH_CHUNK {
-        return None;
-    }
-    let mut hash = size;
-    let mut chunk = vec![0u8; HASH_CHUNK as usize];
-    for start in [0, size - HASH_CHUNK] {
+    let mut ends = [vec![0u8; HASH_CHUNK as usize], vec![0u8; HASH_CHUNK as usize]];
+    for (start, chunk) in [0, size.checked_sub(HASH_CHUNK)?].into_iter().zip(&mut ends) {
         video.seek(SeekFrom::Start(start)).ok()?;
-        video.read_exact(&mut chunk).ok()?;
-        for word in chunk.as_chunks::<8>().0 {
-            hash = hash.wrapping_add(u64::from_le_bytes(*word));
-        }
+        video.read_exact(chunk).ok()?;
     }
-    Some((size, format!("{hash:016x}")))
+    Some((size, hash_ends(size, &ends)))
+}
+
+fn hash_ends(size: u64, ends: &[Vec<u8>; 2]) -> String {
+    let words = ends.iter().flat_map(|chunk| chunk.as_chunks::<8>().0);
+    let hash = words.fold(size, |hash, word| hash.wrapping_add(u64::from_le_bytes(*word)));
+    format!("{hash:016x}")
+}
+
+/// [`movie_hash`] of a web video that's being played, from what's been
+/// downloaded of it where possible.
+pub fn playing_hash(uri: &str) -> Option<(u64, String)> {
+    let (size, ends) = crate::webcache::ends(uri, HASH_CHUNK)?;
+    Some((size, hash_ends(size, &ends)))
 }
 
 #[cfg(test)]
