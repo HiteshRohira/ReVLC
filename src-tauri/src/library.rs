@@ -543,14 +543,20 @@ pub struct Scan {
     pub music: Vec<Song>,
 }
 
+/// The media files in each library folder, with their modification times.
+pub type FolderFiles = std::collections::HashMap<String, Vec<(PathBuf, u64)>>;
+
 /// The videos and music in the library `folders`. A file inside two of
-/// them (one inside the other) belongs to the innermost one.
-pub fn scan_folders(folders: &[String]) -> Scan {
+/// them (one inside the other) belongs to the innermost one. Only folders
+/// that aren't in `files` yet are gone through; the rest are as found before.
+pub fn scan_folders(folders: &[String], files: &mut FolderFiles) -> Scan {
+    files.retain(|folder, _| folders.contains(folder));
     let mut found = Scan::default();
     for root in folders {
         let root_path = Path::new(root);
         let inner: Vec<&Path> = folders.iter().map(Path::new).filter(|f| *f != root_path && f.starts_with(root_path)).collect();
-        for (path, modified) in scan_with_mtime(root_path, is_media) {
+        let found_here = files.entry(root.clone()).or_insert_with(|| scan_with_mtime(root_path, is_media));
+        for &(ref path, modified) in found_here.iter() {
             if inner.iter().any(|f| path.starts_with(f)) {
                 continue;
             }
@@ -561,7 +567,7 @@ pub fn scan_folders(folders: &[String]) -> Scan {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            if is_video(&path) {
+            if is_video(path) {
                 found.videos.push(LibraryItem {
                     name: title.clone(),
                     title,
@@ -626,7 +632,7 @@ mod tests {
         let show = dir.join("Show").to_string_lossy().into_owned();
         // Music is listed apart from the videos.
         std::fs::write(dir.join("Show").join("Theme.flac"), b"x").unwrap();
-        let scan = scan_folders(&[root.clone(), show.clone()]);
+        let scan = scan_folders(&[root.clone(), show.clone()], &mut FolderFiles::new());
         let found: Vec<_> = scan.videos.iter().map(|i| (i.title.as_str(), i.root.as_str())).collect();
         assert_eq!(found, [("Movie", root.as_str()), ("Episode 1", show.as_str())]);
         let music: Vec<_> = scan.music.iter().map(|t| (t.name.as_str(), t.root.as_str())).collect();
