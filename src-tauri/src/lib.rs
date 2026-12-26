@@ -328,6 +328,10 @@ struct Session {
     /// Held while changing what plays, so a finished item can't advance
     /// the queue while the user is picking another.
     transition: Mutex<()>,
+    /// What the window was last told, for while libVLC closes a video.
+    last_state: Mutex<Option<PlayerState>>,
+    /// What the user asked for meanwhile, in order (see [`Session::once_open`]).
+    once_open: Mutex<VecDeque<OnceOpen>>,
     /// Bumped by each settings change that reopens the video; only the last
     /// one of a burst does it.
     reloads: AtomicU64,
@@ -655,6 +659,8 @@ impl<'de, R: tauri::Runtime> tauri::ipc::CommandArg<'de, R> for Player {
         Ok(Player { shared, session })
     }
 }
+
+type OnceOpen = Box<dyn FnOnce(&Session) + Send>;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1199,6 +1205,14 @@ impl Session {
             let sleep = self.sleep();
             (sleep.at, sleep.after_item)
         };
+        // Asking libVLC now would wait for it to close what was open.
+        let held = e.hold();
+        if held.is_none()
+            && let Some(last) = self.last_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        {
+            let volume = self.chosen_volume.load(Ordering::Relaxed);
+            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, ..last };
+        }
         PlayerState {
             state: if self.stopping.load(Ordering::Acquire) { State::Stopped } else { e.state() },
             time: e.time(),
@@ -1221,12 +1235,40 @@ impl Session {
         }
     }
 
+    /// Does what the user asked of the video that's open. While libVLC closes
+    /// one, on another thread once that's over: this is for commands, which
+    /// run on the main thread, and that would freeze every window.
+    fn once_open(self: &Arc<Self>, work: impl FnOnce(&Session) + Send + 'static) {
+        let mut waiting = self.once_open.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.is_empty()
+            && let Some(_held) = self.engine.hold()
+        {
+            drop(waiting);
+            return work(self);
+        }
+        waiting.push_back(Box::new(work));
+        if waiting.len() > 1 {
+            return;
+        }
+        let session = self.clone();
+        thread::spawn(move || {
+            // Whoever closes the video holds this until the next one is open.
+            let _transition = session.transition();
+            loop {
+                let next = session.once_open.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some(work) = next else { return };
+                work(&session);
+            }
+        });
+    }
+
     fn tracks(&self) -> Tracks {
         self.engine.tracks()
     }
 
     fn emit_state(&self) {
         let state = self.state();
+        *self.last_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
         now_playing::changed(self, &state);
         self.emit("player://state", state);
     }
@@ -3568,9 +3610,10 @@ async fn settings_set(player: Player, settings: Settings) -> Res {
 /// Seeks to a resume point the user accepted.
 #[tauri::command]
 fn resume_at(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
-    core.seeking(ms, "resume");
-    core.engine.set_time(ms);
+    player.core()?.once_open(move |core| {
+        core.seeking(ms, "resume");
+        core.engine.set_time(ms);
+    });
     Ok(())
 }
 
@@ -3863,7 +3906,7 @@ async fn history_remove(player: Player, uri: String) -> Res {
 
 #[tauri::command]
 fn seek(player: Player, ms: i64) -> Res {
-    seek_now(player.core()?, ms);
+    player.core()?.once_open(move |core| seek_now(core, ms));
     Ok(())
 }
 
@@ -3875,13 +3918,14 @@ fn seek_now(core: &Session, ms: i64) {
 
 #[tauri::command]
 fn seek_by(player: Player, delta_ms: i64) -> Res {
-    let core = player.core()?;
-    let target = core.engine.time() + delta_ms;
-    let length = core.engine.length();
-    let target = if length > 0 { target.min(length - 500) } else { target };
-    core.seeking(target, "skip");
-    core.engine.set_time(target);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        let target = core.engine.time() + delta_ms;
+        let length = core.engine.length();
+        let target = if length > 0 { target.min(length - 500) } else { target };
+        core.seeking(target, "skip");
+        core.engine.set_time(target);
+        core.emit_state();
+    });
     Ok(())
 }
 
@@ -3910,9 +3954,10 @@ fn previous_now(core: &Session) -> Res {
 
 #[tauri::command]
 fn next_frame(player: Player) -> Res {
-    let core = player.core()?;
-    core.engine.next_frame();
-    core.emit_state();
+    player.core()?.once_open(|core| {
+        core.engine.next_frame();
+        core.emit_state();
+    });
     Ok(())
 }
 
@@ -3946,28 +3991,31 @@ fn set_muted(player: Player, muted: bool) -> Res {
 
 #[tauri::command]
 fn set_rate(player: Player, rate: f32) -> Res {
-    let core = player.core()?;
-    core.engine.set_rate(rate);
-    core.adjusted(|look| look.rate = rate);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_rate(rate);
+        core.adjusted(|look| look.rate = rate);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_audio_track(player: Player, id: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_audio_track(id);
-    core.remember_track(TrackKind::Audio, id);
-    core.emit_tracks();
+    player.core()?.once_open(move |core| {
+        core.engine.set_audio_track(id);
+        core.remember_track(TrackKind::Audio, id);
+        core.emit_tracks();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_subtitle_track(player: Player, id: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_subtitle_track(id);
-    core.remember_track(TrackKind::Subtitle, id);
-    core.emit_tracks();
+    player.core()?.once_open(move |core| {
+        core.engine.set_subtitle_track(id);
+        core.remember_track(TrackKind::Subtitle, id);
+        core.emit_tracks();
+    });
     Ok(())
 }
 
@@ -3981,35 +4029,39 @@ async fn add_subtitle(player: Player, uri: String) -> Res {
 
 #[tauri::command]
 fn set_audio_delay(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
-    core.engine.set_audio_delay(ms);
-    core.adjusted(|look| look.audio_delay = ms);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_audio_delay(ms);
+        core.adjusted(|look| look.audio_delay = ms);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_subtitle_delay(player: Player, ms: i64) -> Res {
-    let core = player.core()?;
-    core.engine.set_subtitle_delay(ms);
-    core.adjusted(|look| look.subtitle_delay = ms);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_subtitle_delay(ms);
+        core.adjusted(|look| look.subtitle_delay = ms);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
-    let core = player.core()?;
-    core.engine.set_deinterlace(mode.as_deref());
-    core.adjusted(|look| look.deinterlace = Some(mode.unwrap_or_default()));
+    player.core()?.once_open(move |core| {
+        core.engine.set_deinterlace(mode.as_deref());
+        core.adjusted(|look| look.deinterlace = Some(mode.unwrap_or_default()));
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_video_track(player: Player, id: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_video_track(id);
-    core.emit_tracks();
+    player.core()?.once_open(move |core| {
+        core.engine.set_video_track(id);
+        core.emit_tracks();
+    });
     Ok(())
 }
 
@@ -4397,26 +4449,28 @@ fn set_sleep_timer(player: Player, minutes: Option<u32>, after_item: bool) -> Re
 
 #[tauri::command]
 fn set_title(player: Player, index: i32) -> Res {
-    let core = player.core()?;
-    core.engine.set_title(index);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        core.engine.set_title(index);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_chapter(player: Player, index: i32) -> Res {
-    let core = player.core()?;
-    if let Some(chapter) = core.engine.chapters().get(index.max(0) as usize) {
-        core.seeking(chapter.start, "chapter");
-    }
-    core.engine.set_chapter(index);
-    core.emit_state();
+    player.core()?.once_open(move |core| {
+        if let Some(chapter) = core.engine.chapters().get(index.max(0) as usize) {
+            core.seeking(chapter.start, "chapter");
+        }
+        core.engine.set_chapter(index);
+        core.emit_state();
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn navigate(player: Player, action: Navigate) -> Res {
-    player.core()?.engine.navigate(action);
+    player.core()?.once_open(move |core| core.engine.navigate(action));
     Ok(())
 }
 
@@ -4792,6 +4846,8 @@ impl Session {
             ab_loop: Mutex::default(),
             sleep: Mutex::default(),
             transition: Mutex::default(),
+            last_state: Mutex::default(),
+            once_open: Mutex::default(),
             reloads: AtomicU64::new(0),
             subtitles: Mutex::new(Vec::new()),
             track_restore: Mutex::new(None),
@@ -8147,6 +8203,39 @@ mod tests {
         shared.remember_volume(33);
         shared.flush_volume();
         assert_eq!(load_volume(&dir), 150);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// libVLC makes whoever asks about a video wait while it closes it, for as
+    /// long as a stalled drive takes, and can need the main thread for it.
+    #[test]
+    fn keys_pressed_while_a_video_closes_dont_wait_for_it() {
+        let (core, mock, ui, dir) = test_core("closing-keys");
+        core.add(vec![dir.join("a.mp4").to_string_lossy().into_owned()], true).unwrap();
+        mock.time.store(5_000, Ordering::Release);
+        core.emit_state();
+        let changing = core.transition();
+        let closing = mock.closing.write().unwrap();
+        // libVLC has let go of it, so it says there's nothing.
+        mock.time.store(0, Ordering::Release);
+        mock.has_video.store(false, Ordering::Release);
+        core.chosen_volume.store(40, Ordering::Relaxed);
+        mock.muted.store(true, Ordering::Release);
+        core.emit_state();
+        let sent = ui.events().last().unwrap().1.clone();
+        assert_eq!((&sent["volume"], &sent["muted"], &sent["time"], &sent["hasVideo"]), (&40.into(), &true.into(), &5_000.into(), &true.into()));
+        for rate in [1.25, 1.5, 1.75] {
+            core.once_open(move |core| core.engine.set_rate(rate));
+        }
+        core.once_open(|core| seek_now(core, 9_000));
+        assert_eq!((core.engine.rate(), mock.seeks.lock().unwrap().len()), (1.0, 0), "not yet");
+        drop(closing);
+        drop(changing);
+        assert!(wait_until(Duration::from_secs(2), || *mock.seeks.lock().unwrap() == [9_000]));
+        assert_eq!(core.engine.rate(), 1.75, "in the order they were pressed");
+        assert!(wait_until(Duration::from_secs(2), || core.once_open.lock().unwrap().is_empty()));
+        core.once_open(|core| core.engine.set_rate(1.0));
+        assert_eq!(core.engine.rate(), 1.0, "at once when nothing is closing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
