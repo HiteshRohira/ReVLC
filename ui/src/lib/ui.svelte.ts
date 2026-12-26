@@ -1,4 +1,4 @@
-export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts";
+export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | "discover";
 
 /** UI-only state shared between components. */
 export const ui = $state({
@@ -26,6 +26,8 @@ export const ui = $state({
   homeView: "home" as HomeView,
   /** Goes up when Podcasts is picked in the sidebar while it's on show: back to its list. */
   podcastsPicked: 0,
+  /** The same for Discover: back to its first page. */
+  discoverPicked: 0,
 });
 
 /** Whether a key isn't a dialog's own: Settings or the shortcut list is over

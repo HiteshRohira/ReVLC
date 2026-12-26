@@ -7,6 +7,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod addons;
 mod advanced;
 mod beside;
 mod bookmarks;
@@ -236,6 +237,8 @@ struct Shared {
     hand_overs: Mutex<Option<mpsc::Sender<HandOver>>>,
     /// VLC-style Lua extensions, acting on the window menu actions go to.
     extensions: extension_host::Extensions,
+    /// Stremio-protocol add-ons, for Discover.
+    addons: addons::Addons,
 }
 
 /// Whether a libVLC option sets an audio output's volume, like
@@ -1533,12 +1536,12 @@ impl Session {
         }
     }
 
-    /// The feed's title for the podcast episode at `uri`, if it is one. Looked
+    /// What the add-on or podcast feed that `uri` came from calls it. Looked
     /// for once for what's playing, as it reads files.
     fn episode_title(&self, uri: &str) -> Option<String> {
         let mut known = self.episode.lock().unwrap_or_else(|e| e.into_inner());
         if known.as_ref().is_none_or(|(of, _)| of != uri) {
-            let title = podcasts::episode(self, uri).map(|e| e.title).filter(|t| !t.trim().is_empty());
+            let title = self.addons.title(uri).or_else(|| podcasts::episode(self, uri).map(|e| e.title)).filter(|t| !t.trim().is_empty());
             *known = Some((uri.to_string(), title));
         }
         known.as_ref().and_then(|(_, title)| title.clone())
@@ -5414,6 +5417,7 @@ fn start_macos_direct_playback(
     let shared = Arc::new_cyclic(|me| Shared {
         engine: Arc::new(vlc),
         extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        addons: addons::Addons::new(&data_dir),
         ui,
         history: Mutex::new(p.history),
         settings: Mutex::new(p.settings),
@@ -5984,6 +5988,7 @@ fn setup(
     let shared = Arc::new_cyclic(|me| Shared {
         engine,
         extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        addons: addons::Addons::new(&data_dir),
         ui,
         history: Mutex::new(history),
         settings: Mutex::new(settings.clone()),
@@ -6497,6 +6502,21 @@ pub fn run() {
             podcasts::podcast_add,
             podcasts::podcast_play,
             podcasts::podcast_artwork,
+            addons::addons_list,
+            addons::addons_refresh,
+            addons::addon_add,
+            addons::addon_remove,
+            addons::addon_enable,
+            addons::addon_move,
+            addons::addon_rows,
+            addons::addon_set_rows,
+            addons::addon_configure,
+            addons::addon_catalog,
+            addons::addon_details,
+            addons::addon_sources,
+            addons::addon_streams,
+            addons::addon_play,
+            addons::addon_picture,
             extension_host::extensions_list,
             extension_host::extension_allow,
             extension_host::extension_set_active,
@@ -6768,6 +6788,7 @@ mod tests {
         let shared = Arc::new_cyclic(|me| Shared {
             engine: mock.clone(),
             extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &dir),
+            addons: addons::Addons::new(&dir),
             ui: ui.clone(),
             history: Mutex::new(History::load(dir.clone(), dir.clone())),
             settings: Mutex::new(Settings { analytics: false, ..Settings::default() }),

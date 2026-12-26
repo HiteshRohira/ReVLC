@@ -8,7 +8,6 @@
   import { focusTrap } from "./focusTrap";
   import { settings, type Settings, type Wheel } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
-  import ExtensionsSettings from "./ExtensionsSettings.svelte";
   import Row from "./Row.svelte";
   import Select from "./Select.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -404,7 +403,8 @@
         <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB for each of the last three played.">{@render toggle("webCache")}</Row>
       </div>
     {:else if tab === "extensions"}
-      <ExtensionsSettings />
+      {#await import("./AddonsSettings.svelte") then { default: AddonsSettings }}<AddonsSettings />{/await}
+      {#await import("./ExtensionsSettings.svelte") then { default: ExtensionsSettings }}<ExtensionsSettings />{/await}
     {:else if tab === "shortcuts"}
       <p class="intro">Click a shortcut and press new keys. <kbd>Delete</kbd> removes it, <kbd>Esc</kbd> cancels.</p>
       {#if conflict}<p class="conflict">{conflict}</p>{/if}

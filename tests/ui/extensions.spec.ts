@@ -10,13 +10,18 @@ const dialog = (widgets: object[], more: object = {}) => ({
 const widget = (id: number, kind: string, more: object = {}) => ({
   id, kind, text: "", col: 1, row: id, colSpan: 1, rowSpan: 1, checked: false, values: [], selected: [], animating: false, rev: 1, ...more,
 });
-const show = (page: Page, d: object) => page.evaluate((d) => window.__mock.emit("extensions://dialog", d), d);
+const show = async (page: Page, d: object) => {
+  // Asked for right after the page starts listening for them.
+  await expect.poll(() => calls(page, "extensions_dialogs")).not.toEqual([]);
+  await page.evaluate((d) => window.__mock.emit("extensions://dialog", d), d);
+};
 
 test.describe("the Extensions panel", () => {
   test.beforeEach(async ({ page }) => {
     await open(page, "playing");
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByRole("button", { name: /^Extensions…/ }).click();
+    await expect(page.getByRole("dialog", { name: "Extensions" })).toBeVisible();
   });
 
   test("lists allowed extensions with their entries", async ({ page }) => {
@@ -48,7 +53,7 @@ test.describe("the Extensions panel", () => {
 
   test("Manage opens Settings on the Extensions tab", async ({ page }) => {
     await page.getByRole("button", { name: "Manage extensions…" }).click();
-    expect(await calls(page, "open_settings")).toEqual([{ tab: "extensions" }]);
+    await expect(page.getByRole("heading", { name: "VLC extensions" })).toBeVisible();
   });
 
   test("Escape closes it", async ({ page }) => {

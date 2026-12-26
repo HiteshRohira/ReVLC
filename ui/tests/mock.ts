@@ -216,6 +216,25 @@ function setExtension(name: unknown, patch: Json) {
   void push("extensions://changed", null);
 }
 
+// Discover: one add-on with two rows, a film with a link and a series.
+const cat = (kind: string, id: string, name: string, more: Json = {}) =>
+  ({ key: `org.example:${kind}:${id}`, addon: "a1", kind, id, name, genres: ["Animation", "Drama"], needsGenre: false, search: true, browse: true, pages: true, hidden: false, ...more });
+let addonList: Json[] = [
+  { id: "a1", name: "Example Catalog", host: "addons.example", description: "Movies and series", version: "1.2.0", logo: "", enabled: true, configurable: true,
+    offers: ["catalogs", "details", "streams"], catalogs: [cat("movie", "top", "Popular"), cat("series", "top", "Popular")], problem: null, stale: false },
+];
+let addonRows: { key: string; hidden: boolean }[] = [];
+const addonViews = () =>
+  addonList.map((a) => ({ ...a, catalogs: (a.catalogs as Json[]).map((c) => ({ ...c, hidden: addonRows.some((r) => r.key === c.key && r.hidden) })) }));
+const found = (kind: string, id: string, name: string) =>
+  ({ id, kind, name, poster: "https://img.example/p.jpg", background: "https://img.example/b.jpg", logo: "", description: `About ${name}.`, year: "2008", rating: "6.4", genres: ["Animation"] });
+const addonTitles: Record<string, Json[]> = {
+  movie: [found("movie", "tt1", "Big Buck Bunny"), found("movie", "tt2", "Sintel")],
+  series: [found("series", "tt3", "Caminandes")],
+};
+const episode = (season: number, n: number) =>
+  ({ id: `tt3:${season}:${n}`, title: `Chapter ${n}`, season, episode: n, released: "2013-01-01T00:00:00Z", overview: "", thumbnail: "" });
+
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];
 /** Commands the mock doesn't know: a test fails on any. */
@@ -255,6 +274,42 @@ const handlers: Record<string, (args: Json) => unknown> = {
   settings_set: (a) => {
     settings = a.settings as Json;
   },
+  addons_list: addonViews,
+  addons_refresh: addonViews,
+  addon_rows: () => addonRows,
+  addon_set_rows: (a) => {
+    addonRows = a.rows as typeof addonRows;
+    return addonViews();
+  },
+  addon_add: (a) => {
+    if (!String(a.url).includes("manifest.json")) throw "That page isn't an add-on";
+    addonList = [...addonList, { ...addonList[0], id: "a2", name: "Second Add-on", host: "second.example", offers: ["streams"], catalogs: [] }];
+    return addonViews();
+  },
+  addon_remove: (a) => {
+    addonList = addonList.filter((x) => x.id !== a.id);
+    return addonViews();
+  },
+  addon_enable: (a) => {
+    addonList = addonList.map((x) => (x.id === a.id ? { ...x, enabled: a.on } : x));
+    return addonViews();
+  },
+  addon_move: () => {
+    addonList = [...addonList].reverse();
+    return addonViews();
+  },
+  addon_catalog: (a) => (a.skip ? [] : addonTitles[String(a.kind)].filter((t) => String(t.name).toLowerCase().includes(String(a.search).toLowerCase()))),
+  addon_details: (a) => {
+    const title = addonTitles[String(a.kind)].find((t) => t.id === a.id)!;
+    const videos = a.kind === "series" ? [episode(1, 1), episode(1, 2), episode(2, 1)] : [];
+    return { ...title, runtime: "10 min", cast: ["A. Rabbit"], directors: ["Sacha Goedegebure"], video: a.id, videos };
+  },
+  addon_sources: () => addonList.filter((x) => x.enabled).map((x) => ({ id: x.id, name: x.name })),
+  addon_streams: (a) => [
+    { name: "1080p", detail: "WEB · English", file: "movie.mkv", size: 1_400_000_000, url: `https://cdn.example/${a.id}.mkv`, headers: [["Referer", "https://ref.example/"]], why: null },
+    { name: "4K", detail: "", file: "", size: 0, url: "", headers: [], why: "torrent" },
+  ],
+  addon_picture: () => null,
   history_list: () => history,
   // Menu commands chosen before the page was ready: a test sets them with
   // an init script.
@@ -465,7 +520,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
+  "add_subtitle", "addon_configure", "addon_play", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
   "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extensions_open_folder", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",

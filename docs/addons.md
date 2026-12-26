@@ -1,0 +1,33 @@
+# Add-ons and Discover
+
+**Discover** (in the sidebar) lists movies and series, their details and
+where to play them from. All of it comes from add-ons: ReVLC has none of its
+own. They're Stremio add-ons, so the ones Stremio and Nuvio use work here.
+
+## Adding one
+
+Open **Discover → Add-ons** (or Settings → Extensions), paste the address of
+the add-on's manifest (`https://…/manifest.json`; `stremio://` works too) and
+click **Add**. An add-on that needs setting up gives you its address at the
+end of its own setup page.
+
+There you can also turn add-ons off, put them in order (details come from the
+first that has them), and choose which rows Discover shows and in what order.
+
+## What works
+
+- Rows, genres and search, from add-ons with catalogs.
+- Details, seasons and episodes, from the first add-on that has them.
+- Sources that are direct links. They play in the normal player, with the
+  headers the add-on asks for, and can be queued or copied.
+
+Torrents aren't played: set up a debrid service in the add-on, which turns
+them into links. Subtitles from add-ons aren't used yet; the player's own
+subtitle search is.
+
+## Where it's kept
+
+`addons.json` in ReVLC's data folder, readable only by you: an add-on's
+address often has your keys in it. Pages of the app never get the address,
+only the add-on's name and host. Code: `src-tauri/src/addons.rs` and
+`ui/src/lib/addons.svelte.ts`.

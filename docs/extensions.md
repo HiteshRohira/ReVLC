@@ -1,5 +1,8 @@
 # Extensions
 
+This is about VLC's Lua extensions. For add-ons that find movies and series,
+see [addons.md](addons.md).
+
 ReVLC runs VLC's Lua extensions: `.lua` scripts written for VLC 3's
 extension API (`descriptor()`, `activate()`, `vlc.dialog` and so on). Most
 extensions that only need the player, dialogs, files and web requests run

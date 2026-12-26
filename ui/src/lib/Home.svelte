@@ -84,7 +84,7 @@
 </script>
 
 <script lang="ts">
-  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
+  import { Clapperboard, Compass, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
@@ -182,6 +182,9 @@
         <ListMusic size={17} />Playlists
       </button>
       <h6>Browse</h6>
+      <button class="nv" class:on={view === "discover"} aria-current={view === "discover" ? "page" : undefined} onclick={() => (view === "discover" ? ui.discoverPicked++ : (ui.homeView = "discover"))}>
+        <Compass size={17} />Discover
+      </button>
       <button class="nv" onclick={() => (ui.dialog = "disc")}><Disc3 size={17} />Discs…</button>
       <button class="nv" class:on={view === "network"} aria-current={view === "network" ? "page" : undefined} onclick={() => (ui.homeView = "network")}>
         <HardDrive size={17} />Network shares
@@ -273,6 +276,7 @@
     {:else if view === "playlists"}{#await import("./PlaylistsView.svelte") then { default: PlaylistsView }}<PlaylistsView />{/await}
     {:else if view === "network"}{#await import("./NetworkView.svelte") then { default: NetworkView }}<NetworkView />{/await}
     {:else if view === "podcasts"}{#await import("./PodcastsView.svelte") then { default: PodcastsView }}<PodcastsView />{/await}
+    {:else if view === "discover"}{#await import("./DiscoverView.svelte") then { default: DiscoverView }}<DiscoverView />{/await}
     {:else if view === "radio"}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
     {/if}
     {#if seenMusic}

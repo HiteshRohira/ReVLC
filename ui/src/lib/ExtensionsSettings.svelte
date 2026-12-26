@@ -51,8 +51,9 @@
   });
 </script>
 
+<h3>VLC extensions</h3>
 <p class="intro">
-  Extensions are Lua scripts written for VLC. Put <code>.lua</code> files in the extensions folder, allow the ones you trust here, then use them
+  These are Lua scripts written for VLC. Put <code>.lua</code> files in the extensions folder, allow the ones you trust here, then use them
   from <strong>Extensions…</strong> in the player's menu.
 </p>
 <div class="bar">
@@ -132,7 +133,7 @@
 
 <style>
   .intro {
-    margin: 18px 4px 10px;
+    margin: 0 4px 10px;
     font-size: 13px;
     line-height: 1.5;
     color: var(--muted);
