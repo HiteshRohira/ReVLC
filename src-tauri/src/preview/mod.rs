@@ -51,7 +51,9 @@ use crate::scrub;
 
 /// A single warm hardware decode session for one `(file, video_track)`.
 pub struct WarmSession {
-    reader: PacketReader,
+    frames: Frames,
+    /// The video's length by its own account, in ms; 0 if it doesn't say.
+    duration_ms: i64,
     decoder: NativeDecoder,
     track: VideoTrackIndex,
     /// Dedup map from keyframe index -> already-encoded JPEG bytes so adjacent
@@ -59,9 +61,22 @@ pub struct WarmSession {
     decoded_kf: HashMap<usize, Vec<u8>>,
 }
 
+/// Where a session's keyframes come from.
+enum Frames {
+    Table(PacketReader),
+    #[cfg(target_os = "macos")]
+    Ts(container::ts::TsReader),
+}
+
 impl WarmSession {
     /// Opens a warm native preview session for 0-based video track `track_index`.
     pub fn open(path: &Path, track_index: usize) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        if let Ok((reader, track)) = container::ts::TsReader::open(container::Source::file(path)?, track_index) {
+            let decoder = NativeDecoder::open(&track)?;
+            let duration_ms = reader.duration_ms;
+            return Ok(Self { frames: Frames::Ts(reader), duration_ms, decoder, track, decoded_kf: HashMap::new() });
+        }
         let indexed = container::index_video(path)?;
         Self::start(indexed, track_index, || PacketReader::from_source(container::Source::file(path)?))
     }
@@ -81,6 +96,7 @@ impl WarmSession {
         track_index: usize,
         reader: impl FnOnce() -> Result<PacketReader, String>,
     ) -> Result<Self, String> {
+        let duration_ms = indexed.meta.duration;
         let track = indexed
             .video_tracks
             .into_iter()
@@ -95,7 +111,8 @@ impl WarmSession {
         let decoder = NativeDecoder::open(&track)?;
         let reader = reader()?;
         Ok(Self {
-            reader,
+            frames: Frames::Table(reader),
+            duration_ms,
             decoder,
             track,
             decoded_kf: HashMap::new(),
@@ -116,12 +133,31 @@ impl WarmSession {
     /// Decodes the keyframe nearest `target_ms` into a JPEG `target_width` px wide.
     /// Reuses the warm decoder session and deduplicates repeated keyframe lookups.
     pub fn decode_nearest(&mut self, target_ms: i64, target_width: u32) -> Result<(i64, Vec<u8>), String> {
+        let reader = match &mut self.frames {
+            Frames::Table(reader) => reader,
+            #[cfg(target_os = "macos")]
+            Frames::Ts(reader) => {
+                let (frame, format) = reader.keyframe_before(target_ms)?;
+                if let Some(track) = format {
+                    self.decoder = NativeDecoder::open(&track)?;
+                }
+                let (pts_ms, at) = (frame.ms, frame.at as usize);
+                if let Some(cached) = self.decoded_kf.get(&at) {
+                    return Ok((pts_ms, cached.clone()));
+                }
+                let jpeg = self.decoder.decode_keyframe(&frame.data, target_width)?;
+                if self.decoded_kf.len() < 128 {
+                    self.decoded_kf.insert(at, jpeg.clone());
+                }
+                return Ok((pts_ms, jpeg));
+            }
+        };
         let kf_idx = self.track.nearest_keyframe_index(target_ms).ok_or("no keyframes")?;
         let pts_ms = self.track.keyframes[kf_idx].pts_ms;
         if let Some(cached) = self.decoded_kf.get(&kf_idx) {
             return Ok((pts_ms, cached.clone()));
         }
-        let pkt = self.reader.read_keyframe(&self.track, &self.track.keyframes[kf_idx])?;
+        let pkt = reader.read_keyframe(&self.track, &self.track.keyframes[kf_idx])?;
         let jpeg = self.decoder.decode_keyframe(&pkt, target_width)?;
         if self.decoded_kf.len() < 128 {
             self.decoded_kf.insert(kf_idx, jpeg.clone());
@@ -137,11 +173,9 @@ impl WarmSession {
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn extract_thumbnail(path: &Path, out: &Path, fraction: f64, width: u32) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let indexed = container::index_video(path)?;
-    let duration_ms = indexed.meta.duration;
-    let mut session = WarmSession::start(indexed, 0, || PacketReader::from_source(container::Source::file(path)?))?;
-    let span_ms = if duration_ms > 0 {
-        duration_ms
+    let mut session = WarmSession::open(path, 0)?;
+    let span_ms = if session.duration_ms > 0 {
+        session.duration_ms
     } else {
         session.track.keyframes.last().map_or(0, |kf| kf.pts_ms)
     };

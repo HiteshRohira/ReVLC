@@ -35,6 +35,7 @@ const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 
 const CODEC_H264: CMVideoCodecType = u32::from_be_bytes(*b"avc1");
 const CODEC_HEVC: CMVideoCodecType = u32::from_be_bytes(*b"hvc1");
+const CODEC_MPEG2: CMVideoCodecType = u32::from_be_bytes(*b"mp2v");
 const CODEC_VP9: CMVideoCodecType = u32::from_be_bytes(*b"vp09");
 const CODEC_AV1: CMVideoCodecType = u32::from_be_bytes(*b"av01");
 
@@ -114,6 +115,23 @@ unsafe extern "C" {
         codec_type: CMVideoCodecType,
         width: i32,
         height: i32,
+        extensions: CFDictionaryRef,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        sets: *const *const u8,
+        sizes: *const usize,
+        nal_length_size: i32,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        sets: *const *const u8,
+        sizes: *const usize,
+        nal_length_size: i32,
         extensions: CFDictionaryRef,
         format_description_out: *mut CMFormatDescriptionRef,
     ) -> OSStatus;
@@ -200,6 +218,28 @@ impl Drop for CfGuard {
     }
 }
 
+/// The format of H.264 or HEVC given as parameter sets with start codes.
+fn parameter_sets(track: &VideoTrackIndex) -> Result<CMFormatDescriptionRef, String> {
+    let data = scale::annex_b_to_length_prefixed(&track.extradata);
+    let (mut sets, mut sizes, mut at) = (Vec::new(), Vec::new(), 0);
+    while let Some(len) = data.get(at..at + 4) {
+        let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        sets.push(data[at + 4..].as_ptr());
+        sizes.push(len);
+        at += 4 + len;
+    }
+    let mut desc: CMFormatDescriptionRef = null();
+    // SAFETY: the pointers are into `data`, which outlives the calls.
+    let status = unsafe {
+        if track.codec == VideoCodec::H264 {
+            CMVideoFormatDescriptionCreateFromH264ParameterSets(null(), sets.len(), sets.as_ptr(), sizes.as_ptr(), 4, &mut desc)
+        } else {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(null(), sets.len(), sets.as_ptr(), sizes.as_ptr(), 4, null(), &mut desc)
+        }
+    };
+    if status != 0 || desc.is_null() { Err(format!("unusable parameter sets ({status})")) } else { Ok(desc) }
+}
+
 struct DecodeTarget {
     target_width: u32,
     rotation: u16,
@@ -264,7 +304,9 @@ unsafe impl Send for NativeDecoder {}
 
 impl NativeDecoder {
     pub fn open(track: &VideoTrackIndex) -> Result<Self, String> {
-        if track.width == 0 || track.height == 0 {
+        // A transport stream's parameter sets, which give the size too.
+        let annex_b = matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc) && scale::is_annex_b(&track.extradata);
+        if !annex_b && (track.width == 0 || track.height == 0) {
             return Err("unknown video dimensions".into());
         }
         let (codec_type, atom_name): (CMVideoCodecType, &[u8]) = match track.codec {
@@ -278,12 +320,13 @@ impl NativeDecoder {
                 register_supplemental_decoder(CODEC_AV1);
                 (CODEC_AV1, b"av1C")
             }
+            VideoCodec::Mpeg2 => (CODEC_MPEG2, b""),
             VideoCodec::Other(ref name) => return Err(format!("codec {name} not supported by VideoToolbox previewer")),
         };
 
         // Build CMFormatDescription extensions dictionary with the codec atom.
-        let format_desc = unsafe {
-            let extensions = if !track.extradata.is_empty() {
+        let format_desc = if annex_b { parameter_sets(track)? } else { unsafe {
+            let extensions = if !track.extradata.is_empty() && !atom_name.is_empty() {
                 let atom_key = CfGuard::new(CFStringCreateWithBytes(
                     null(),
                     atom_name.as_ptr(),
@@ -313,7 +356,7 @@ impl NativeDecoder {
                     &kCFTypeDictionaryKeyCallBacks,
                     &kCFTypeDictionaryValueCallBacks,
                 ))?)
-            } else if matches!(track.codec, VideoCodec::Vp9 | VideoCodec::Av1) {
+            } else if matches!(track.codec, VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Mpeg2) {
                 None
             } else {
                 return Err("missing avcC/hvcC extradata for VideoToolbox".into());
@@ -332,7 +375,7 @@ impl NativeDecoder {
                 return Err(format!("CMVideoFormatDescriptionCreate failed ({status})"));
             }
             desc
-        };
+        } };
 
         let session = unsafe {
             let pix_fmt = K_CV_PIXEL_FORMAT_32BGRA;

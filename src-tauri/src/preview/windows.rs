@@ -133,6 +133,7 @@ impl NativeDecoder {
             VideoCodec::Hevc => MFVideoFormat_HEVC,
             VideoCodec::Vp9 => MFVideoFormat_VP90,
             VideoCodec::Av1 => MFVideoFormat_AV1,
+            VideoCodec::Mpeg2 => return Err("no decoder for it on Windows".into()),
             VideoCodec::Other(ref name) => return Err(format!("codec {name} not supported by Media Foundation previewer")),
         };
 
