@@ -3,6 +3,9 @@
   import { fly } from "svelte/transition";
   import { player, formatTime, chapterAt, genericChapter, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
+  import { ui } from "./ui.svelte";
+
+  let { hidden = false }: { hidden?: boolean } = $props();
 
   const s = $derived(player.state);
   const length = $derived(s.length);
@@ -12,7 +15,7 @@
   // from: for the selected video track, so picking another restarts them.
   // A string, so unrelated changes don't restart them.
   const wantFrames = $derived(
-    player.current && enabled && settings.value?.seekbarPreview !== false
+    player.current && enabled && s.hasVideo && settings.value?.seekbarPreview !== false
       ? `${player.current.uri}\n${player.tracks.videoCurrent}`
       : null,
   );
@@ -26,36 +29,59 @@
   }
   /** Whether this video gets previews: "pending" until the player says, so the hover box can show it's coming. */
   let previews = $state<"pending" | "on" | "off">("off");
+  let triggerScrubNow: (() => void) | null = null;
   $effect(() => {
-    // Another video or track, or none: the close-up strip and the previews
-    // belong to the last one, and making them stops (previews turned off,
-    // playback stopped, Home).
+    const key = wantFrames;
+    const reuse = untrack(() => key !== null && player.scrub !== null && player.scrubKey === key);
     untrack(() => {
       fineOpen = false;
       pull = 0;
       fineAt = null;
-      player.cancelScrub();
-      // Local files and video files on the web can have previews; live streams can't.
-      previews = wantFrames === null || !previewable(wantFrames) ? "off" : "pending";
+      if (reuse) {
+        previews = "on";
+      } else {
+        player.cancelScrub();
+        // Local files and video files on the web can have previews; live streams can't.
+        previews = key === null || !previewable(key) ? "off" : "pending";
+      }
     });
-    if (wantFrames === null) return;
+    if (key === null) {
+      triggerScrubNow = null;
+      return;
+    }
+    if (reuse) {
+      triggerScrubNow = null;
+      return () => {
+        if (!untrack(() => ui.mini)) untrack(() => player.cancelScrub());
+      };
+    }
     // The video track may not be known yet when the length is, so ask again a few times.
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let started = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const ask = async (left: number) => {
-      await player.prepareScrub();
+      started = true;
+      await player.prepareScrub(key);
       if (cancelled) return;
       if (player.scrub) previews = "on";
       else if (left > 0) timer = setTimeout(() => ask(left - 1), 1000);
       else previews = "off";
     };
-    // Not while the video is starting: decoding previews then would hold it up.
+    triggerScrubNow = () => {
+      if (cancelled || started) return;
+      clearTimeout(timer);
+      timer = undefined;
+      void ask(3);
+    };
+    // Not while the video is starting: decoding previews then would hold it
+    // up. Pointing at the seek bar asks for them at once.
     timer = setTimeout(() => ask(3), 2500);
     return () => {
       cancelled = true;
+      triggerScrubNow = null;
       clearTimeout(timer);
-      // Leaving the player (Home) stops them too.
-      untrack(() => player.cancelScrub());
+      // Keep the warm ScrubCache alive when entering mini player; leaving to Home cancels it.
+      if (!untrack(() => ui.mini)) untrack(() => player.cancelScrub());
     };
   });
 
@@ -151,7 +177,11 @@
   let el: HTMLDivElement;
   let hover = $state<number | null>(null);
   let drag = $state<number | null>(null);
-  const position = $derived(drag ?? (fineOpen ? fineT : s.time));
+  let shownPos = $state(0);
+  $effect(() => {
+    if (!hidden) shownPos = s.time;
+  });
+  const position = $derived(drag ?? (fineOpen ? fineT : hidden ? shownPos : s.time));
 
   function openFine() {
     if (fineOpen) return;
@@ -211,13 +241,18 @@
   function fill(seg: { start: number; end: number }, ms: number) {
     return Math.min(100, Math.max(0, ((ms - seg.start) / (seg.end - seg.start)) * 100));
   }
+  function onEnter() {
+    if (previews === "pending") triggerScrubNow?.();
+  }
   function onDown(e: PointerEvent) {
     if (!enabled) return;
+    if (previews === "pending") triggerScrubNow?.();
     el.setPointerCapture(e.pointerId);
     drag = msAt(e);
   }
   function onMove(e: PointerEvent) {
     if (!enabled) return;
+    if (previews === "pending") triggerScrubNow?.();
     hover = msAt(e);
     if (drag === null) return;
     const up = el.getBoundingClientRect().top - e.clientY;
@@ -290,6 +325,7 @@
   aria-valuemax={length}
   aria-valuenow={position}
   aria-valuetext={formatTime(position)}
+  onpointerenter={onEnter}
   onpointerdown={onDown}
   onpointermove={onMove}
   onpointerup={onUp}

@@ -283,6 +283,11 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
+    /// Monotonic revision bumped under `playlist` on every full or delta emit.
+    playlist_rev: AtomicU64,
+    /// Playback is being stopped, which can take libVLC seconds with a
+    /// network stream. The UI is told it has stopped already.
+    stopping: AtomicBool,
     /// Set once the video view exists; opens before that are queued so
     /// libVLC never falls back to its own window.
     ready: AtomicBool,
@@ -718,6 +723,7 @@ struct Snapshot {
     state: Option<PlayerState>,
     tracks: Option<Tracks>,
     playlist: Option<Playlist>,
+    playlist_rev: u64,
     chapters: Vec<Chapter>,
     titles: Vec<Title>,
     bookmarks: Vec<Bookmark>,
@@ -730,6 +736,23 @@ struct Snapshot {
     early: Early,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<Settings>,
+}
+
+#[derive(Clone, Serialize)]
+struct PlaylistSnapshot {
+    rev: u64,
+    #[serde(flatten)]
+    playlist: Playlist,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+enum PlaylistDelta {
+    Current { base: u64, rev: u64, current: Option<usize> },
+    Title { base: u64, rev: u64, index: usize, title: String },
+    Flags { base: u64, rev: u64, repeat: Repeat, shuffle: bool },
+    Remove { base: u64, rev: u64, index: usize, current: Option<usize> },
+    Move { base: u64, rev: u64, from: usize, to: usize, current: Option<usize> },
 }
 
 impl Session {
@@ -1174,7 +1197,7 @@ impl Session {
             (sleep.at, sleep.after_item)
         };
         PlayerState {
-            state: e.state(),
+            state: if self.stopping.load(Ordering::Acquire) { State::Stopped } else { e.state() },
             time: e.time(),
             length: e.length(),
             seekable: e.seekable(),
@@ -1225,10 +1248,31 @@ impl Session {
         effects
     }
 
+    /// Changes the queue as a whole. Its number changes along with it, under
+    /// the same lock: whoever reads both never gets one without the other.
+    /// [`Self::emit_playlist`] then tells the UI.
+    fn change_playlist<T>(&self, change: impl FnOnce(&mut Playlist) -> T) -> T {
+        let mut playlist = self.playlist();
+        let done = change(&mut playlist);
+        self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        done
+    }
+
     fn emit_playlist(&self) {
-        let playlist = self.playlist().clone();
-        self.emit("player://playlist", playlist);
+        let (rev, playlist) = {
+            let playlist = self.playlist();
+            let rev = self.playlist_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            (rev, playlist.clone())
+        };
+        self.emit("player://playlist", PlaylistSnapshot { rev, playlist });
         // Whether there's a next item, which no event tells while it's paused.
+        if self.engine.state() == State::Paused {
+            now_playing::changed(self, &self.state());
+        }
+    }
+
+    fn emit_playlist_delta(&self, delta: PlaylistDelta) {
+        self.emit("player://playlist-delta", delta);
         if self.engine.state() == State::Paused {
             now_playing::changed(self, &self.state());
         }
@@ -1279,11 +1323,12 @@ impl Session {
         }
         self.scrub_cancel();
         self.save_progress(true);
-        let item = {
+        let (item, delta) = {
             let mut playlist = self.playlist();
             let item = playlist.items.get(index).ok_or("no such playlist item")?.clone();
             playlist.play(index);
-            item
+            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            (item, PlaylistDelta::Current { base, rev: base + 1, current: playlist.current })
         };
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
@@ -1300,7 +1345,7 @@ impl Session {
             self.history().touch(uri, title);
             self.save_history();
         }
-        self.emit_playlist();
+        self.emit_playlist_delta(delta);
         self.emit_bookmarks();
         let (_, picked, files) = if item.in_history() { self.history().tracks(uri) } else { (None, None, Vec::new()) };
         let shown = match &picked {
@@ -1349,15 +1394,22 @@ impl Session {
     /// Stops playback, remembering where we were.
     fn stop(&self) {
         let _transition = self.transition();
-        self.stop_locked();
+        self.stop_locked(true);
     }
 
-    fn stop_locked(&self) {
+    /// `home`: nothing else is about to play, so Home shows while libVLC
+    /// takes its time.
+    fn stop_locked(&self, home: bool) {
         self.scrub_cancel();
         self.save_progress(true);
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
+        if home {
+            self.stopping.store(true, Ordering::Release);
+            self.emit_state();
+        }
         self.engine.stop();
+        self.stopping.store(false, Ordering::Release);
         advanced::closed(&self.label);
         self.picture_gone();
         self.kept_end();
@@ -1378,10 +1430,16 @@ impl Session {
     fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
         // A folder joins the library even if nothing in it, or in the rest, can play.
+        let mut added_folders = false;
         for folder in folders {
             if let Err(e) = self.library().add(&folder) {
                 self.notice("error", e);
+            } else {
+                added_folders = true;
             }
+        }
+        if added_folders {
+            self.shared.emit("library://folders-changed", ());
         }
         // Nothing at all could be opened: that's the caller's error to show.
         if items.is_empty() && subtitles.is_empty() && !failed.is_empty() {
@@ -1431,7 +1489,7 @@ impl Session {
         let opened_now = !items.is_empty() && play != Play::No;
         if !items.is_empty() {
             let count = items.len();
-            let first = self.playlist().add(items);
+            let first = self.change_playlist(|p| p.add(items));
             self.emit_playlist();
             if play != Play::No {
                 let any = play == Play::Any && self.playlist().shuffle;
@@ -1463,7 +1521,7 @@ impl Session {
         };
         let beside = items.get(index).and_then(|item| self.look_beside(item));
         let _transition = self.transition();
-        self.stop_locked();
+        self.stop_locked(false);
         {
             let mut queue = self.playlist();
             queue.clear();
@@ -1555,7 +1613,8 @@ impl Session {
                 item
             })
             .collect();
-        self.playlist().replace(index, items);
+        self.change_playlist(|p| p.replace(index, items));
+        self.emit_playlist();
         // Its entries get their own history; the list itself wasn't watched.
         self.history().remove(&uri);
         self.save_history();
@@ -2344,7 +2403,15 @@ fn make_thumbnails(core: Arc<Shared>) {
         };
         match result {
             Ok(()) => {
-                if job.replaced {
+                if job.is_resume {
+                    core.emit(
+                        "history://thumb",
+                        serde_json::json!({
+                            "uri": job.uri,
+                            "thumb": job.out.to_string_lossy(),
+                        }),
+                    );
+                } else if job.replaced {
                     // Overwritten in place: tell the UI which specific URI to cache-bust.
                     core.emit("library://thumb", job.uri);
                 } else {
@@ -2698,15 +2765,17 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 _ => title,
             };
             let title = core.better_title(title);
-            let mut playlist = core.playlist();
-            let changed = match playlist.current.and_then(|i| playlist.items.get_mut(i)) {
-                Some(item) if item.title != title => {
-                    item.title = title.clone();
-                    true
+            let title_delta = {
+                let mut playlist = core.playlist();
+                match playlist.current.and_then(|i| playlist.items.get_mut(i).map(|item| (i, item))) {
+                    Some((index, item)) if item.title != title => {
+                        item.title = title.clone();
+                        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+                        Some(PlaylistDelta::Title { base, rev: base + 1, index, title: title.clone() })
+                    }
+                    _ => None,
                 }
-                _ => false,
             };
-            drop(playlist);
             if let Some(uri) = core.current_in_history() {
                 // The history can have an older one than the queue.
                 let mut history = core.history();
@@ -2714,8 +2783,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     history.set_title(&uri, &title);
                 }
             }
-            if changed {
-                core.emit_playlist();
+            if let Some(delta) = title_delta {
+                core.emit_playlist_delta(delta);
             }
         }
         if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
@@ -2770,6 +2839,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             state: None,
             tracks: None,
             playlist: None,
+            playlist_rev: 0,
             chapters: Vec::new(),
             titles: Vec::new(),
             bookmarks: Vec::new(),
@@ -2783,23 +2853,38 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
         });
     }
     // Discs can take a while to list their titles and chapters.
-    off_main(player, |core| Snapshot {
-        // Before the playlist lock below, which lasts for this whole expression.
-        bookmarks: core.current_bookmarks(),
-        state: Some(core.state()),
-        tracks: Some(core.tracks()),
-        playlist: Some(core.playlist().clone()),
-        chapters: core.engine.chapters(),
-        titles: core.engine.titles(),
-        effects: core.effects().clone(),
-        kept: Some(core.kept_view()),
-        picture: Some(core.picture_shown()),
-        start_fullscreen: core.start_fullscreen,
-        engine: Ok(core.engine.name_and_version()),
-        early: core.early().take().unwrap_or_default(),
-        settings: Some(core.settings().clone()),
+    off_main(player, |core| {
+        let bookmarks = core.current_bookmarks();
+        let (playlist, playlist_rev) = {
+            let p = core.playlist();
+            (p.clone(), core.playlist_rev.load(Ordering::Acquire))
+        };
+        Snapshot {
+            bookmarks,
+            state: Some(core.state()),
+            tracks: Some(core.tracks()),
+            playlist: Some(playlist),
+            playlist_rev,
+            chapters: core.engine.chapters(),
+            titles: core.engine.titles(),
+            effects: core.effects().clone(),
+            kept: Some(core.kept_view()),
+            picture: Some(core.picture_shown()),
+            start_fullscreen: core.start_fullscreen,
+            engine: Ok(core.engine.name_and_version()),
+            early: core.early().take().unwrap_or_default(),
+            settings: Some(core.settings().clone()),
+        }
     })
     .await
+}
+
+#[tauri::command]
+fn playlist_snapshot(player: Player) -> Result<PlaylistSnapshot, String> {
+    let core = player.core()?;
+    let playlist = core.playlist();
+    let rev = core.playlist_rev.load(Ordering::Acquire);
+    Ok(PlaylistSnapshot { rev, playlist: playlist.clone() })
 }
 
 /// Seek bar preview frames of what's playing: one every `step` ms through
@@ -2884,7 +2969,12 @@ impl Session {
     /// children, clears pending queues, and drops cached frames from memory.
     fn scrub_cancel(&self) {
         let _guard = self.scrub_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.scrub_cancel_locked();
+        let had = self.scrub_priority.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let (next, _) = self.scrub_cancel_locked();
+        // The seek bar keeps them while the mini player hides it.
+        if had {
+            self.emit("player://scrub-failed", serde_json::json!({ "run": next - 1 }));
+        }
     }
 
     fn scrub_cancel_locked(&self) -> (u64, Arc<keyframes::CancelToken>) {
@@ -3392,9 +3482,15 @@ async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
     let list = core.history().list();
     // Fill in thumbnails that are missing, e.g. because the app quit first.
+    // Not for audio files: there's no frame to find, and looking takes up to 30 s.
     let missing: Vec<_> = list
         .iter()
-        .filter(|e| e.thumb.is_none() && e.entry.length > 0 && !e.entry.uri.contains("://"))
+        .filter(|e| {
+            e.thumb.is_none()
+                && e.entry.length > 0
+                && !e.entry.uri.contains("://")
+                && !library::has_ext(Path::new(&e.entry.uri), library::AUDIO_EXTENSIONS)
+        })
         .map(|e| ThumbJob {
             uri: e.entry.uri.clone(),
             out: core.history().thumb_path(&e.entry.uri),
@@ -4166,13 +4262,18 @@ fn hide_cursor(app: AppHandle) {
 async fn playlist_remove(player: Player, index: usize) -> Res {
     off_main(player, move |core| {
         let _transition = core.transition();
-        let was_current = core.playlist().remove(index);
+        let (was_current, delta) = {
+            let mut playlist = core.playlist();
+            let was_current = playlist.remove(index);
+            let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
+        };
         if was_current {
             core.quality().close("stopped");
             core.engine.stop();
             core.kept_end();
         }
-        core.emit_playlist();
+        core.emit_playlist_delta(delta);
     })
     .await
 }
@@ -4180,8 +4281,13 @@ async fn playlist_remove(player: Player, index: usize) -> Res {
 #[tauri::command]
 fn playlist_move(player: Player, from: usize, to: usize) -> Res {
     let core = player.core()?;
-    core.playlist().move_item(from, to);
-    core.emit_playlist();
+    let delta = {
+        let mut playlist = core.playlist();
+        playlist.move_item(from, to);
+        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        PlaylistDelta::Move { base, rev: base + 1, from, to, current: playlist.current }
+    };
+    core.emit_playlist_delta(delta);
     Ok(())
 }
 
@@ -4192,31 +4298,41 @@ async fn playlist_clear(player: Player) -> Res {
 
 fn playlist_clear_now(core: &Session) {
     let _transition = core.transition();
-    core.stop_locked();
-    core.playlist().clear();
+    core.stop_locked(true);
+    core.change_playlist(Playlist::clear);
     core.emit_playlist();
 }
 
 #[tauri::command]
 fn set_repeat(player: Player, repeat: Repeat) -> Res {
     let core = player.core()?;
-    core.playlist().repeat = repeat;
-    core.emit_playlist();
+    let delta = {
+        let mut playlist = core.playlist();
+        playlist.repeat = repeat;
+        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        PlaylistDelta::Flags { base, rev: base + 1, repeat: playlist.repeat, shuffle: playlist.shuffle }
+    };
+    core.emit_playlist_delta(delta);
     Ok(())
 }
 
 #[tauri::command]
 fn set_shuffle(player: Player, shuffle: bool) -> Res {
     let core = player.core()?;
-    core.playlist().set_shuffle(shuffle);
-    core.emit_playlist();
+    let delta = {
+        let mut playlist = core.playlist();
+        playlist.set_shuffle(shuffle);
+        let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
+        PlaylistDelta::Flags { base, rev: base + 1, repeat: playlist.repeat, shuffle: playlist.shuffle }
+    };
+    core.emit_playlist_delta(delta);
     Ok(())
 }
 
 #[tauri::command]
 fn playlist_sort(player: Player, by: SortKey) -> Res {
     let core = player.core()?;
-    core.playlist().sort(by);
+    core.change_playlist(|p| p.sort(by));
     core.emit_playlist();
     Ok(())
 }
@@ -4274,32 +4390,38 @@ fn navigate(player: Player, action: Navigate) -> Res {
 
 /// Bookmarks the current position.
 #[tauri::command]
-fn bookmark_add(player: Player, name: Option<String>) -> Res {
-    let core = player.core()?;
-    let uri = core.current_uri().ok_or("Nothing is playing")?;
-    let time = core.engine.time();
-    core.bookmarks().add(&uri, time, name)?;
-    core.emit_bookmarks();
-    core.notice("osd", format!("Bookmark added at {}", format_time(time)));
-    Ok(())
+async fn bookmark_add(player: Player, name: Option<String>) -> Res {
+    off_main(player, move |core| {
+        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        let time = core.engine.time();
+        core.bookmarks().add(&uri, time, name)?;
+        core.emit_bookmarks();
+        core.notice("osd", format!("Bookmark added at {}", format_time(time)));
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
-fn bookmark_remove(player: Player, time: i64) -> Res {
-    let core = player.core()?;
-    let uri = core.current_uri().ok_or("Nothing is playing")?;
-    core.bookmarks().remove(&uri, time)?;
-    core.emit_bookmarks();
-    Ok(())
+async fn bookmark_remove(player: Player, time: i64) -> Res {
+    off_main(player, move |core| {
+        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        core.bookmarks().remove(&uri, time)?;
+        core.emit_bookmarks();
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
-fn bookmark_rename(player: Player, time: i64, name: String) -> Res {
-    let core = player.core()?;
-    let uri = core.current_uri().ok_or("Nothing is playing")?;
-    core.bookmarks().rename(&uri, time, &name)?;
-    core.emit_bookmarks();
-    Ok(())
+async fn bookmark_rename(player: Player, time: i64, name: String) -> Res {
+    off_main(player, move |core| {
+        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        core.bookmarks().rename(&uri, time, &name)?;
+        core.emit_bookmarks();
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -4619,6 +4741,8 @@ impl Session {
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
+            playlist_rev: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             pending: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -6323,6 +6447,7 @@ pub fn run() {
             updater::update_install,
             updater::update_restart,
             snapshot,
+            playlist_snapshot,
             visualisation::visualisations,
             perf_mark,
             scrub_prepare,

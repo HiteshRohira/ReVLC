@@ -601,6 +601,9 @@ pub struct VlcEngine {
     software_decoding: AtomicBool,
     /// The filter chains last set, by option name (see [`VlcEngine::set_chain`]).
     chains: Mutex<std::collections::HashMap<&'static str, SetChain>>,
+    /// Last applied adjust/logo state, to skip unchanged libVLC FFI calls.
+    last_adjust: Mutex<Option<crate::effects::Adjust>>,
+    last_logo: Mutex<Option<crate::effects::Logo>>,
     /// Percentage of the input cache filled, from the last Buffering event.
     buffering: Arc<AtomicU32>,
     /// Another file plays along with this one (":input-slave").
@@ -776,6 +779,8 @@ impl VlcEngine {
                 software_decoding: AtomicBool::new(false),
                 // The player takes the user's own when it's made.
                 chains: Mutex::new(["video-filter", "audio-filter"].map(|o| (o, SetChain { own: String::new(), full: options::with_base_chain(o, "") })).into()),
+                last_adjust: Mutex::default(),
+                last_logo: Mutex::default(),
                 buffering: Arc::default(),
                 along: AtomicBool::new(false),
                 title_alone: Mutex::default(),
@@ -1248,6 +1253,8 @@ impl VlcEngine {
             self.reset_visualisation(visual);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
+            *self.last_adjust.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.last_logo.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let volume = self.start_volume.load(Ordering::Relaxed);
             if volume >= 0 {
                 (self.api.libvlc_audio_set_volume)(self.mp, volume.clamp(0, 200));
@@ -1342,6 +1349,8 @@ impl VlcEngine {
         }
         // Events from what was playing no longer count.
         self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.last_adjust.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.last_logo.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// How full the input cache is, 0–100. Drops after opening and seeking,
@@ -1544,7 +1553,7 @@ impl VlcEngine {
     }
 
     pub fn set_audio_delay(&self, ms: i64) {
-        unsafe { (self.api.libvlc_audio_set_delay)(self.mp, ms * 1000) };
+        unsafe { (self.api.libvlc_audio_set_delay)(self.mp, ms.saturating_mul(1000)) };
     }
 
     /// Subtitle delay in milliseconds.
@@ -1553,7 +1562,7 @@ impl VlcEngine {
     }
 
     pub fn set_subtitle_delay(&self, ms: i64) {
-        unsafe { (self.api.libvlc_video_set_spu_delay)(self.mp, ms * 1000) };
+        unsafe { (self.api.libvlc_video_set_spu_delay)(self.mp, ms.saturating_mul(1000)) };
     }
 
     /// Forces an aspect ratio such as "16:9"; `None` restores the default.
@@ -2034,14 +2043,37 @@ impl Vlc {
         const HUE: c_uint = 3;
         const SATURATION: c_uint = 4;
         const GAMMA: c_uint = 5;
+        let prev = {
+            let mut last = self.last_adjust.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = last.clone();
+            if prev.as_ref() == Some(adjust) {
+                return;
+            }
+            *last = Some(adjust.clone());
+            prev
+        };
         unsafe {
             let set = |opt, v: f32| (self.api.libvlc_video_set_adjust_float)(self.mp, opt, v);
-            set(CONTRAST, adjust.contrast);
-            set(BRIGHTNESS, adjust.brightness);
-            set(HUE, adjust.hue);
-            set(SATURATION, adjust.saturation);
-            set(GAMMA, adjust.gamma);
-            (self.api.libvlc_video_set_adjust_int)(self.mp, ENABLE, adjust.enabled as c_int);
+            match prev {
+                Some(p) => {
+                    if p.contrast != adjust.contrast { set(CONTRAST, adjust.contrast); }
+                    if p.brightness != adjust.brightness { set(BRIGHTNESS, adjust.brightness); }
+                    if p.hue != adjust.hue { set(HUE, adjust.hue); }
+                    if p.saturation != adjust.saturation { set(SATURATION, adjust.saturation); }
+                    if p.gamma != adjust.gamma { set(GAMMA, adjust.gamma); }
+                    if p.enabled != adjust.enabled {
+                        (self.api.libvlc_video_set_adjust_int)(self.mp, ENABLE, adjust.enabled as c_int);
+                    }
+                }
+                None => {
+                    set(CONTRAST, adjust.contrast);
+                    set(BRIGHTNESS, adjust.brightness);
+                    set(HUE, adjust.hue);
+                    set(SATURATION, adjust.saturation);
+                    set(GAMMA, adjust.gamma);
+                    (self.api.libvlc_video_set_adjust_int)(self.mp, ENABLE, adjust.enabled as c_int);
+                }
+            }
         }
     }
 
@@ -2051,12 +2083,42 @@ impl Vlc {
         const FILE: c_uint = 1;
         const OPACITY: c_uint = 6;
         const POSITION: c_uint = 7;
-        let file = cstr(&logo.file);
+        let prev = {
+            let mut last = self.last_logo.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = last.clone();
+            if prev.as_ref() == Some(logo) {
+                return;
+            }
+            *last = Some(logo.clone());
+            prev
+        };
+        let active = logo.enabled && !logo.file.is_empty();
         unsafe {
-            (self.api.libvlc_video_set_logo_string)(self.mp, FILE, file.as_ptr());
-            (self.api.libvlc_video_set_logo_int)(self.mp, OPACITY, logo.opacity);
-            (self.api.libvlc_video_set_logo_int)(self.mp, POSITION, logo.position);
-            (self.api.libvlc_video_set_logo_int)(self.mp, ENABLE, (logo.enabled && !logo.file.is_empty()) as c_int);
+            match prev {
+                Some(p) => {
+                    let prev_active = p.enabled && !p.file.is_empty();
+                    if p.file != logo.file || (!prev_active && active) {
+                        let file = cstr(&logo.file);
+                        (self.api.libvlc_video_set_logo_string)(self.mp, FILE, file.as_ptr());
+                    }
+                    if p.opacity != logo.opacity {
+                        (self.api.libvlc_video_set_logo_int)(self.mp, OPACITY, logo.opacity);
+                    }
+                    if p.position != logo.position {
+                        (self.api.libvlc_video_set_logo_int)(self.mp, POSITION, logo.position);
+                    }
+                    if prev_active != active {
+                        (self.api.libvlc_video_set_logo_int)(self.mp, ENABLE, active as c_int);
+                    }
+                }
+                None => {
+                    let file = cstr(&logo.file);
+                    (self.api.libvlc_video_set_logo_string)(self.mp, FILE, file.as_ptr());
+                    (self.api.libvlc_video_set_logo_int)(self.mp, OPACITY, logo.opacity);
+                    (self.api.libvlc_video_set_logo_int)(self.mp, POSITION, logo.position);
+                    (self.api.libvlc_video_set_logo_int)(self.mp, ENABLE, active as c_int);
+                }
+            }
         }
     }
 
@@ -2406,11 +2468,25 @@ impl Vlc {
     }
 
     /// Sets the "video-filter" chain, like "transform{type=90}:sharpen".
-    /// The video on screen rebuilds its filters; new videos inherit it.
+    /// Skips re-setting when the chain string is identical to avoid tearing
+    /// down and rebuilding active libVLC video filters on every slider tick.
     pub fn set_video_filters(&self, chain: &str) {
-        let c = self.set_chain("video-filter", chain);
+        let Some(c) = self.set_chain_if_changed("video-filter", chain) else { return };
         self.set_var(self.mp, "video-filter", &Var::Str(&c));
         self.each_child("video output", |vout| self.set_var(vout, "video-filter", &Var::Str(&c)));
+    }
+
+    /// Updates the remembered chain and returns `Some(CString)` only when the
+    /// effective `full` string changed from what was last applied.
+    fn set_chain_if_changed(&self, option: &'static str, chain: &str) -> Option<CString> {
+        let full = options::with_base_chain(option, chain);
+        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        if chains.get(option).is_some_and(|prev| prev.full == full) {
+            return None;
+        }
+        let c = cstr(&full);
+        chains.insert(option, SetChain { own: chain.to_string(), full });
+        Some(c)
     }
 
     /// ReVLC's own `chain` for `option` with the user's filters from
@@ -3234,19 +3310,35 @@ impl Engine for VlcEngine {
     fn apply_settings(&self, settings: &Settings, previous: Option<&Settings>, system_languages: &[String]) -> bool {
         let new = vlc_config(settings, system_languages);
         let old = previous.map(|p| vlc_config(p, system_languages));
-        let mut changed = false;
+        let mut needs_reload = false;
         self.set_hardware_decoding(settings.hardware_decoding);
         crate::webcache::set_enabled(settings.web_cache);
         for (i, (name, value)) in new.iter().enumerate() {
             if old.as_ref().is_none_or(|o| o[i].1 != *value) {
                 self.set_config(name, value);
-                changed = true;
                 // The player keeps its own copy of these, so set them directly too.
                 if name.starts_with("video-title-") {
                     self.set_title_display(settings.show_title, settings.title_position, settings.title_timeout);
                 } else if name.starts_with("deinterlace") && settings.deinterlace >= 0 {
                     let on = settings.deinterlace == 1;
                     self.set_deinterlace(on.then_some(settings.deinterlace_mode.as_str()).map(|m| if m == "auto" { "blend" } else { m }));
+                } else if matches!(*name, "sub-margin" | "snapshot-prefix" | "snapshot-sequential" | "snapshot-format") {
+                    // The video on screen has its own copy of these, and takes a new one as it plays.
+                    let text;
+                    let value = match value {
+                        ConfigValue::Int(v) => Var::Int(*v),
+                        ConfigValue::Bool(v) => Var::Bool(*v),
+                        ConfigValue::Str(v) => {
+                            text = cstr(v);
+                            Var::Str(&text)
+                        }
+                    };
+                    self.set_var(self.mp, name, &value);
+                    self.each_child("video output", |vout| self.set_var(vout, name, &value));
+                    continue;
+                }
+                if *name != "play-and-stop" {
+                    needs_reload = true;
                 }
             }
         }
@@ -3254,7 +3346,7 @@ impl Engine for VlcEngine {
         if previous.is_none_or(|p| p.audio_device != settings.audio_device) {
             self.set_audio_device(&self.audio_device_id(&settings.audio_device));
         }
-        changed
+        needs_reload
     }
 
     fn audio_devices(&self) -> Vec<(String, String)> {

@@ -4,7 +4,7 @@
 </script>
 
 <script lang="ts" generics="T">
-  import { onMount, tick, type Snippet } from "svelte";
+  import { tick, untrack, type Snippet } from "svelte";
 
   let {
     items,
@@ -56,9 +56,15 @@
   const padTop = $derived(virtual ? startRow * rowHeight : 0);
   const padBottom = $derived(virtual ? Math.max(0, (totalRows - endRow) * rowHeight) : 0);
 
-  onMount(() => {
+  // Small grids show everything, so they have nothing to follow.
+  $effect(() => {
     const el = hostEl;
-    if (!el) return;
+    if (!virtual || !el) return;
+    // What it measures mustn't start it over, which would lose the anchor.
+    return untrack(() => follow(el));
+  });
+
+  function follow(el: HTMLElement) {
     const scrollEl = el.closest(".scroll") as HTMLElement | null;
     let raf = 0;
 
@@ -146,7 +152,7 @@
       ro.disconnect();
       scrollEl?.removeEventListener("scroll", schedule);
     };
-  });
+  }
 </script>
 
 <div

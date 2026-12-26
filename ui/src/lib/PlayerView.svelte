@@ -36,6 +36,11 @@
   // Primitives, so the effect below reruns only when they actually change.
   const time = $derived(s.time);
   const playState = $derived(s.state);
+  // Freeze rendered time text while controls are auto-hidden to avoid 4 Hz invisible DOM paints.
+  let shownTime = $state(0);
+  $effect(() => {
+    if (!hidden) shownTime = time;
+  });
 
   $effect(() => {
     time;
@@ -113,7 +118,7 @@
 
   <div class="bottom" role="presentation" onpointerenter={() => (ui.overControls = true)} onpointerleave={() => (ui.overControls = false)}>
     <!-- A disc's menu has nothing to seek in, and buttons of its own down here. -->
-    {#if !player.inMenu}<SeekBar />{/if}
+    {#if !player.inMenu}<SeekBar {hidden} />{/if}
     <div class="row">
       <div class="grp">
         <button class="icon" data-tip={withKey("Previous", "previous")} aria-label="Previous" onclick={player.previous}><SkipBack size={19} /></button>
@@ -127,7 +132,7 @@
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
         <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
-          {formatTime(s.time)}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>
+          {formatTime(hidden ? shownTime : s.time)}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>
         </button>
       </div>
       <div class="grp">
