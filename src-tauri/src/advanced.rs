@@ -395,7 +395,7 @@ impl Session {
         options(|o| drop(o.pop()));
         result?;
         // Whatever Settings says about resuming: it never really stopped.
-        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = (was.position > 0).then_some(PendingSeek::Seek { ms: was.position, announce: false });
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = (was.position > 0).then_some(PendingSeek::Seek { ms: was.position, announce: false, opened_there: false });
         Ok(())
     }
 }
