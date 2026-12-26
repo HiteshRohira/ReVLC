@@ -101,7 +101,7 @@
 
   <div class="top" data-tauri-drag-region>
     <div class="bar" data-tauri-drag-region>
-      <button class="back" data-tip="Back to home" aria-label="Back to home" onclick={player.stop}><ChevronLeft size={18} /></button>
+      <button class="back" data-tip="Back to home" aria-label="Back to home" onclick={player.stop}><ChevronLeft size={22} /></button>
       <div class="title" data-tauri-drag-region style:margin-left={menusWidth ? `${menusWidth + 8}px` : null}>
         {cleanTitle(player.current?.title ?? "")}{#if chapterName}<span>&nbsp;·&nbsp;{chapterName}</span>{/if}
       </div>
@@ -175,8 +175,8 @@
     position: absolute;
     inset: 0 0 auto;
     z-index: 2;
-    height: 72px;
-    padding: 0 16px 0 76px;
+    height: 84px;
+    padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
   :global([data-platform="windows"]) .top {
@@ -185,27 +185,33 @@
   :global(.fullscreen) .top {
     padding-left: 12px;
   }
-  /* Same height as the title bar, so the button and title line up with the window controls. */
+  /* The window controls are in the middle of it: on macOS they're moved
+     there (trafficLightPosition), and Windows' own are 36px high. */
   .bar {
     display: flex;
     align-items: center;
-    gap: 4px;
-    height: 32px;
+    gap: 6px;
+    height: 48px;
   }
   :global([data-platform="windows"]) .bar {
     height: 36px;
   }
+  /* As large as the buttons below the video. */
   .back {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
     color: #fff;
+  }
+  :global([data-platform="windows"]) .back {
+    height: 32px;
   }
   .back:hover {
     background: rgb(255 255 255 / 0.12);
   }
   .title {
-    font-size: 13.5px;
+    font-size: 15px;
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;

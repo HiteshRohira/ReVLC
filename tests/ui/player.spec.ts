@@ -527,6 +527,24 @@ test("a visualisation chosen in the Audio menu is saved, and takes the audio scr
   await expect(page.locator(".audio")).toHaveCount(0);
 });
 
+test("music has bars that follow the sound, and no seek previews", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
+  const bars = page.locator(".bars i");
+  const height = () => bars.nth(15).evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).d);
+  await expect(bars).toHaveCount(31);
+  expect(await height()).toBeLessThan(0.1); // silence
+  await page.evaluate(() => (window.__mock.loudness = 80));
+  await expect.poll(height).toBeGreaterThan(0.6);
+  await page.evaluate(() => (window.__mock.loudness = 0));
+  await expect.poll(height).toBeLessThan(0.1);
+  await page.waitForTimeout(3000); // when previews would start
+  await page.mouse.move(100, 100);
+  await page.getByRole("slider", { name: "Seek" }).hover();
+  await expect(page.locator(".hint")).toBeVisible();
+  await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
+  await expect(page.locator(".hint.framed")).toHaveCount(0);
+});
+
 test("a video's settings are remembered, shown and forgotten", async ({ page }) => {
   await page.mouse.move(400, 300);
   await page.getByRole("button", { name: "Settings" }).click();

@@ -302,6 +302,38 @@ fn record(path: &Path, setup: impl FnOnce(&Vlc)) -> (Vec<f32>, Vec<f32>) {
     (l, r)
 }
 
+/// The bars' sound is read inside libVLC, so this also says whether its
+/// filters are still laid out as `vlc_sound.rs` has them.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_what_is_heard_is_known_when_it_is_heard() {
+    // A second of sound, a second of nothing, and so on.
+    let beeps = media("beeps.wav", &["-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*1000*t)*lt(mod(t\\,2)\\,1):s=44100", "-t", "20"]);
+    let vlc = load(&["--no-video", "--aout=adummy"]);
+    play(&vlc, &beeps);
+    wait("the sound to be known", 5, || vlc.heard());
+    let start = Instant::now();
+    let mut heard = Vec::new();
+    // Twice as fast halfway, when it goes through scaletempo's own work.
+    for (rate, until) in [(1.0, 4), (2.0, 7)] {
+        vlc.set_rate(rate);
+        std::thread::sleep(Duration::from_millis(500));
+        vlc.heard();
+        while start.elapsed() < Duration::from_secs(until) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = start.elapsed().as_secs_f64() * 1000.0;
+            heard.extend(vlc.heard().unwrap().into_iter().map(|f| (rate, now + f.wait, f.wait, f.bands.iter().any(|b| *b > 60))));
+        }
+    }
+    assert!(heard.iter().all(|h| (-200.0..3_000.0).contains(&h.2)), "{heard:?}");
+    for (rate, long) in [(1.0, 1_000.0), (2.0, 500.0)] {
+        let at: Vec<_> = heard.iter().filter(|h| h.0 == rate).collect();
+        let turns: Vec<f64> = at.windows(2).filter(|w| w[0].3 != w[1].3).map(|w| w[1].1).collect();
+        assert!(turns.len() >= 2, "at {rate}: {at:?}");
+        assert!(turns.windows(2).all(|w| (w[1] - w[0] - long).abs() < 120.0), "at {rate}: {turns:?}");
+    }
+}
+
 /// Runs `follow_visualisation` as the app does, while playback goes on.
 fn follow(vlc: &Vlc, time: Duration) {
     let end = Instant::now() + time;

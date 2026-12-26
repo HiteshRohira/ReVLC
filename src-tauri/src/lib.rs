@@ -50,6 +50,7 @@ mod roster;
 mod scrub;
 mod secrets;
 mod settings;
+mod sound;
 mod store;
 mod stream;
 mod subtitle_search;
@@ -1302,6 +1303,10 @@ impl Session {
         self.picture_gone();
         let user_options = self.kept_open(&item);
         if item.in_history() {
+            // Another link to the same episode may know where to resume.
+            let played = self.history().uris();
+            let others = self.addons.same(uri, &played);
+            self.history().take_over(uri, &others);
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
@@ -3438,7 +3443,25 @@ async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
     Ok(list)
 }
 
+/// Leaves one entry, the latest, of each episode or film that was played from
+/// several links. Now they're joined when played: this is for those from before.
+fn one_of_each(core: &Shared) {
+    let mut uris = core.history().uris();
+    let before = uris.len();
+    let mut at = 0;
+    while at < uris.len() {
+        let older = core.addons.same(&uris[at], &uris[at + 1..]);
+        older.iter().for_each(|uri| core.history().remove(uri));
+        uris.retain(|uri| !older.contains(uri));
+        at += 1;
+    }
+    if uris.len() < before {
+        core.save_history();
+    }
+}
+
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
+    one_of_each(core);
     let mut list = core.history().list();
     for entry in list.iter_mut().filter(|e| e.thumb.is_none()) {
         entry.thumb = web_art::kept(core, &entry.entry.uri);
@@ -6408,6 +6431,7 @@ pub fn run() {
             updater::update_restart,
             snapshot,
             visualisation::visualisations,
+            sound::player_sound,
             perf_mark,
             scrub_prepare,
             scrub_focus,

@@ -8,11 +8,11 @@
   const length = $derived(s.length);
   const enabled = $derived(player.active && s.seekable && length > 0);
 
-  // Make preview frames once there's a seekable local video to take them
-  // from: for the selected video track, so picking another restarts them.
+  // Make preview frames once there's a seekable video to take them from (not
+  // for music and podcasts, which have no picture): for the selected video track, so picking another restarts them.
   // A string, so unrelated changes don't restart them.
   const wantFrames = $derived(
-    player.current && enabled && settings.value?.seekbarPreview !== false
+    player.current && enabled && player.hasPicture && settings.value?.seekbarPreview !== false
       ? `${player.current.uri}\n${player.tracks.videoCurrent}`
       : null,
   );

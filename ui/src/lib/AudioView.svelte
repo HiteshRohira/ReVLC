@@ -1,19 +1,87 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import { Music2 } from "@lucide/svelte";
   import { nowCard } from "./nowCard.svelte";
   import { player, thumbUrl } from "./player.svelte";
 
   // What the player shows for music, podcasts and radio: the cover, what it
-  // is, and bars that move while it plays. (They follow no sound: libVLC only
-  // tells of that through its own visualisations.)
+  // is, and bars that follow what's heard: low sounds in the middle, high
+  // ones at the ends, and flat when it's silent or paused.
   const card = nowCard();
 
-  /** Each bar's height at its tallest, how long it takes, and where it starts. */
-  const BARS = Array.from({ length: 31 }, (_, i) => {
-    const middle = 1 - Math.abs(i - 15) / 15;
-    const odd = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
-    return { height: 0.25 + 0.5 * middle + 0.25 * odd, time: 0.9 + odd * 0.8, from: -((i * 0.37) % 1.7) };
+  const BANDS = 16;
+  const BARS = Array.from({ length: BANDS * 2 - 1 }, (_, i) => Math.abs(i - (BANDS - 1)));
+  /** How often to ask for what's next. libVLC has a third of a second ready, or more. */
+  const EVERY = 120;
+  /** Without news for this long, it's silent. */
+  const OLD = 150;
+
+  /** False when this libVLC can't tell what's heard: then no bars. */
+  let known = $state(true);
+  let bars = $state<HTMLDivElement>();
+  /** What's heard, and when (by the page's clock). */
+  let queue: { due: number; bands: number[] }[] = [];
+  const levels = new Float32Array(BANDS);
+  const playing = $derived(player.playing);
+  let pausedAt: number | null = null;
+  let drawing = 0;
+
+  $effect(() => {
+    if (!playing) {
+      pausedAt = performance.now();
+      return;
+    }
+    // What libVLC had ready is heard later by as long as it was paused.
+    if (pausedAt !== null) {
+      const paused = performance.now() - pausedAt;
+      for (const q of queue) q.due += paused;
+      pausedAt = null;
+    }
+    let gone = false;
+    let asking = false;
+    const ask = async () => {
+      if (asking || document.hidden) return;
+      asking = true;
+      const next = await invoke<{ wait: number; bands: number[] }[] | null>("player_sound").catch(() => null);
+      asking = false;
+      if (gone) return;
+      // Not there yet while it opens, so it's asked for again.
+      known = next !== null || player.state.time < 3000;
+      if (!next?.length) return;
+      const now = performance.now();
+      const first = now + next[0].wait;
+      // After a seek, what was ready isn't heard any more.
+      queue = queue.filter((q) => q.due < first);
+      for (const n of next) queue.push({ due: now + n.wait, bands: n.bands });
+      drawing ||= requestAnimationFrame(draw);
+    };
+    ask();
+    const timer = setInterval(ask, EVERY);
+    return () => {
+      gone = true;
+      clearInterval(timer);
+    };
   });
+  $effect(() => () => cancelAnimationFrame(drawing));
+
+  let last = 0;
+  let heard: { due: number; bands: number[] } | null = null;
+  function draw(now: number) {
+    const passed = Math.min(100, now - last);
+    last = now;
+    if (pausedAt === null) while (queue.length && queue[0].due <= now) heard = queue.shift()!;
+    const bands = heard && pausedAt === null && now - heard.due < OLD ? heard.bands : null;
+    let moving = queue.length > 0 && pausedAt === null;
+    // Up at once, and down more slowly, so it's not all flicker.
+    for (let k = 0; k < BANDS; k++) {
+      const to = (bands?.[k] ?? 0) / 100;
+      levels[k] += (to - levels[k]) * (1 - Math.exp(-passed / (to > levels[k] ? 25 : 90)));
+      if (levels[k] > 0.004) moving = true;
+      else levels[k] = 0;
+    }
+    if (bars) for (const [i, k] of BARS.entries()) (bars.children[i] as HTMLElement).style.transform = `scaleY(${0.08 + 0.92 * levels[k] * (1 - 0.35 * (k / BANDS))})`;
+    drawing = moving ? requestAnimationFrame(draw) : 0;
+  }
 </script>
 
 <div class="playing">
@@ -25,9 +93,7 @@
     <h1>{card.title}</h1>
     {#if card.artist}<p>{card.artist}</p>{/if}
   </div>
-  <div class="bars" class:still={!player.playing} aria-hidden="true">
-    {#each BARS as b}<i style="--h: {b.height}; animation-duration: {b.time}s; animation-delay: {b.from}s"></i>{/each}
-  </div>
+  {#if known}<div class="bars" class:still={!playing} aria-hidden="true" bind:this={bars}>{#each BARS as _}<i></i>{/each}</div>{/if}
 </div>
 
 <style>
@@ -103,33 +169,18 @@
   }
   .bars i {
     width: 4px;
-    height: calc(100% * var(--h));
+    height: 100%;
     border-radius: 2px;
     background: rgb(255 255 255 / 0.75);
-    animation: beat 1s ease-in-out infinite alternate;
+    transform: scaleY(0.08);
     transition: opacity 0.3s;
   }
   .bars.still i {
-    animation-play-state: paused;
     opacity: 0.45;
-  }
-  @keyframes beat {
-    0% {
-      transform: scaleY(0.18);
-    }
-    35% {
-      transform: scaleY(0.75);
-    }
-    60% {
-      transform: scaleY(0.4);
-    }
-    100% {
-      transform: scaleY(1);
-    }
   }
   @media (prefers-reduced-motion: reduce) {
     .bars i {
-      animation: none;
+      transform: scaleY(0.08) !important;
     }
   }
 </style>

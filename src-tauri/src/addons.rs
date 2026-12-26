@@ -93,6 +93,14 @@ struct Title {
     episode: Option<Episode>,
 }
 
+impl Title {
+    /// Whether another link is of the same episode or film.
+    fn is(&self, other: &Title) -> bool {
+        let video = |t: &Title| t.episode.as_ref().map(|e| (e.kind.clone(), e.video.clone()));
+        self.title == other.title || (self.episode.is_some() && video(self) == video(other))
+    }
+}
+
 /// Which episode a link is, and what it was picked as, to find the next one like it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Episode {
@@ -195,6 +203,17 @@ impl Addons {
         }
         let link = hashed(url);
         self.state().titles.iter().find(|t| t.link == link).cloned()
+    }
+
+    /// Which of `others` are links to what `url` is a link to.
+    pub fn same(&self, url: &str, others: &[String]) -> Vec<String> {
+        let Some(this) = self.played(url) else { return Vec::new() };
+        let state = self.state();
+        let is_same = |other: &&String| {
+            let link = hashed(other);
+            *other != url && state.titles.iter().any(|t| t.link == link && t.is(&this))
+        };
+        others.iter().filter(is_same).cloned().collect()
     }
 
     fn remember(&self, url: &str, title: &str, art: &str, episode: Option<Episode>) {
@@ -1146,6 +1165,15 @@ mod tests {
         let again = Addons::new(&dir);
         assert_eq!(again.title("https://example.org/a").as_deref(), Some("Show S01E01"));
         assert!(again.views()[0].enabled && again.views()[0].stale);
+
+        // Links to the same episode are one, whatever they're called.
+        let episode = |video: &str| Some(Episode { kind: "series".into(), series: "tt1".into(), video: video.into(), addon: String::new(), group: String::new(), name: String::new() });
+        for (link, title, video) in [("b", "Show S01E01", "tt1:1:1"), ("c", "Show S01E01 · Pilot", "tt1:1:1"), ("d", "Show S01E02", "tt1:1:2")] {
+            again.remember(&format!("https://example.org/{link}"), title, "", episode(video));
+        }
+        let others = ["a", "b", "c", "d", "unknown"].map(|x| format!("https://example.org/{x}"));
+        let same = |x: &str| again.same(&format!("https://example.org/{x}"), &others).iter().map(|u| u[20..].to_string()).collect::<Vec<_>>();
+        assert_eq!((same("b"), same("c"), same("d"), same("unknown")), (vec!["a".into(), "c".into()], vec!["b".into()], vec![], vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
