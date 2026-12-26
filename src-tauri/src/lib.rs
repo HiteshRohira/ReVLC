@@ -3800,6 +3800,18 @@ async fn library_list(player: Player) -> Result<LibraryList, String> {
     off_shared(player, Shared::library_list).await
 }
 
+/// The library as it was last listed, to show until a scan has gone through
+/// the folders; null when it was for other folders.
+#[tauri::command]
+async fn library_last(player: Player) -> Result<tauri::ipc::Response, String> {
+    off_shared(player, |core| {
+        let folders = core.library().folders.clone();
+        let last = core.thumbs_dir.parent().and_then(|dir| last_library(dir, &folders));
+        tauri::ipc::Response::new(last.unwrap_or_else(|| "null".into()))
+    })
+    .await
+}
+
 /// Lists the library from a fresh scan, picking up new files.
 #[tauri::command]
 async fn library_rescan(player: Player) -> Result<LibraryList, String> {
@@ -5224,16 +5236,28 @@ struct BootData {
 /// when there's no library, the folders have changed since, or it's too big
 /// to inline.
 fn boot_library(cache_dir: &Path, folders: &[String]) -> Option<serde_json::Value> {
+    if std::fs::metadata(cache_dir.join(LIBRARY_LIST_CACHE)).ok()?.len() > BOOT_LIBRARY_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_str(&last_library(cache_dir, folders)?).ok()
+}
+
+/// The saved library listing (a [`LibraryList`] as JSON) if it was made for
+/// these folders, whatever its size.
+fn last_library(cache_dir: &Path, folders: &[String]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Saved {
+        folders: Vec<String>,
+        #[serde(rename = "items")]
+        _items: Vec<serde::de::IgnoredAny>,
+        #[serde(rename = "music")]
+        _music: Vec<serde::de::IgnoredAny>,
+    }
     if folders.is_empty() {
         return None;
     }
-    let path = cache_dir.join(LIBRARY_LIST_CACHE);
-    if std::fs::metadata(&path).ok()?.len() > BOOT_LIBRARY_MAX_BYTES {
-        return None;
-    }
-    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-    let saved: Vec<String> = serde_json::from_value(list.get("folders")?.clone()).ok()?;
-    (saved == folders && list.get("items")?.is_array() && list.get("music")?.is_array()).then_some(list)
+    let json = std::fs::read_to_string(cache_dir.join(LIBRARY_LIST_CACHE)).ok()?;
+    (serde_json::from_str::<Saved>(&json).ok()?.folders == folders).then_some(json)
 }
 
 /// Background startup preload either still running or already joined (e.g. when
@@ -6475,6 +6499,7 @@ pub fn run() {
             shortcut_recording::shortcut_recording,
             app_menu_item,
             library_list,
+            library_last,
             library_rescan,
             library_add,
             library_remove,
@@ -7826,6 +7851,13 @@ mod tests {
         assert_eq!(boot_library(&cache_dir, &folders), None);
         std::fs::write(&path, vec![b' '; BOOT_LIBRARY_MAX_BYTES as usize + 1]).unwrap();
         assert_eq!(boot_library(&cache_dir, &folders), None);
+        assert_eq!(last_library(&cache_dir, &folders), None);
+        // An oversized listing is still there to ask for.
+        let big = format!("{}{}", serde_json::to_string(&listed).unwrap(), " ".repeat(BOOT_LIBRARY_MAX_BYTES as usize));
+        std::fs::write(&path, &big).unwrap();
+        assert_eq!(boot_library(&cache_dir, &folders), None);
+        assert_eq!(last_library(&cache_dir, &folders), Some(big));
+        assert_eq!(last_library(&cache_dir, &[]), None);
         // The next listing writes it again.
         shared.library_list();
         assert_eq!(boot_library(&cache_dir, &folders), Some(listed));

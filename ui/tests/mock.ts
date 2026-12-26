@@ -85,6 +85,8 @@ const advancedOptions = [
 let advanced = { values: {} as Json, suspended: false, restart: false, reopen: false };
 /** What's remembered for the video playing. */
 let kept: Json = { available: playing, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null };
+/** A library too big for the boot data, whose scan lands late. */
+const lateScan = localStorage.getItem("mock.lateScan") === "1";
 const history = [
   { uri: VIDEO, title: "Big Buck Bunny.mp4", position: 120_000, length: 596_000, updated: 1_790_000_000, finished: false, thumb: null },
 ];
@@ -256,6 +258,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     const i = history.findIndex((h) => h.uri === a.uri);
     if (i >= 0) history.splice(i, 1);
   },
+  library_last: () => (lateScan ? library : null),
   library_list: () => library,
   library_rescan: () => library,
   library_add: () => library,
@@ -518,6 +521,8 @@ window.__mock = {
   },
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };
+
+if (lateScan) delays.library_list = [1500];
 
 // `boot=1`: the app's boot data carries the library as the last launch listed
 // it, and this launch's scan lands late.
