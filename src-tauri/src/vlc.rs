@@ -2630,6 +2630,9 @@ struct Grab {
 #[cfg(any(target_os = "linux", test))]
 struct GtkFrame {
     buf: FrameBuf,
+    /// The picture handed over last, once there's been one.
+    shown: FrameBuf,
+    fresh: bool,
     width: u32,
     height: u32,
     stride: u32,
@@ -2736,8 +2739,9 @@ unsafe extern "C" fn gtk_format(
         let visible = output.visible.map(|v| v.get()).unwrap_or_default();
         let (w, h) = gtk_frame_size((*width, *height), &visible);
         let stride = (w * 4 + 31) & !31;
-        let Some(buf) = FrameBuf::new(stride as usize * h as usize) else { return 0 };
-        *output.frame.get() = Some(GtkFrame { buf, width: w, height: h, stride });
+        let len = stride as usize * h as usize;
+        let (Some(buf), Some(shown)) = (FrameBuf::new(len), FrameBuf::new(len)) else { return 0 };
+        *output.frame.get() = Some(GtkFrame { buf, shown, fresh: true, width: w, height: h, stride });
         std::ptr::copy_nonoverlapping(b"RV32".as_ptr().cast(), chroma, 4);
         (*width, *height, *pitches, *lines) = (w, h, stride, h);
         1
@@ -2757,13 +2761,21 @@ unsafe extern "C" fn gtk_lock(opaque: *mut c_void, planes: *mut *mut c_void) -> 
 unsafe extern "C" fn gtk_display(opaque: *mut c_void, _picture: *mut c_void) {
     unsafe {
         let output = &*(opaque as *const GtkOutput);
-        if let Some(frame) = &*output.frame.get() {
+        if let Some(frame) = &mut *output.frame.get() {
+            // libVLC shows the picture again every 80 ms while it's paused or
+            // still. GTK has it already, and would draw the whole window again.
+            if !frame.fresh && frame.buf.as_slice() == frame.shown.as_slice() {
+                return;
+            }
             *output.frames.lock().unwrap_or_else(|e| e.into_inner()) = Some(PresentedFrame {
                 pixels: frame.buf.as_slice().to_vec(),
                 width: frame.width as i32,
                 height: frame.height as i32,
                 stride: frame.stride as i32,
             });
+            frame.fresh = false;
+            // The next picture is written over the older one.
+            std::mem::swap(&mut frame.buf, &mut frame.shown);
         }
     }
 }
