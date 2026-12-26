@@ -2946,6 +2946,17 @@ struct ScrubJob {
     exact: bool,
 }
 
+/// Moves the jobs for slots `from..=to` to the front, the middle first.
+fn scrub_first(queue: &Mutex<VecDeque<ScrubJob>>, from: i64, to: i64) {
+    let (from, to) = (from.min(to), from.max(to));
+    let mid = (from + to) / 2;
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut wanted, rest): (Vec<ScrubJob>, Vec<ScrubJob>) = queue.drain(..).partition(|j| (from..=to).contains(&j.k));
+    wanted.sort_by_key(|j| (j.k - mid).abs());
+    queue.extend(wanted);
+    queue.extend(rest);
+}
+
 impl Session {
     /// What previews are made from, if they can be. See [`ScrubSource`].
     fn scrub_source(&self) -> Option<ScrubSource> {
@@ -3258,6 +3269,11 @@ impl Session {
             .filter(|k| !have.contains(k))
             .map(|k| ScrubJob { at: scrub::time_at(grid.length, grid.step, k), k, exact: false })
             .collect();
+        // Pointed at before this queue was there: that spot goes first.
+        let asked = self.scrub_priority.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.asked());
+        if let Some((from, to)) = asked {
+            scrub_first(&grid.queue, from, to);
+        }
         let plan = Arc::new(scrub::Plan::new());
         let mut workers = Vec::with_capacity(WORKERS);
         for worker_id in 0..WORKERS {
@@ -3333,15 +3349,8 @@ impl Session {
         }
 
         let (from, to) = (from.min(to), from.max(to));
-        let mid = (from + to) / 2;
         let queue = Arc::clone(&self.scrub_jobs.lock().unwrap_or_else(|e| e.into_inner()));
-        {
-            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut wanted, rest): (Vec<ScrubJob>, Vec<ScrubJob>) = queue.drain(..).partition(|j| (from..=to).contains(&j.k));
-            wanted.sort_by_key(|j| (j.k - mid).abs());
-            queue.extend(wanted);
-            queue.extend(rest);
-        }
+        scrub_first(&queue, from, to);
 
         // Immediate hover priority during an active FFmpeg fallback pass.
         let active = self.scrub_active.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -7746,6 +7755,29 @@ mod tests {
         assert!(order[..5].iter().all(|k| (10..=14).contains(k)));
         // Warm-session PriorityQueue is also reordered middle-first.
         assert_eq!(priority.pop_next(), Some(12));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spot_pointed_at_before_the_fallback_starts_goes_first() {
+        let (core, mock, _ui, dir) = test_core("scrub-asked");
+        let (run, cancel) = core.scrub_cancel_locked();
+        *core.scrub_priority.lock().unwrap() = Some(preview::PriorityQueue::new(200));
+        core.scrub_focus(136, 138);
+        let grid = ScrubGrid {
+            run,
+            uri: Arc::new("/media/a.avi".into()),
+            length: 400_000,
+            track: 0,
+            libvlc: true,
+            step: 2_000,
+            count: 200,
+            queue: Arc::default(),
+        };
+        core.scrub_fill(grid, &HashSet::new(), cancel);
+        // Four workers take jobs at once, so its place among the first is theirs to say.
+        let calls = mock.thumbnail_calls.lock().unwrap();
+        assert!(calls.iter().take(4).any(|(_, at, ..)| *at == 274_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

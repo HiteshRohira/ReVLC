@@ -214,6 +214,8 @@ struct QueueInner {
     background: VecDeque<i64>,
     done: HashSet<i64>,
     count: i64,
+    /// The slots last asked for, for a fallback that starts later.
+    asked: Option<(i64, i64)>,
 }
 
 impl PriorityQueue {
@@ -226,6 +228,7 @@ impl PriorityQueue {
                 background,
                 done: HashSet::new(),
                 count: capped,
+                asked: None,
             }),
             wake: Condvar::new(),
             cancelled: AtomicBool::new(false),
@@ -254,6 +257,7 @@ impl PriorityQueue {
         if inner.count <= 0 {
             return;
         }
+        inner.asked = Some((from, to));
         let lo = from.min(to).clamp(0, inner.count - 1);
         let hi = from.max(to).clamp(0, inner.count - 1);
         let mid = (lo + hi) / 2;
@@ -265,6 +269,10 @@ impl PriorityQueue {
         inner.focus.clear();
         inner.focus.extend(slots);
         self.wake.notify_all();
+    }
+
+    pub fn asked(&self) -> Option<(i64, i64)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).asked
     }
 
     /// Pops the next slot to decode (always preferring hovered focus slots over
