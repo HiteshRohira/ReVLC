@@ -15,7 +15,7 @@ use libloading::Library;
 #[cfg(any(target_os = "linux", test))]
 use crate::engine::PresentedFrame;
 use crate::engine::{
-    BrowseEntry, Chapter, Engine, EngineEvent, EqualizerInfo, EventKind, Found, LoadError, MediaInfo, MediaMeta,
+    BrowseEntry, Chapter, Engine, EngineEvent, EqualizerInfo, EventKind, Found, Hold, LoadError, MediaInfo, MediaMeta,
     Navigate, Recording, State, Stats, StreamInfo, SubitemExpansion, Title, Track, TrackInfo, Tracks,
 };
 use crate::effects::{AUDIO_FILTERS, Effects, Logo, Marquee, StereoMode, VIDEO_FILTERS};
@@ -642,6 +642,8 @@ pub struct VlcEngine {
     /// because `libvlc_media_player_set_media(mp, NULL)` resets libVLC's
     /// reported state from `Stopped` back to `NothingSpecial` (`Idle`).
     stopped: AtomicBool,
+    /// Held for writing while libVLC closes what was open (see [`Engine::hold`]).
+    closing: std::sync::RwLock<()>,
     visual: vlc_visual::Visual,
 }
 
@@ -796,6 +798,7 @@ impl VlcEngine {
                 #[cfg(any(target_os = "linux", test))]
                 gtk_output: AtomicPtr::new(std::ptr::null_mut()),
                 stopped: AtomicBool::new(false),
+                closing: Default::default(),
                 visual: Default::default(),
             })
         }
@@ -1249,7 +1252,10 @@ impl VlcEngine {
             }
             self.free_visual_window(visual);
             self.refresh_chains();
-            (self.api.libvlc_media_player_set_media)(self.mp, media);
+            {
+                let _closing = self.closing();
+                (self.api.libvlc_media_player_set_media)(self.mp, media);
+            }
             self.reset_visualisation(visual);
             self.stopped.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1339,10 +1345,16 @@ impl VlcEngine {
         unsafe { (self.api.libvlc_media_player_set_pause)(self.mp, pause as c_int) }
     }
 
+    /// Held while libVLC closes what's open.
+    fn closing(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.closing.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.visual.switching.store(false, Ordering::Release);
         unsafe {
+            let _closing = self.closing();
             (self.api.libvlc_media_player_stop)(self.mp);
             // Release the stopped player's reference to the last media object immediately.
             (self.api.libvlc_media_player_set_media)(self.mp, std::ptr::null_mut());
@@ -3112,6 +3124,10 @@ impl Engine for VlcEngine {
 
     fn stop(&self) {
         VlcEngine::stop(self)
+    }
+
+    fn hold(&self) -> Option<Hold<'_>> {
+        self.closing.try_read().ok().map(|held| Hold(Some(held)))
     }
 
     fn set_pause(&self, pause: bool) {
