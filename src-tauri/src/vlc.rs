@@ -415,6 +415,8 @@ struct CoreApi {
     var_add_callback: unsafe extern "C" fn(*mut c_void, *const c_char, VarCallback, *mut c_void),
     /// vlc_list_children and vlc_list_release.
     list_children: unsafe extern "C" fn(*mut c_void) -> *mut VlcList,
+    /// var_TriggerCallback.
+    var_trigger: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
     list_release: unsafe extern "C" fn(*mut VlcList),
     /// Finds a plugin's module by name; null without it.
     module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
@@ -914,6 +916,7 @@ impl Instance {
                 var_set: *core_lib.get(b"var_SetChecked\0").map_err(missing)?,
                 var_get: *core_lib.get(b"var_GetChecked\0").map_err(missing)?,
                 var_add_callback: *core_lib.get(b"var_AddCallback\0").map_err(missing)?,
+                var_trigger: core_lib.get(b"var_TriggerCallback\0").ok().map(|f| *f),
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
                 module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
@@ -1606,6 +1609,26 @@ impl VlcEngine {
             0 => Ok(()),
             _ => Err("could not take a snapshot".into()),
         }
+    }
+
+    /// Saves the current frame in the folder `dir` uncompressed, under the
+    /// name a snapshot would get. libVLC's own call always writes a PNG,
+    /// which takes one core most of the time a snapshot takes.
+    pub fn snapshot_raw(&self, dir: &Path) {
+        let Some(trigger) = self.core.var_trigger else { return };
+        let dir = cstr(&dir.to_string_lossy());
+        let taken = std::cell::Cell::new(false);
+        self.each_child("video output", |vout| {
+            if taken.replace(true) {
+                return;
+            }
+            // What libvlc_video_take_snapshot does, with another format.
+            self.set_var(vout, "snapshot-width", &Var::Int(0));
+            self.set_var(vout, "snapshot-height", &Var::Int(0));
+            self.set_var(vout, "snapshot-path", &Var::Str(&dir));
+            self.set_var(vout, "snapshot-format", &Var::Str(c"ppm"));
+            unsafe { trigger(vout, c"video-snapshot".as_ptr()) };
+        });
     }
 
     /// Chapters of the current title (empty when the media has none).
@@ -3406,6 +3429,10 @@ impl Engine for VlcEngine {
 
     fn snapshot(&self, path: &Path, width: u32) -> Result<(), String> {
         VlcEngine::snapshot(self, path, width)
+    }
+
+    fn snapshot_raw(&self, dir: &Path) {
+        VlcEngine::snapshot_raw(self, dir)
     }
 
     fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {

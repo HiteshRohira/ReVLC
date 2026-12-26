@@ -41,7 +41,13 @@ unsafe extern "C" fn on_message(data: *mut c_void, level: c_int, context: *const
         let (mut module, mut object) = (std::ptr::null(), std::ptr::null());
         (about.context)(context, &mut module, std::ptr::null_mut(), std::ptr::null_mut());
         (about.object)(context, &mut object, std::ptr::null_mut(), std::ptr::null_mut());
-        messages::push(level, format!("{} {}", text(module), text(object)), format_message(format, args));
+        let message = format_message(format, args);
+        // libVLC says these two of its own defaults for every picture it
+        // encodes, such as a snapshot, though nothing is wrong.
+        if matches!(message.as_str(), "Unknown option \"border_mask\"" | "Unknown option \"noise_reduction\"") {
+            return;
+        }
+        messages::push(level, format!("{} {}", text(module), text(object)), message);
     }
 }
 
