@@ -438,7 +438,10 @@ fn vlc_it_equalizer_presets_change_the_level() {
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
 fn vlc_it_tracks_chapters_and_subtitles() {
     let srt = work().join("line.srt");
-    std::fs::write(&srt, "1\n00:00:00,000 --> 00:01:00,000\nSUBTITLE\n").unwrap();
+    // More lines before the current one than libVLC takes at once, and one
+    // after it: libVLC is done with a file once it has read the last.
+    let old: String = (0..200).map(|i| format!("{}\n00:00:00,{i:03} --> 00:00:00,{:03}\nold\n\n", i + 1, i + 1)).collect();
+    std::fs::write(&srt, old + "201\n00:00:05,000 --> 00:01:00,000\nSUBTITLE\n\n202\n00:01:00,000 --> 00:02:00,000\nlater\n").unwrap();
     let meta = work().join("chapters.txt");
     std::fs::write(&meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=10000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=10000\nEND=20000\ntitle=Two\n").unwrap();
     let file = media("tracks.mkv", &[
@@ -450,6 +453,7 @@ fn vlc_it_tracks_chapters_and_subtitles() {
     let vlc = load(&["--aout=dummy"]);
     let frames: Frames = Arc::default();
     vlc.set_gtk_surface(frames.clone());
+    vlc.subscribe(std::sync::mpsc::channel().0);
     play(&vlc, &file);
     wait("tracks", 5, || (vlc.audio_tracks().len() >= 2).then_some(()));
     let audio: Vec<i32> = vlc.audio_tracks().iter().map(|t| t.id).filter(|&id| id >= 0).collect();
@@ -461,17 +465,25 @@ fn vlc_it_tracks_chapters_and_subtitles() {
     assert_eq!(chapters.iter().map(|c| c.name.trim()).collect::<Vec<_>>(), ["One", "Two"]);
     vlc.set_chapter(1);
     wait("chapter two", 5, || (vlc.time() >= 9_500).then_some(()));
-    // An external subtitle, selected and drawn into the frame.
+    // An external subtitle, selected and drawn into the frame in the middle of its line.
+    vlc.set_time(10_000);
+    wait("the middle of the line", 5, || (vlc.time() > 10_300).then_some(()));
     // As ReVLC does: libVLC takes subtitles by URI, not path.
     vlc.add_subtitle(&crate::playlist_file::file_uri(srt.to_str().unwrap()), true).unwrap();
     wait("the subtitle track", 5, || (vlc.subtitle_track() >= 0).then_some(()));
-    let white = wait("subtitle text in the frame", 10, || {
+    let text = || wait("subtitle text in the frame", 10, || {
         let (px, w, h) = frame(&frames, Duration::from_millis(200));
         let n = (h * 2 / 3..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px[(y * w + x) as usize].iter().all(|&c| c > 180)).count();
         // The background (dark blue) has none; small text has a few dozen.
         (n > 15).then_some(n)
     });
-    assert!(white > 15);
+    text();
+    // Off, and on again in the middle of its line.
+    let track = vlc.subtitle_track();
+    vlc.set_subtitle_track(-1);
+    std::thread::sleep(Duration::from_millis(500));
+    vlc.set_subtitle_track(track);
+    text();
 }
 
 #[test]

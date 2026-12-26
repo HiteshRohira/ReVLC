@@ -422,6 +422,8 @@ struct CoreApi {
     /// var_TriggerCallback.
     var_trigger: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
     list_release: unsafe extern "C" fn(*mut VlcList),
+    /// demux_vaControl and vlc_object_get_name, which the caller frees.
+    reread: Option<(DemuxControl, unsafe extern "C" fn(*mut c_void) -> *mut c_char)>,
     /// Finds a plugin's module by name; null without it.
     module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     /// For the list of every option, if this libVLC can give it.
@@ -674,6 +676,8 @@ impl std::ops::Deref for VlcEngine {
 /// the thread reading them, while the callback may still run until the
 /// player is released.
 struct Subscription {
+    instance: Arc<Instance>,
+    mp: *mut Player,
     tx: Mutex<Option<Sender<EngineEvent>>>,
     buffering: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
@@ -930,6 +934,7 @@ impl Instance {
                 var_trigger: core_lib.get(b"var_TriggerCallback\0").ok().map(|f| *f),
                 list_children: *core_lib.get(b"vlc_list_children\0").map_err(missing)?,
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
+                reread: core_lib.get(b"demux_vaControl\0").ok().zip(core_lib.get(b"vlc_object_get_name\0").ok()).map(|(c, n)| (*c, *n)),
                 module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
                 options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
@@ -1138,6 +1143,12 @@ impl VlcEngine {
                 if ty == event::BUFFERING {
                     sub.buffering.store((*(union as *const c_float)).to_bits(), Ordering::Relaxed);
                 }
+                if ty == event::ES_SELECTED
+                    && let [2, id] = *(union as *const [c_int; 2])
+                    && id >= 0
+                {
+                    sub.instance.reread_subtitle_files(sub.mp, id);
+                }
                 if let Some(tx) = sub.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     let _ = tx.send(EngineEvent {
                         kind,
@@ -1154,6 +1165,8 @@ impl VlcEngine {
             }
         }
         let sub = Box::into_raw(Box::new(Subscription {
+            instance: self.instance.clone(),
+            mp: self.mp,
             tx: Mutex::new(Some(tx)),
             buffering: self.buffering.clone(),
             generation: self.generation.clone(),
@@ -2411,7 +2424,7 @@ impl Vlc {
 /// are its children, so filters are set the way libVLC sets its own
 /// (adjust, logo, equaliser): as variables on the player, which new outputs
 /// inherit, and on the outputs that exist, which apply them at once.
-impl Vlc {
+impl Instance {
     /// Sets an object variable, creating it if the object doesn't have it.
     fn set_var(&self, obj: *mut c_void, name: &str, value: &Var) {
         let n = cstr(name);
@@ -2431,12 +2444,6 @@ impl Vlc {
         }
     }
 
-    /// Calls `f` with each of the player's child objects of `kind`
-    /// ("audio output", "video output" or "input"), held for the call.
-    fn each_child(&self, kind: &str, f: impl Fn(*mut c_void)) {
-        self.each_child_of(self.mp, kind, f);
-    }
-
     fn each_child_of(&self, parent: *mut c_void, kind: &str, f: impl Fn(*mut c_void)) {
         unsafe {
             let list = (self.core.list_children)(parent);
@@ -2453,6 +2460,61 @@ impl Vlc {
             }
             (self.core.list_release)(list);
         }
+    }
+
+    /// Shows the line being spoken when subtitle track `id` is turned on or a
+    /// file is added, by having the subtitle files read again from seven
+    /// seconds back (lines are rarely up for longer). Only they go back: the
+    /// picture and sound play on. libVLC itself sends a track just what comes
+    /// next, and a new file from its start: too many lines at once, so it
+    /// drops the current one. A track inside the video can't be read again
+    /// by itself, so its next line is the first to show. While paused
+    /// nothing is read: the line shows once playback goes on.
+    ///
+    /// Only for the thread that reads them, which is the one to report the choice.
+    fn reread_subtitle_files(&self, mp: *mut Player, id: c_int) {
+        let Some((control, name)) = self.core.reread else { return };
+        self.each_child_of(mp, "input", |input| {
+            let mut now = 0;
+            unsafe { (self.core.var_get)(input, c"time".as_ptr(), VAR_INTEGER, &mut now) };
+            if now <= 0 {
+                return;
+            }
+            let reread = |demux| unsafe {
+                let kind = name(demux);
+                if kind.is_null() {
+                    // Chosen by its language while still being opened: again once it's open.
+                    self.set_var(input, "spu-es", &Var::Int(-1));
+                    self.set_var(input, "spu-es", &Var::Int(id as i64));
+                } else if matches!(CStr::from_ptr(kind).to_bytes(), b"subtitle" | b"webvtt" | b"ttml") {
+                    set_demux_time(control, demux, (now - 7_000_000).max(0));
+                }
+                (self.api.libvlc_free)(kind.cast());
+            };
+            self.each_child_of(input, "input source", |source| self.each_child_of(source, "demux", reread));
+        });
+    }
+}
+
+type DemuxControl = unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int;
+
+/// demux_vaControl(demux, DEMUX_SET_TIME, time in µs, precisely). Rust can't
+/// make a va_list, so this is one as each platform's calling convention has
+/// it: a pointer to the arguments, or a struct that says they're all on the stack.
+unsafe fn set_demux_time(control: DemuxControl, demux: *mut c_void, time: i64) {
+    const SET_TIME: c_int = 0x304;
+    let args = [time, 1];
+    let at = args.as_ptr() as u64;
+    let list: [u64; 4] = if cfg!(target_arch = "x86_64") { [48 | 176 << 32, at, 0, 0] } else { [at, 0, 0, 0] };
+    let plain = cfg!(any(windows, all(target_vendor = "apple", target_arch = "aarch64")));
+    unsafe { control(demux, SET_TIME, if plain { args.as_ptr().cast() } else { list.as_ptr().cast() }) };
+}
+
+impl Vlc {
+    /// Calls `f` with each of the player's child objects of `kind`
+    /// ("audio output", "video output" or "input"), held for the call.
+    fn each_child(&self, kind: &str, f: impl Fn(*mut c_void)) {
+        self.each_child_of(self.mp, kind, f);
     }
 
     /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
