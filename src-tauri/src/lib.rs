@@ -487,10 +487,26 @@ fn in_history(uri: &str) -> bool {
     !is_capture(uri) && !has_password
 }
 
+/// Whether `uri` names a video or audio file, here or on the web. Not an HLS
+/// or DASH playlist: libVLC takes four times as long to start those part-way
+/// as to seek in them.
+fn is_one_file(uri: &str) -> bool {
+    let path = if uri.contains("://") { uri.split(['?', '#']).next().unwrap_or(uri) } else { uri };
+    let path = Path::new(path);
+    library::is_media(path)
+}
+
+/// Whether a libVLC option counts from where a video starts, so starting it
+/// part-way would change what it does.
+fn from_the_start(option: &str) -> bool {
+    [":stop-time=", ":run-time=", ":input-repeat="].iter().any(|o| option.starts_with(o))
+}
+
 #[derive(Clone, Copy)]
 enum PendingSeek {
-    /// Jump there, optionally with a "Resuming from…" message.
-    Seek { ms: i64, announce: bool },
+    /// Jump there, optionally with a "Resuming from…" message, unless it was
+    /// opened there.
+    Seek { ms: i64, announce: bool, opened_there: bool },
     /// Offer to resume (the "Ask" setting).
     Ask(i64),
 }
@@ -872,7 +888,7 @@ impl Session {
                 return;
             }
             *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PendingSeek::Seek { ms: self.engine.time(), announce: false });
+                Some(PendingSeek::Seek { ms: self.engine.time(), announce: false, opened_there: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
             advanced::opened(&self.label);
@@ -1034,6 +1050,14 @@ impl Session {
             } else {
                 user_options.push(":no-sub-autodetect-file".into());
                 add.splice(0..0, found.iter().map(|(_, f)| (file_uri(&f.to_string_lossy()), beside::same(f, &shown))));
+            }
+        }
+        // libVLC goes there itself before it plays anything, rather than
+        // starting from 0 and seeking once that has loaded.
+        if let Some(PendingSeek::Seek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
+            *opened_there = is_one_file(&item.uri) && !item.options.iter().chain(&user_options).any(|o| from_the_start(o));
+            if *opened_there {
+                user_options.push(format!(":start-time={}.{:03}", *ms / 1000, *ms % 1000));
             }
         }
         self.engine.open(&item.uri, &item.options, item.trusted, &user_options)?;
@@ -1454,7 +1478,7 @@ impl Session {
     fn set_resume(&self, uri: &str) {
         let point = self.history().resume_point(uri);
         let pending = match (self.settings().resume, point) {
-            (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true }),
+            (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true, opened_there: false }),
             (Resume::Ask, Some(ms)) => Some(PendingSeek::Ask(ms)),
             _ => None,
         };
@@ -2758,8 +2782,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
             match core.resume.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some(PendingSeek::Seek { ms, announce }) => {
-                    core.engine.set_time(ms);
+                Some(PendingSeek::Seek { ms, announce, opened_there }) => {
+                    if !opened_there {
+                        core.engine.set_time(ms);
+                    }
                     if announce {
                         core.notice("osd", format!("Resuming from {}", format_time(ms)));
                     }
@@ -7118,6 +7144,29 @@ mod tests {
     }
 
     #[test]
+    fn a_video_left_part_way_opens_there() {
+        let (shared, _, _, dir) = test_shared("open-there");
+        shared.settings().resume = Resume::Always;
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
+        let opened_at = |uri: &str, own: &str| {
+            session.stop();
+            shared.history().touch(uri, "Film");
+            shared.history().update(uri, 65_250, 600_000);
+            let item = Item { user_options: Some(own.to_string()).filter(|o| !o.is_empty()).into_iter().collect(), ..Item::new(uri) };
+            session.play_instead(vec![item], None).unwrap();
+            let there = matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 65_250, opened_there: true, .. }));
+            assert_eq!(there, mock.user_options.lock().unwrap().iter().any(|o| o == ":start-time=65.250"));
+            there
+        };
+        assert!(opened_at(&film, ""));
+        assert!(opened_at("https://example.com/film.mkv?token=1", ""));
+        // These start where they did, and are sought in once they play.
+        assert!(!opened_at("https://example.com/live/index.m3u8", ""));
+        assert!(!opened_at(&film, ":run-time=100"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn closing_the_last_window_saves_where_it_got_to() {
         let (shared, _, _, dir) = test_shared("close-last");
         let (session, mock, uri) = playing_window(&shared, &dir, "film.mp4", 52_000);
@@ -7719,9 +7768,11 @@ mod tests {
         core.add(vec![path_a.clone(), path_b.clone()], true).unwrap();
         assert_eq!(mock.opened_uris.lock().unwrap().as_slice(), [path_a.as_str()]);
 
-        // Playing event triggers pending resume seek.
+        // It opens at its resume point, so there's nothing to seek to once it plays.
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=42.000"]);
         mock.send_event(EventKind::Playing, 100.0, -1);
-        assert!(wait_until(Duration::from_secs(2), || mock.seeks.lock().unwrap().as_slice() == [42_000]));
+        assert!(wait_until(Duration::from_secs(2), || core.resume.lock().unwrap().is_none()));
+        assert!(mock.seeks.lock().unwrap().is_empty());
 
         // A-B loop jumps back to A when playback passes B.
         *core.ab_loop() = (Some(10_000), Some(20_000));
