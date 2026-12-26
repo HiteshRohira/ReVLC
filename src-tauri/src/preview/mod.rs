@@ -16,6 +16,8 @@ pub mod cache;
 pub mod scale;
 
 #[cfg(target_os = "macos")]
+mod av1_still;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
