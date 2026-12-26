@@ -369,6 +369,9 @@ struct LibraryScan {
     at: Instant,
     found: library::Scan,
     images: meta::Images,
+    /// What `found` was made from, so adding or removing a folder doesn't
+    /// mean going through the others again.
+    files: library::FolderFiles,
 }
 
 /// How long a library scan is reused. Refreshes come every couple of
@@ -1821,16 +1824,21 @@ impl Shared {
                 Some(c) => (c.found.clone(), std::mem::take(&mut c.images), c.at, false),
                 None => {
                     let sp_walk = perf::Span::start("library_scan_folders");
-                    let found = library::scan_folders(&folders);
+                    // With other folders than last time, only the new ones are
+                    // gone through, and the listing is as old as its oldest part.
+                    let last = cache.take().filter(|c| c.folders != folders && c.folders.iter().any(|f| folders.contains(f)));
+                    let (last_at, images, mut files) = last.map(|c| (Some(c.at), c.images, c.files)).unwrap_or_default();
+                    let found = library::scan_folders(&folders, &mut files);
                     sp_walk.end_with(serde_json::json!({ "videos": found.videos.len(), "music": found.music.len(), "folders": folders.len() }));
-                    let at = Instant::now();
+                    let at = last_at.unwrap_or_else(Instant::now);
                     *cache = Some(LibraryScan {
                         folders: folders.clone(),
                         at,
                         found: found.clone(),
                         images: meta::Images::default(),
+                        files,
                     });
-                    (found, meta::Images::default(), at, true)
+                    (found, images, at, true)
                 }
             }
         };
@@ -7760,6 +7768,33 @@ mod tests {
         // After cancel, previously cached frame immediately returns 404.
         core.scrub_cancel();
         assert_eq!(scrub_protocol_response(Some(&core.scrub_cache), &format!("/{nonce}-{run2}/3.jpg")).status(), 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_or_removing_a_folder_goes_through_no_other() {
+        let (shared, _mock, _ui, dir) = test_shared("library-folders");
+        let folder = |name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("poster.jpg"), b"x").unwrap();
+            std::fs::write(dir.join(name).join("1.mkv"), b"x").unwrap();
+            dir.join(name).to_string_lossy().into_owned()
+        };
+        let (a, b, inner) = (folder("a"), folder("b"), folder("a/inner"));
+        let listed = || shared.library_list().items.iter().map(|i| (Path::new(&i.uri).strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), i.root.clone())).collect::<Vec<_>>();
+        let item = |uri: &str, root: &String| (uri.to_string(), root.clone());
+        shared.library().add(&a).unwrap();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &a)]);
+        // Shows up with the next scan of `a`, which these aren't.
+        std::fs::write(dir.join("a/2.mkv"), b"x").unwrap();
+        shared.library().add(&b).unwrap();
+        shared.library().add(&inner).unwrap();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &inner), item("b/1.mkv", &b)]);
+        shared.library().remove(&inner).unwrap();
+        shared.library().remove(&b).unwrap();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &a)]);
+        shared.rescan_library();
+        assert_eq!(listed(), [item("a/1.mkv", &a), item("a/2.mkv", &a), item("a/inner/1.mkv", &a)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
