@@ -222,11 +222,12 @@ function setState(patch: Json) {
 }
 
 const handlers: Record<string, (args: Json) => unknown> = {
+  playlist_snapshot: () => ({ rev: 20, ...playlist }),
   snapshot: () =>
     scenario === "engine-error"
       ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, kept, startFullscreen: false,
           engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [], resume: null } }
-      : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null,
+      : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null, playlistRev: 10,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
           titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
   settings_get: () => {

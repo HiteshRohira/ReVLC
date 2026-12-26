@@ -168,14 +168,13 @@ fn close_here(shared: &Shared, id: u64) {
         }
         let _transition = session.transition();
         if session.current_item().as_ref().is_some_and(its) {
-            session.stop_locked();
+            session.stop_locked(true);
         }
-        {
-            let mut queue = session.playlist();
+        session.change_playlist(|queue| {
             while let Some(i) = queue.items.iter().position(its) {
                 queue.remove(i);
             }
-        }
+        });
         session.emit_playlist();
     }
 }
