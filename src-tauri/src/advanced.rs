@@ -256,6 +256,9 @@ pub fn load_engine(
             started_well();
         });
     }
+    if let Ok(vlc) = &engine {
+        vlc.instance().warm_up(dir);
+    }
     engine
 }
 
