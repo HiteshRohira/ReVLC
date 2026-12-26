@@ -30,6 +30,9 @@ pub mod options;
 #[path = "vlc_log.rs"]
 mod log;
 
+#[path = "vlc_warm.rs"]
+mod warm;
+
 type Inst = c_void;
 type Player = c_void;
 type Media = c_void;
@@ -584,6 +587,10 @@ pub struct Instance {
     discoverers: Mutex<Vec<(String, usize)>>,
     /// The folder of projectM's presets, if there is one.
     presets: Option<CString>,
+    /// The plugins that come with ReVLC. `None` for the system's libVLC.
+    plugins: Option<PathBuf>,
+    /// A player has opened something, so `warm_up` is to stop.
+    opened: AtomicBool,
 }
 
 // libVLC's instance API is thread-safe.
@@ -1001,6 +1008,8 @@ impl Instance {
                 making_opening: Default::default(),
                 discoverers: Default::default(),
                 presets: vlc_visual::preset_dir(dir.map(PathBuf::as_path)),
+                plugins: dir.map(|d| d.join("plugins")),
+                opened: Default::default(),
             }))
         }
     }
@@ -1217,6 +1226,7 @@ impl VlcEngine {
     /// `user_options`, which the user gave, are always trusted, and come
     /// after the others, so they win.
     pub fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String> {
+        self.instance.opened.store(true, Ordering::Relaxed);
         self.buffering.store(0, Ordering::Relaxed);
         // Before the flag, so the last one's title isn't taken for this one's.
         let title = Arc::new(OnceLock::new());
