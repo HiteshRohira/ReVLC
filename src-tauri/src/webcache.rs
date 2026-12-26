@@ -389,7 +389,10 @@ impl Remote {
     }
 
     fn forget(&self) {
-        self.store().blocks.clear();
+        let mut store = self.store();
+        store.blocks.clear();
+        // What's still on its way for nobody would be kept once it's here.
+        store.drop_unneeded();
     }
 
     /// The file's size and type, which come with the start of its first block.
