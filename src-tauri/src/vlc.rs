@@ -226,6 +226,7 @@ api! {
     libvlc_audio_output_device_list_get: fn(*mut Inst, *const c_char) -> *mut AudioDevice;
     libvlc_audio_output_device_list_release: fn(*mut AudioDevice);
     libvlc_audio_output_device_set: fn(*mut Player, *const c_char, *const c_char);
+    libvlc_audio_output_device_get: fn(*mut Player) -> *mut c_char;
     libvlc_audio_get_track: fn(*mut Player) -> c_int;
     libvlc_audio_set_track: fn(*mut Player, c_int) -> c_int;
     libvlc_audio_get_delay: fn(*mut Player) -> i64;
@@ -646,6 +647,8 @@ pub struct VlcEngine {
     stopped: AtomicBool,
     /// Held for writing while libVLC closes what was open (see [`Engine::hold`]).
     closing: std::sync::RwLock<()>,
+    /// The chosen output device was missing when last looked for.
+    output_missing: AtomicBool,
     visual: vlc_visual::Visual,
 }
 
@@ -801,6 +804,7 @@ impl VlcEngine {
                 gtk_output: AtomicPtr::new(std::ptr::null_mut()),
                 stopped: AtomicBool::new(false),
                 closing: Default::default(),
+                output_missing: AtomicBool::new(false),
                 visual: Default::default(),
             })
         }
@@ -1055,6 +1059,32 @@ impl VlcEngine {
     pub fn set_audio_device(&self, id: &str) {
         let c = cstr(id);
         unsafe { (self.api.libvlc_audio_output_device_set)(self.mp, std::ptr::null(), c.as_ptr()) }
+    }
+
+    /// Whether playback has to be put on `id` again: it's on another
+    /// device, or `id` was gone and is back. Choosing the device in use
+    /// restarts it, which drops the second of sound prepared for it, except
+    /// with PulseAudio, where the user can also have moved the stream.
+    fn output_strayed(&self, id: &str) -> bool {
+        let was_missing = self.output_missing.load(Ordering::Acquire);
+        self.watch_output(id);
+        if cfg!(target_os = "linux") || (was_missing && !self.output_missing.load(Ordering::Acquire)) {
+            return true;
+        }
+        unsafe {
+            let current = (self.api.libvlc_audio_output_device_get)(self.mp);
+            if current.is_null() {
+                return true;
+            }
+            let same = CStr::from_ptr(current).to_bytes() == id.as_bytes();
+            (self.api.libvlc_free)(current.cast());
+            !same
+        }
+    }
+
+    fn watch_output(&self, id: &str) {
+        let there = self.audio_devices().iter().any(|(listed, _)| listed == id);
+        self.output_missing.store(!there, Ordering::Release);
     }
 
     /// Turns hardware decoding on or off, from the next video.
@@ -3447,9 +3477,16 @@ impl Engine for VlcEngine {
         VlcEngine::set_stereo_mode(self, mode.code())
     }
 
+    fn watch_output(&self, device: &str) {
+        VlcEngine::watch_output(self, device)
+    }
+
     fn on_playing(&self, settings: &Settings, effects: &Effects) {
         if !settings.audio_device.is_empty() {
-            self.set_audio_device(&self.audio_device_id(&settings.audio_device));
+            let id = self.audio_device_id(&settings.audio_device);
+            if self.output_strayed(&id) {
+                self.set_audio_device(&id);
+            }
         }
         // The audio output picks its own stereo mode for each stream.
         if effects.stereo != StereoMode::Stereo && self.stereo_mode() != effects.stereo.code() {
