@@ -96,6 +96,22 @@ pub fn wrap(uri: &str) -> Option<String> {
     local_address(uri, VIDEO_EXTS, false)
 }
 
+/// Fetches the start of a video on the web that may be opened soon, and its
+/// end, where many files keep their index: all libVLC reads to begin.
+pub fn prepare(uri: &str) {
+    let Some(server) = wrap(uri).and_then(|_| server()) else { return };
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri).cloned();
+    let Some(remote) = remote else { return };
+    let _ = thread::Builder::new().name("webcache-next".into()).spawn(move || {
+        if let Ok(info) = remote.info() {
+            let last = (info.len - 1) / BLOCK;
+            for index in [last, 1.min(last)] {
+                remote.piece(index, 0);
+            }
+        }
+    });
+}
+
 /// For an audio file on the web, a local address that sends libVLC straight
 /// to where `uri`'s redirects end. Nothing is fetched until libVLC asks.
 pub fn follow(uri: &str) -> Option<String> {
@@ -1251,6 +1267,24 @@ Host: attacker.example:{}
         assert!(head.starts_with("HTTP/1.1 404"), "{head}");
         let (head, _) = get(&local, Some("bytes=0-"));
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    }
+
+    #[test]
+    fn what_comes_next_is_fetched_before_it_opens() {
+        let url = serve_upstream(vec![5; BLOCK as usize * 4], true).replace("video.mp4", "next.mkv");
+        prepare(&url);
+        let kept = || {
+            let sources = server().unwrap().sources.lock().unwrap();
+            let store = sources.values().find(|s| s.url == url).unwrap().store.lock().unwrap();
+            [0, 1, 2, 3].map(|i| store.blocks.contains_key(&i))
+        };
+        for _ in 0..500 {
+            if kept() == [true, true, false, true] {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{:?}", kept());
     }
 
     #[test]

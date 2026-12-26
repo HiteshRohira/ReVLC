@@ -460,6 +460,22 @@ fn item_path(item: &Item) -> String {
     playlist_file::file_uri_path(&item.uri).unwrap_or_else(|| item.uri.clone())
 }
 
+/// Reads the start and end of a file, for the system to keep in its cache.
+fn read_ends(path: &Path) {
+    use std::io::{Read, Seek, SeekFrom};
+    const START: u64 = 4 * 1024 * 1024;
+    const END: u64 = 1024 * 1024;
+    if !path.is_file() {
+        return;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let _ = std::io::copy(&mut (&mut file).take(START), &mut std::io::sink());
+    if file.seek(SeekFrom::Start(len.saturating_sub(END).max(START))).is_ok() {
+        let _ = std::io::copy(&mut file, &mut std::io::sink());
+    }
+}
+
 /// Whether to remember `uri` in the history: not devices, and not URLs
 /// with a password in them (history is a plain file). An item says it for
 /// itself: [`Item::in_history`].
@@ -1676,6 +1692,23 @@ impl Session {
         self.play_index_locked(index, None)
     }
 
+    /// Reads what opening the next item takes ahead of time, so it starts at
+    /// once from a slow server or drive too. Not with shuffle, which only
+    /// picks it when it's time.
+    fn prepare_next(&self) {
+        let item = {
+            let playlist = self.playlist();
+            let next = playlist.next_index(true).filter(|i| !playlist.shuffle && Some(*i) != playlist.current);
+            next.and_then(|i| playlist.items.get(i)).cloned()
+        };
+        let Some(item) = item.filter(|i| i.stream.is_none() && !i.options.iter().chain(&i.user_options).any(|o| webcache::is_http_option(o))) else { return };
+        if item.uri.contains("://") {
+            webcache::prepare(&item.uri);
+        } else {
+            let _ = thread::Builder::new().name("read-next".into()).spawn(move || read_ends(Path::new(&item.uri)));
+        }
+    }
+
     /// Moves to the next item; `auto` means the current one just finished.
     fn advance(&self, auto: bool) -> Result<(), String> {
         let next = self.playlist().next_index(auto);
@@ -2500,6 +2533,10 @@ fn make_thumbnails(core: Arc<Shared>) {
 fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     const TIME_INTERVAL: Duration = Duration::from_millis(250);
     const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+    /// When the next item is read ahead, in ms: this far into the current one
+    /// (its own reading ahead comes first) or this close to its end.
+    const PREPARE_AFTER: i64 = 60_000;
+    const PREPARE_BEFORE_END: i64 = 30_000;
 
     let mut last_time_emit = Instant::now() - TIME_INTERVAL;
     let mut last_progress = Instant::now();
@@ -2523,6 +2560,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // The media the queue moved on to by itself. Failures only add up while
     // it does: whatever the user starts next begins a fresh count.
     let mut chained = None;
+    // The media whose successor has been read ahead.
+    let mut prepared = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -2794,6 +2833,14 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     core.engine.set_time(a);
                     loop_jump = Some(Instant::now());
                 }
+            }
+        }
+        // Once it's being watched, or soon over: not while flicking through the queue.
+        if prepared != Some(generation) && current(EventKind::TimeChanged) && !moved_on {
+            let (time, length) = (core.engine.time(), core.engine.length());
+            if time >= PREPARE_AFTER || (length > 0 && length - time <= PREPARE_BEFORE_END) {
+                prepared = Some(generation);
+                core.prepare_next();
             }
         }
         if has(EventKind::TimeChanged) && !moved_on && last_progress.elapsed() >= PROGRESS_INTERVAL {
