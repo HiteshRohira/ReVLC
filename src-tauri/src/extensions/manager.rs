@@ -428,8 +428,11 @@ impl Manager {
     /// Turns on the extensions that were on when ReVLC last quit, if the
     /// user still allows them as their files are now.
     pub fn restore(&self) {
-        self.refresh();
         let names = self.inner().saved.active.clone();
+        if names.is_empty() {
+            return;
+        }
+        self.refresh();
         for name in names {
             if let Err(e) = self.set_active(&name, true) {
                 let mut inner = self.inner();
@@ -453,6 +456,9 @@ impl Manager {
             inner.closing = true;
             inner.running.drain().map(|(_, e)| e).collect()
         };
+        if running.is_empty() {
+            return;
+        }
         std::thread::scope(|scope| {
             for extension in &running {
                 scope.spawn(|| extension.deactivate_within(QUIT_WAIT));

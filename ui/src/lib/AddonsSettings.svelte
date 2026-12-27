@@ -38,8 +38,8 @@
   const from = (id: string) => list.find((a) => a.id === id)?.name ?? "";
 </script>
 
-<h3>Add-ons</h3>
-<p class="intro">Add-ons fill <strong>Discover</strong> with movies and series, and find where to play them from. Any Stremio add-on works. An add-on sees what you search for and open; its address can hold your keys, so ReVLC never shows it.</p>
+<h3>Add-ons (Experimental)</h3>
+<p class="intro">Experimental add-on system, still evolving. Add-ons fill <strong>Discover</strong> with movies and series, and find where to play them from. Compatible manifest add-ons (Stremio add-on protocol) work here. An add-on sees what you search for and open; its address can hold your keys, so ReVLC never shows it.</p>
 <form onsubmit={add}>
   <input type="password" bind:value={address} placeholder="Paste a manifest address: https://…/manifest.json" aria-label="Add-on's manifest address" autocomplete="off" />
   <button class="btn primary" disabled={adding || !address.trim()}>{adding ? "Adding…" : "Add"}</button>

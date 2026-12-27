@@ -170,7 +170,7 @@
     <div class="blank">
       <Compass size={44} strokeWidth={1.4} />
       <h2>Find something to watch</h2>
-      <p>Add-ons list movies and series, and where to play them from. Paste the address of any Stremio add-on's manifest to add it.</p>
+      <p>Experimental add-on system. Add-ons list movies and series, and where to play them from. Paste the address of a compatible add-on's manifest to add it.</p>
       <form class="first" onsubmit={add}>
         <input type="text" bind:value={address} placeholder="https://…/manifest.json" aria-label="Add-on's manifest address" spellcheck="false" autocapitalize="off" autocomplete="off" />
         <button class="btn pri" disabled={adding || !address.trim()}>{adding ? "Adding…" : "Add"}</button>

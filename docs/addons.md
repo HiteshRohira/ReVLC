@@ -1,8 +1,13 @@
-# Add-ons and Discover
+# Add-ons and Discover (Experimental)
+
+> **Experimental:** ReVLC's add-on system is experimental, and its direction
+> and final form are still being explored. Details, settings and behaviour may
+> change.
 
 **Discover** (in the sidebar) lists movies and series, their details and
-where to play them from. All of it comes from add-ons: ReVLC has none of its
-own. They're Stremio add-ons, so the ones Stremio and Nuvio use work here.
+where to play them from. All of it comes from add-ons you add yourself:
+ReVLC ships with none of its own. Add-ons that speak the Stremio add-on
+protocol work here.
 
 ## Adding one
 
