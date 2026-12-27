@@ -14,7 +14,7 @@ done.
 | [002](002-report-partial-open-failures.md) | One unreadable playlist no longer cancels an open, and open errors on a cold launch are shown | P2 | S | — | DONE |
 | [003](003-move-past-unplayable-items.md) | The queue moves past an item that can't play, and never reopens one in a loop | P1 | M | — | DONE |
 | [004](004-pin-release-actions.md) | The workflows that build shipped files use actions pinned to commit SHAs | P3 | S | — | TODO |
-| [005](005-extensions-lua-host.md) | ReVLC has a tested host for VLC-style Lua extensions, not yet wired into the app | P2 | M | — | TODO |
+| [005](005-extensions-lua-host.md) | ReVLC has a tested host for VLC-style Lua extensions, not yet wired into the app | P2 | M | — | DONE (with phases 2 to 4, on 2026-12-04) |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJECTED (with one-line rationale — finding fixed independently or approach abandoned)
 
@@ -45,22 +45,21 @@ Requested on 2026-11-11 as a new feature. The reasoning, the options
 compared, and the later phases are in
 [extensions-design.md](extensions-design.md).
 
-Decisions for the maintainer before 005 runs:
+Decisions, confirmed by the maintainer on 2026-12-04:
 
 - **Language**: Lua 5.1 embedded with the `mlua` crate, so that existing VLC
   extensions run unmodified. About 0.35 MB added to the app.
 - **Trust**: an extension runs with the user's rights, as in VLC, but only
-  after the user turns it on. 005 does not load anything in the running app,
-  so this is only fixed by the next phase.
+  after the user allows it, and only the version of the file they allowed.
 
-Phases not yet written as plans (each is written once the one before has
-merged, because it must quote code that does not exist yet):
+All four phases were built together on 2026-12-04, without separate plans;
+what users get is in [docs/extensions.md](../docs/extensions.md).
 
-| Phase | What it adds | Effort |
+| Phase | What it adds | Status |
 |---|---|---|
-| 2 | `Host` for `Core`, commands, the Extensions menu, the approval prompt | L |
-| 3 | `vlc.dialog` and its widgets | L |
-| 4 | Files, HTTP, XML, helper modules, the compatibility table | L |
+| 2 | `Host` for the player, commands, the Extensions panel, the approval prompt | DONE |
+| 3 | `vlc.dialog` and its widgets | DONE (image widgets show the file name) |
+| 4 | Files, HTTP, helper functions, the compatibility table | DONE, except `vlc.xml` and `require`d helper modules |
 
 ## Notes for every executor
 

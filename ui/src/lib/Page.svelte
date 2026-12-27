@@ -17,6 +17,8 @@
 
 <style>
   .page {
+    /* A picture can go behind it all, with z-index: -1. */
+    isolation: isolate;
     display: flex;
     flex-direction: column;
     flex: 1;

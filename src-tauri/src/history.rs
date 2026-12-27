@@ -172,6 +172,30 @@ impl History {
         self.dirty = true;
     }
 
+    /// What's in it, most recent first.
+    pub fn uris(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.uri.clone()).collect()
+    }
+
+    /// Has `uri` replace `others`, links to the same thing, and go on from
+    /// where the latest of them all was.
+    pub fn take_over(&mut self, uri: &str, others: &[String]) {
+        let is_other = |e: &Entry| others.contains(&e.uri);
+        let Some(latest) = self.entries.iter().find(|e| e.uri == uri || is_other(e)).cloned() else { return };
+        if !self.entries.iter().any(is_other) {
+            return;
+        }
+        if latest.uri != uri {
+            // The tracks are the other file's own.
+            let (audio, subtitle, files) = self.tracks(uri);
+            let entry = Entry { uri: uri.to_string(), audio, subtitle, subtitle_files: files, ..latest };
+            self.entries.retain(|e| e.uri != uri);
+            self.entries.insert(0, entry);
+        }
+        others.iter().for_each(|other| self.remove(other));
+        self.dirty = true;
+    }
+
     pub fn title(&self, uri: &str) -> Option<String> {
         self.entries.iter().find(|e| e.uri == uri).map(|e| e.title.clone())
     }
@@ -322,6 +346,26 @@ mod tests {
             h.touch(uri, title);
             assert_eq!(h.title(uri).as_deref(), Some(kept));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_link_to_the_same_thing_goes_on_from_where_it_was() {
+        let dir = std::env::temp_dir().join(format!("revlc-history-same-{}", std::process::id()));
+        let mut h = History::load(dir.clone(), dir.clone());
+        for uri in ["https://a/1", "https://other", "https://b/1"] {
+            h.touch(uri, "Show S01E01");
+            h.update(uri, 60_000, 1_200_000);
+        }
+        h.update("https://b/1", 300_000, 1_200_000);
+        h.set_track("https://b/1", TrackKind::Audio, TrackPick::Off);
+        h.take_over("https://c/1", &["https://a/1".into(), "https://b/1".into()]);
+        h.touch("https://c/1", "Show S01E01");
+        assert_eq!(h.uris(), ["https://c/1", "https://other"]);
+        assert_eq!(h.resume_point("https://c/1"), Some(300_000));
+        assert_eq!(h.tracks("https://c/1").0, None);
+        h.take_over("https://c/1", &[]);
+        assert_eq!(h.uris().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

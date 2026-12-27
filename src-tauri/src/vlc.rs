@@ -426,6 +426,8 @@ struct CoreApi {
     reread: Option<(DemuxControl, unsafe extern "C" fn(*mut c_void) -> *mut c_char)>,
     /// Finds a plugin's module by name; null without it.
     module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    /// libVLC's clock, in µs.
+    mdate: Option<unsafe extern "C" fn() -> i64>,
     /// For the list of every option, if this libVLC can give it.
     options: Option<options::OptionsApi>,
 }
@@ -659,6 +661,7 @@ pub struct VlcEngine {
     /// The chosen output device was missing when last looked for.
     output_missing: AtomicBool,
     visual: vlc_visual::Visual,
+    sound: vlc_sound::Sound,
 }
 
 // libVLC's media player API is thread-safe.
@@ -820,6 +823,7 @@ impl VlcEngine {
                 closing: Default::default(),
                 output_missing: AtomicBool::new(false),
                 visual: Default::default(),
+                sound: Default::default(),
             })
         }
     }
@@ -939,6 +943,7 @@ impl Instance {
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
                 reread: core_lib.get(b"demux_vaControl\0").ok().zip(core_lib.get(b"vlc_object_get_name\0").ok()).map(|(c, n)| (*c, *n)),
                 module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
+                mdate: core_lib.get(b"mdate\0").ok().map(|f| *f),
                 options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
@@ -3600,6 +3605,10 @@ impl Engine for VlcEngine {
         self.is_visualising()
     }
 
+    fn sound(&self) -> Option<Vec<crate::sound::Frame>> {
+        self.heard()
+    }
+
     fn equalizer_info(&self) -> EqualizerInfo {
         EqualizerInfo { presets: self.equalizer_presets(), bands: self.equalizer_bands() }
     }
@@ -3802,6 +3811,9 @@ mod tests {
 
 #[path = "vlc_visual.rs"]
 mod vlc_visual;
+
+#[path = "vlc_sound.rs"]
+mod vlc_sound;
 
 #[cfg(test)]
 #[path = "vlc_it.rs"]

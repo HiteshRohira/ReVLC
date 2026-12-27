@@ -7,6 +7,8 @@ macro_rules! eprintln {
     }};
 }
 
+mod addons;
+mod web_art;
 mod advanced;
 mod beside;
 mod bookmarks;
@@ -17,6 +19,8 @@ mod convert;
 mod disc;
 mod effects;
 mod engine;
+mod extension_host;
+mod extensions;
 mod history;
 mod kept;
 mod keyframes;
@@ -47,6 +51,7 @@ mod scrub;
 mod secrets;
 mod settings;
 mod snapshot;
+mod sound;
 mod store;
 mod stream;
 mod subtitle_search;
@@ -233,6 +238,10 @@ struct Shared {
     network_users: Mutex<HashSet<String>>,
     /// Files other copies of ReVLC handed over, waiting to be opened in turn.
     hand_overs: Mutex<Option<mpsc::Sender<HandOver>>>,
+    /// VLC-style Lua extensions, acting on the window menu actions go to.
+    extensions: extension_host::Extensions,
+    /// Stremio-protocol add-ons, for Discover.
+    addons: addons::Addons,
 }
 
 /// Whether a libVLC option sets an audio output's volume, like
@@ -274,6 +283,8 @@ struct Session {
     label: String,
     /// This window's player.
     engine: Arc<dyn Engine>,
+    /// The add-on's next episode, added to the queue by itself.
+    lined_up: Mutex<Option<String>>,
     /// The volume set for this window, else the saved one, else the
     /// player's own (100 unless a startup option says otherwise). It's what's shown, and what each new audio output is set to:
     /// libVLC has none while stopped, a new output starts at the volume
@@ -1456,6 +1467,14 @@ impl Session {
         self.picture_gone();
         let user_options = self.kept_open(&item);
         if item.in_history() {
+            // Another link to the same episode may know where to resume.
+            if uri.contains("://") {
+                let played = self.history().uris();
+                let others = self.addons.same(uri, &played);
+                if !others.is_empty() {
+                    self.history().take_over(uri, &others);
+                }
+            }
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
@@ -1477,6 +1496,7 @@ impl Session {
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
+            addons::line_up_next(self, uri);
         } else {
             self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
@@ -1706,12 +1726,12 @@ impl Session {
         }
     }
 
-    /// The feed's title for the podcast episode at `uri`, if it is one. Looked
+    /// What the add-on or podcast feed that `uri` came from calls it. Looked
     /// for once for what's playing, as it reads files.
     fn episode_title(&self, uri: &str) -> Option<String> {
         let mut known = self.episode.lock().unwrap_or_else(|e| e.into_inner());
         if known.as_ref().is_none_or(|(of, _)| of != uri) {
-            let title = podcasts::episode(self, uri).map(|e| e.title).filter(|t| !t.trim().is_empty());
+            let title = self.addons.title(uri).or_else(|| podcasts::episode(self, uri).map(|e| e.title)).filter(|t| !t.trim().is_empty());
             *known = Some((uri.to_string(), title));
         }
         known.as_ref().and_then(|(_, title)| title.clone())
@@ -1739,6 +1759,43 @@ impl Session {
         self.save_history();
         // The lock is held, and these are rarely local files.
         self.play_index_locked(index, None)
+    }
+
+    /// Whether `uri` plays and nothing comes after it.
+    fn ends_with(&self, uri: &str) -> bool {
+        let playlist = self.playlist();
+        playlist.current.is_some_and(|i| i + 1 == playlist.items.len() && playlist.items[i].uri == uri)
+    }
+
+    /// Adds `item`, found for after `uri`, if that's still the last.
+    fn line_up(&self, uri: &str, item: Item) {
+        let added = self.change_playlist(|playlist| {
+            if !playlist.current.is_some_and(|i| i + 1 == playlist.items.len() && playlist.items[i].uri == uri) {
+                return false;
+            }
+            *self.lined_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(item.uri.clone());
+            playlist.add(vec![item]);
+            true
+        });
+        if added {
+            self.emit_playlist();
+            self.prepare_next();
+        }
+    }
+
+    /// Takes the episode [`Session::line_up`] added back out, if it hasn't
+    /// played: another was picked instead.
+    fn drop_lined_up(&self) {
+        let Some(uri) = self.lined_up.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let removed = self.change_playlist(|playlist| {
+            let after = playlist.current.map_or(0, |i| i + 1);
+            let Some(at) = playlist.items.iter().skip(after).position(|i| i.uri == uri) else { return false };
+            playlist.remove(after + at);
+            true
+        });
+        if removed {
+            self.emit_playlist();
+        }
     }
 
     /// Reads what opening the next item takes ahead of time, so it starts at
@@ -2929,6 +2986,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // can come after the start of playback, and when depends on timing,
         // so it's looked for until found: otherwise two windows playing the
         // same file could end up with different titles.
+        let mut title_changed = false;
         let wants_title = has(EventKind::Playing)
             || ([EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged, EventKind::TimeChanged]
                 .iter()
@@ -2963,6 +3021,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             if let Some(delta) = title_delta {
                 core.emit_playlist_delta(delta);
+                title_changed = true;
             }
         }
         if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
@@ -2976,6 +3035,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
 
         core.engine.update_visualisation();
+        extension_host::player_events(&core, &events, title_changed);
 
         // Time and buffering progress arrive many times a second; throttle
         // them, but always send the moment buffering finishes.
@@ -3666,11 +3726,43 @@ async fn off_shared<T: Send + 'static>(player: Player, work: impl FnOnce(&Shared
 
 #[tauri::command]
 async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
-    off_shared(player, history_entries).await
+    let shared = player.shared()?.clone();
+    let list = off_shared(player, history_entries).await?;
+    web_art::fetch_missing(shared, list.iter().filter(|e| e.thumb.is_none()).map(|e| e.entry.uri.clone()).collect());
+    Ok(list)
+}
+
+/// Leaves one entry, the latest, of each episode or film that was played from
+/// several links. Now they're joined when played: this is for those from before.
+fn one_of_each(core: &Shared) {
+    let mut uris = core.history().uris();
+    let before = uris.len();
+    let mut at = 0;
+    while at < uris.len() {
+        let older = core.addons.same(&uris[at], &uris[at + 1..]);
+        older.iter().for_each(|uri| core.history().remove(uri));
+        uris.retain(|uri| !older.contains(uri));
+        at += 1;
+    }
+    if uris.len() < before {
+        core.save_history();
+    }
 }
 
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
-    let list = core.history().list();
+    one_of_each(core);
+    let mut list = core.history().list();
+    let web_missing: Vec<String> = list
+        .iter()
+        .filter(|e| e.thumb.is_none() && e.entry.uri.contains("://"))
+        .map(|e| e.entry.uri.clone())
+        .collect();
+    if !web_missing.is_empty() {
+        web_art::warm(core, &web_missing);
+    }
+    for entry in list.iter_mut().filter(|e| e.thumb.is_none()) {
+        entry.thumb = web_art::kept(core, &entry.entry.uri);
+    }
     // Fill in thumbnails that are missing, e.g. because the app quit first.
     // Not for audio files: there's no frame to find, and looking takes up to 30 s.
     let missing: Vec<_> = list
@@ -4091,7 +4183,12 @@ fn next_frame(player: Player) -> Res {
 
 #[tauri::command]
 fn set_volume(player: Player, volume: i32) -> Res {
-    let core = player.core()?;
+    set_volume_now(player.core()?, volume);
+    Ok(())
+}
+
+/// Sets the window's volume, in percent, and remembers it for new players.
+fn set_volume_now(core: &Session, volume: i32) {
     let volume = volume.clamp(0, 200);
     {
         let _setting = core.volume_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4106,7 +4203,6 @@ fn set_volume(player: Player, volume: i32) -> Res {
         core.engine.set_muted(false);
     }
     core.emit_state();
-    Ok(())
 }
 
 #[tauri::command]
@@ -4939,6 +5035,7 @@ impl Session {
             shared,
             label,
             engine,
+            lined_up: Mutex::default(),
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
@@ -5738,9 +5835,12 @@ fn start_macos_direct_playback(
 
     let (history_saves, history_rx) = mpsc::channel();
     let app_handle = app.handle().clone();
-    let shared = Arc::new(Shared {
+    let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         engine: Arc::new(vlc),
-        ui: Arc::new(app_handle.clone()),
+        extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        addons: addons::Addons::new(&data_dir),
+        ui,
         history: Mutex::new(p.history),
         settings: Mutex::new(p.settings),
         languages: p.languages,
@@ -5833,6 +5933,10 @@ fn start_macos_direct_playback(
     if let Some(d) = shared.library().damaged.take() {
         session.notice("error", format!("Your library folders couldn't be read, so the library starts empty.{}", kept(&d)));
     }
+
+    // The extensions that were on, now that there is a window for them.
+    let restoring = shared.clone();
+    thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
 
     // Start libVLC decoding immediately on a worker thread before app.run()!
     let ready_session = session.clone();
@@ -6051,9 +6155,12 @@ fn setup(
 
         let (history_saves, history_rx) = mpsc::channel();
         let app_handle = app.handle().clone();
-        let shared = Arc::new(Shared {
+        let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+        let shared = Arc::new_cyclic(|me| Shared {
             engine,
-            ui: Arc::new(app_handle.clone()),
+            extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+            addons: addons::Addons::new(&data_dir),
+            ui,
             history: Mutex::new(history),
             settings: Mutex::new(settings.clone()),
             languages,
@@ -6141,6 +6248,9 @@ fn setup(
             }
         });
         attach_windows_direct_webview(win, config.width, config.height, init_script);
+        // The extensions that were on, now that there is a window for them.
+        let restoring = shared.clone();
+        thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
 
         if !cli.ignored.is_empty() {
             session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
@@ -6302,9 +6412,12 @@ fn setup(
     };
     let (history_saves, history_rx) = mpsc::channel();
     let app_handle = app.handle().clone();
-    let shared = Arc::new(Shared {
+    let ui: Arc<dyn UiEvents> = Arc::new(app_handle.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         engine,
-        ui: Arc::new(app_handle.clone()),
+        extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
+        addons: addons::Addons::new(&data_dir),
+        ui,
         history: Mutex::new(history),
         settings: Mutex::new(settings.clone()),
         languages,
@@ -6371,6 +6484,9 @@ fn setup(
     // opened before now.
     let launch = Launch { files: cli.files, media_options: cli.media_options, fullscreen: cli.fullscreen, play_and_exit: cli.play_and_exit, shuffle: cli.shuffle, repeat: cli.repeat };
     let session = open_player_with_engine(&app_handle, &shared, launch, first_player)?;
+    // The extensions that were on, now that there is a window for them.
+    let restoring = shared.clone();
+    thread::Builder::new().name("extensions".into()).spawn(move || restoring.extensions.restore())?;
     if !cli.ignored.is_empty() {
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
     }
@@ -6610,7 +6726,15 @@ pub fn run() {
             }
             match event {
                 WindowEvent::Focused(true) => {
-                    shared.registry().windows.focus(window.label());
+                    let mut registry = shared.registry();
+                    let before = registry.windows.target().map(String::from);
+                    registry.windows.focus(window.label());
+                    let moved = registry.windows.target() != before.as_deref();
+                    drop(registry);
+                    // Extensions follow the window menu actions go to.
+                    if moved {
+                        shared.extensions.input_changed();
+                    }
                     #[cfg(windows)]
                     webview_windows::on_focused(window, true, active_playback);
                 }
@@ -6664,6 +6788,8 @@ pub fn run() {
             snapshot,
             playlist_snapshot,
             visualisation::visualisations,
+            sound::player_sound,
+            webcache::player_kept,
             perf_mark,
             scrub_prepare,
             scrub_focus,
@@ -6808,6 +6934,31 @@ pub fn run() {
             podcasts::podcast_add,
             podcasts::podcast_play,
             podcasts::podcast_artwork,
+            addons::addons_list,
+            addons::addons_refresh,
+            addons::addon_add,
+            addons::addon_remove,
+            addons::addon_enable,
+            addons::addon_move,
+            addons::addon_rows,
+            addons::addon_set_rows,
+            addons::addon_configure,
+            addons::addon_catalog,
+            addons::addon_details,
+            addons::addon_sources,
+            addons::addon_streams,
+            addons::addon_play,
+            addons::addon_picture,
+            extension_host::extensions_list,
+            extension_host::extension_allow,
+            extension_host::extension_set_active,
+            extension_host::extension_trigger,
+            extension_host::extensions_menus,
+            extension_host::extension_menu_item,
+            extension_host::extension_dialog_event,
+            extension_host::extensions_dialogs,
+            extension_host::extensions_log,
+            extension_host::extensions_open_folder,
         ])
         .build(context)
     {
@@ -6861,6 +7012,9 @@ pub fn run() {
                 // Now, rather than on the history thread, which quitting doesn't wait for.
                 let _ = shared.write_history(true);
                 shared.flush_volume();
+                if matches!(event, RunEvent::Exit) {
+                    shared.extensions.shutdown();
+                }
             }
             quit::end(handle);
             telemetry::flush_on_exit();
@@ -7063,8 +7217,10 @@ mod tests {
         let mock = Arc::new(engine::mock::MockEngine::default());
         let ui = TestUi::new();
         let (history_saves, _rx) = mpsc::channel();
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|me| Shared {
             engine: mock.clone(),
+            extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &dir),
+            addons: addons::Addons::new(&dir),
             ui: ui.clone(),
             history: Mutex::new(History::load(dir.clone(), dir.clone())),
             settings: Mutex::new(Settings { analytics: false, ..Settings::default() }),
