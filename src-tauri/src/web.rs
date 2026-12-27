@@ -54,8 +54,8 @@ pub async fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Requests for parts of files one server gets from here in a minute at
-/// most. TorBox's count them: after 300 in a minute they refuse everything
-/// from this address for an hour, other programs' requests included.
+/// most. Some count them: after 300 in a minute they refuse everything from
+/// this address for an hour, other programs' requests included.
 const A_MINUTE: usize = 240;
 /// The same for what isn't needed yet, which leaves room for what is.
 const A_MINUTE_AHEAD: usize = 120;
