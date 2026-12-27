@@ -1,4 +1,4 @@
-export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | "discover";
+export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | `extension:${string}`;
 
 /** UI-only state shared between components. */
 export const ui = $state({
@@ -6,6 +6,8 @@ export const ui = $state({
   /** The pointer is over the player's control bar, which then stays up. */
   overControls: false,
   playlistOpen: false,
+  /** The extension's panel that's open beside the video, if any (see shown.svelte.ts). */
+  panelOpen: null as string | null,
   /** The open player popover, if any. */
   menu: null as "settings" | "subtitles" | null,
   /** The open modal dialog, if any. */
@@ -26,8 +28,8 @@ export const ui = $state({
   homeView: "home" as HomeView,
   /** Goes up when Podcasts is picked in the sidebar while it's on show: back to its list. */
   podcastsPicked: 0,
-  /** The same for Discover: back to its first page. */
-  discoverPicked: 0,
+  /** The same for an extension's page: back to its first view. */
+  extensionPicked: 0,
 });
 
 /** Whether a key isn't a dialog's own: Settings or the shortcut list is over
