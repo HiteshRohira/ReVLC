@@ -1,11 +1,11 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, Music2, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
+  import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
-  import { jobs } from "./jobs.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
+  import { followKept, kept } from "./kept.svelte";
   import { ui } from "./ui.svelte";
   import { enterMini } from "./mini.svelte";
   import { withKey } from "./actions";
@@ -46,7 +46,28 @@
     return () => clearTimeout(timer);
   });
 
+  // A video on the web: what's kept of it, and whether it waits for a download.
+  const webUri = $derived(/^https?:/i.test(player.current?.uri ?? "") ? player.current!.uri : null);
+  $effect(() => (webUri ? followKept(() => untrack(() => playState === "paused")) : undefined));
+  // Known at once, unlike a clock that stopped. Lasts until the picture moves
+  // on, which takes a moment more once the download is here.
+  let downloading = $state(false);
+  let waitingAt = -1;
   $effect(() => {
+    if (kept.waiting) {
+      downloading = true;
+      waitingAt = untrack(() => time);
+    }
+  });
+  $effect(() => {
+    if (time !== waitingAt || !untrack(() => kept.waiting)) downloading = false;
+  });
+
+  $effect(() => {
+    if (downloading && playState === "playing") {
+      spinner = true;
+      return () => (spinner = false);
+    }
     if (!player.loading && !stalled) return;
     const timer = setTimeout(() => (spinner = true), 150);
     return () => {
@@ -91,10 +112,8 @@
 >
   {#if !player.showsVideo}
     <div class="audio" data-backdrop>
-      {#if !spinner}
-        <Music2 size={56} strokeWidth={1.5} />
-        <h1>{cleanTitle(player.current?.title ?? "")}</h1>
-      {/if}
+      <!-- Not while it opens: it may yet have a picture. -->
+      {#if !spinner || s.time > 0}{#await import("./AudioView.svelte") then { default: AudioView }}<AudioView />{/await}{/if}
     </div>
   {/if}
 
@@ -104,7 +123,7 @@
 
   <div class="top" data-tauri-drag-region>
     <div class="bar" data-tauri-drag-region>
-      <button class="back" data-tip="Back to home" aria-label="Back to home" onclick={player.stop}><ChevronLeft size={18} /></button>
+      <button class="back" data-tip="Back to home" aria-label="Back to home" onclick={player.stop}><ChevronLeft size={22} /></button>
       <div class="title" data-tauri-drag-region style:margin-left={menusWidth ? `${menusWidth + 8}px` : null}>
         {cleanTitle(player.current?.title ?? "")}{#if chapterName}<span>&nbsp;·&nbsp;{chapterName}</span>{/if}
       </div>
@@ -131,8 +150,6 @@
         </button>
       </div>
       <div class="grp">
-        <button class="icon record" class:on={jobs.recording.on} data-tip={withKey(jobs.recording.on ? "Stop recording" : "Record", "record")}
-          aria-label="Record" aria-pressed={jobs.recording.on} onclick={() => jobs.record()}><span></span></button>
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
@@ -180,8 +197,8 @@
     position: absolute;
     inset: 0 0 auto;
     z-index: 2;
-    height: 72px;
-    padding: 0 16px 0 76px;
+    height: 84px;
+    padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
   :global([data-platform="windows"]) .top {
@@ -190,27 +207,33 @@
   :global(.fullscreen) .top {
     padding-left: 12px;
   }
-  /* Same height as the title bar, so the button and title line up with the window controls. */
+  /* The window controls are in the middle of it: on macOS they're moved
+     there (trafficLightPosition), and Windows' own are 36px high. */
   .bar {
     display: flex;
     align-items: center;
-    gap: 4px;
-    height: 32px;
+    gap: 6px;
+    height: 48px;
   }
   :global([data-platform="windows"]) .bar {
     height: 36px;
   }
+  /* As large as the buttons below the video. */
   .back {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
     color: #fff;
+  }
+  :global([data-platform="windows"]) .back {
+    height: 32px;
   }
   .back:hover {
     background: rgb(255 255 255 / 0.12);
   }
   .title {
-    font-size: 13.5px;
+    font-size: 15px;
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -252,16 +275,6 @@
   }
   .play {
     width: 40px;
-  }
-  .record span {
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: #ff453a;
-    transition: border-radius 0.15s;
-  }
-  .record.on span {
-    border-radius: 3px;
   }
   .cc {
     position: relative;
@@ -367,20 +380,8 @@
   }
   .audio {
     position: absolute;
-    inset: 0 0 100px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    color: var(--muted);
+    inset: 0;
+    isolation: isolate;
     background: radial-gradient(ellipse at 50% 40%, #1d1d21, #0d0d0f 70%);
-  }
-  .audio h1 {
-    margin: 0;
-    max-width: 70%;
-    text-align: center;
-    font-size: 20px;
-    color: var(--text);
   }
 </style>

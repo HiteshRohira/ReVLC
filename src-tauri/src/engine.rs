@@ -433,6 +433,11 @@ pub trait Engine: Send + Sync {
     fn update_visualisation(&self);
     /// Whether a visualisation is on screen.
     fn visualising(&self) -> bool;
+    /// What's heard next, without what was given before, and `None` if the
+    /// engine can't tell. Asked for often while the bars that follow it show.
+    fn sound(&self) -> Option<Vec<crate::sound::Frame>> {
+        None
+    }
     /// Reapplies settings/effects that the backend resets when a new stream starts playing.
     fn on_playing(&self, settings: &Settings, effects: &Effects);
     /// Notes whether the chosen output device `device` is still there, so
@@ -973,6 +978,9 @@ impl Engine for LazyEngine {
     }
     fn visualising(&self) -> bool {
         self.live.get().is_some_and(|e| e.visualising())
+    }
+    fn sound(&self) -> Option<Vec<crate::sound::Frame>> {
+        self.live.get()?.sound()
     }
     fn equalizer_info(&self) -> EqualizerInfo {
         self.shared.equalizer_info()

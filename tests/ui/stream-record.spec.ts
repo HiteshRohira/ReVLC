@@ -5,8 +5,6 @@ const record = (page: Page, since: number | null) => page.evaluate((since) => wi
 
 test("records what's playing", async ({ page }) => {
   await open(page, "playing");
-  const button = page.getByRole("button", { name: "Record", exact: true });
-  await expect(button).toHaveAttribute("aria-pressed", "false");
   await expect.poll(async () => (await calls(page, "stream_list")).length).toBe(1);
   await page.keyboard.press("Shift+R");
   expect(await calls(page, "record_toggle")).toHaveLength(1);
@@ -15,16 +13,15 @@ test("records what's playing", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("record://state", { on: true, since: null }));
   await expect(page.getByRole("button", { name: "Waiting to record. Stop" })).toHaveText("Waiting…");
   await record(page, Date.now() - 65_000);
-  await expect(button).toHaveAttribute("aria-pressed", "true");
   // The badge shows the time, and stops the recording.
   await page.getByRole("button", { name: /^Recording, 1:0\d\. Stop$/ }).click();
   expect(await calls(page, "record_toggle")).toHaveLength(2);
   await record(page, null);
   await expect(page.getByRole("button", { name: /^Recording/ })).toHaveCount(0);
-  await expect(button).toHaveAttribute("aria-pressed", "false");
 
   await page.evaluate(() => (window.__mock.failing.record_toggle = "This can't be recorded."));
-  await button.click();
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^Record/ }).click();
   await expect(page.getByText("This can't be recorded.")).toBeVisible();
 });
 

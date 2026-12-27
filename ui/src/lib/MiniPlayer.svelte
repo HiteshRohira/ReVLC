@@ -6,7 +6,8 @@
   import Transport from "./Transport.svelte";
   import { listenHere } from "./events";
   import { chosenAspect, leaveMini } from "./mini.svelte";
-  import { player, cleanTitle, formatTime, thumbUrl } from "./player.svelte";
+  import { nowCard } from "./nowCard.svelte";
+  import { player, formatTime, thumbUrl } from "./player.svelte";
   import { ui } from "./ui.svelte";
   import { videoClick, videoDoubleClick } from "./videoClick";
 
@@ -71,21 +72,9 @@
   });
 
   /** What to show for what has no picture. */
-  let card = $state<{ uri: string; title: string; artist: string | null; cover: string | null } | null>(null);
-  $effect(() => {
-    if (player.hasPicture || !uri || card?.uri === uri) return;
-    const wanted = uri;
-    // Between two videos this comes and goes: don't read files for that.
-    const timer = setTimeout(async () => {
-      const found = await invoke<Omit<NonNullable<typeof card>, "uri"> | null>("mini_card").catch(() => null);
-      if (found && wanted === uri) card = { uri: wanted, ...found };
-    }, 200);
-    return () => clearTimeout(timer);
-  });
-  const details = $derived(card?.uri === uri ? card : null);
-  const title = $derived(details?.title || cleanTitle(player.current?.title ?? ""));
-  let badCover = $state<string | null>(null);
-  const cover = $derived(details?.cover && details.cover !== badCover ? details.cover : null);
+  const card = nowCard();
+  const title = $derived(card.title);
+  const cover = $derived(card.cover);
 
   // The picture is the handle: dragging it moves the window, and a click
   // plays or pauses.
@@ -127,11 +116,11 @@
       <!-- Later than the backdrop, so going from one video to the next doesn't flash it. -->
       <div class="what" data-backdrop>
         <div class="cover">
-          {#if cover}<img src={thumbUrl(cover)} alt="" draggable="false" onerror={() => (badCover = cover)} />{:else}<Music2 size={26} strokeWidth={1.5} />{/if}
+          {#if cover}<img src={thumbUrl(cover)} alt="" draggable="false" onerror={card.coverFailed} />{:else}<Music2 size={26} strokeWidth={1.5} />{/if}
         </div>
         <div class="names">
           <div class="title">{title || "Nothing playing"}</div>
-          {#if details?.artist}<div class="artist">{details.artist}</div>{/if}
+          {#if card.artist}<div class="artist">{card.artist}</div>{/if}
         </div>
       </div>
     </div>

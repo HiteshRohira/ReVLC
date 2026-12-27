@@ -32,6 +32,12 @@ manager (`apt source vlc` on Mint/Ubuntu with source repositories enabled).
 "VLC" is a trademark of VideoLAN. ReVLC is an independent project and is not
 affiliated with or endorsed by VideoLAN.
 
+## Lua
+
+ReVLC includes the Lua 5.1.5 interpreter, unmodified, to run extensions. It
+is Copyright (C) 1994-2012 Lua.org, PUC-Rio, under the MIT licence:
+https://www.lua.org/license.html
+
 ## Rust and JavaScript dependencies
 
 The licences and copyright notices of the Rust crates and JavaScript

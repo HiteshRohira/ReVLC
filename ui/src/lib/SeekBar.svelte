@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import { fly } from "svelte/transition";
   import { player, formatTime, chapterAt, genericChapter, thumbUrl } from "./player.svelte";
+  import { kept } from "./kept.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
 
@@ -9,11 +10,11 @@
   const length = $derived(s.length);
   const enabled = $derived(player.active && s.seekable && length > 0);
 
-  // Make preview frames once there's a seekable local video to take them
-  // from: for the selected video track, so picking another restarts them.
+  // Make preview frames once there's a seekable video to take them from (not
+  // for music and podcasts, which have no picture): for the selected video track, so picking another restarts them.
   // A string, so unrelated changes don't restart them.
   const wantFrames = $derived(
-    player.current && enabled && s.hasVideo && settings.value?.seekbarPreview !== false
+    player.current && enabled && player.hasPicture && settings.value?.seekbarPreview !== false
       ? `${player.current.uri}\n${player.tracks.videoCurrent}`
       : null,
   );
@@ -370,6 +371,9 @@
   <div class="segs">
     {#each segments as seg}
       <div class="seg" style="flex: {seg.end - seg.start}">
+        {#if enabled}{#each kept.parts as [from, to]}
+            {#if from < seg.end && to > seg.start}<i class="kept" style="left: {fill(seg, from)}%; width: {fill(seg, to) - fill(seg, from)}%"></i>{/if}
+          {/each}{/if}
         {#if hover !== null && enabled}<i class="hover" style="width: {fill(seg, hover)}%"></i>{/if}
         <i class="done" style="width: {fill(seg, position)}%"></i>
       </div>
@@ -417,6 +421,11 @@
   .seg i {
     position: absolute;
     inset: 0 auto 0 0;
+  }
+  /* What's in memory of a video on the web. */
+  .kept {
+    background: rgb(255 255 255 / 0.4);
+    transition: width 0.25s linear;
   }
   .hover {
     background: rgb(255 255 255 / 0.35);

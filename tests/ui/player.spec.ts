@@ -538,6 +538,31 @@ test("a menu command chosen before the page was ready still runs", async ({ page
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
+test("a web video shows what's downloaded, and that it waits for a download", async ({ page }) => {
+  await page.evaluate(() => {
+    const items = [{ uri: "https://example.com/film.mkv", title: "Film", duration: 596_000 }];
+    window.__mock.kept = { parts: [[30_000, 448_000]], waiting: false };
+    window.__mock.setState({ time: 30_000 });
+    window.__mock.emit("player://playlist", { items, current: 0, repeat: "off", shuffle: false });
+    // A clock that runs, or it would count as stalled.
+    let time = 30_000;
+    setInterval(() => window.__mock.kept!.waiting || window.__mock.setState({ time: (time += 250) }), 250);
+  });
+  const status = page.getByRole("status").filter({ hasText: /^(Buffering)?$/ });
+  const part = page.locator(".seek .kept");
+  // Over both chapters: from 10% of the first to half of the second.
+  await expect(part).toHaveCount(2);
+  await expect(part.first()).toHaveAttribute("style", /left: 10%; width: 90%/);
+  await expect(part.last()).toHaveAttribute("style", /left: 0%; width: 50%/);
+  await expect(status).toHaveText("");
+  await page.evaluate(() => (window.__mock.kept = { parts: [], waiting: true }));
+  // Sooner than a clock that stopped would say it.
+  await expect(status).toHaveText("Buffering", { timeout: 600 });
+  await expect(part).toHaveCount(0);
+  await page.evaluate(() => (window.__mock.kept = { parts: [], waiting: false }));
+  await expect(status).toHaveText("");
+});
+
 test("a visualisation chosen in the Audio menu is saved, and takes the audio screen's place", async ({ page }) => {
   await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
   await expect(page.locator(".audio")).toBeVisible();
@@ -551,6 +576,24 @@ test("a visualisation chosen in the Audio menu is saved, and takes the audio scr
   await expect.poll(() => lastCall(page, "settings_set")).toMatchObject({ settings: { visualisation: "spectrum" } });
   await page.evaluate(() => window.__mock.setState({ visualising: true }));
   await expect(page.locator(".audio")).toHaveCount(0);
+});
+
+test("music has bars that follow the sound, and no seek previews", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
+  const bars = page.locator(".bars i");
+  const height = () => bars.nth(15).evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).d);
+  await expect(bars).toHaveCount(31);
+  expect(await height()).toBeLessThan(0.1); // silence
+  await page.evaluate(() => (window.__mock.loudness = 80));
+  await expect.poll(height).toBeGreaterThan(0.6);
+  await page.evaluate(() => (window.__mock.loudness = 0));
+  await expect.poll(height).toBeLessThan(0.1);
+  await page.waitForTimeout(3000); // when previews would start
+  await page.mouse.move(100, 100);
+  await page.getByRole("slider", { name: "Seek" }).hover();
+  await expect(page.locator(".hint")).toBeVisible();
+  await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
+  await expect(page.locator(".hint.framed")).toHaveCount(0);
 });
 
 test("a video's settings are remembered, shown and forgotten", async ({ page }) => {

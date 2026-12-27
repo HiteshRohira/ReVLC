@@ -151,7 +151,7 @@ fn feed_file(cache_dir: &Path, url: &str) -> PathBuf {
 }
 
 /// Next to the thumbnails, which is the folder pages may show pictures from.
-fn artwork_file(thumbs_dir: &Path, image: &str) -> PathBuf {
+pub(crate) fn artwork_file(thumbs_dir: &Path, image: &str) -> PathBuf {
     thumbs_dir.join(format!("pod-{}.jpg", hashed(image)))
 }
 
@@ -179,11 +179,49 @@ pub(crate) struct Playing {
     pub show: String,
     /// The show's artwork, if the page has fetched it.
     pub artwork: Option<PathBuf>,
+    /// The artwork's address, or empty.
+    pub image: String,
 }
 
 /// The episode at the address `url`, if one of the kept feeds has it. Reads files.
 pub(crate) fn episode(core: &Shared, url: &str) -> Option<Playing> {
     episode_in(cache_dir(core), &core.thumbs_dir, url)
+}
+
+/// Podcast artwork URLs for a batch of episode URLs, reading each cached feed
+/// file at most once.
+pub(crate) fn images_for(core: &Shared, urls: &[String]) -> HashMap<String, Option<String>> {
+    let mut found: HashMap<String, Option<String>> = HashMap::with_capacity(urls.len());
+    let mut remaining: Vec<(&str, String)> = urls
+        .iter()
+        .filter_map(|u| serde_json::to_string(u).ok().map(|written| (u.as_str(), written)))
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(cache_dir(core).join("podcasts")) {
+        for file in entries.flatten() {
+            if remaining.is_empty() {
+                break;
+            }
+            let Ok(text) = std::fs::read_to_string(file.path()) else { continue };
+            if !remaining.iter().any(|(_, written)| text.contains(written)) {
+                continue;
+            }
+            let Ok(cached) = serde_json::from_str::<Cached>(&text) else { continue };
+            let feed = cached.feed;
+            let image = (!feed.image.is_empty()).then_some(feed.image);
+            remaining.retain(|(url, _)| {
+                if feed.episodes.iter().any(|e| e.url == *url) {
+                    found.insert((*url).to_string(), image.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    for (url, _) in remaining {
+        found.insert(url.to_string(), None);
+    }
+    found
 }
 
 fn episode_in(cache_dir: &Path, thumbs_dir: &Path, url: &str) -> Option<Playing> {
@@ -194,7 +232,7 @@ fn episode_in(cache_dir: &Path, thumbs_dir: &Path, url: &str) -> Option<Playing>
         let feed = serde_json::from_str::<Cached>(&text).ok()?.feed;
         let episode = feed.episodes.into_iter().find(|e| e.url == url)?;
         let artwork = Some(artwork_file(thumbs_dir, &feed.image)).filter(|file| file.is_file());
-        Some(Playing { title: episode.title, show: feed.title, artwork })
+        Some(Playing { title: episode.title, show: feed.title, artwork, image: feed.image })
     })
 }
 
@@ -567,10 +605,14 @@ pub(crate) async fn podcast_play(player: Player, episodes: Vec<Pick>) -> Res {
 /// itself can't load pictures from the web.
 #[tauri::command]
 pub(crate) async fn podcast_artwork(player: Player, url: String) -> Result<Option<String>, String> {
+    artwork(&player.shared()?.thumbs_dir, url).await
+}
+
+pub(crate) async fn artwork(thumbs_dir: &Path, url: String) -> Result<Option<String>, String> {
     if !radio::playable(&url) {
         return Ok(None);
     }
-    let out = artwork_file(&player.shared()?.thumbs_dir, &url);
+    let out = artwork_file(thumbs_dir, &url);
     let path = out.to_string_lossy().into_owned();
     if blocking({
         let out = out.clone();

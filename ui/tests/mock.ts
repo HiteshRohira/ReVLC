@@ -208,6 +208,44 @@ const containers = [
   { id: "ts", name: "MPEG-TS", video: ["h264", "h265", "mpeg4", "mpeg2", "dirac"], audio: ["aac", "mp3", "mp2", "ac3"], http: true, network: true },
   { id: "mp3", name: "MP3", video: [], audio: ["mp3"], http: true, network: false },
 ];
+/** The extensions folder: one with a menu, one run each time, one not allowed. */
+const extension = (name: string, title: string, more: Json = {}): Json => ({
+  name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
+  trigger: false, allowed: true, changed: false, active: false, error: null, hash: `hash-${name}`, ...more,
+});
+const extensionList: Json[] = [
+  extension("now_playing.lua", "Now Playing", { active: true }),
+  extension("note_timestamp.lua", "Note Timestamp", { trigger: true }),
+  extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
+];
+const extensionMenus: Record<string, [number, string][]> = { "now_playing.lua": [[1, "Show details"], [2, "Show on video"]] };
+function setExtension(name: unknown, patch: Json) {
+  const x = extensionList.find((e) => e.name === name);
+  if (!x) throw `No extension called ${name}`;
+  Object.assign(x, patch);
+  // Taking the permission back turns it off; a changed file leaves it running.
+  if (patch.allowed === false && !patch.changed) x.active = false;
+  void push("extensions://changed", null);
+}
+
+// Discover: one add-on with two rows, a film with a link and a series.
+const cat = (kind: string, id: string, name: string, more: Json = {}) =>
+  ({ key: `org.example:${kind}:${id}`, addon: "a1", kind, id, name, genres: ["Animation", "Drama"], needsGenre: false, search: true, browse: true, pages: true, hidden: false, ...more });
+let addonList: Json[] = [
+  { id: "a1", name: "Example Catalog", host: "addons.example", description: "Movies and series", version: "1.2.0", logo: "", enabled: true, configurable: true,
+    offers: ["catalogs", "details", "streams"], catalogs: [cat("movie", "top", "Popular"), cat("series", "top", "Popular")], problem: null, stale: false },
+];
+let addonRows: { key: string; hidden: boolean }[] = [];
+const addonViews = () =>
+  addonList.map((a) => ({ ...a, catalogs: (a.catalogs as Json[]).map((c) => ({ ...c, hidden: addonRows.some((r) => r.key === c.key && r.hidden) })) }));
+const found = (kind: string, id: string, name: string) =>
+  ({ id, kind, name, poster: "https://img.example/p.jpg", background: "https://img.example/b.jpg", logo: "", description: `About ${name}.`, year: "2008", rating: "6.4", genres: ["Animation"] });
+const addonTitles: Record<string, Json[]> = {
+  movie: [found("movie", "tt1", "Big Buck Bunny"), found("movie", "tt2", "Sintel")],
+  series: [found("series", "tt3", "Caminandes")],
+};
+const episode = (season: number, n: number) =>
+  ({ id: `tt3:${season}:${n}`, title: `Chapter ${n}`, season, episode: n, released: "2013-01-01T00:00:00Z", overview: "", thumbnail: "" });
 
 /** Every command the UI sent, with its arguments. */
 const calls: { cmd: string; args: unknown }[] = [];
@@ -249,6 +287,42 @@ const handlers: Record<string, (args: Json) => unknown> = {
   settings_set: (a) => {
     settings = a.settings as Json;
   },
+  addons_list: addonViews,
+  addons_refresh: addonViews,
+  addon_rows: () => addonRows,
+  addon_set_rows: (a) => {
+    addonRows = a.rows as typeof addonRows;
+    return addonViews();
+  },
+  addon_add: (a) => {
+    if (!String(a.url).includes("manifest.json")) throw "That page isn't an add-on";
+    addonList = [...addonList, { ...addonList[0], id: "a2", name: "Second Add-on", host: "second.example", offers: ["streams"], catalogs: [] }];
+    return addonViews();
+  },
+  addon_remove: (a) => {
+    addonList = addonList.filter((x) => x.id !== a.id);
+    return addonViews();
+  },
+  addon_enable: (a) => {
+    addonList = addonList.map((x) => (x.id === a.id ? { ...x, enabled: a.on } : x));
+    return addonViews();
+  },
+  addon_move: () => {
+    addonList = [...addonList].reverse();
+    return addonViews();
+  },
+  addon_catalog: (a) => (a.skip ? [] : addonTitles[String(a.kind)].filter((t) => String(t.name).toLowerCase().includes(String(a.search).toLowerCase()))),
+  addon_details: (a) => {
+    const title = addonTitles[String(a.kind)].find((t) => t.id === a.id)!;
+    const videos = a.kind === "series" ? [episode(1, 1), episode(1, 2), episode(2, 1)] : [];
+    return { ...title, runtime: "10 min", cast: ["A. Rabbit"], directors: ["Sacha Goedegebure"], video: a.id, videos };
+  },
+  addon_sources: () => addonList.filter((x) => x.enabled).map((x) => ({ id: x.id, name: x.name })),
+  addon_streams: (a) => [
+    { name: "1080p", detail: "WEB · English", file: "movie.mkv", size: 1_400_000_000, url: `https://cdn.example/${a.id}.mkv`, headers: [["Referer", "https://ref.example/"]], why: null, group: "g1" },
+    { name: "4K", detail: "", file: "", size: 0, url: "", headers: [], why: "torrent", group: "" },
+  ],
+  addon_picture: () => null,
   history_list: () => history,
   // Menu commands chosen before the page was ready: a test sets them with
   // an init script.
@@ -392,6 +466,9 @@ const handlers: Record<string, (args: Json) => unknown> = {
     ],
     audio: [{ id: "pitch", label: "Pitch", module: "scaletempo_pitch", params: [{ key: "pitch-shift", label: "Shift", min: -12, max: 12, step: 0.5, default: 0, unit: " semitones", int: false }] }],
   }),
+  /** The next bit of sound, 30 looks a second, all as loud as `__mock.loudness`. */
+  player_sound: () => (window.__mock.loudness === null ? null : Array.from({ length: 4 }, (_, i) => ({ wait: i * 33, bands: Array(16).fill(window.__mock.loudness) }))),
+  player_kept: () => window.__mock.kept,
   visualisations: () => ["off", "spectrometer", "scope", "spectrum", "vuMeter", "goom"],
   equalizer_info: () => ({ presets: ["Flat", "Classical", "Club", "Dance", "Rock"], bands: [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000] }),
   media_info: () => ({
@@ -444,6 +521,15 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false }),
+  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "broken.lua:3: unexpected symbol" }] }),
+  extensions_menus: () =>
+    extensionList
+      .filter((x) => x.allowed)
+      .map((x) => ({ name: x.name, title: x.title, trigger: x.trigger, active: x.active, entries: x.active ? (extensionMenus[x.name as string] ?? []) : [], error: null })),
+  extensions_log: () => [{ extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
+  extensions_dialogs: () => [],
+  extension_allow: (a) => setExtension(a.name, { allowed: a.allowed }),
+  extension_set_active: (a) => setExtension(a.name, { active: a.active }),
 };
 
 /**
@@ -452,8 +538,8 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "add_subtitle", "addon_configure", "addon_play", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
+  "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle", "resume_at",
@@ -496,11 +582,17 @@ declare global {
       delays: Record<string, number[]>;
       maxInFlight: Record<string, number>;
       windowTitle(): string;
+      /** How loud what plays is, 0 to 100; null when that can't be known. */
+      loudness: number | null;
+      /** What's in memory of the web video playing. */
+      kept: { parts: [number, number][]; waiting: boolean } | null;
       scrubPrepare: null | (() => Promise<Json | null> | Json | null);
       emit: typeof push;
       setState: typeof setState;
       /** Settings changed elsewhere (the Settings window), as the app announces it. */
       setSettings(patch: Json): Promise<void>;
+      /** An extension changed outside this window (its file, or another window). */
+      setExtension(name: string, patch: Json): void;
       callsTo(cmd: string): unknown[];
     };
   }
@@ -513,6 +605,8 @@ window.__mock = {
   delays,
   maxInFlight,
   windowTitle: () => windowTitle,
+  loudness: 0,
+  kept: null,
   scrubPrepare: null,
   emit: push,
   setState,
@@ -520,6 +614,7 @@ window.__mock = {
     settings = { ...settings, ...patch };
     return push("settings://changed", settings);
   },
+  setExtension,
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };
 
