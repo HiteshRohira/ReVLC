@@ -101,8 +101,11 @@ fn list(video: &Path) -> Option<Vec<(i64, PathBuf)>> {
             entries.push(list);
         }
     }
-    let paths = entries.into_iter().flatten().flatten().map(|e| e.path());
-    let mut found: Vec<_> = paths.filter_map(|p| Some((level(video, &p)?, p))).filter(|(_, p)| p.is_file()).collect();
+    // The listing says which are files, but for links: asking about each
+    // takes a round trip on a network drive.
+    let is_file = |e: &std::fs::DirEntry, p: &Path| e.file_type().is_ok_and(|t| t.is_file()) || p.is_file();
+    let paths = entries.into_iter().flatten().flatten().map(|e| (e.path(), e));
+    let mut found: Vec<_> = paths.filter_map(|(p, e)| Some((level(video, &p)?, p, e))).filter(|(_, p, e)| is_file(e, p)).map(|(l, p, _)| (l, p)).collect();
     // VobSub's .sub holds the pictures for the .idx beside it.
     let with = |p: &Path, ext: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
     let index: Vec<_> = found.iter().filter(|(_, p)| with(p, "idx")).map(|(_, p)| p.with_extension("")).collect();
