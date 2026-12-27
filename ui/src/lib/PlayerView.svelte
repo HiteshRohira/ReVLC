@@ -47,17 +47,20 @@
   });
 
   // A video on the web: what's kept of it, and whether it waits for a download.
-  const onWeb = $derived(/^https?:/i.test(player.current?.uri ?? ""));
-  $effect(() => (onWeb ? followKept() : undefined));
+  const webUri = $derived(/^https?:/i.test(player.current?.uri ?? "") ? player.current!.uri : null);
+  $effect(() => (webUri ? followKept(() => untrack(() => playState === "paused")) : undefined));
   // Known at once, unlike a clock that stopped. Lasts until the picture moves
   // on, which takes a moment more once the download is here.
   let downloading = $state(false);
+  let waitingAt = -1;
   $effect(() => {
-    if (kept.waiting) downloading = true;
+    if (kept.waiting) {
+      downloading = true;
+      waitingAt = untrack(() => time);
+    }
   });
   $effect(() => {
-    time;
-    if (!untrack(() => kept.waiting)) downloading = false;
+    if (time !== waitingAt || !untrack(() => kept.waiting)) downloading = false;
   });
 
   $effect(() => {

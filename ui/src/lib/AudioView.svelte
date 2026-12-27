@@ -23,10 +23,12 @@
   let queue: { due: number; bands: number[] }[] = [];
   const levels = new Float32Array(BANDS);
   const playing = $derived(player.playing);
+  const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   let pausedAt: number | null = null;
   let drawing = 0;
 
   $effect(() => {
+    if (reducedMotion) return;
     if (!playing) {
       pausedAt = performance.now();
       return;

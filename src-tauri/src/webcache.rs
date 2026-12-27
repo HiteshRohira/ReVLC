@@ -55,6 +55,9 @@ const ADDRESSES: usize = 64;
 const FETCHES: usize = AHEAD as usize + 1;
 /// Where in a block a fetch for a seek may start, so what's before isn't waited for.
 const STEP: usize = 64 * 1024;
+/// Bytes sent on a new connection before it no longer counts as waiting:
+/// libVLC already has enough to decode and play while the rest streams in.
+const ENOUGH_SENT: u64 = 256 * 1024;
 /// How often a wait for the server checks that libVLC still wants the answer.
 const CHECK: Duration = Duration::from_millis(100);
 /// How long a server that didn't answer isn't asked again.
@@ -299,6 +302,8 @@ struct Store {
     at: u64,
     /// When reading started from another place.
     since: Instant,
+    /// When the last connection closed, to tell a seek apart from a fresh open.
+    last_closed: Option<Instant>,
     /// How many connections are waiting for the first of what they asked for.
     /// libVLC then has nothing to play.
     waiting: usize,
@@ -316,6 +321,7 @@ impl Default for Store {
             readers: HashMap::new(),
             at: 0,
             since: Instant::now(),
+            last_closed: None,
             waiting: 0,
             fetchers: 0,
             generation: 0,
@@ -324,10 +330,11 @@ impl Default for Store {
 }
 
 impl Store {
-    /// One steady connection that has been reading from the same area long
-    /// enough to fetch far ahead without getting in the way of seeks.
+    /// One steady connection that is no longer waiting on its first bytes and
+    /// has been reading from the same area long enough to fetch far ahead
+    /// without getting in the way of seeks.
     fn settled(&self) -> bool {
-        self.readers.len() == 1 && self.since.elapsed() >= SETTLED
+        self.readers.len() == 1 && self.waiting == 0 && self.since.elapsed() >= SETTLED
     }
 
     /// Ends the fetches that are neither for a connection nor ahead of one:
@@ -357,15 +364,17 @@ impl Reader {
         Self { remote: Arc::clone(remote), id: tick(), since: Instant::now() }
     }
 
-    /// Starts serving from block `index`, resetting the settle timer when a
-    /// skip lands outside what's already kept.
+    /// Starts serving from block `index`, resetting the settle timer on a
+    /// fresh open or when a skip lands outside what's already kept.
     fn begin(&self, index: u64) {
         let mut store = self.remote.store();
         let here = store.blocks.contains_key(&index);
-        // A skip within what's kept is still the same place.
-        if !here || store.at.abs_diff(index) > FAR {
+        let reopened = store.last_closed.is_none_or(|t| t.elapsed() > SETTLED);
+        // A skip within what's kept is still the same place; a fresh open always settles first.
+        if reopened || !here || store.at.abs_diff(index) > FAR {
             store.since = Instant::now();
         }
+        store.at = index;
         store.readers.insert(self.id, index);
         store.drop_unneeded();
     }
@@ -395,6 +404,9 @@ impl Drop for Reader {
     fn drop(&mut self) {
         let mut store = self.remote.store();
         store.readers.remove(&self.id);
+        if store.readers.is_empty() {
+            store.last_closed = Some(Instant::now());
+        }
         store.drop_unneeded();
     }
 }
@@ -1022,7 +1034,15 @@ fn gone(out: &TcpStream) -> bool {
 
 /// Sends the bytes from `pos` up to `end` (inclusive) of a block as they come
 /// in, moving `pos` along. `Ok(false)` if the server's answer ended early.
-fn send_coming(out: &mut TcpStream, fetch: &Fetch, block_start: u64, pos: &mut u64, end: u64) -> std::io::Result<bool> {
+fn send_coming(
+    out: &mut TcpStream,
+    fetch: &Fetch,
+    block_start: u64,
+    request_start: u64,
+    pos: &mut u64,
+    end: u64,
+    waiting: &mut Option<Waiting<'_>>,
+) -> std::io::Result<bool> {
     let base = block_start + fetch.from as u64;
     let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -1039,6 +1059,9 @@ fn send_coming(out: &mut TcpStream, fetch: &Fetch, block_start: u64, pos: &mut u
             drop(state);
             out.write_all(&chunk)?;
             *pos += chunk.len() as u64;
+            if *pos - request_start >= ENOUGH_SENT {
+                waiting.take();
+            }
             state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
         } else if *pos > end || state.end.is_some() {
             return Ok(true);
@@ -1098,9 +1121,9 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
                 if from >= to { Ok(false) } else { out.write_all(&block.bytes[from..to]).map(|()| true) }
             }
             Piece::Coming(fetch) => {
-                // Up to a block's worth is little enough that libVLC waits for more.
-                let _waiting = (pos - start < BLOCK).then(|| Waiting::new(remote));
-                send_coming(out, &fetch, block_start, &mut pos, block_end)
+                // Waiting until enough bytes have reached libVLC to resume playback.
+                let mut waiting = (pos - start < ENOUGH_SENT).then(|| Waiting::new(remote));
+                send_coming(out, &fetch, block_start, start, &mut pos, block_end, &mut waiting)
             }
         };
         match sent {
@@ -1620,5 +1643,32 @@ mod tests {
         assert_eq!(parse_range(" bytes=10-20"), Some((10, Some(20))));
         assert_eq!(parse_range("bytes=1-2,5-6"), Some((1, Some(2))));
         assert_eq!(parse_range("items=1-2"), None);
+    }
+
+    #[test]
+    fn begin_updates_position_and_waits_to_settle_on_fresh_open_or_while_waiting() {
+        let remote = Arc::new(Remote::new("https://example.com/fresh.mkv"));
+        // Simulate a prepared video whose block 0 is already kept before any reader opened.
+        {
+            let mut store = remote.store();
+            store.blocks.insert(0, (Block { from: 0, bytes: Arc::new(vec![0; 16]) }, tick()));
+            store.since = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        }
+        let first = Reader::new(&remote);
+        first.begin(0);
+        // Fresh open must reset `since` even though block 0 was already kept.
+        assert!(!remote.store().settled());
+        drop(first);
+
+        // A seek to an uncached block updates `at` immediately and stays unsettled while waiting.
+        let second = Reader::new(&remote);
+        second.begin(100);
+        assert_eq!(remote.store().at, 100);
+        remote.store().since = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        assert!(remote.store().settled());
+        let waiting = Waiting::new(&remote);
+        assert!(!remote.store().settled());
+        drop(waiting);
+        assert!(remote.store().settled());
     }
 }

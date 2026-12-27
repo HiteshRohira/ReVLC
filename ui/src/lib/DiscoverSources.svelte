@@ -55,7 +55,7 @@
   async function play(addon: string, s: Stream, now: boolean) {
     if (now) opening = s.url;
     try {
-      await invoke("addon_play", { url: s.url, title: name, headers: s.headers, play: now, art, episode: series && { kind, series, video: id, addon, group: s.group, name: s.name } });
+      await invoke("addon_play", { url: s.url, title: name, headers: s.headers, play: now, art, media: [kind, id], episode: series && { kind, series, video: id, addon, group: s.group, name: s.name } });
       if (!now) player.notify("info", "Added to the queue");
     } catch (e) {
       player.notify("error", String(e));

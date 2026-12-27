@@ -89,15 +89,31 @@ struct Title {
     /// The address of a picture of it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     art: String,
+    /// What film or episode it is (`kind`, `id`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     episode: Option<Episode>,
 }
 
 impl Title {
+    fn identity(&self) -> Option<(&str, &str)> {
+        if let Some(e) = &self.episode {
+            Some((&e.kind, &e.video))
+        } else if let Some((kind, id)) = &self.media {
+            Some((kind, id))
+        } else {
+            None
+        }
+    }
+
     /// Whether another link is of the same episode or film.
     fn is(&self, other: &Title) -> bool {
-        let video = |t: &Title| t.episode.as_ref().map(|e| (e.kind.clone(), e.video.clone()));
-        self.title == other.title || (self.episode.is_some() && video(self) == video(other))
+        match (self.identity(), other.identity()) {
+            (Some(a), Some(b)) => a == b,
+            // Only fall back to title for older records stored without an id.
+            _ => self.title == other.title,
+        }
     }
 }
 
@@ -216,11 +232,11 @@ impl Addons {
         others.iter().filter(is_same).cloned().collect()
     }
 
-    fn remember(&self, url: &str, title: &str, art: &str, episode: Option<Episode>) {
+    fn remember(&self, url: &str, title: &str, art: &str, media: Option<(String, String)>, episode: Option<Episode>) {
         let mut state = self.state();
         let link = hashed(url);
         state.titles.retain(|t| t.link != link);
-        state.titles.insert(0, Title { link, title: title.into(), art: art.into(), episode });
+        state.titles.insert(0, Title { link, title: title.into(), art: art.into(), media, episode });
         state.titles.truncate(MAX_TITLES);
         // Without it, the link goes by its own title next time.
         let _ = store::write_json_private(&self.titles, &state.titles, false);
@@ -927,7 +943,8 @@ pub(crate) fn line_up_next(session: &Session, url: &str) {
                 Ok(None) => return,
                 Ok(Some((link, title, art, episode))) => {
                     let _ = tauri::async_runtime::spawn_blocking(move || {
-                        session.addons.remember(&link.url, &title, &art, Some(episode));
+                        let media = Some((episode.kind.clone(), episode.video.clone()));
+                        session.addons.remember(&link.url, &title, &art, media, Some(episode));
                         session.line_up(&url, Item { title, options: options(&link.headers), ..Item::new(link.url) });
                     })
                     .await;
@@ -968,13 +985,23 @@ async fn next_of(shared: &Shared, last: &Episode) -> Result<Option<(Stream, Stri
 
 /// Plays a stream's link, or adds it to the queue, under the title's name.
 #[tauri::command]
-pub async fn addon_play(player: Player, url: String, title: String, headers: Vec<(String, String)>, play: bool, art: String, episode: Option<Episode>) -> Res {
+#[allow(clippy::too_many_arguments, reason = "tauri command parameters")]
+pub async fn addon_play(
+    player: Player,
+    url: String,
+    title: String,
+    headers: Vec<(String, String)>,
+    play: bool,
+    art: String,
+    media: Option<(String, String)>,
+    episode: Option<Episode>,
+) -> Res {
     // Only links from the web, whatever an add-on sends.
     if stream(&serde_json::json!({ "url": url })).is_none_or(|s| s.url.is_empty()) {
         return Err("That stream has no link to play".into());
     }
     off_main(player, move |core| {
-        core.addons.remember(&url, &title, &art, episode);
+        core.addons.remember(&url, &title, &art, media, episode);
         core.drop_lined_up();
         core.add_items(vec![Item { title, options: options(&headers), ..Item::new(url) }], play)
     })
@@ -1160,20 +1187,32 @@ mod tests {
         std::fs::write(dir.join("addons.json"), r#"{"addons":[{"url":"https://secret.example.org/key/manifest.json"}]}"#).unwrap();
         let shown = serde_json::to_string(&addons.views()).unwrap();
         assert!(shown.contains("secret.example.org") && !shown.contains("key/"), "{shown}");
-        addons.remember("https://example.org/a", "Show S01E01", "", None);
+        addons.remember("https://example.org/a", "Show S01E01", "", None, None);
         assert!(!std::fs::read_to_string(dir.join("addon-titles.json")).unwrap().contains("example.org"));
         let again = Addons::new(&dir);
         assert_eq!(again.title("https://example.org/a").as_deref(), Some("Show S01E01"));
         assert!(again.views()[0].enabled && again.views()[0].stale);
 
         // Links to the same episode are one, whatever they're called.
-        let episode = |video: &str| Some(Episode { kind: "series".into(), series: "tt1".into(), video: video.into(), addon: String::new(), group: String::new(), name: String::new() });
-        for (link, title, video) in [("b", "Show S01E01", "tt1:1:1"), ("c", "Show S01E01 · Pilot", "tt1:1:1"), ("d", "Show S01E02", "tt1:1:2")] {
-            again.remember(&format!("https://example.org/{link}"), title, "", episode(video));
+        let episode = |series: &str, video: &str| Some(Episode { kind: "series".into(), series: series.into(), video: video.into(), addon: String::new(), group: String::new(), name: String::new() });
+        for (link, title, series, video) in [
+            ("b", "Show S01E01", "tt1", "tt1:1:1"),
+            ("c", "Show S01E01 · Pilot", "tt1", "tt1:1:1"),
+            ("d", "Show S01E02", "tt1", "tt1:1:2"),
+            ("e", "Show S01E01 · Pilot", "tt2", "tt2:1:1"),
+        ] {
+            again.remember(&format!("https://example.org/{link}"), title, "", Some(("series".into(), video.into())), episode(series, video));
         }
-        let others = ["a", "b", "c", "d", "unknown"].map(|x| format!("https://example.org/{x}"));
+        // Two films with the same name but different ids are distinct.
+        again.remember("https://example.org/f1", "Crash", "", Some(("movie".into(), "tt0115964".into())), None);
+        again.remember("https://example.org/f2", "Crash", "", Some(("movie".into(), "tt0375679".into())), None);
+        again.remember("https://example.org/f3", "Crash", "", Some(("movie".into(), "tt0115964".into())), None);
+        let others = ["a", "b", "c", "d", "e", "f1", "f2", "f3", "unknown"].map(|x| format!("https://example.org/{x}"));
         let same = |x: &str| again.same(&format!("https://example.org/{x}"), &others).iter().map(|u| u[20..].to_string()).collect::<Vec<_>>();
-        assert_eq!((same("b"), same("c"), same("d"), same("unknown")), (vec!["a".into(), "c".into()], vec!["b".into()], vec![], vec![]));
+        assert_eq!(
+            (same("b"), same("c"), same("d"), same("e"), same("f1"), same("f2"), same("unknown")),
+            (vec!["a".into(), "c".into()], vec!["b".into()], vec![], vec![], vec!["f3".into()], vec![], vec![])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

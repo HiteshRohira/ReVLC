@@ -247,11 +247,12 @@ impl Host for AppHost {
 
     fn set_modes(&self, modes: Modes) {
         self.with(|s| {
-            {
-                let mut playlist = s.playlist();
-                playlist.shuffle = modes.random;
+            s.change_playlist(|playlist| {
+                if playlist.shuffle != modes.random {
+                    playlist.set_shuffle(modes.random);
+                }
                 playlist.repeat = if modes.repeat_one { Repeat::One } else if modes.loop_all { Repeat::All } else { Repeat::Off };
-            }
+            });
             s.emit_playlist();
         })
     }

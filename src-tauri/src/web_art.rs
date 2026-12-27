@@ -13,11 +13,12 @@ enum Art {
     Podcast(String),
 }
 
+static KNOWN: OnceLock<Mutex<HashMap<String, Option<Art>>>> = OnceLock::new();
+
 impl Art {
     /// Whose picture `uri` has. Podcasts are looked for in files, so it's
     /// remembered.
     fn of(shared: &Shared, uri: &str) -> Option<Art> {
-        static KNOWN: OnceLock<Mutex<HashMap<String, Option<Art>>>> = OnceLock::new();
         if !container::source::is_http(uri) {
             return None;
         }
@@ -46,6 +47,27 @@ impl Art {
             Art::Podcast(url) => podcasts::artwork(&shared.thumbs_dir, url).await,
         };
         matches!(fetched, Ok(Some(_)))
+    }
+}
+
+/// Resolves podcast artwork for a batch of URIs in one pass over cached feeds,
+/// avoiding re-reading every feed per history entry on first load.
+pub fn warm(shared: &Shared, uris: &[String]) {
+    let known = KNOWN.get_or_init(Mutex::default);
+    let missing: Vec<String> = {
+        let map = known.lock().unwrap_or_else(|e| e.into_inner());
+        uris.iter()
+            .filter(|uri| container::source::is_http(uri) && shared.addons.art(uri).is_none() && !map.contains_key(*uri))
+            .cloned()
+            .collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let found = podcasts::images_for(shared, &missing);
+    let mut map = known.lock().unwrap_or_else(|e| e.into_inner());
+    for (uri, image) in found {
+        map.entry(uri).or_insert_with(|| image.map(Art::Podcast));
     }
 }
 

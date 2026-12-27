@@ -3752,6 +3752,14 @@ fn one_of_each(core: &Shared) {
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
     one_of_each(core);
     let mut list = core.history().list();
+    let web_missing: Vec<String> = list
+        .iter()
+        .filter(|e| e.thumb.is_none() && e.entry.uri.contains("://"))
+        .map(|e| e.entry.uri.clone())
+        .collect();
+    if !web_missing.is_empty() {
+        web_art::warm(core, &web_missing);
+    }
     for entry in list.iter_mut().filter(|e| e.thumb.is_none()) {
         entry.thumb = web_art::kept(core, &entry.entry.uri);
     }
