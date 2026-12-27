@@ -6432,6 +6432,7 @@ pub fn run() {
             snapshot,
             visualisation::visualisations,
             sound::player_sound,
+            webcache::player_kept,
             perf_mark,
             scrub_prepare,
             scrub_focus,

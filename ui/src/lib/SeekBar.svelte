@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import { fly } from "svelte/transition";
   import { player, formatTime, chapterAt, genericChapter, thumbUrl } from "./player.svelte";
+  import { kept } from "./kept.svelte";
   import { settings } from "./settings.svelte";
 
   const s = $derived(player.state);
@@ -340,6 +341,9 @@
   <div class="segs">
     {#each segments as seg}
       <div class="seg" style="flex: {seg.end - seg.start}">
+        {#if enabled}{#each kept.parts as [from, to]}
+            {#if from < seg.end && to > seg.start}<i class="kept" style="left: {fill(seg, from)}%; width: {fill(seg, to) - fill(seg, from)}%"></i>{/if}
+          {/each}{/if}
         {#if hover !== null && enabled}<i class="hover" style="width: {fill(seg, hover)}%"></i>{/if}
         <i class="done" style="width: {fill(seg, position)}%"></i>
       </div>
@@ -387,6 +391,11 @@
   .seg i {
     position: absolute;
     inset: 0 auto 0 0;
+  }
+  /* What's in memory of a video on the web. */
+  .kept {
+    background: rgb(255 255 255 / 0.4);
+    transition: width 0.25s linear;
   }
   .hover {
     background: rgb(255 255 255 / 0.35);

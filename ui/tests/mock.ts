@@ -453,6 +453,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   }),
   /** The next bit of sound, 30 looks a second, all as loud as `__mock.loudness`. */
   player_sound: () => (window.__mock.loudness === null ? null : Array.from({ length: 4 }, (_, i) => ({ wait: i * 33, bands: Array(16).fill(window.__mock.loudness) }))),
+  player_kept: () => window.__mock.kept,
   visualisations: () => ["off", "spectrometer", "scope", "spectrum", "vuMeter", "goom"],
   equalizer_info: () => ({ presets: ["Flat", "Classical", "Club", "Dance", "Rock"], bands: [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000] }),
   media_info: () => ({
@@ -566,6 +567,8 @@ declare global {
       windowTitle(): string;
       /** How loud what plays is, 0 to 100; null when that can't be known. */
       loudness: number | null;
+      /** What's in memory of the web video playing. */
+      kept: { parts: [number, number][]; waiting: boolean } | null;
       scrubPrepare: null | (() => Promise<Json | null> | Json | null);
       emit: typeof push;
       setState: typeof setState;
@@ -586,6 +589,7 @@ window.__mock = {
   maxInFlight,
   windowTitle: () => windowTitle,
   loudness: 0,
+  kept: null,
   scrubPrepare: null,
   emit: push,
   setState,

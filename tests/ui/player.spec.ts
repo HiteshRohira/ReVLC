@@ -512,6 +512,31 @@ test("a menu command chosen before the page was ready still runs", async ({ page
   await expect(page.getByRole("dialog", { name: "Jump to time" })).toBeVisible();
 });
 
+test("a web video shows what's downloaded, and that it waits for a download", async ({ page }) => {
+  await page.evaluate(() => {
+    const items = [{ uri: "https://example.com/film.mkv", title: "Film", duration: 596_000 }];
+    window.__mock.kept = { parts: [[30_000, 448_000]], waiting: false };
+    window.__mock.setState({ time: 30_000 });
+    window.__mock.emit("player://playlist", { items, current: 0, repeat: "off", shuffle: false });
+    // A clock that runs, or it would count as stalled.
+    let time = 30_000;
+    setInterval(() => window.__mock.kept!.waiting || window.__mock.setState({ time: (time += 250) }), 250);
+  });
+  const status = page.getByRole("status").filter({ hasText: /^(Buffering)?$/ });
+  const part = page.locator(".seek .kept");
+  // Over both chapters: from 10% of the first to half of the second.
+  await expect(part).toHaveCount(2);
+  await expect(part.first()).toHaveAttribute("style", /left: 10%; width: 90%/);
+  await expect(part.last()).toHaveAttribute("style", /left: 0%; width: 50%/);
+  await expect(status).toHaveText("");
+  await page.evaluate(() => (window.__mock.kept = { parts: [], waiting: true }));
+  // Sooner than a clock that stopped would say it.
+  await expect(status).toHaveText("Buffering", { timeout: 600 });
+  await expect(part).toHaveCount(0);
+  await page.evaluate(() => (window.__mock.kept = { parts: [], waiting: false }));
+  await expect(status).toHaveText("");
+});
+
 test("a visualisation chosen in the Audio menu is saved, and takes the audio screen's place", async ({ page }) => {
   await page.evaluate(() => window.__mock.setState({ hasVideo: false }));
   await expect(page.locator(".audio")).toBeVisible();

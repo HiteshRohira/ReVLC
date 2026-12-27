@@ -11,7 +11,8 @@
 //! Instead, libVLC plays `http://127.0.0.1:<port>/<id>/<name>` and this
 //! module answers from blocks of the file kept in memory, fetching the ones
 //! it lacks with range requests over kept-alive connections and reading
-//! ahead of the playhead. How much it keeps grows with the file's size.
+//! ahead of the playhead: the next few at once, and then on for minutes
+//! while it plays or is paused. The seek bar shows what's kept ([`kept`]).
 //! A server that doesn't answer range requests is passed through as is.
 //!
 //! Audio files aren't cached, but [`follow`] looks up where their address
@@ -22,18 +23,26 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bytes per cached block, and per request to the server.
 const BLOCK: u64 = 2 * 1024 * 1024;
-/// Blocks fetched ahead of the one being served.
+/// Blocks fetched at once ahead of the one being served.
 const AHEAD: u64 = 4;
-/// How much of a file is kept: a share of its size, within these bounds.
-const KEEP_SHARE: u64 = 32;
-const KEEP_MIN: u64 = 64 * 1024 * 1024;
-const KEEP_MAX: u64 = 256 * 1024 * 1024;
+/// Blocks of a video kept (256 MB).
+const KEEP: u64 = 128;
+/// How many of those are for what's still to come. The rest is what was
+/// watched last, for skipping back.
+const FAR: u64 = KEEP * 3 / 4;
+/// Fetches running at once for blocks further off than [`AHEAD`]: few, so a
+/// skip isn't kept waiting by them.
+const FAR_FETCHES: usize = 2;
+/// How long the reading must have gone on from one place before blocks far
+/// ahead are fetched: libVLC looks around a file as it opens, and a run of
+/// skips passes places by.
+const SETTLED: Duration = Duration::from_secs(2);
 /// Videos whose blocks stay in memory (one per window playing one, and a few
 /// recent). An older video keeps its address, so a window still playing it
 /// carries on; it just fetches again what it needs.
@@ -221,6 +230,25 @@ struct Remote {
     info: Mutex<Option<Result<Info, String>>>,
     store: Mutex<Store>,
     used: AtomicU64,
+    reading: Mutex<Reading>,
+    /// When each keyframe is shown (ms) and where it is, once asked for by [`kept`].
+    keyframes: OnceLock<Vec<(i64, u64)>>,
+    keyframes_asked: AtomicBool,
+}
+
+/// Where a video is being read.
+struct Reading {
+    /// The block last given to libVLC.
+    at: u64,
+    /// When reading started from another place.
+    since: Instant,
+    /// Connections from libVLC: none once the video is closed.
+    connections: usize,
+    /// How many of those are waiting for the first of what they asked for.
+    /// libVLC then has nothing to play.
+    waiting: usize,
+    /// Threads fetching far ahead.
+    fetchers: usize,
 }
 
 #[derive(Clone)]
@@ -228,12 +256,6 @@ struct Info {
     /// Never 0.
     len: u64,
     content_type: String,
-}
-
-impl Info {
-    fn keep_blocks(&self) -> usize {
-        ((self.len / KEEP_SHARE).clamp(KEEP_MIN, KEEP_MAX) / BLOCK) as usize
-    }
 }
 
 impl Remote {
@@ -245,7 +267,14 @@ impl Remote {
             info: Mutex::default(),
             store: Mutex::default(),
             used: AtomicU64::new(tick()),
+            reading: Mutex::new(Reading { at: 0, since: Instant::now(), connections: 0, waiting: 0, fetchers: 0 }),
+            keyframes: OnceLock::new(),
+            keyframes_asked: AtomicBool::new(false),
         }
+    }
+
+    fn reading(&self) -> MutexGuard<'_, Reading> {
+        self.reading.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn forget(&self) {
@@ -311,12 +340,11 @@ impl Remote {
     }
 
     fn keep(&self, store: &mut Store, index: u64, bytes: Arc<Vec<u8>>) {
-        let keep = match &*self.info.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(Ok(info)) => info.keep_blocks(),
-            _ => (KEEP_MIN / BLOCK) as usize,
-        };
-        while store.blocks.len() >= keep.max(AHEAD as usize + 2) {
-            let Some(oldest) = store.blocks.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
+        let at = self.reading().at;
+        while store.blocks.len() >= KEEP as usize {
+            // What's still to come goes last, however long ago it was fetched.
+            let to_come = |k: u64| (at..=at + FAR).contains(&k);
+            let Some(oldest) = store.blocks.iter().min_by_key(|(k, (_, used))| (to_come(**k), *used)).map(|(k, _)| *k) else { break };
             store.blocks.remove(&oldest);
         }
         store.blocks.insert(index, (bytes, tick()));
@@ -341,6 +369,73 @@ impl Remote {
                 let _ = me.block(next);
             });
         }
+    }
+
+    /// Notes that libVLC is reading block `index`, and has what comes after
+    /// it fetched: the next few at once, then the rest of [`FAR`].
+    fn read_on(self: &Arc<Self>, index: u64, len: u64) {
+        self.read_ahead(index, len);
+        let mut reading = self.reading();
+        reading.at = index;
+        while reading.fetchers < FAR_FETCHES {
+            reading.fetchers += 1;
+            let me = Arc::clone(self);
+            if thread::Builder::new().name("webcache-far".into()).spawn(move || me.fetch_far(len)).is_err() {
+                reading.fetchers -= 1;
+                break;
+            }
+        }
+    }
+
+    /// Fetches what's missing of the blocks to come, nearest first, until
+    /// they're all here or libVLC has closed the video.
+    fn fetch_far(self: &Arc<Self>, len: u64) {
+        let last = (len - 1) / BLOCK;
+        let mut failures = 0;
+        while failures < 3 {
+            let (at, connections, since) = {
+                let r = self.reading();
+                (r.at, r.connections, r.since)
+            };
+            if connections == 0 {
+                break;
+            }
+            // Two at once is a skip under way, or two windows playing this:
+            // fetching far ahead of both would push out what either needs.
+            if connections > 1 || since.elapsed() < SETTLED {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let missing = {
+                let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                (at + 1..=(at + FAR).min(last)).find(|k| !store.blocks.contains_key(k) && !store.fetching.contains_key(k))
+            };
+            let Some(next) = missing else { break };
+            if self.block(next).is_err() {
+                failures += 1;
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+        self.reading().fetchers -= 1;
+    }
+
+    /// When each keyframe is shown and where it is, sorted by both; empty if
+    /// that can't be read. Looked up in the background the first time.
+    fn keyframes(self: &Arc<Self>) -> &[(i64, u64)] {
+        if self.reading().since.elapsed() > SETTLED && !self.keyframes_asked.swap(true, Ordering::Relaxed) {
+            let me = Arc::clone(self);
+            let _ = thread::Builder::new().name("webcache-index".into()).spawn(move || {
+                let index = crate::container::index_video_uri(&me.url).unwrap_or_default();
+                let mut frames: Vec<(i64, u64)> = Vec::new();
+                for k in index.video_tracks.first().map_or(&[][..], |t| &t.keyframes) {
+                    if frames.last().is_none_or(|(ms, offset)| k.pts_ms > *ms && k.offset > *offset) {
+                        frames.push((k.pts_ms, k.offset));
+                    }
+                }
+                let _ = me.keyframes.set(frames);
+            });
+        }
+        self.keyframes.get().map_or(&[], |f| f)
     }
 
     fn download(&self, index: u64) -> Result<Vec<u8>, Failure> {
@@ -552,6 +647,86 @@ fn serve(stream: TcpStream) {
     }
 }
 
+/// A connection from libVLC reading a video, counted while it lasts.
+struct Connected<'a>(&'a Remote);
+
+impl<'a> Connected<'a> {
+    fn new(remote: &'a Remote, index: u64) -> Self {
+        // Before the other lock: `keep` takes them in this order.
+        let here = remote.store.lock().unwrap_or_else(|e| e.into_inner()).blocks.contains_key(&index);
+        let mut reading = remote.reading();
+        reading.connections += 1;
+        // A skip within what's kept is still the same place.
+        if !here || reading.at.abs_diff(index) > FAR {
+            reading.since = Instant::now();
+        }
+        drop(reading);
+        Self(remote)
+    }
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.0.reading().connections -= 1;
+    }
+}
+
+/// What the seek bar shows of a web video.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Kept {
+    /// The parts in memory, from and to in ms: a skip into them needs no download.
+    parts: Vec<(i64, i64)>,
+    /// Whether playback is held up by a download.
+    waiting: bool,
+}
+
+/// What's kept of the video at `uri`, `length` ms long; `None` if it isn't
+/// played through the cache.
+pub fn kept(uri: &str, length: i64) -> Option<Kept> {
+    let server = SERVER.get()?.as_ref()?;
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri && !s.follow).cloned()?;
+    let len = match &*remote.info.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(Ok(info)) => info.len,
+        // Not known yet, so nothing of it is here; or not cached.
+        None if remote.reading().connections > 0 => 0,
+        _ => return None,
+    };
+    let mut blocks: Vec<u64> = remote.store.lock().unwrap_or_else(|e| e.into_inner()).blocks.keys().copied().collect();
+    blocks.sort_unstable();
+    let frames = remote.keyframes();
+    let parts = blocks
+        .chunk_by(|a, b| a + 1 == *b)
+        .filter_map(|run| shown(run[0] * BLOCK, ((run[run.len() - 1] + 1) * BLOCK).min(len), len, length, frames))
+        .collect();
+    let waiting = remote.reading().waiting > 0;
+    Some(Kept { parts, waiting })
+}
+
+/// The part of a video, in ms, that bytes `from..to` of its `len` hold
+/// whole. Without its keyframes, taken as evenly spread over the file.
+fn shown(from: u64, to: u64, len: u64, length: i64, keyframes: &[(i64, u64)]) -> Option<(i64, i64)> {
+    if len == 0 || length <= 0 {
+        return None;
+    }
+    let even = |at: u64, (ms, offset): (i64, u64), (next_ms, next): (i64, u64)| ms + ((next_ms - ms) as f64 * (at - offset) as f64 / (next - offset).max(1) as f64) as i64;
+    let (start, end) = ((0, 0), (length, len));
+    if keyframes.is_empty() {
+        return Some((even(from, start, end), even(to, start, end)));
+    }
+    // It can only be shown from a keyframe on.
+    let a = if from == 0 { 0 } else { keyframes.get(keyframes.partition_point(|k| k.1 < from)).map_or(length, |k| k.0) };
+    let next = keyframes.partition_point(|k| k.1 <= to);
+    let before = if next == 0 { start } else { keyframes[next - 1] };
+    let b = if to >= len { length } else { even(to, before, keyframes.get(next).copied().unwrap_or(end)) };
+    (a < b).then_some((a, b))
+}
+
+/// What's kept of the video playing, for the seek bar; `null` for others.
+#[tauri::command]
+pub(crate) async fn player_kept(player: super::Player) -> Result<Option<Kept>, String> {
+    super::off_main(player, |core| kept(&core.current_uri()?, core.engine.length())).await
+}
+
 /// Block `index`, tried a few times over several seconds: the connection to
 /// libVLC already promised the bytes, and closing it early reads as the end.
 fn block_patiently(remote: &Arc<Remote>, index: u64) -> Option<Arc<Vec<u8>>> {
@@ -589,13 +764,23 @@ fn serve_cached(out: &mut TcpStream, remote: &Arc<Remote>, info: &Info, req: &Re
     if out.write_all(head.as_bytes()).is_err() || req.head {
         return;
     }
+    let _connected = Connected::new(remote, start / BLOCK);
     let mut pos = start;
     while pos <= end {
         let index = pos / BLOCK;
-        let Some(block) = block_patiently(remote, index) else { return };
+        // Up to a block's worth is little enough that libVLC waits for more.
+        let first = pos - start < BLOCK && !remote.store.lock().unwrap_or_else(|e| e.into_inner()).blocks.contains_key(&index);
+        if first {
+            remote.reading().waiting += 1;
+        }
+        let block = block_patiently(remote, index);
+        if first {
+            remote.reading().waiting -= 1;
+        }
+        let Some(block) = block else { return };
         // Ahead of what's needed now, once it's here, so it doesn't share
         // the bandwidth with them.
-        remote.read_ahead(index, len);
+        remote.read_on(index, len);
         let from = (pos - index * BLOCK) as usize;
         let to = (block.len() as u64).min(end - index * BLOCK + 1) as usize;
         if from >= to || out.write_all(&block[from..to]).is_err() {
@@ -899,10 +1084,49 @@ Host: attacker.example:{}
     }
 
     #[test]
-    fn keeps_more_of_bigger_files_within_bounds() {
-        let blocks = |len| Info { len, content_type: String::new() }.keep_blocks() as u64 * BLOCK;
-        assert_eq!(blocks(100 * 1024 * 1024), KEEP_MIN);
-        assert_eq!(blocks(4 * 1024 * 1024 * 1024), 128 * 1024 * 1024);
-        assert_eq!(blocks(50 * 1024 * 1024 * 1024), KEEP_MAX);
+    fn what_comes_next_is_fetched_and_kept_and_what_was_watched_goes_first() {
+        let blocks = KEEP + 40;
+        let upstream = serve_upstream(vec![5; (blocks * BLOCK) as usize], true).replace("video.mp4", "long.mkv");
+        let local = wrap(&upstream).unwrap();
+        let length = blocks as i64 * 1000;
+        let parts = |what: &str, want: fn(&[(i64, i64)]) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let kept = kept(&upstream, length).unwrap();
+                if want(&kept.parts) {
+                    return kept;
+                }
+                assert!(Instant::now() < end, "{what}: {kept:?}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // Like libVLC: a connection that stays open, read as it's needed.
+        let rest = local.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        let mut s = TcpStream::connect(host).unwrap();
+        write!(s, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes=0-\r\n\r\n").unwrap();
+        let mut read = |blocks: u64| std::io::copy(&mut (&mut s).take(blocks * BLOCK), &mut std::io::sink()).unwrap();
+        read(1);
+        let kept = parts("far ahead", |p| p.len() == 1 && p[0].0 == 0 && p[0].1 >= FAR as i64 * 1000);
+        assert!(!kept.waiting);
+        read(60);
+        let kept = parts("further on", |p| p.last().unwrap().1 >= (61 + FAR as i64) * 1000);
+        // All of what's to come, and only the last of what was read.
+        assert_eq!(kept.parts.len(), 1, "{kept:?}");
+        let (from, to) = kept.parts[0];
+        assert_eq!(to - from, KEEP as i64 * 1000, "{kept:?}");
+    }
+
+    #[test]
+    fn parts_kept_are_shown_where_their_keyframes_are() {
+        // A quiet first half in a quarter of the file.
+        let keyframes = [(0, 100), (10_000, 1_000), (20_000, 2_000), (30_000, 5_000)];
+        let at = |from, to| shown(from, to, 8_000, 40_000, &keyframes);
+        assert_eq!(at(0, 1_500), Some((0, 15_000)));
+        assert_eq!(at(1_500, 3_500), Some((20_000, 25_000)));
+        assert_eq!(at(2_100, 2_200), None, "starts after the only keyframe");
+        assert_eq!(at(5_000, 8_000), Some((30_000, 40_000)));
+        assert_eq!(shown(2_000, 4_000, 8_000, 40_000, &[]), Some((10_000, 20_000)));
+        assert_eq!(shown(0, 10, 0, 40_000, &[]), None);
     }
 }

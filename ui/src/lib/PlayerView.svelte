@@ -5,6 +5,7 @@
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
+  import { followKept, kept } from "./kept.svelte";
   import { ui } from "./ui.svelte";
   import { enterMini } from "./mini.svelte";
   import { withKey } from "./actions";
@@ -45,7 +46,25 @@
     return () => clearTimeout(timer);
   });
 
+  // A video on the web: what's kept of it, and whether it waits for a download.
+  const onWeb = $derived(/^https?:/i.test(player.current?.uri ?? ""));
+  $effect(() => (onWeb ? followKept() : undefined));
+  // Known at once, unlike a clock that stopped. Lasts until the picture moves
+  // on, which takes a moment more once the download is here.
+  let downloading = $state(false);
   $effect(() => {
+    if (kept.waiting) downloading = true;
+  });
+  $effect(() => {
+    time;
+    if (!untrack(() => kept.waiting)) downloading = false;
+  });
+
+  $effect(() => {
+    if (downloading && playState === "playing") {
+      spinner = true;
+      return () => (spinner = false);
+    }
     if (!player.loading && !stalled) return;
     const timer = setTimeout(() => (spinner = true), 150);
     return () => {
