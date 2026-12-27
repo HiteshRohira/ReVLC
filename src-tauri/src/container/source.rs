@@ -227,6 +227,7 @@ impl Seek for HttpReader {
 /// the whole file's size if the server says, and the address they came from
 /// after any redirects.
 fn fetch(url: &str, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>, String), String> {
+    crate::web::turn(url, false, &|| true);
     let response = client()?
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
