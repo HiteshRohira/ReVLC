@@ -29,14 +29,23 @@
   // The view's edges, relative to the top of this list.
   let top = $state(0);
   let bottom = $state(1200);
-  /** Heights that came out different at this width, e.g. a title on two lines. */
-  let drawn = $state.raw(new Map<string, number>());
+  /**
+   * Heights that came out different at this width, e.g. a title on two lines,
+   * and what was worked out for them: they count until that's different, as
+   * when a group gets more in it.
+   */
+  let drawn = $state.raw(new Map<string, { height: number; estimate: number }>());
 
   const virtual = $derived(items.length > threshold);
   /** Where each group starts, and last where they all end. */
   const starts = $derived.by(() => {
     const at = new Float64Array(items.length + 1);
-    if (virtual) items.forEach((item, i) => (at[i + 1] = at[i] + (drawn.get(keyOf(item)) ?? heightOf(item, width || 960))));
+    if (virtual)
+      items.forEach((item, i) => {
+        const estimate = heightOf(item, width || 960);
+        const was = drawn.get(keyOf(item));
+        at[i + 1] = at[i] + (was?.estimate === estimate ? was.height : estimate);
+      });
     return at;
   });
   const total = $derived(starts[items.length]);
@@ -102,10 +111,11 @@
       } else {
         const fixed = new Map(drawn);
         for (let i = 0; i < el.children.length && first + i < items.length; i++) {
+          const item = items[first + i];
           const height = el.children[i].getBoundingClientRect().height;
-          if (Math.abs(height - (starts[first + i + 1] - starts[first + i])) > 0.5) fixed.set(keyOf(items[first + i]), height);
+          if (Math.abs(height - (starts[first + i + 1] - starts[first + i])) > 0.5) fixed.set(keyOf(item), { height, estimate: heightOf(item, w) });
         }
-        if (fixed.size !== drawn.size || [...fixed].some(([k, h]) => drawn.get(k) !== h)) {
+        if (fixed.size !== drawn.size || [...fixed].some(([k, d]) => drawn.get(k) !== d)) {
           drawn = fixed;
           moved = true;
         }

@@ -331,8 +331,9 @@ struct Session {
     transition: Mutex<()>,
     /// What the window was last told, for while libVLC closes a video.
     last_state: Mutex<Option<PlayerState>>,
-    /// What the user asked for meanwhile, in order (see [`Session::once_open`]).
-    once_open: Mutex<VecDeque<OnceOpen>>,
+    /// What the user asked for meanwhile, in order (see [`Session::once_open`]);
+    /// first `None` while that one is being done.
+    once_open: Mutex<VecDeque<Option<OnceOpen>>>,
     /// Bumped by each settings change that reopens the video; only the last
     /// one of a burst does it.
     reloads: AtomicU64,
@@ -1057,6 +1058,8 @@ impl Session {
         if let Some(PendingSeek::Seek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
             *opened_there = is_one_file(&item.uri) && !item.options.iter().chain(&user_options).any(|o| from_the_start(o));
             if *opened_there {
+                // Paused from the start, libVLC says it's at 0 until it's sought.
+                *opened_there = !user_options.iter().any(|o| o == ":start-paused");
                 user_options.push(format!(":start-time={}.{:03}", *ms / 1000, *ms % 1000));
             }
         }
@@ -1295,7 +1298,7 @@ impl Session {
             drop(waiting);
             return work(self);
         }
-        waiting.push_back(Box::new(work));
+        waiting.push_back(Some(Box::new(work)));
         if waiting.len() > 1 {
             return;
         }
@@ -1304,9 +1307,24 @@ impl Session {
             // Whoever closes the video holds this until the next one is open.
             let _transition = session.transition();
             loop {
-                let next = session.once_open.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                // Its place is kept until it's done, so that what's asked for
+                // meanwhile comes after it.
+                let next = session.once_open.lock().unwrap_or_else(|e| e.into_inner()).front_mut().and_then(Option::take);
                 let Some(work) = next else { return };
                 work(&session);
+                session.once_open.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            }
+        });
+    }
+
+    /// [`Session::once_open`] for what's about a place in the video that's
+    /// open or its parts: nothing happens if that's what was being closed.
+    fn once_open_here(self: &Arc<Self>, work: impl FnOnce(&Session) + Send + 'static) {
+        // Goes up once it's closed.
+        let generation = self.engine.generation();
+        self.once_open(move |core| {
+            if core.engine.generation() == generation {
+                work(core);
             }
         });
     }
@@ -1412,6 +1430,12 @@ impl Session {
 
     /// [`Core::play_index`], with the transition lock already held.
     fn play_index_locked(&self, index: usize, beside: Beside) -> Result<(), String> {
+        self.play_index_from(index, beside, None)
+    }
+
+    /// [`Session::play_index_locked`], but from the position `from` (from
+    /// where it starts by itself for 0) rather than its resume point.
+    fn play_index_from(&self, index: usize, beside: Beside, from: Option<i64>) -> Result<(), String> {
         if self.is_closing() {
             return Err("this window is closing".into());
         }
@@ -1426,14 +1450,15 @@ impl Session {
         };
         let (uri, title) = (&item.uri, &item.title);
         *self.ab_loop() = (None, None);
-        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
+            from.filter(|ms| *ms > 0).map(|ms| PendingSeek::Seek { ms, announce: false, opened_there: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.picture_gone();
         let user_options = self.kept_open(&item);
         if item.in_history() {
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
-            if !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
+            if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
             self.history().touch(uri, title);
@@ -2026,6 +2051,12 @@ impl Shared {
         let Some(cache_dir) = self.thumbs_dir.parent() else { return };
         let path = cache_dir.join(LIBRARY_LIST_CACHE);
         let Ok(json) = serde_json::to_vec(list) else { return };
+        // Not over the list of the folders there are now. Held until it's
+        // written, so they stay the ones there are.
+        let library = self.library();
+        if library.folders != list.folders {
+            return;
+        }
         if std::fs::read(&path).is_ok_and(|old| old == json) {
             return;
         }
@@ -3707,7 +3738,7 @@ async fn settings_set(player: Player, settings: Settings) -> Res {
 /// Seeks to a resume point the user accepted.
 #[tauri::command]
 fn resume_at(player: Player, ms: i64) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         core.seeking(ms, "resume");
         core.engine.set_time(ms);
     });
@@ -4003,7 +4034,7 @@ async fn history_remove(player: Player, uri: String) -> Res {
 
 #[tauri::command]
 fn seek(player: Player, ms: i64) -> Res {
-    player.core()?.once_open(move |core| seek_now(core, ms));
+    player.core()?.once_open_here(move |core| seek_now(core, ms));
     Ok(())
 }
 
@@ -4015,7 +4046,7 @@ fn seek_now(core: &Session, ms: i64) {
 
 #[tauri::command]
 fn seek_by(player: Player, delta_ms: i64) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         let target = core.engine.time() + delta_ms;
         let length = core.engine.length();
         let target = if length > 0 { target.min(length - 500) } else { target };
@@ -4051,7 +4082,7 @@ fn previous_now(core: &Session) -> Res {
 
 #[tauri::command]
 fn next_frame(player: Player) -> Res {
-    player.core()?.once_open(|core| {
+    player.core()?.once_open_here(|core| {
         core.engine.next_frame();
         core.emit_state();
     });
@@ -4098,7 +4129,7 @@ fn set_rate(player: Player, rate: f32) -> Res {
 
 #[tauri::command]
 fn set_audio_track(player: Player, id: i32) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         core.engine.set_audio_track(id);
         core.remember_track(TrackKind::Audio, id);
         core.emit_tracks();
@@ -4108,7 +4139,7 @@ fn set_audio_track(player: Player, id: i32) -> Res {
 
 #[tauri::command]
 fn set_subtitle_track(player: Player, id: i32) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         core.engine.set_subtitle_track(id);
         core.remember_track(TrackKind::Subtitle, id);
         core.emit_tracks();
@@ -4155,7 +4186,7 @@ fn set_deinterlace(player: Player, mode: Option<String>) -> Res {
 
 #[tauri::command]
 fn set_video_track(player: Player, id: i32) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         core.engine.set_video_track(id);
         core.emit_tracks();
     });
@@ -4533,7 +4564,7 @@ fn set_sleep_timer(player: Player, minutes: Option<u32>, after_item: bool) -> Re
 
 #[tauri::command]
 fn set_title(player: Player, index: i32) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         core.engine.set_title(index);
         core.emit_state();
     });
@@ -4542,7 +4573,7 @@ fn set_title(player: Player, index: i32) -> Res {
 
 #[tauri::command]
 fn set_chapter(player: Player, index: i32) -> Res {
-    player.core()?.once_open(move |core| {
+    player.core()?.once_open_here(move |core| {
         if let Some(chapter) = core.engine.chapters().get(index.max(0) as usize) {
             core.seeking(chapter.start, "chapter");
         }
@@ -4554,7 +4585,7 @@ fn set_chapter(player: Player, index: i32) -> Res {
 
 #[tauri::command]
 fn navigate(player: Player, action: Navigate) -> Res {
-    player.core()?.once_open(move |core| core.engine.navigate(action));
+    player.core()?.once_open_here(move |core| core.engine.navigate(action));
     Ok(())
 }
 
@@ -7138,8 +7169,8 @@ mod tests {
         assert_eq!(after.current_uri(), None, "nothing was playing");
         after.reopen(was).unwrap();
         assert_eq!((after.current_uri(), after.playlist().items.clone()), (Some(film), queue));
-        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused", ":sub-language=,"], "with its subtitles");
-        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, .. })));
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused", ":sub-language=,", ":start-time=52.000"], "with its subtitles, where it was");
+        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, opened_there: false, .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7455,6 +7486,7 @@ mod tests {
         session.reopen(was).unwrap();
         let playlist = session.playlist().clone();
         assert_eq!((playlist.repeat, playlist.shuffle), (Repeat::One, false));
+        assert!(matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 1_000, opened_there: true, .. })), "and where it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8059,8 +8091,13 @@ mod tests {
         assert_eq!(last_library(&cache_dir, &folders), Some(big));
         assert_eq!(last_library(&cache_dir, &[]), None);
         // The next listing writes it again.
-        shared.library_list();
+        let list = shared.library_list();
         assert_eq!(boot_library(&cache_dir, &folders), Some(listed));
+        // One that lands after a folder was removed doesn't take the place of the newer one.
+        shared.library().remove(&folders[0]).unwrap();
+        shared.library_list();
+        shared.save_library_list(&list);
+        assert_eq!(last_library(&cache_dir, &folders), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8345,6 +8382,37 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || core.once_open.lock().unwrap().is_empty()));
         core.once_open(|core| core.engine.set_rate(1.0));
         assert_eq!(core.engine.rate(), 1.0, "at once when nothing is closing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_was_asked_while_a_video_closed_stays_in_order_and_with_that_video() {
+        let (core, mock, _ui, dir) = test_core("closing-order");
+        let changing = core.transition();
+        let closing = mock.closing.write().unwrap();
+        let (started, has_started) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        core.once_open_here(|core| core.engine.set_time(9_000));
+        let again = core.clone();
+        core.once_open(move |core| {
+            started.send(()).unwrap();
+            may_go_on.recv().unwrap();
+            again.once_open(|core| core.engine.set_rate(2.0));
+            core.engine.set_rate(1.25);
+        });
+        // Another video opens.
+        mock.generation.fetch_add(1, Ordering::AcqRel);
+        drop(closing);
+        drop(changing);
+        has_started.recv_timeout(Duration::from_secs(2)).unwrap();
+        // One is being done, so this waits, though nothing is closing.
+        core.once_open(|core| core.engine.set_rate(1.5));
+        core.once_open_here(|core| core.engine.set_time(7_000));
+        assert_eq!(core.engine.rate(), 1.0, "not before the one asked for first");
+        go_on.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || core.once_open.lock().unwrap().is_empty()));
+        assert_eq!(core.engine.rate(), 2.0, "in the order they were asked for");
+        assert_eq!(*mock.seeks.lock().unwrap(), [7_000], "only the one for the video that's open now");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -114,8 +114,11 @@ fn scan_with_mtime(dir: &Path, keep: fn(&Path) -> bool) -> Vec<(PathBuf, u64)> {
     }
     /// `real`: where `dir` really is, unless a link has to be followed for that.
     fn walk(dir: &Path, place: &[usize], real: Option<PathBuf>, w: &mut Walk) {
-        let Some(real) = real.or_else(|| dir.canonicalize().ok()).filter(|real| w.seen.insert(real.clone())) else { return };
         let budget = MAX_ENTRIES.saturating_sub(w.entries);
+        if budget == 0 {
+            return;
+        }
+        let Some(real) = real.or_else(|| dir.canonicalize().ok()).filter(|real| w.seen.insert(real.clone())) else { return };
         let mut listing = w.ahead.take(dir, place);
         if listing.entries > budget {
             listing = list(dir, w.ahead.keep, budget);
@@ -266,6 +269,7 @@ mod bulk {
             for _ in 0..n {
                 let Some((entry, after)) = next(rest) else { return given };
                 rest = after;
+                let Some(entry) = entry else { continue };
                 given = true;
                 if !look(entry) {
                     return true;
@@ -275,11 +279,15 @@ mod bulk {
     }
 
     /// The first entry in `buf`, and what's after it. Its attributes are in
-    /// the order of their bits, those it has.
-    fn next(buf: &[u8]) -> Option<(Entry, &[u8])> {
+    /// the order of their bits, those it has. One that couldn't be read may
+    /// not even have a name: that's no entry.
+    fn next(buf: &[u8]) -> Option<(Option<Entry>, &[u8])> {
         let size = number(buf, 0)? as usize;
         let (entry, after) = buf.split_at_checked(size)?;
         let (common, file) = (number(entry, 4)?, number(entry, 16)?);
+        if common & libc::ATTR_CMN_NAME == 0 {
+            return Some((None, after));
+        }
         let mut at = 4 + size_of::<libc::attribute_set_t>();
         let failed = common & ATTR_CMN_ERROR != 0;
         at += if failed { 4 } else { 0 };
@@ -302,7 +310,7 @@ mod bulk {
             VREG => Is::File { modified: None },
             _ => Is::Other,
         };
-        Some((Entry { name, is }, after))
+        Some((Some(Entry { name, is }), after))
     }
 
     fn number(buf: &[u8], at: usize) -> Option<u32> {
@@ -327,6 +335,8 @@ struct AheadState {
     listed: HashMap<PathBuf, Listing>,
     /// Files in `listed`.
     files: usize,
+    /// Entries looked at for `listed`.
+    entries: usize,
     threads: usize,
     stopped: bool,
 }
@@ -344,6 +354,7 @@ impl Ahead {
         loop {
             if let Some(listing) = state.listed.remove(dir) {
                 state.files -= listing.kept.len();
+                state.entries -= listing.entries;
                 self.wake.notify_all();
                 return listing;
             }
@@ -387,7 +398,7 @@ impl Ahead {
                 return;
             }
             // No further ahead than the scan can use.
-            let next = if state.files < MAX_FILES { state.waiting.pop_first() } else { None };
+            let next = if state.files < MAX_FILES && state.entries < MAX_ENTRIES { state.waiting.pop_first() } else { None };
             let Some((place, dir)) = next else {
                 state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -399,6 +410,7 @@ impl Ahead {
             state.listing.remove(&dir);
             self.queue(&mut state, &place, &listing);
             state.files += listing.kept.len();
+            state.entries += listing.entries;
             state.listed.insert(dir, listing);
             self.wake.notify_all();
         }

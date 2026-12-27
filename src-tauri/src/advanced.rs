@@ -22,7 +22,7 @@ use crate::playlist::{Item, Repeat};
 use crate::settings::Settings;
 use crate::vlc::options::{Value, VlcOption, set_base_chain};
 use crate::vlc::{Instance, VlcEngine, vlc_config};
-use crate::{PendingSeek, Player, Res, Session, cli, effects, mini_player, quit, roster, store, unix_ms, webcache};
+use crate::{Player, Res, Session, cli, effects, mini_player, quit, roster, store, unix_ms, webcache};
 
 const FILE: &str = "advanced.json";
 const MARKER: &str = "advanced-starting.json";
@@ -391,12 +391,10 @@ impl Session {
         };
         // libVLC pauses it itself, before any sound; only this once.
         options(|o| o.push(":start-paused".into()));
-        let result = self.play_index_locked(current, beside);
-        options(|o| drop(o.pop()));
-        result?;
         // Whatever Settings says about resuming: it never really stopped.
-        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = (was.position > 0).then_some(PendingSeek::Seek { ms: was.position, announce: false, opened_there: false });
-        Ok(())
+        let result = self.play_index_from(current, beside, Some(was.position));
+        options(|o| drop(o.pop()));
+        result
     }
 }
 

@@ -135,6 +135,8 @@ impl WarmSession {
     /// Decodes the keyframe nearest `target_ms` into a JPEG `target_width` px wide.
     /// Reuses the warm decoder session and deduplicates repeated keyframe lookups.
     pub fn decode_nearest(&mut self, target_ms: i64, target_width: u32) -> Result<(i64, Vec<u8>), String> {
+        // Elsewhere than on macOS there's only the one kind.
+        #[allow(clippy::infallible_destructuring_match)]
         let reader = match &mut self.frames {
             Frames::Table(reader) => reader,
             #[cfg(target_os = "macos")]

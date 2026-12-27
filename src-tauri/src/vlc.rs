@@ -681,6 +681,9 @@ struct Subscription {
     tx: Mutex<Option<Sender<EngineEvent>>>,
     buffering: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
+    /// The subtitle tracks chosen again, and the media generation they're of
+    /// (see [`Instance::reread_subtitle_files`]).
+    rechosen: Mutex<(u64, Vec<c_int>)>,
 }
 
 /// Sets `VLC_PLUGIN_PATH` and `VLC_DATA_PATH` for `resource_dir` before any
@@ -1147,7 +1150,18 @@ impl VlcEngine {
                     && let [2, id] = *(union as *const [c_int; 2])
                     && id >= 0
                 {
-                    sub.instance.reread_subtitle_files(sub.mp, id);
+                    sub.instance.reread_subtitle_files(sub.mp, id, || {
+                        let generation = sub.generation.load(Ordering::Acquire);
+                        let mut rechosen = sub.rechosen.lock().unwrap_or_else(|e| e.into_inner());
+                        if rechosen.0 != generation {
+                            *rechosen = (generation, Vec::new());
+                        }
+                        let first = !rechosen.1.contains(&id);
+                        if first {
+                            rechosen.1.push(id);
+                        }
+                        first
+                    });
                 }
                 if let Some(tx) = sub.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     let _ = tx.send(EngineEvent {
@@ -1170,6 +1184,7 @@ impl VlcEngine {
             tx: Mutex::new(Some(tx)),
             buffering: self.buffering.clone(),
             generation: self.generation.clone(),
+            rechosen: Mutex::default(),
         }));
         // Subscribed once per player, right after it's made.
         let previous = self.subscription.swap(sub, Ordering::AcqRel);
@@ -2472,7 +2487,9 @@ impl Instance {
     /// nothing is read: the line shows once playback goes on.
     ///
     /// Only for the thread that reads them, which is the one to report the choice.
-    fn reread_subtitle_files(&self, mp: *mut Player, id: c_int) {
+    /// `first`: whether the track hasn't been chosen again yet, which is
+    /// reported here too, so that it can't go on without end.
+    fn reread_subtitle_files(&self, mp: *mut Player, id: c_int, first: impl Fn() -> bool) {
         let Some((control, name)) = self.core.reread else { return };
         self.each_child_of(mp, "input", |input| {
             let mut now = 0;
@@ -2484,8 +2501,10 @@ impl Instance {
                 let kind = name(demux);
                 if kind.is_null() {
                     // Chosen by its language while still being opened: again once it's open.
-                    self.set_var(input, "spu-es", &Var::Int(-1));
-                    self.set_var(input, "spu-es", &Var::Int(id as i64));
+                    if first() {
+                        self.set_var(input, "spu-es", &Var::Int(-1));
+                        self.set_var(input, "spu-es", &Var::Int(id as i64));
+                    }
                 } else if matches!(CStr::from_ptr(kind).to_bytes(), b"subtitle" | b"webvtt" | b"ttml") {
                     set_demux_time(control, demux, (now - 7_000_000).max(0));
                 }
@@ -2496,18 +2515,19 @@ impl Instance {
     }
 }
 
-type DemuxControl = unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int;
+type DemuxControl = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int;
 
 /// demux_vaControl(demux, DEMUX_SET_TIME, time in µs, precisely). Rust can't
 /// make a va_list, so this is one as each platform's calling convention has
-/// it: a pointer to the arguments, or a struct that says they're all on the stack.
+/// it: a pointer to the arguments, or a struct that says they're all on the
+/// stack, which C updates as it takes them.
 unsafe fn set_demux_time(control: DemuxControl, demux: *mut c_void, time: i64) {
     const SET_TIME: c_int = 0x304;
-    let args = [time, 1];
-    let at = args.as_ptr() as u64;
-    let list: [u64; 4] = if cfg!(target_arch = "x86_64") { [48 | 176 << 32, at, 0, 0] } else { [at, 0, 0, 0] };
+    let mut args = [time, 1];
+    let at = args.as_mut_ptr() as u64;
+    let mut list: [u64; 4] = if cfg!(target_arch = "x86_64") { [48 | 176 << 32, at, 0, 0] } else { [at, 0, 0, 0] };
     let plain = cfg!(any(windows, all(target_vendor = "apple", target_arch = "aarch64")));
-    unsafe { control(demux, SET_TIME, if plain { args.as_ptr().cast() } else { list.as_ptr().cast() }) };
+    unsafe { control(demux, SET_TIME, if plain { args.as_mut_ptr().cast() } else { list.as_mut_ptr().cast() }) };
 }
 
 impl Vlc {
@@ -3550,7 +3570,9 @@ impl Engine for VlcEngine {
     }
 
     fn watch_output(&self, device: &str) {
-        VlcEngine::watch_output(self, device)
+        // On Windows the one saved can have an old id, which isn't listed.
+        let id = self.audio_device_id(device);
+        VlcEngine::watch_output(self, if id.is_empty() { device } else { &id })
     }
 
     fn on_playing(&self, settings: &Settings, effects: &Effects) {
