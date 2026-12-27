@@ -122,8 +122,8 @@
 >
   {#if !player.showsVideo}
     <div class="audio" data-backdrop>
-      <!-- Not while it opens: it may yet have a picture. -->
-      {#if !failed && (!spinner || s.time > 0)}{#await import("./AudioView.svelte") then { default: AudioView }}<AudioView />{/await}{/if}
+      <!-- Not while it opens, which takes a moment on the web: it may yet have a picture. -->
+      {#if !failed && (s.time > 0 || !(spinner || webUri))}{#await import("./AudioView.svelte") then { default: AudioView }}<AudioView />{/await}{/if}
     </div>
   {/if}
 
