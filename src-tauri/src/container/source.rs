@@ -50,6 +50,10 @@ impl Source {
         Ok(Self { inner: Inner::File(file), len })
     }
 
+    pub fn is_file(&self) -> bool {
+        matches!(self.inner, Inner::File(_))
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }

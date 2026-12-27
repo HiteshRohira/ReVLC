@@ -275,6 +275,28 @@ test("the player fits a minimum-size window", async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(720);
 });
 
+test("the queue follows its changes, and catches up when one is missed", async ({ page }) => {
+  const send = (event: string, payload: unknown) => page.evaluate(([e, p]) => window.__mock.emit(e as string, p), [event, payload] as const);
+  const item = (n: number) => ({ uri: `/media/${n}.mp4`, title: `Film ${n}` });
+  const change = (rev: number, d: object) => send("player://playlist-delta", { base: rev - 1, rev, ...d });
+  await page.getByRole("button", { name: "Up next" }).click();
+  const queue = page.getByRole("complementary", { name: "Up next" });
+  const shown = async () => (await queue.innerText()).match(/Film \d( renamed)?/g);
+  await send("player://playlist", { rev: 15, items: [1, 2, 3].map(item), current: 0, repeat: "off", shuffle: false });
+  await expect.poll(shown).toEqual(["Film 1", "Film 2", "Film 3"]);
+  await change(16, { op: "move", from: 2, to: 0, current: 1 });
+  await change(17, { op: "title", index: 2, title: "Film 2 renamed" });
+  await change(18, { op: "remove", index: 1, current: null });
+  await expect.poll(shown).toEqual(["Film 3", "Film 2 renamed"]);
+  // An older queue that arrives late changes nothing.
+  await send("player://playlist", { rev: 17, items: [item(9)], current: 0, repeat: "off", shuffle: false });
+  expect(await shown()).toEqual(["Film 3", "Film 2 renamed"]);
+  expect(await calls(page, "playlist_snapshot")).toHaveLength(0);
+  // One went missing: the whole queue is asked for.
+  await change(20, { op: "current", current: 1 });
+  await expect(queue).toContainText("Sintel");
+});
+
 test("the window title ends on the newest file when replies come back out of order", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "the order of events, not the browser: one project is enough");
   // Tauri runs each set_title on its own thread, so two quick ones can land
@@ -500,6 +522,10 @@ test("the controls stay up while the pointer rests on them, fade once it leaves,
   await expect(page.locator(".player.hidden")).toHaveCount(0);
   await page.mouse.move(640, 400);
   await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
+  // A screen reader still hears the right time.
+  await page.evaluate(() => window.__mock.setState({ time: 42_000 }));
+  await expect(page.locator(".player .time")).toHaveText(/^0:42/);
+  await expect(page.locator(".player [role=slider][aria-label=Seek]")).toHaveAttribute("aria-valuetext", "0:42");
   // A click on the faded video pauses, without moving the mouse first.
   await page.mouse.down();
   await page.mouse.up();

@@ -22,7 +22,7 @@ use crate::playlist::{Item, Repeat};
 use crate::settings::Settings;
 use crate::vlc::options::{Value, VlcOption, set_base_chain};
 use crate::vlc::{Instance, VlcEngine, vlc_config};
-use crate::{PendingSeek, Player, Res, Session, cli, effects, mini_player, quit, roster, store, unix_ms, webcache};
+use crate::{Player, Res, Session, cli, effects, mini_player, quit, roster, store, unix_ms, webcache};
 
 const FILE: &str = "advanced.json";
 const MARKER: &str = "advanced-starting.json";
@@ -256,6 +256,9 @@ pub fn load_engine(
             started_well();
         });
     }
+    if let Ok(vlc) = &engine {
+        vlc.instance().warm_up(dir);
+    }
     engine
 }
 
@@ -368,11 +371,10 @@ pub fn take_reopen() -> Option<Reopen> {
 
 impl Session {
     pub fn reopen(&self, was: Reopen) -> Res {
-        {
-            let mut playlist = self.playlist();
-            playlist.repeat = was.repeat;
-            playlist.set_shuffle(was.shuffle);
-        }
+        self.change_playlist(|p| {
+            p.repeat = was.repeat;
+            p.set_shuffle(was.shuffle);
+        });
         if was.items.is_empty() {
             self.emit_playlist();
             return Ok(());
@@ -380,7 +382,8 @@ impl Session {
         let items: Vec<Item> = was.items.into_iter().map(Item::from).collect();
         let beside = items.get(was.current).and_then(|item| self.look_beside(item));
         let _transition = self.transition();
-        let current = self.playlist().add(items) + was.current;
+        let current = self.change_playlist(|p| p.add(items)) + was.current;
+        self.emit_playlist();
         let options = |change: fn(&mut Vec<String>)| {
             if let Some(item) = self.playlist().items.get_mut(current).filter(|_| was.paused) {
                 change(&mut item.user_options);
@@ -388,12 +391,10 @@ impl Session {
         };
         // libVLC pauses it itself, before any sound; only this once.
         options(|o| o.push(":start-paused".into()));
-        let result = self.play_index_locked(current, beside);
-        options(|o| drop(o.pop()));
-        result?;
         // Whatever Settings says about resuming: it never really stopped.
-        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = (was.position > 0).then_some(PendingSeek::Seek { ms: was.position, announce: false });
-        Ok(())
+        let result = self.play_index_from(current, beside, Some(was.position));
+        options(|o| drop(o.pop()));
+        result
     }
 }
 
