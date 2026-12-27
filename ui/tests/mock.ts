@@ -262,6 +262,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   library_list: () => library,
   library_rescan: () => library,
   library_add: () => library,
+  library_remove: (a) => ({ ...library, folders: (library.folders as string[]).filter((f) => f !== a.path) }),
   playlists_list: () => playlists,
   playlists_create: (a) => {
     const name = String(a.name).trim();
@@ -452,7 +453,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "hide_cursor", "library_remove", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "convert_start", "convert_stop", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle", "resume_at",

@@ -825,15 +825,22 @@ class Player {
     if (last && !this.#listed) this.library = last;
   }
 
+  /** How many times folders have been added or removed. */
+  #folderChanges = 0;
+
   /** Lists the library; `rescan` looks for new files instead of reusing the last scan. */
   async loadLibrary(rescan = true) {
+    const changes = this.#folderChanges;
+    let library: Library = { folders: [], items: [], music: [] };
     try {
       const listing = invoke<Library>(rescan ? "library_rescan" : "library_list");
       void this.#showLastLibrary();
-      this.library = await listing;
+      library = await listing;
     } catch {
-      this.library = { folders: [], items: [], music: [] };
+      // Shows as empty.
     }
+    // A folder added or removed meanwhile has brought a newer list.
+    if (changes === this.#folderChanges) this.library = library;
     this.#listed = true;
   }
 
@@ -899,6 +906,7 @@ class Player {
   async addFolder(path: string) {
     try {
       this.library = await invoke<Library>("library_add", { path });
+      this.#folderChanges++;
       this.#listed = true;
     } catch (e) {
       this.notify("error", String(e));
@@ -908,6 +916,7 @@ class Player {
   async removeFolder(path: string) {
     try {
       this.library = await invoke<Library>("library_remove", { path });
+      this.#folderChanges++;
       this.#listed = true;
     } catch (e) {
       this.notify("error", String(e));

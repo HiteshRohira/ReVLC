@@ -20,6 +20,8 @@ const MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TABLE_ENTRIES: usize = 2_000_000;
 /// Aggregate sample-table budget across all tracks in one file.
 const MAX_TOTAL_TABLE_ENTRIES: usize = 2_000_000;
+/// Aggregate budget of samples gone through in a fragmented file: days of video.
+const MAX_FRAGMENT_SAMPLES: u32 = 20_000_000;
 /// Maximum video tracks indexed in one MP4 file.
 const MAX_VIDEO_TRACKS: usize = 32;
 
@@ -764,6 +766,7 @@ struct Clock {
 }
 
 /// A track's `trex`: what its fragments leave out.
+#[derive(Clone, Copy, Default)]
 struct Defaults {
     track_id: u64,
     duration: u32,
@@ -783,26 +786,27 @@ fn parse_mvex(b: &[u8]) -> Vec<Defaults> {
 fn index_fragments(reader: &mut BufReader<Source>, from: u64, file_len: u64, defaults: &[Defaults], clocks: &[Clock], tracks: &mut [VideoTrackIndex]) {
     let mut pos = from;
     let mut next_dts = vec![0i64; tracks.len()];
+    let mut remaining_samples = MAX_FRAGMENT_SAMPLES;
     for _ in 0..MAX_TABLE_ENTRIES {
         let mut head = [0u8; 16];
         if pos + 8 > file_len || reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut head[..8]).is_err() {
             break;
         }
-        let size = match be_u32(&head, 0) {
-            Some(1) if reader.read_exact(&mut head[8..]).is_ok() => be_u64(&head, 8).unwrap_or(0),
-            Some(0) => file_len - pos,
-            size => size.unwrap_or(0) as u64,
+        let (header_len, size) = match be_u32(&head, 0) {
+            Some(1) if reader.read_exact(&mut head[8..]).is_ok() => (16, be_u64(&head, 8).unwrap_or(0)),
+            Some(0) => (8, file_len - pos),
+            size => (8, size.unwrap_or(0) as u64),
         };
-        let Some(end) = pos.checked_add(size).filter(|_| size >= 8) else { break };
+        let Some(end) = pos.checked_add(size).filter(|_| size >= header_len) else { break };
         if &head[4..8] == b"moof" {
             if end > file_len || size > MAX_MOOV_BYTES {
                 break;
             }
-            let mut moof = vec![0u8; size as usize - 8];
+            let mut moof = vec![0u8; (size - header_len) as usize];
             if reader.read_exact(&mut moof).is_err() {
                 break;
             }
-            index_fragment(&moof, pos, file_len, defaults, clocks, &mut next_dts, tracks);
+            index_fragment(&moof, pos, file_len, defaults, clocks, &mut next_dts, &mut remaining_samples, tracks);
         }
         pos = end;
     }
@@ -811,13 +815,24 @@ fn index_fragments(reader: &mut BufReader<Source>, from: u64, file_len: u64, def
     }
 }
 
-fn index_fragment(moof: &[u8], at: u64, file_len: u64, defaults: &[Defaults], clocks: &[Clock], next_dts: &mut [i64], tracks: &mut [VideoTrackIndex]) {
+#[allow(clippy::too_many_arguments)]
+fn index_fragment(
+    moof: &[u8],
+    at: u64,
+    file_len: u64,
+    defaults: &[Defaults],
+    clocks: &[Clock],
+    next_dts: &mut [i64],
+    remaining_samples: &mut u32,
+    tracks: &mut [VideoTrackIndex],
+) {
     // Without a base of its own, a track's data follows the one before.
     let mut follows = at;
     for (_, traf) in BoxIter::new(moof).filter(|(kind, _)| kind == b"traf") {
         let Some((_, tfhd)) = BoxIter::new(traf).find(|(kind, _)| kind == b"tfhd") else { return };
         let (Some(has), Some(track_id)) = (be_u32(tfhd, 0), be_u32(tfhd, 4)) else { return };
-        let Some(d) = defaults.iter().find(|d| d.track_id == track_id as u64) else { return };
+        // A track without defaults says all of it here.
+        let d = defaults.iter().find(|d| d.track_id == track_id as u64).copied().unwrap_or_default();
         let mut off = 8;
         let mut base = if has & 0x2_0000 != 0 { at } else { follows };
         if has & 1 != 0 {
@@ -857,6 +872,13 @@ fn index_fragment(moof: &[u8], at: u64, file_len: u64, defaults: &[Defaults], cl
             if each > 0 && (p.len().saturating_sub(off)) / each < count as usize {
                 return;
             }
+            // Raw sound can have a sample for each moment of it, all alike.
+            if which.is_none() && each == 0 {
+                data = data.saturating_add(size as u64 * count as u64);
+                continue;
+            }
+            let Some(remaining) = remaining_samples.checked_sub(count) else { return };
+            *remaining_samples = remaining;
             for n in 0..count {
                 let mut field = |bit: u32, otherwise: u32| {
                     if has & bit == 0 {
@@ -1223,6 +1245,48 @@ mod tests {
         out.extend_from_slice(kind);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn odd_fragments_dont_hide_the_ones_after_them() {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        let traf = |track: u32, trun: &[u32]| {
+            let parts = [mp4_box(b"tfhd", &words(&[0x2_0000, track])), mp4_box(b"trun", &words(trun))];
+            mp4_box(b"traf", &parts.concat())
+        };
+        // Two frames, the first a keyframe, 200 bytes into the fragment.
+        let video = traf(2, &[0x205, 2, 200, 0, 50, 60]);
+        // Sound without a `trex`, in a `moof` with a 64-bit size.
+        let mut file = [traf(1, &[1, 3, 0]), video.clone()].concat();
+        file.splice(0..0, [words(&[1]), b"moof".to_vec(), (16 + file.len() as u64).to_be_bytes().to_vec()].concat());
+        // More samples than there can be.
+        file.extend(mp4_box(b"moof", &traf(2, &[0, u32::MAX])));
+        let last = file.len() as u64;
+        file.extend(mp4_box(b"moof", &video));
+        file.extend([0; 400]);
+
+        let path = std::env::temp_dir().join(format!("revlc-fragments-{}.mp4", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let mut tracks = [VideoTrackIndex {
+            index: 0,
+            track_id: 2,
+            container: ContainerKind::Mp4,
+            codec: VideoCodec::H264,
+            width: 0,
+            height: 0,
+            rotation: 0,
+            extradata: Vec::new(),
+            header_strip: Vec::new(),
+            keyframes: Vec::new(),
+            data_end_ms: None,
+        }];
+        let defaults = [Defaults { track_id: 2, duration: 500, size: 10, flags: 0x1_0000 }];
+        let clocks = [Clock { timescale: 1000, edit_offset_ms: 0 }];
+        let mut reader = BufReader::new(Source::file(&path).unwrap());
+        index_fragments(&mut reader, 0, file.len() as u64, &defaults, &clocks, &mut tracks);
+        let _ = std::fs::remove_file(&path);
+        let found: Vec<_> = tracks[0].keyframes.iter().map(|k| (k.pts_ms, k.offset, k.size)).collect();
+        assert_eq!(found, [(0, 200, 50), (1000, last + 200, 50)]);
     }
 
     #[test]

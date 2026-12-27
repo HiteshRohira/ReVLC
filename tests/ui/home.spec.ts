@@ -28,6 +28,19 @@ test("a library too big for the boot data shows as last listed until the scan la
   await expect(page.getByRole("button", { name: /^Videos/ })).toContainText("44");
 });
 
+test("a folder removed during the first scan stays removed when the scan lands", async ({ page }) => {
+  await open(page, "large-library", { boot: true });
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  const remove = page.getByRole("button", { name: /^Remove .* from library$/ });
+  const folders = await remove.count();
+  await expect.poll(() => page.evaluate(() => window.__mock.maxInFlight.library_list ?? 0)).toBe(1);
+  await remove.first().click();
+  await expect(remove).toHaveCount(folders - 1);
+  // The scan takes 1.5 s.
+  await page.waitForTimeout(1700);
+  await expect(remove).toHaveCount(folders - 1);
+});
+
 test("removing a history entry asks the backend", async ({ page }) => {
   await open(page, "home");
   await page.getByRole("button", { name: "Remove Big Buck Bunny from history" }).click();
