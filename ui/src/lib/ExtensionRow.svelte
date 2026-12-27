@@ -1,13 +1,14 @@
 <script lang="ts">
   import { ChevronLeft, ChevronRight, RefreshCw } from "@lucide/svelte";
-  import { addons, whenNear, type Catalog, type Title } from "./addons.svelte";
   import PosterTile from "./PosterTile.svelte";
+  import { shown, type Tiles } from "./shown.svelte";
+  import { whenNear } from "./webPictures";
 
-  // One catalog as a row of posters that scrolls sideways.
-  let { catalog, name }: { catalog: Catalog; name: string } = $props();
+  // An extension's tiles as a row that scrolls sideways.
+  let { extension, row }: { extension: string; row: Tiles } = $props();
 
-  const listed = $derived(addons.listed(catalog));
-  const titles = $derived<Title[]>(listed?.titles ?? []);
+  const use = (f: number | null, ...args: unknown[]) => void shown.call(extension, f, ...args);
+  const near = $derived(row.near);
 
   let strip = $state<HTMLElement>();
   let atStart = $state(true);
@@ -19,7 +20,7 @@
     atEnd = strip.scrollLeft + strip.clientWidth > strip.scrollWidth - 4;
   }
   $effect(() => {
-    void titles.length;
+    void row.items.length;
     measure();
     if (!strip) return;
     const resized = new ResizeObserver(measure);
@@ -30,28 +31,26 @@
   const page = (by: number) => strip?.scrollBy({ left: by * (strip.clientWidth - 120), behavior: "smooth" });
 </script>
 
-<!-- One that turns out empty goes away. -->
-{#if !listed || listed.loading || listed.error || titles.length}
-  <section aria-label={name} {@attach whenNear(() => addons.open(catalog))}>
-    <div class="head">
-      <button class="name" onclick={() => addons.go({ at: "catalog", key: catalog.key, genre: "", scroll: 0 })}><h2>{name}</h2><ChevronRight size={17} /></button>
-      <span class="sp"></span>
-      <button class="nav" aria-label="Scroll {name} back" disabled={atStart} onclick={() => page(-1)}><ChevronLeft size={17} /></button>
-      <button class="nav" aria-label="Scroll {name} on" disabled={atEnd} onclick={() => page(1)}><ChevronRight size={17} /></button>
+<section aria-label={row.title} {@attach near !== null && whenNear(() => use(near))}>
+  <div class="head">
+    {#if row.more !== null}<button class="name" onclick={() => use(row.more)}><h2>{row.title}</h2><ChevronRight size={17} /></button>
+    {:else}<h2>{row.title}</h2>{/if}
+    <span class="sp"></span>
+    <button class="nav" aria-label="Scroll {row.title} back" disabled={atStart} onclick={() => page(-1)}><ChevronLeft size={17} /></button>
+    <button class="nav" aria-label="Scroll {row.title} on" disabled={atEnd} onclick={() => page(1)}><ChevronRight size={17} /></button>
+  </div>
+  {#if row.error && !row.items.length}
+    <div class="strip problem">
+      <p>{row.error}</p>
+      {#if row.retry !== null}<button class="btn" onclick={() => use(row.retry)}><RefreshCw size={13} />Try again</button>{/if}
     </div>
-    {#if listed?.error && !titles.length}
-      <div class="strip problem">
-        <p>{listed.error}</p>
-        <button class="btn" onclick={() => addons.open(catalog)}><RefreshCw size={13} />Try again</button>
-      </div>
-    {:else}
-      <div class="strip" bind:this={strip} onscroll={measure}>
-        {#each titles as title (title.id)}<div class="cell"><PosterTile {title} /></div>
-        {:else}{#each { length: 10 } as _}<div class="cell"><div class="blank-tile"></div></div>{/each}{/each}
-      </div>
-    {/if}
-  </section>
-{/if}
+  {:else}
+    <div class="strip" bind:this={strip} onscroll={measure}>
+      {#each row.items as tile, i (i)}<div class="cell"><PosterTile {tile} onopen={() => use(row.open, i + 1)} /></div>
+      {:else}{#if row.busy}{#each { length: 10 } as _}<div class="cell"><div class="blank-tile"></div></div>{/each}{/if}{/each}
+    </div>
+  {/if}
+</section>
 
 <style>
   section {
@@ -70,7 +69,7 @@
     gap: 3px;
     border-radius: 7px;
   }
-  .name h2 {
+  .head h2 {
     margin: 0;
   }
   .name :global(svg) {

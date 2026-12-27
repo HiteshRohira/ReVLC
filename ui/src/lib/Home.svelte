@@ -84,8 +84,10 @@
 </script>
 
 <script lang="ts">
-  import { Clapperboard, Compass, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
+  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
+  import ExtensionIcon from "./ExtensionIcon.svelte";
+  import { pageKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
   import VirtualGrid from "./VirtualGrid.svelte";
@@ -95,6 +97,11 @@
   let { onopen, onopenfolder }: { onopen: () => void; onopenfolder: () => void } = $props();
 
   const view = $derived(ui.homeView);
+  const extensionPage = $derived(shown.pages.find((p) => pageKey(p) === view));
+  // Its extension was turned off.
+  $effect(() => {
+    if (view.startsWith("extension:") && !extensionPage) ui.homeView = "home";
+  });
   let seenMusic = $state(false);
   $effect(() => {
     if (view === "music") seenMusic = true;
@@ -202,9 +209,12 @@
         <ListMusic size={17} />Playlists
       </button>
       <h6>Browse</h6>
-      <button class="nv" class:on={view === "discover"} aria-current={view === "discover" ? "page" : undefined} onclick={() => (view === "discover" ? ui.discoverPicked++ : (ui.homeView = "discover"))}>
-        <Compass size={17} />Discover
-      </button>
+      {#each shown.pages as p (pageKey(p))}
+        {@const key = pageKey(p)}
+        <button class="nv" class:on={view === key} aria-current={view === key ? "page" : undefined} onclick={() => (view === key ? ui.extensionPicked++ : (ui.homeView = key))}>
+          <ExtensionIcon name={p.icon} size={17} />{p.title}
+        </button>
+      {/each}
       <button class="nv" onclick={() => (ui.dialog = "disc")}><Disc3 size={17} />Discs…</button>
       <button class="nv" class:on={view === "network"} aria-current={view === "network" ? "page" : undefined} onclick={() => (ui.homeView = "network")}>
         <HardDrive size={17} />Network shares
@@ -300,7 +310,7 @@
     {:else if view === "playlists"}{#await import("./PlaylistsView.svelte") then { default: PlaylistsView }}<PlaylistsView />{/await}
     {:else if view === "network"}{#await import("./NetworkView.svelte") then { default: NetworkView }}<NetworkView />{/await}
     {:else if view === "podcasts"}{#await import("./PodcastsView.svelte") then { default: PodcastsView }}<PodcastsView />{/await}
-    {:else if view === "discover"}{#await import("./DiscoverView.svelte") then { default: DiscoverView }}<DiscoverView />{/await}
+    {:else if extensionPage}{#await import("./ExtensionPage.svelte") then { default: ExtensionPage }}{#key pageKey(extensionPage)}<ExtensionPage page={extensionPage} />{/key}{/await}
     {:else if view === "radio"}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
     {/if}
     {#if seenMusic}

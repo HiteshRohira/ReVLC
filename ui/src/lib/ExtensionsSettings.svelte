@@ -51,10 +51,10 @@
   });
 </script>
 
-<h3>VLC extensions</h3>
+<h3>Extensions</h3>
 <p class="intro">
-  These are Lua scripts written for VLC. Put <code>.lua</code> files in the extensions folder, allow the ones you trust here, then use them
-  from <strong>Extensions…</strong> in the player's menu.
+  These are Lua scripts, written for VLC or for ReVLC. Put <code>.lua</code> files in the extensions folder, allow the ones you trust here, then turn
+  them on. Some add pages to the sidebar or buttons to the player; others are used from <strong>Extensions…</strong> in the player's menu.
 </p>
 <div class="bar">
   <button class="btn" onclick={() => extensions.openFolder().catch((e) => (error = String(e)))}><FolderOpen size={14} /> Open extensions folder</button>

@@ -7,7 +7,7 @@ macro_rules! eprintln {
     }};
 }
 
-mod addons;
+mod web;
 mod web_art;
 mod advanced;
 mod beside;
@@ -25,6 +25,7 @@ mod history;
 mod kept;
 mod keyframes;
 mod library;
+mod links;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod machine;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -75,6 +76,7 @@ mod system_windows;
 #[cfg(windows)]
 mod webview_windows;
 mod picture;
+mod pictures;
 mod shortcut_recording;
 mod shuffle;
 mod updater;
@@ -240,8 +242,8 @@ struct Shared {
     hand_overs: Mutex<Option<mpsc::Sender<HandOver>>>,
     /// VLC-style Lua extensions, acting on the window menu actions go to.
     extensions: extension_host::Extensions,
-    /// Stremio-protocol add-ons, for Discover.
-    addons: addons::Addons,
+    /// What extensions' links were played as.
+    links: links::Links,
 }
 
 /// Whether a libVLC option sets an audio output's volume, like
@@ -283,8 +285,16 @@ struct Session {
     label: String,
     /// This window's player.
     engine: Arc<dyn Engine>,
-    /// The add-on's next episode, added to the queue by itself.
+    /// What an extension had follow the last in the queue.
     lined_up: Mutex<Option<String>>,
+    /// An extension's link that didn't play, while the player stays on it
+    /// for another to be picked.
+    failed_link: Mutex<Option<FailedLink>>,
+    /// Bumped when another link is picked and when anything else is played or
+    /// stopped: a link still being checked then no longer takes over.
+    link_pick: AtomicU64,
+    /// The pick being checked, or 0.
+    link_trying: AtomicU64,
     /// The volume set for this window, else the saved one, else the
     /// player's own (100 unless a startup option says otherwise). It's what's shown, and what each new audio output is set to:
     /// libVLC has none while stopped, a new output starts at the volume
@@ -372,6 +382,15 @@ struct Session {
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
     play_and_exit: bool,
+}
+
+/// See [`Session::failed_link`].
+struct FailedLink {
+    uri: String,
+    /// Where it was, or was to start (ms), for the link that takes its place.
+    at: Option<i64>,
+    /// Empty until it's known, or when it isn't its server's fault.
+    why: String,
 }
 
 impl std::ops::Deref for Session {
@@ -732,6 +751,11 @@ struct PlayerState {
     /// When the sleep timer pauses playback, in Unix ms.
     sleep_at: Option<u64>,
     sleep_after_item: bool,
+    /// What's open is an extension's link that didn't play: why, or nothing
+    /// while that isn't known. Another can be picked.
+    link_failed: Option<String>,
+    /// Another link is being checked, to take over.
+    link_trying: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -1268,13 +1292,15 @@ impl Session {
             let sleep = self.sleep();
             (sleep.at, sleep.after_item)
         };
+        let link_failed = self.failed_link().as_ref().map(|f| f.why.clone());
+        let link_trying = self.link_trying.load(Ordering::Acquire) != 0;
         // Asking libVLC now would wait for it to close what was open.
         let held = e.hold();
         if held.is_none()
             && let Some(last) = self.last_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
         {
             let volume = self.chosen_volume.load(Ordering::Relaxed);
-            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, ..last };
+            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, link_failed, link_trying, ..last };
         }
         PlayerState {
             state: if self.stopping.load(Ordering::Acquire) { State::Stopped } else { e.state() },
@@ -1295,7 +1321,13 @@ impl Session {
             loop_b,
             sleep_at,
             sleep_after_item,
+            link_failed,
+            link_trying,
         }
+    }
+
+    fn failed_link(&self) -> MutexGuard<'_, Option<FailedLink>> {
+        self.failed_link.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Does what the user asked of the video that's open. While libVLC closes
@@ -1450,6 +1482,7 @@ impl Session {
         if self.is_closing() {
             return Err("this window is closing".into());
         }
+        self.drop_link_check();
         self.scrub_cancel();
         self.save_progress(true);
         let (item, delta) = {
@@ -1460,6 +1493,8 @@ impl Session {
             (item, PlaylistDelta::Current { base, rev: base + 1, current: playlist.current })
         };
         let (uri, title) = (&item.uri, &item.title);
+        // Tried again: from where it was.
+        let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
             from.filter(|ms| *ms > 0).map(|ms| PendingSeek::Seek { ms, announce: false, opened_there: false });
@@ -1470,7 +1505,7 @@ impl Session {
             // Another link to the same episode may know where to resume.
             if uri.contains("://") {
                 let played = self.history().uris();
-                let others = self.addons.same(uri, &played);
+                let others = self.links.same(uri, &played);
                 if !others.is_empty() {
                     self.history().take_over(uri, &others);
                 }
@@ -1493,10 +1528,11 @@ impl Session {
         *self.subtitles() = files.clone();
         advanced::opened(&self.label);
         let result = self.open_with_subtitles(&item, user_options, &files, shown, beside);
+        // Only now: until something opens, the player stays for the one that failed.
+        *self.failed_link() = None;
         if result.is_ok() {
             self.active_playback.store(true, Ordering::Release);
             self.ui.set_window_memory_low(&self.label, false);
-            addons::line_up_next(self, uri);
         } else {
             self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
@@ -1539,6 +1575,8 @@ impl Session {
     /// `home`: nothing else is about to play, so Home shows while libVLC
     /// takes its time.
     fn stop_locked(&self, home: bool) {
+        self.drop_link_check();
+        *self.failed_link() = None;
         self.scrub_cancel();
         self.save_progress(true);
         self.quality().close("stopped");
@@ -1726,12 +1764,12 @@ impl Session {
         }
     }
 
-    /// What the add-on or podcast feed that `uri` came from calls it. Looked
+    /// What the extension or podcast feed that `uri` came from calls it. Looked
     /// for once for what's playing, as it reads files.
     fn episode_title(&self, uri: &str) -> Option<String> {
         let mut known = self.episode.lock().unwrap_or_else(|e| e.into_inner());
         if known.as_ref().is_none_or(|(of, _)| of != uri) {
-            let title = self.addons.title(uri).or_else(|| podcasts::episode(self, uri).map(|e| e.title)).filter(|t| !t.trim().is_empty());
+            let title = self.links.title(uri).or_else(|| podcasts::episode(self, uri).map(|e| e.title)).filter(|t| !t.trim().is_empty());
             *known = Some((uri.to_string(), title));
         }
         known.as_ref().and_then(|(_, title)| title.clone())
@@ -1768,7 +1806,7 @@ impl Session {
     }
 
     /// Adds `item`, found for after `uri`, if that's still the last.
-    fn line_up(&self, uri: &str, item: Item) {
+    fn line_up(&self, uri: &str, item: Item) -> bool {
         let added = self.change_playlist(|playlist| {
             if !playlist.current.is_some_and(|i| i + 1 == playlist.items.len() && playlist.items[i].uri == uri) {
                 return false;
@@ -1781,9 +1819,17 @@ impl Session {
             self.emit_playlist();
             self.prepare_next();
         }
+        added
     }
 
-    /// Takes the episode [`Session::line_up`] added back out, if it hasn't
+    /// Something else was picked, played or stopped: a link still being
+    /// checked no longer takes over.
+    fn drop_link_check(&self) {
+        self.link_pick.fetch_add(1, Ordering::AcqRel);
+        self.link_trying.store(0, Ordering::Release);
+    }
+
+    /// Takes what [`Session::line_up`] added back out, if it hasn't
     /// played: another was picked instead.
     fn drop_lined_up(&self) {
         let Some(uri) = self.lined_up.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
@@ -1796,6 +1842,48 @@ impl Session {
         if removed {
             self.emit_playlist();
         }
+    }
+
+    /// Where what's open is, or is to start once it plays.
+    fn place(&self) -> Option<i64> {
+        let time = self.engine.time();
+        if self.engine.length() > 0 && time > 0 {
+            return Some(time);
+        }
+        match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
+            _ => None,
+        }
+    }
+
+    /// Plays `item`, another link to what the extension's link `from` plays (or
+    /// didn't), in its place in the queue and from where it was. `remember`
+    /// runs first. Does nothing, and says so, if something else was played,
+    /// picked or stopped since [`Session::link_pick`] was `pick`.
+    fn switch_link(&self, pick: u64, from: &str, item: Item, remember: impl FnOnce()) -> Result<bool, String> {
+        let _transition = self.transition();
+        let is_from = |p: &Playlist| p.current.filter(|&i| p.items[i].uri == from);
+        if self.link_pick.load(Ordering::Acquire) != pick || is_from(&self.playlist()).is_none() {
+            return Ok(false);
+        }
+        let failed = self.failed_link().as_ref().map(|f| f.at);
+        let at = failed.unwrap_or_else(|| self.place());
+        remember();
+        // What follows is looked for again, to go with this link.
+        self.drop_lined_up();
+        // Beside the old one while that's closed, which still saves its place.
+        let index = self.change_playlist(|p| {
+            let index = is_from(p)?;
+            let old = p.items[index].clone();
+            p.replace(index, vec![old, item]);
+            Some(index)
+        });
+        let Some(index) = index else { return Ok(false) };
+        self.emit_playlist();
+        let result = self.play_index_from(index + 1, None, at);
+        self.change_playlist(|p| p.remove(index));
+        self.emit_playlist();
+        result.map(|()| true)
     }
 
     /// Reads what opening the next item takes ahead of time, so it starts at
@@ -2802,7 +2890,19 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     }
                 } else {
                     // An error part-way keeps its place in the history, to resume from.
-                    core.notice("error", format!("Could not play {}", core.current_title()));
+                    let text = format!("Could not play {}", core.current_title());
+                    // Its extension may have other links to the same thing, so the
+                    // player stays for one to be picked, and says so itself.
+                    let link = core.current_uri().filter(|uri| !core.play_and_exit && extension_host::minds(&core, uri));
+                    match link {
+                        Some(uri) => {
+                            messages::own(messages::Level::Error, &text);
+                            let at = if did_play { reached.filter(|r| r.0 == generation).map(|r| r.1) } else { core.place() };
+                            *core.failed_link() = Some(FailedLink { uri, at, why: String::new() });
+                            extension_host::link_failed(&core);
+                        }
+                        None => core.notice("error", text),
+                    }
                     // One that never played at all doesn't belong there.
                     if !did_play && let Some(uri) = core.current_in_history() {
                         let forgotten = core.history().forget_unplayed(&uri);
@@ -2821,7 +2921,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 let stop_after_each = core.settings().stop_after_each;
                 let sleep_now = std::mem::take(&mut core.sleep().after_item);
                 // Not what just failed again, and not round and round a queue where nothing plays.
-                let next = core.playlist().next_after(&failed);
+                let next = if core.failed_link().is_some() { None } else { core.playlist().next_after(&failed) };
                 // Like VLC's --play-and-exit: quit once there's nothing left to play.
                 if core.play_and_exit && next.is_none() {
                     core.ui.exit(0);
@@ -3739,7 +3839,7 @@ fn one_of_each(core: &Shared) {
     let before = uris.len();
     let mut at = 0;
     while at < uris.len() {
-        let older = core.addons.same(&uris[at], &uris[at + 1..]);
+        let older = core.links.same(&uris[at], &uris[at + 1..]);
         older.iter().for_each(|uri| core.history().remove(uri));
         uris.retain(|uri| !older.contains(uri));
         at += 1;
@@ -4564,6 +4664,8 @@ async fn playlist_remove(player: Player, index: usize) -> Res {
             (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
         };
         if was_current {
+            core.drop_link_check();
+            *core.failed_link() = None;
             core.quality().close("stopped");
             core.engine.stop();
             core.kept_end();
@@ -5036,6 +5138,9 @@ impl Session {
             label,
             engine,
             lined_up: Mutex::default(),
+            failed_link: Mutex::default(),
+            link_pick: AtomicU64::new(0),
+            link_trying: AtomicU64::new(0),
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
@@ -5839,7 +5944,7 @@ fn start_macos_direct_playback(
     let shared = Arc::new_cyclic(|me| Shared {
         engine: Arc::new(vlc),
         extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
-        addons: addons::Addons::new(&data_dir),
+        links: links::Links::new(&data_dir),
         ui,
         history: Mutex::new(p.history),
         settings: Mutex::new(p.settings),
@@ -6159,7 +6264,7 @@ fn setup(
         let shared = Arc::new_cyclic(|me| Shared {
             engine,
             extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
-            addons: addons::Addons::new(&data_dir),
+            links: links::Links::new(&data_dir),
             ui,
             history: Mutex::new(history),
             settings: Mutex::new(settings.clone()),
@@ -6416,7 +6521,7 @@ fn setup(
     let shared = Arc::new_cyclic(|me| Shared {
         engine,
         extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &data_dir),
-        addons: addons::Addons::new(&data_dir),
+        links: links::Links::new(&data_dir),
         ui,
         history: Mutex::new(history),
         settings: Mutex::new(settings.clone()),
@@ -6934,21 +7039,7 @@ pub fn run() {
             podcasts::podcast_add,
             podcasts::podcast_play,
             podcasts::podcast_artwork,
-            addons::addons_list,
-            addons::addons_refresh,
-            addons::addon_add,
-            addons::addon_remove,
-            addons::addon_enable,
-            addons::addon_move,
-            addons::addon_rows,
-            addons::addon_set_rows,
-            addons::addon_configure,
-            addons::addon_catalog,
-            addons::addon_details,
-            addons::addon_sources,
-            addons::addon_streams,
-            addons::addon_play,
-            addons::addon_picture,
+            pictures::web_picture,
             extension_host::extensions_list,
             extension_host::extension_allow,
             extension_host::extension_set_active,
@@ -6957,6 +7048,8 @@ pub fn run() {
             extension_host::extension_menu_item,
             extension_host::extension_dialog_event,
             extension_host::extensions_dialogs,
+            extension_host::extensions_shown,
+            extension_host::extension_used,
             extension_host::extensions_log,
             extension_host::extensions_open_folder,
         ])
@@ -7189,7 +7282,7 @@ mod tests {
             Arc::new(Self { events: Mutex::default(), targets: Mutex::default(), exited: AtomicBool::new(false) })
         }
 
-        fn events(&self) -> Vec<(String, serde_json::Value)> {
+        pub(crate) fn events(&self) -> Vec<(String, serde_json::Value)> {
             self.events.lock().unwrap().clone()
         }
     }
@@ -7220,7 +7313,7 @@ mod tests {
         let shared = Arc::new_cyclic(|me| Shared {
             engine: mock.clone(),
             extensions: extension_host::Extensions::new(me.clone(), ui.clone(), &dir),
-            addons: addons::Addons::new(&dir),
+            links: links::Links::new(&dir),
             ui: ui.clone(),
             history: Mutex::new(History::load(dir.clone(), dir.clone())),
             settings: Mutex::new(Settings { analytics: false, ..Settings::default() }),

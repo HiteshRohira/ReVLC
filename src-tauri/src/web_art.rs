@@ -1,15 +1,15 @@
 //! Pictures for what's played from the web and has no thumbnail of its own:
-//! an add-on's picture of the film or episode, or the podcast's artwork.
+//! the picture an extension gave with its link, or the podcast's artwork.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::{Shared, addons, container, podcasts};
+use crate::{Shared, container, pictures, podcasts};
 
 #[derive(Clone)]
 enum Art {
-    Addon(String),
+    Link(String),
     Podcast(String),
 }
 
@@ -22,8 +22,8 @@ impl Art {
         if !container::source::is_http(uri) {
             return None;
         }
-        if let Some(url) = shared.addons.art(uri) {
-            return Some(Art::Addon(url));
+        if let Some(url) = shared.links.art(uri) {
+            return Some(Art::Link(url));
         }
         let known = KNOWN.get_or_init(Mutex::default);
         if let Some(art) = known.lock().unwrap_or_else(|e| e.into_inner()).get(uri) {
@@ -36,14 +36,14 @@ impl Art {
 
     fn file(&self, shared: &Shared) -> PathBuf {
         match self {
-            Art::Addon(url) => addons::picture_kept(&shared.thumbs_dir, url),
+            Art::Link(url) => pictures::picture_kept(&shared.thumbs_dir, url),
             Art::Podcast(url) => podcasts::artwork_file(&shared.thumbs_dir, url),
         }
     }
 
     async fn fetch(self, shared: &Shared) -> bool {
         let fetched = match self {
-            Art::Addon(url) => addons::picture(&shared.thumbs_dir, url).await,
+            Art::Link(url) => pictures::picture(&shared.thumbs_dir, url).await,
             Art::Podcast(url) => podcasts::artwork(&shared.thumbs_dir, url).await,
         };
         matches!(fetched, Ok(Some(_)))
@@ -57,7 +57,7 @@ pub fn warm(shared: &Shared, uris: &[String]) {
     let missing: Vec<String> = {
         let map = known.lock().unwrap_or_else(|e| e.into_inner());
         uris.iter()
-            .filter(|uri| container::source::is_http(uri) && shared.addons.art(uri).is_none() && !map.contains_key(*uri))
+            .filter(|uri| container::source::is_http(uri) && shared.links.art(uri).is_none() && !map.contains_key(*uri))
             .cloned()
             .collect()
     };

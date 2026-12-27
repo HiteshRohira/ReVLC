@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::{
-    DialogEvent, DialogView, Host, Level, Listing, LogLine, Manager, MenuGroup, Modes, NewItem, Playing, Position, Queue, QueueItem,
-    Status, WidgetValue,
+    Change, DialogEvent, DialogView, Event, Host, Level, Listing, LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Playing,
+    Position, Queue, QueueItem, Status, Switched, View, WidgetValue,
 };
+use crate::links;
 use crate::playlist::{Item, Repeat};
 use crate::playlist_file::{file_uri, file_uri_path};
 use crate::{off_shared, open_externally, playlist_clear_now, previous_now, set_volume_now, toggle_pause_now, EventKind, Player, Res, Session, Shared, State, UiEvents};
@@ -25,10 +26,122 @@ pub fn folder(data_dir: &Path) -> PathBuf {
 /// The dialogs on show, by extension and id.
 type Shown = Mutex<HashMap<(String, u64), ShownDialog>>;
 
-/// The app's extensions: the manager, and the dialogs they show.
+/// A page an extension has in the sidebar, and its views, the last on show.
+#[derive(Clone, Serialize)]
+struct ShownPage {
+    extension: String,
+    page: u64,
+    title: String,
+    icon: String,
+    views: Vec<ShownView>,
+}
+
+#[derive(Clone, Serialize)]
+struct ShownView {
+    id: u64,
+    view: View,
+}
+
+/// A panel an extension has in one window's player.
+#[derive(Clone, Serialize)]
+struct ShownPanel {
+    window: String,
+    extension: String,
+    panel: u64,
+    title: String,
+    icon: String,
+    tip: String,
+    view: View,
+    /// Whether the extension opened it.
+    open: bool,
+}
+
+/// Every page and panel, for a window that has just loaded. The windows
+/// follow by making the same changes, in the order of `rev`.
+#[derive(Clone, Default, Serialize)]
+pub struct ShownState {
+    rev: u64,
+    pages: Vec<ShownPage>,
+    panels: Vec<ShownPanel>,
+}
+
+/// A change as the windows are sent it. `window`: the one a panel is in.
+#[derive(Serialize)]
+struct ShownChange<'a> {
+    rev: u64,
+    extension: &'a str,
+    window: &'a str,
+    #[serde(flatten)]
+    change: Change,
+}
+
+impl ShownState {
+    fn page(&mut self, extension: &str, page: u64) -> Option<&mut ShownPage> {
+        self.pages.iter_mut().find(|p| p.page == page && p.extension == extension)
+    }
+
+    fn view(&mut self, extension: &str, page: u64, id: u64) -> Option<&mut View> {
+        self.page(extension, page)?.views.iter_mut().find(|v| v.id == id).map(|v| &mut v.view)
+    }
+
+    /// Makes `change`. Panels are those of `window`.
+    fn apply(&mut self, extension: &str, window: &str, change: Change) {
+        match change {
+            Change::Page { page, title, icon } => {
+                self.pages.push(ShownPage { extension: extension.into(), page, title, icon, views: Vec::new() });
+                self.pages.sort_by(|a, b| (&a.extension, a.page).cmp(&(&b.extension, b.page)));
+            }
+            Change::PageGone { page } => self.pages.retain(|p| p.page != page || p.extension != extension),
+            Change::Push { page, id, view } => {
+                if let Some(p) = self.page(extension, page) {
+                    p.views.push(ShownView { id, view });
+                }
+            }
+            Change::Back { page, keep } => {
+                if let Some(p) = self.page(extension, page) {
+                    p.views.truncate(keep);
+                }
+            }
+            Change::View { page, id, view } => {
+                if let Some(v) = self.view(extension, page, id) {
+                    *v = view;
+                }
+            }
+            Change::Block { page, id, block } => {
+                if let Some(v) = self.view(extension, page, id) {
+                    match v.blocks.iter_mut().find(|b| b.id == block.id) {
+                        Some(old) => *old = block,
+                        None => v.blocks.push(block),
+                    }
+                }
+            }
+            Change::BlockGone { page, id, block } => {
+                if let Some(v) = self.view(extension, page, id) {
+                    v.blocks.retain(|b| b.id != block);
+                }
+            }
+            Change::Panel { panel, title, icon, tip, view } => {
+                // In one window at a time: the last it was shown in.
+                let open = self.panels.iter().any(|p| p.panel == panel && p.extension == extension && p.window == window && p.open);
+                self.panels.retain(|p| p.panel != panel || p.extension != extension);
+                self.panels.push(ShownPanel { window: window.into(), extension: extension.into(), panel, title, icon, tip, view, open });
+                self.panels.sort_by(|a, b| (&a.extension, a.panel).cmp(&(&b.extension, b.panel)));
+            }
+            Change::PanelGone { panel } => self.panels.retain(|p| p.panel != panel || p.extension != extension),
+            Change::PanelOpen { panel, open } => {
+                if let Some(p) = self.panels.iter_mut().find(|p| p.panel == panel && p.extension == extension) {
+                    p.open = open;
+                }
+            }
+        }
+    }
+}
+
+/// The app's extensions: the manager, and what they show.
 pub struct Extensions {
     manager: Arc<Manager>,
     dialogs: Arc<Shown>,
+    shown: Arc<Mutex<ShownState>>,
 }
 
 impl std::ops::Deref for Extensions {
@@ -42,9 +155,10 @@ impl Extensions {
     /// The extensions of the app whose shared state `shared` will be.
     pub fn new(shared: Weak<Shared>, ui: Arc<dyn UiEvents>, data_dir: &Path) -> Self {
         let dialogs = Arc::new(Shown::default());
-        let host = Arc::new(AppHost { shared, ui: ui.clone(), data: folder(data_dir).join("data"), dialogs: dialogs.clone() });
+        let shown = Arc::new(Mutex::new(ShownState::default()));
+        let host = Arc::new(AppHost { shared, ui: ui.clone(), data: folder(data_dir).join("data"), dialogs: dialogs.clone(), shown: shown.clone() });
         let manager = Manager::new(folder(data_dir), data_dir.join("extensions.json"), host, move || ui.emit_json("extensions://changed", serde_json::Value::Null));
-        Self { manager, dialogs }
+        Self { manager, dialogs, shown }
     }
 
     /// The dialogs window `label` shows.
@@ -73,6 +187,7 @@ struct AppHost {
     ui: Arc<dyn UiEvents>,
     data: PathBuf,
     dialogs: Arc<Shown>,
+    shown: Arc<Mutex<ShownState>>,
 }
 
 impl AppHost {
@@ -320,6 +435,94 @@ impl Host for AppHost {
     fn data_dir(&self) -> PathBuf {
         self.data.clone()
     }
+
+    fn shown(&self, extension: &str, change: Change) {
+        let window = self.session().map(|s| s.label.clone()).unwrap_or_default();
+        // Sent under the lock, so the windows get changes in order.
+        let mut state = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        state.rev += 1;
+        if let Some(shared) = self.shared.upgrade() {
+            state.panels.retain(|p| shared.session(&p.window).is_some());
+        }
+        if let Ok(value) = serde_json::to_value(ShownChange { rev: state.rev, extension, window: &window, change: change.clone() }) {
+            self.ui.emit_json("extensions://shown", value);
+        }
+        state.apply(extension, &window, change);
+    }
+
+    fn shown_gone(&self, extension: &str) {
+        let mut state = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let had = state.pages.len() + state.panels.len();
+        state.pages.retain(|p| p.extension != extension);
+        state.panels.retain(|p| p.extension != extension);
+        if state.pages.len() + state.panels.len() < had {
+            state.rev += 1;
+            self.ui.emit_json("extensions://shown", serde_json::json!({ "rev": state.rev, "extension": extension, "window": "", "do": "gone" }));
+        }
+    }
+
+    fn notify(&self, text: &str, error: bool) {
+        self.with(|s| s.notice(if error { "error" } else { "info" }, text.to_string()))
+    }
+
+    fn browse(&self, url: &str) {
+        open_externally(url);
+    }
+
+    fn play_link(&self, extension: &str, link: NewLink, play: bool) -> Result<(), String> {
+        links::play(&*self.session().ok_or("there is no player window")?, extension, link, play)
+    }
+
+    fn line_up(&self, extension: &str, after: &str, link: NewLink) -> bool {
+        self.with(|s| links::line_up(s, extension, after, link))
+    }
+
+    fn link(&self, extension: &str) -> Option<OpenLink> {
+        let session = self.session()?;
+        let url = session.current_uri()?;
+        let link = session.links.of(&url).filter(|l| l.extension == extension)?;
+        let failed = session.failed_link().as_ref().is_some_and(|f| f.uri == url);
+        Some(OpenLink { url, title: link.title, id: link.id, data: link.data, failed })
+    }
+
+    fn switch_link(&self, extension: &str, link: NewLink, done: Switched) {
+        match self.session() {
+            Some(session) => links::switch(session, extension, link, done),
+            None => done(Err("there is no player window".into())),
+        }
+    }
+}
+
+/// Whether the link `uri` is from an extension that offers another when it
+/// doesn't play.
+pub fn minds(core: &Session, uri: &str) -> bool {
+    core.links.of(uri).is_some_and(|link| core.extensions.minds_links(&link.extension))
+}
+
+/// The link that's open in `core` didn't play: tells its extension, now and
+/// again once it's known why.
+pub fn link_failed(core: &Arc<Session>) {
+    let Some(item) = core.current_item() else { return };
+    let Some(extension) = core.links.of(&item.uri).map(|l| l.extension) else { return };
+    // An extension acts on the window in front, and looks at this one once
+    // it is (its input_changed() is called).
+    let tell = |core: &Session, extension: &str, why| {
+        if core.target_session().is_some_and(|s| s.label == core.label) {
+            core.extensions.link_failed(extension, why);
+        }
+    };
+    tell(core, &extension, None);
+    let core = core.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(why) = links::failure(&item).await else { return };
+        {
+            let mut failed = core.failed_link();
+            let Some(failed) = failed.as_mut().filter(|f| f.uri == item.uri) else { return };
+            failed.why.clone_from(&why);
+        }
+        core.emit_state();
+        tell(&core, &extension, Some(why));
+    });
 }
 
 /// Tells the extensions what happened in `core`'s player, if it is the
@@ -406,6 +609,18 @@ pub async fn extension_dialog_event(player: Player, extension: String, dialog: u
 pub fn extensions_dialogs(player: Player) -> Result<Vec<ShownDialog>, String> {
     let label = player.core()?.label.clone();
     Ok(player.shared()?.extensions.dialogs_for(&label))
+}
+
+/// The pages and panels extensions show, for a window that has just loaded.
+#[tauri::command]
+pub async fn extensions_shown(player: Player) -> Result<ShownState, String> {
+    off_shared(player, |shared| shared.extensions.shown.lock().unwrap_or_else(|e| e.into_inner()).clone()).await
+}
+
+/// The user did something in an extension's page or panel.
+#[tauri::command]
+pub async fn extension_used(player: Player, extension: String, event: Event) -> Res {
+    off_shared(player, move |shared| shared.extensions.used(&extension, event)).await?
 }
 
 #[tauri::command]

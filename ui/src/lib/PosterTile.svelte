@@ -1,17 +1,17 @@
 <script lang="ts">
   import { Clapperboard, Star } from "@lucide/svelte";
-  import { addons, type Title } from "./addons.svelte";
-  import AddonPicture from "./AddonPicture.svelte";
+  import type { Tile } from "./shown.svelte";
+  import WebPicture from "./WebPicture.svelte";
 
-  let { title }: { title: Title } = $props();
+  let { tile, onopen }: { tile: Tile; onopen: () => void } = $props();
 </script>
 
 <div class="tile">
-  <button class="poster" aria-label="{title.name}{title.year ? `, ${title.year}` : ''}" onclick={() => addons.openTitle(title)}>
-    <AddonPicture url={title.poster}><span class="none"><Clapperboard size={26} strokeWidth={1.4} />{title.name}</span></AddonPicture>
+  <button class="poster" aria-label="{tile.title}{tile.sub ? `, ${tile.sub}` : ''}" onclick={onopen}>
+    <WebPicture url={tile.picture}><span class="none"><Clapperboard size={26} strokeWidth={1.4} />{tile.title}</span></WebPicture>
   </button>
-  <div class="n" data-tip={title.name}>{title.name}</div>
-  <div class="m">{title.year}{#if title.rating}<span class="r"><Star size={11} fill="currentColor" />{title.rating}</span>{/if}</div>
+  <div class="n" data-tip={tile.title}>{tile.title}</div>
+  <div class="m">{tile.sub}{#if tile.rating}<span class="r"><Star size={11} fill="currentColor" />{tile.rating}</span>{/if}</div>
 </div>
 
 <style>

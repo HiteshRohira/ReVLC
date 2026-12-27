@@ -1,9 +1,9 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { addons, whenNear } from "./addons.svelte";
+  import { webPicture, whenNear } from "./webPictures";
   import { thumbUrl } from "./player.svelte";
 
-  // A picture from an add-on, fetched once it's nearly in view. What's
+  // A picture from the web, fetched once it's nearly in view. What's
   // inside shows until then, and when there isn't one.
   // `now` is for one placed outside what scrolls, which is never "in view".
   let { url, alt = "", now = false, children }: { url: string; alt?: string; now?: boolean; children?: Snippet } = $props();
@@ -17,7 +17,7 @@
     let gone = false;
     file = null;
     shown = false;
-    if (url && near) addons.picture(url).then((path) => !gone && (file = path));
+    if (url && near) webPicture(url).then((path) => !gone && (file = path));
     return () => (gone = true);
   });
 </script>

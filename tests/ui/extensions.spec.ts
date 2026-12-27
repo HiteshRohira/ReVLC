@@ -53,7 +53,7 @@ test.describe("the Extensions panel", () => {
 
   test("Manage opens Settings on the Extensions tab", async ({ page }) => {
     await page.getByRole("button", { name: "Manage extensions…" }).click();
-    await expect(page.getByRole("heading", { name: "VLC extensions" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Extensions", exact: true })).toBeVisible();
   });
 
   test("Escape closes it", async ({ page }) => {
@@ -218,5 +218,108 @@ test.describe("extension dialogs", () => {
     await show(page, dialog([widget(1, "label", { text: "Hello" })]));
     await page.evaluate(() => window.__mock.emit("extensions://dialog-deleted", { extension: "now_playing.lua", id: 1 }));
     await expect(page.getByRole("dialog", { name: "Now Playing" })).toHaveCount(0);
+  });
+});
+
+test.describe("what extensions add to the window", () => {
+  const button = { title: "", icon: "", tip: "", disabled: false, copy: "", confirm: "", pressed: null };
+  const tile = (title: string) => ({ title, sub: "2008", rating: "", picture: "" });
+  const tiles = { title: "", items: [], busy: false, error: "", open: null, near: null, more: null, retry: null };
+  const item = (title: string, more: object = {}) => ({
+    picture: "", icon: "", label: "", title, sub: "", text: title, small: "", end: "", status: "", bad: false, busy: false, current: false, dim: false, switch: null, buttons: [], ...more,
+  });
+  const view = (blocks: object[], more: object = {}) => ({ back: "", subtitle: "", backdrop: "", search: null, buttons: [], blocks, ...more });
+  const films = view([{ id: "top", kind: "row", ...tiles, title: "Popular", items: [tile("Big Buck Bunny"), tile("Sintel")], open: 1 }], { search: { placeholder: "Search films", text: "", submit: 2 } });
+
+  let rev = 0;
+  /** Makes changes as the app announces them. */
+  const change = async (page: Page, ...changes: object[]) => {
+    await expect.poll(() => calls(page, "extensions_shown")).not.toEqual([]);
+    for (const c of changes) await page.evaluate((c) => window.__mock.emit("extensions://shown", c), { extension: "films.lua", window: "main", rev: ++rev, ...c });
+  };
+  const addPage = (page: Page) => change(page, { do: "page", page: 1, title: "Films", icon: "film" }, { do: "push", page: 1, id: 2, view: films });
+  const links = (items: object[]) => ({ do: "panel", panel: 9, title: "Links", icon: "layers", tip: "Other links", view: view([{ id: "links", kind: "list", label: "Links", look: "cards", open: 7, items }]) });
+  const used = async (page: Page) => (await calls(page, "extension_used")).map((c) => (c as { event: unknown }).event);
+
+  test("a page is in the sidebar while its extension is on, and its parts call it", async ({ page }) => {
+    await open(page, "home");
+    const nav = page.getByRole("navigation");
+    await expect(nav.getByRole("button", { name: "Home", exact: true })).toBeVisible();
+    await expect(nav.getByRole("button", { name: "Films" })).toHaveCount(0);
+    await addPage(page);
+    await nav.getByRole("button", { name: "Films" }).click();
+    await page.getByRole("button", { name: /Sintel/ }).click();
+    const search = page.getByRole("textbox", { name: "Search films" });
+    await search.fill("buck");
+    await search.press("Enter");
+    expect(await used(page)).toEqual([{ kind: "opened", page: 1 }, { kind: "call", function: 1, args: [2] }, { kind: "call", function: 2, args: ["buck"] }]);
+
+    // It goes on to a view, which Escape leaves.
+    await change(page, { do: "push", page: 1, id: 3, view: view([{ id: "n", kind: "note", text: "Loading Sintel…", busy: true, error: false, button: null }], { back: "Films" }) });
+    await expect(page.getByRole("status")).toHaveText("Loading Sintel…");
+    await change(page, { do: "block", page: 1, id: 3, block: { id: "n", kind: "note", text: "Couldn't load it", busy: false, error: true, button: null } });
+    await expect(page.getByRole("alert")).toHaveText("Couldn't load it");
+    await page.keyboard.press("Escape");
+    expect((await used(page)).at(-1)).toEqual({ kind: "back", page: 1 });
+    await change(page, { do: "back", page: 1, keep: 1 });
+    await expect(page.getByRole("heading", { name: "Popular" })).toBeVisible();
+
+    await change(page, { do: "gone" });
+    await expect(nav.getByRole("button", { name: "Films" })).toHaveCount(0);
+    await expect(nav.getByRole("button", { name: "Home", exact: true })).toHaveAttribute("aria-current", "page");
+  });
+
+  test("settings on a page have switches, and buttons that ask first", async ({ page }) => {
+    await open(page, "home");
+    await addPage(page);
+    await page.getByRole("button", { name: "Films" }).click();
+    const rows = [item("Example", { switch: { on: true, tip: "Use Example", changed: 4 }, buttons: [{ ...button, title: "Remove", icon: "trash", tip: "Remove Example", confirm: "Remove Example?", pressed: 5 }] })];
+    await change(page, { do: "view", page: 1, id: 2, view: view([
+      { id: "add", kind: "form", label: "Address", placeholder: "https://", button: "Add", secret: false, busy: false, error: "", submit: 6 },
+      { id: "l", kind: "list", label: "Services", look: "rows", open: null, items: rows },
+    ]) });
+    await page.getByRole("switch", { name: "Use Example" }).click();
+    await page.getByRole("button", { name: "Remove Example" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await page.getByRole("textbox", { name: "Address" }).fill("https://example.com");
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+    expect((await used(page)).slice(1)).toEqual([{ kind: "call", function: 4, args: [false] }, { kind: "call", function: 5, args: [] }, { kind: "call", function: 6, args: ["https://example.com"] }]);
+  });
+
+  test("a panel has a button in the player, and only then", async ({ page }) => {
+    await open(page, "playing");
+    await page.mouse.move(600, 500);
+    await expect(page.getByRole("button", { name: "Up next" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Links", exact: true })).toHaveCount(0);
+    // Another window's isn't shown here.
+    await change(page, { ...links([item("other")]), window: "player-2" });
+    await expect(page.getByRole("button", { name: "Links", exact: true })).toHaveCount(0);
+
+    await change(page, links([item("first", { current: true }), item("second"), item("dead", { status: "Didn't answer", bad: true })]));
+    await page.getByRole("button", { name: "Links", exact: true }).click();
+    const panel = page.getByRole("complementary", { name: "Links" });
+    await expect(panel.getByRole("button", { name: "first" })).toHaveAttribute("aria-current", "true");
+    await expect(panel.getByRole("alert")).toHaveText("Didn't answer");
+    await panel.getByRole("button", { name: "second" }).click();
+    expect(await used(page)).toEqual([{ kind: "panelOpened", panel: 9 }, { kind: "call", function: 7, args: [2] }]);
+    await change(page, { do: "panelOpen", panel: 9, open: false });
+    await expect(panel).toHaveCount(0);
+    await change(page, { do: "panelGone", panel: 9 });
+    await expect(page.getByRole("button", { name: "Links", exact: true })).toHaveCount(0);
+  });
+
+  test("a link that doesn't play says so in the player, with the panel to pick another", async ({ page }) => {
+    await open(page, "playing");
+    await change(page, links([item("first")]));
+    await page.evaluate(() => window.__mock.setState({ state: "error", time: 0, length: 0, hasVideo: false, linkFailed: "Couldn't connect to cdn.example" }));
+    await expect(page.getByRole("heading", { name: "This link didn't play" })).toBeVisible();
+    await expect(page.getByText("Couldn't connect to cdn.example.")).toBeVisible();
+    await page.getByRole("button", { name: "Other links" }).click();
+    await expect(page.getByRole("complementary", { name: "Links" })).toBeVisible();
+    // The next one is tried in the same place.
+    await page.evaluate(() => window.__mock.setState({ linkTrying: true }));
+    await expect(page.getByRole("heading", { name: "This link didn't play" })).toHaveCount(0);
+    await page.evaluate(() => window.__mock.setState({ state: "playing", hasVideo: true, linkFailed: null, linkTrying: false }));
+    await expect(page.getByRole("button", { name: "Pause" })).toBeVisible();
   });
 });
