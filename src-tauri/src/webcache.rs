@@ -22,9 +22,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bytes per cached block, and per request to the server.
 const BLOCK: u64 = 2 * 1024 * 1024;
@@ -42,6 +42,12 @@ const SOURCES: usize = 3;
 const ADDRESSES: usize = 64;
 /// Block fetches running at once for one video, read-ahead included.
 const FETCHES: usize = AHEAD as usize + 1;
+/// Where in a block a fetch for a seek may start, so what's before isn't waited for.
+const STEP: usize = 64 * 1024;
+/// How often a wait for the server checks that libVLC still wants the answer.
+const CHECK: Duration = Duration::from_millis(100);
+/// How long a server that didn't answer isn't asked again.
+const SILENT: Duration = Duration::from_secs(3);
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// libVLC was started with HTTP options (a referrer, a user agent, a proxy)
@@ -88,6 +94,22 @@ pub fn wrap(uri: &str) -> Option<String> {
         return None;
     }
     local_address(uri, VIDEO_EXTS, false)
+}
+
+/// Fetches the start of a video on the web that may be opened soon, and its
+/// end, where many files keep their index: all libVLC reads to begin.
+pub fn prepare(uri: &str) {
+    let Some(server) = wrap(uri).and_then(|_| server()) else { return };
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri).cloned();
+    let Some(remote) = remote else { return };
+    let _ = thread::Builder::new().name("webcache-next".into()).spawn(move || {
+        if let Ok(info) = remote.info() {
+            let last = (info.len - 1) / BLOCK;
+            for index in [last, 1.min(last)] {
+                remote.piece(index, 0);
+            }
+        }
+    });
 }
 
 /// For an audio file on the web, a local address that sends libVLC straight
@@ -147,6 +169,22 @@ pub fn original(location: &str) -> Option<String> {
     server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|s| s.url.clone())
 }
 
+/// The size of a video opened through the cache, and its first and last `n`
+/// bytes: from what's kept, or over the connections it already has. `None` if
+/// it isn't cached (or is smaller).
+pub fn ends(uri: &str, n: u64) -> Option<(u64, [Vec<u8>; 2])> {
+    let server = SERVER.get()?.as_ref()?;
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri && !s.follow).cloned()?;
+    let len = remote.info.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.as_ref().ok()?.len;
+    let last = len.checked_sub(n)?;
+    let (first, last) = thread::scope(|s| {
+        let first = s.spawn(|| remote.bytes(0, n));
+        let last = remote.bytes(last, n);
+        (first.join().ok().flatten(), last)
+    });
+    Some((len, [first?, last?]))
+}
+
 struct Server {
     port: u16,
     /// A random first part for every address, so they can't be guessed.
@@ -193,20 +231,111 @@ fn tick() -> u64 {
 enum Failure {
     /// The server answers without ranges (`200 OK`, a 4xx): pass it through.
     NoRanges(String),
-    /// Anything else (a timeout, a dropped connection, a 503): try again later.
+    /// No answer at all in the time a request gets.
+    Silent,
+    /// Anything else (a dropped connection, a 503): try again later.
+    #[allow(dead_code, reason = "says why when debugging")]
     Other(String),
 }
 
-type Fetched = Result<Arc<Vec<u8>>, Failure>;
-type Fetch = Arc<(Mutex<Option<Fetched>>, Condvar)>;
+/// A block, or the end of one: a seek fetches from where it landed.
+#[derive(Clone)]
+struct Block {
+    /// Where in the block `bytes` start.
+    from: usize,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// A block on its way. Its bytes can be read as they come.
+struct Fetch {
+    /// Where in the block it starts.
+    from: usize,
+    /// The block's end, if that was here already.
+    rest: Option<Block>,
+    state: Mutex<Coming>,
+    /// More bytes came, or it ended.
+    changed: Condvar,
+    /// Nobody needs it any more. It's no longer in [`Store::fetching`] then.
+    dropped: AtomicBool,
+}
+
+#[derive(Default)]
+struct Coming {
+    bytes: Vec<u8>,
+    end: Option<Result<Block, Failure>>,
+}
+
+/// Where to get a block's bytes from.
+enum Piece {
+    Here(Block),
+    Coming(Arc<Fetch>),
+}
 
 /// The blocks kept, and those being fetched, under one lock so a block is
 /// never fetched twice at once.
 #[derive(Default)]
 struct Store {
     /// Block index → its bytes, and when it was last used.
-    blocks: HashMap<u64, (Arc<Vec<u8>>, u64)>,
-    fetching: HashMap<u64, Fetch>,
+    blocks: HashMap<u64, (Block, u64)>,
+    fetching: HashMap<u64, Arc<Fetch>>,
+    /// The block each of libVLC's connections is at.
+    readers: HashMap<u64, u64>,
+}
+
+impl Store {
+    /// Ends the fetches that are neither for a connection nor just ahead of
+    /// one: after a seek, they'd share the bandwidth with what's needed now.
+    fn drop_unneeded(&mut self) {
+        let readers = &self.readers;
+        self.fetching.retain(|index, fetch| {
+            let needed = readers.values().any(|at| (*at..=at + AHEAD).contains(index));
+            if !needed {
+                fetch.dropped.store(true, Ordering::Relaxed);
+            }
+            needed
+        });
+    }
+}
+
+/// One of libVLC's connections, while it's being answered.
+struct Reader {
+    remote: Arc<Remote>,
+    id: u64,
+    since: Instant,
+}
+
+impl Reader {
+    fn new(remote: &Arc<Remote>) -> Self {
+        Self { remote: Arc::clone(remote), id: tick(), since: Instant::now() }
+    }
+
+    /// Says that block `index` is needed now.
+    fn at(&self, index: u64) {
+        let mut store = self.remote.store();
+        store.readers.insert(self.id, index);
+        store.drop_unneeded();
+    }
+
+    /// How many blocks to fetch ahead of one that `waited` for the server.
+    /// Few at first: they share the bandwidth with what playback waits for.
+    fn ahead(&self, waited: bool) -> u64 {
+        let depth = self.remote.depth.load(Ordering::Relaxed);
+        // Later more anyway: some servers limit each connection's speed.
+        match self.since.elapsed().as_secs() {
+            0..5 => depth,
+            5..15 if waited => depth.max(2),
+            15..30 if waited => depth.max(3),
+            _ => AHEAD,
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let mut store = self.remote.store();
+        store.readers.remove(&self.id);
+        store.drop_unneeded();
+    }
 }
 
 /// One video on the web and the blocks of it kept so far.
@@ -220,6 +349,11 @@ struct Remote {
     /// `Err` when the server doesn't answer range requests.
     info: Mutex<Option<Result<Info, String>>>,
     store: Mutex<Store>,
+    /// When the server was last given up on for not answering.
+    silent: Mutex<Option<Instant>>,
+    /// Blocks to ask for ahead so the connection is never idle: one, or more
+    /// when waiting for the server's answer takes longer than the block.
+    depth: AtomicU64,
     used: AtomicU64,
 }
 
@@ -244,73 +378,133 @@ impl Remote {
             resolved: Mutex::default(),
             info: Mutex::default(),
             store: Mutex::default(),
+            silent: Mutex::default(),
+            depth: AtomicU64::new(1),
             used: AtomicU64::new(tick()),
         }
     }
 
-    fn forget(&self) {
-        self.store.lock().unwrap_or_else(|e| e.into_inner()).blocks.clear();
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The file's size and type, fetching the first block to learn them.
-    fn info(self: &Arc<Self>) -> Result<Info, String> {
-        if let Some(known) = self.info.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    fn forget(&self) {
+        let mut store = self.store();
+        store.blocks.clear();
+        // What's still on its way for nobody would be kept once it's here.
+        store.drop_unneeded();
+    }
+
+    /// The file's size and type, which come with the start of its first block.
+    fn info(self: &Arc<Self>) -> Result<Info, Failure> {
+        let known = || self.info.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|info| info.map_err(Failure::NoRanges));
+        if let Some(known) = known() {
             return known;
         }
-        match self.block(0) {
-            Ok(_) => {}
-            // Only a server that can't do ranges is passed through for good;
-            // after a passing failure the next request tries again.
-            Err(Failure::NoRanges(e)) => {
-                let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
-                if info.is_none() {
-                    *info = Some(Err(e));
+        // libVLC asks again right after a failure, in another way: that would
+        // only make the wait for the error twice as long.
+        if self.silent.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < SILENT) {
+            return Err(Failure::Silent);
+        }
+        if let Piece::Coming(fetch) = self.piece(0, 0) {
+            let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.bytes.is_empty() {
+                match &state.end {
+                    // Only a server that can't do ranges is passed through for good;
+                    // after a passing failure the next request tries again.
+                    Some(Err(Failure::NoRanges(e))) => {
+                        let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+                        if info.is_none() {
+                            *info = Some(Err(e.clone()));
+                        }
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        if matches!(e, Failure::Silent) {
+                            *self.silent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        }
+                        return Err(e.clone());
+                    }
+                    Some(Ok(_)) => break,
+                    None => state = fetch.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
                 }
             }
-            Err(Failure::Other(e)) => return Err(e),
         }
-        self.info.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Err("no answer".into()))
+        known().unwrap_or_else(|| Err(Failure::Other("no answer".into())))
     }
 
-    /// Block `index`, from memory or the server; one request per block at a time.
-    fn block(self: &Arc<Self>, index: u64) -> Fetched {
+    /// Block `index` from `from` on: from memory, or being fetched, by one
+    /// request at a time.
+    fn piece(self: &Arc<Self>, index: u64, from: usize) -> Piece {
         self.used.store(tick(), Ordering::Relaxed);
-        let (fetch, mine) = {
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((bytes, used)) = store.blocks.get_mut(&index) {
-                *used = tick();
-                return Ok(Arc::clone(bytes));
+        let mut store = self.store();
+        let mut rest = None;
+        if let Some((block, used)) = store.blocks.get_mut(&index) {
+            *used = tick();
+            if block.from <= from {
+                return Piece::Here(block.clone());
             }
-            match store.fetching.get(&index) {
-                Some(f) => (Arc::clone(f), false),
-                None => {
-                    let f: Fetch = Arc::default();
-                    store.fetching.insert(index, Arc::clone(&f));
-                    (f, true)
-                }
-            }
-        };
-        if mine {
-            let result = self.download(index).map(Arc::new);
-            {
-                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(bytes) = &result {
-                    self.keep(&mut store, index, Arc::clone(bytes));
-                }
-                store.fetching.remove(&index);
-            }
-            *fetch.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
-            fetch.1.notify_all();
-            return result;
+            rest = Some(block.clone());
         }
-        let mut done = fetch.0.lock().unwrap_or_else(|e| e.into_inner());
-        while done.is_none() {
-            done = fetch.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        if let Some(fetch) = store.fetching.get(&index).filter(|f| f.from <= from) {
+            return Piece::Coming(Arc::clone(fetch));
         }
-        done.clone().unwrap_or_else(|| Err(Failure::Other("no answer".into())))
+        let from = from / STEP * STEP;
+        let fetch = Arc::new(Fetch { from, rest, state: Mutex::default(), changed: Condvar::new(), dropped: AtomicBool::new(false) });
+        // One for only the end of this block makes way for this.
+        if let Some(old) = store.fetching.insert(index, Arc::clone(&fetch)) {
+            old.dropped.store(true, Ordering::Relaxed);
+        }
+        drop(store);
+        let (me, mine) = (Arc::clone(self), Arc::clone(&fetch));
+        let started = thread::Builder::new().name("webcache-fetch".into()).spawn(move || me.fetch(index, &mine));
+        if let Err(e) = started {
+            self.ended(index, &fetch, Err(Failure::Other(e.to_string())));
+        }
+        Piece::Coming(fetch)
     }
 
-    fn keep(&self, store: &mut Store, index: u64, bytes: Arc<Vec<u8>>) {
+    /// `n` bytes from `start`, without keeping them or getting in the way of
+    /// what's being played.
+    fn bytes(&self, start: u64, n: u64) -> Option<Vec<u8>> {
+        let (index, from) = (start / BLOCK, (start % BLOCK) as usize);
+        let kept = self.store().blocks.get(&index).map(|(block, _)| block.clone());
+        if let Some(bytes) = kept.and_then(|b| b.bytes.get(from.checked_sub(b.from)?..from - b.from + n as usize).map(<[u8]>::to_vec)) {
+            return Some(bytes);
+        }
+        let fetch = Fetch { from: 0, rest: None, state: Mutex::default(), changed: Condvar::new(), dropped: AtomicBool::new(false) };
+        let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.request(resolved.as_deref().unwrap_or(&self.url), start, start + n - 1, &fetch).ok()?;
+        let bytes = std::mem::take(&mut fetch.state.lock().unwrap_or_else(|e| e.into_inner()).bytes);
+        (bytes.len() as u64 == n).then_some(bytes)
+    }
+
+    fn fetch(&self, index: u64, fetch: &Arc<Fetch>) {
+        let result = self.download(index, fetch);
+        self.ended(index, fetch, result);
+    }
+
+    fn ended(&self, index: u64, fetch: &Arc<Fetch>, result: Result<(), Failure>) {
+        let end = result.map(|()| {
+            let mut bytes = std::mem::take(&mut fetch.state.lock().unwrap_or_else(|e| e.into_inner()).bytes);
+            if let Some(rest) = &fetch.rest {
+                bytes.extend_from_slice(&rest.bytes);
+            }
+            Block { from: fetch.from, bytes: Arc::new(bytes) }
+        });
+        let mut store = self.store();
+        if store.fetching.get(&index).is_some_and(|f| Arc::ptr_eq(f, fetch)) {
+            store.fetching.remove(&index);
+            if let Ok(block) = &end {
+                self.keep(&mut store, index, block.clone());
+            }
+        }
+        drop(store);
+        fetch.state.lock().unwrap_or_else(|e| e.into_inner()).end = Some(end);
+        fetch.changed.notify_all();
+    }
+
+    fn keep(&self, store: &mut Store, index: u64, block: Block) {
         let keep = match &*self.info.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(Ok(info)) => info.keep_blocks(),
             _ => (KEEP_MIN / BLOCK) as usize,
@@ -319,16 +513,16 @@ impl Remote {
             let Some(oldest) = store.blocks.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
             store.blocks.remove(&oldest);
         }
-        store.blocks.insert(index, (bytes, tick()));
+        store.blocks.insert(index, (block, tick()));
     }
 
     /// Starts fetching the blocks after `index` that aren't here yet, a few
     /// at a time: after a run of seeks, the newest position gets the bandwidth.
-    fn read_ahead(self: &Arc<Self>, index: u64, len: u64) {
+    fn read_ahead(self: &Arc<Self>, index: u64, len: u64, ahead: u64) {
         let last = (len - 1) / BLOCK;
-        for next in index + 1..=(index + AHEAD).min(last) {
+        for next in index + 1..=(index + ahead).min(last) {
             {
-                let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let store = self.store();
                 if store.fetching.len() >= FETCHES {
                     return;
                 }
@@ -336,66 +530,69 @@ impl Remote {
                     continue;
                 }
             }
-            let me = Arc::clone(self);
-            let _ = thread::Builder::new().name("webcache-ahead".into()).spawn(move || {
-                let _ = me.block(next);
-            });
+            self.piece(next, 0);
         }
     }
 
-    fn download(&self, index: u64) -> Result<Vec<u8>, Failure> {
+    fn download(&self, index: u64, fetch: &Fetch) -> Result<(), Failure> {
         let start = index * BLOCK;
         let known_len = match &*self.info.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(Ok(info)) => Some(info.len),
             _ => None,
         };
-        if known_len.is_some_and(|len| start >= len) {
+        if known_len.is_some_and(|len| start + fetch.from as u64 >= len) {
             return Err(Failure::Other("past the end".into()));
         }
-        let end = known_len.map_or(start + BLOCK, |len| (start + BLOCK).min(len)) - 1;
+        let end = match &fetch.rest {
+            Some(rest) => start + rest.from as u64,
+            None => known_len.map_or(start + BLOCK, |len| (start + BLOCK).min(len)),
+        } - 1;
+        let start = start + fetch.from as u64;
         let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match self.request(resolved.as_deref().unwrap_or(&self.url), start, end) {
+        match self.request(resolved.as_deref().unwrap_or(&self.url), start, end, fetch) {
             // Once more, from the original address: a connection can drop,
             // and a redirect's target can expire (often as a 403 or 410).
-            Err(e) if resolved.is_some() || matches!(e, Failure::Other(_)) => {
+            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_))) => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.request(&self.url, start, end)
+                self.request(&self.url, start, end, fetch)
             }
             other => other,
         }
     }
 
-    /// Bytes `start..=end` (fewer at the end of the file), in as many
-    /// requests as the server needs: some answer a range only in part.
-    fn request(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>, Failure> {
-        let mut body: Vec<u8> = Vec::with_capacity((end - start + 1) as usize);
+    /// Adds bytes `start..=end` (fewer at the end of the file) to `fetch`,
+    /// after those it has, in as many requests as the server needs: some
+    /// answer a range only in part.
+    fn request(&self, url: &str, start: u64, end: u64, fetch: &Fetch) -> Result<(), Failure> {
+        let got = || fetch.state.lock().unwrap_or_else(|e| e.into_inner()).bytes.len() as u64;
         let mut url = url.to_string();
-        while start + (body.len() as u64) <= end {
-            let from = start + body.len() as u64;
-            let (part, total) = self.request_part(&url, from, end)?;
-            if part.is_empty() {
+        while start + got() <= end {
+            let from = start + got();
+            let total = self.request_part(&url, from, end, fetch)?;
+            if start + got() == from {
                 return Err(Failure::Other("empty answer".into()));
             }
-            body.extend_from_slice(&part);
             if let Some(landed) = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 url = landed;
             }
-            if start + body.len() as u64 >= total {
+            if start + got() >= total {
                 break;
             }
         }
-        Ok(body)
+        Ok(())
     }
 
-    /// One range request: the bytes it gave (from `from`), and the file's size.
-    fn request_part(&self, url: &str, from: u64, end: u64) -> Result<(Vec<u8>, u64), Failure> {
-        let response = client()
+    /// One range request, adding the bytes it gives (from `from`) to `fetch`
+    /// as they come. Returns the file's size.
+    fn request_part(&self, url: &str, from: u64, end: u64, fetch: &Fetch) -> Result<u64, Failure> {
+        let asked = Instant::now();
+        let mut response = client()
             .map_err(Failure::Other)?
             .get(url)
             .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
-            .map_err(|e| Failure::Other(e.to_string()))?;
+            .map_err(|e| if e.is_timeout() { Failure::Silent } else { Failure::Other(e.to_string()) })?;
         let status = response.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             // `200 OK` (no ranges) or a 4xx is the server's answer, not a
@@ -427,17 +624,38 @@ impl Remote {
         if response.url().as_str() != url {
             *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.url().to_string());
         }
-        let want = got_to.min(end).min(total - 1) - from + 1;
-        let mut body = Vec::with_capacity(want as usize);
-        response.take(want).read_to_end(&mut body).map_err(|e| Failure::Other(e.to_string()))?;
-        if (body.len() as u64) < want {
-            return Err(Failure::Other(format!("got {} of {want} bytes", body.len())));
+        {
+            let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(&*info, Some(Ok(_))) {
+                *info = Some(Ok(Info { len: total, content_type }));
+            }
         }
-        let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(&*info, Some(Ok(_))) {
-            *info = Some(Ok(Info { len: total, content_type }));
+        let want = (got_to.min(end).min(total - 1) - from + 1) as usize;
+        let mut buffer = vec![0u8; STEP];
+        let mut got = 0;
+        let (latency, answered) = (asked.elapsed(), Instant::now());
+        while got < want {
+            let n = response.read(&mut buffer[..STEP.min(want - got)]).map_err(|e| Failure::Other(e.to_string()))?;
+            // Leaving here closes the connection, so the rest isn't sent.
+            if fetch.dropped.load(Ordering::Relaxed) {
+                return Err(Failure::Other("no longer needed".into()));
+            }
+            if n == 0 {
+                return Err(Failure::Other(format!("got {got} of {want} bytes")));
+            }
+            got += n;
+            let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.bytes.capacity() == 0 {
+                state.bytes.reserve_exact((end - from + 1) as usize);
+            }
+            state.bytes.extend_from_slice(&buffer[..n]);
+            fetch.changed.notify_all();
         }
-        Ok((body, total))
+        if want as u64 == BLOCK {
+            let depth = 1 + latency.as_micros() / answered.elapsed().as_micros().max(1);
+            self.depth.store(depth.min(AHEAD.into()) as u64, Ordering::Relaxed);
+        }
+        Ok(total)
     }
 }
 
@@ -546,27 +764,57 @@ fn serve(stream: TcpStream) {
     if remote.follow {
         return send_on(&mut out, &remote.url);
     }
+    let place = Reader::new(&remote);
+    place.at(0);
     match remote.info() {
-        Ok(info) => serve_cached(&mut out, &remote, &info, &req),
+        Ok(info) => serve_cached(&mut out, &place, &info, &req),
+        // There's no answer to pass on.
+        Err(Failure::Silent) => {
+            let _ = out.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
         Err(_) => pass_through(&mut out, &remote.url, &req),
     }
 }
 
-/// Block `index`, tried a few times over several seconds: the connection to
-/// libVLC already promised the bytes, and closing it early reads as the end.
-fn block_patiently(remote: &Arc<Remote>, index: u64) -> Option<Arc<Vec<u8>>> {
-    for wait in [0, 500, 1500, 3000, 6000] {
-        thread::sleep(Duration::from_millis(wait));
-        match remote.block(index) {
-            Ok(block) => return Some(block),
-            Err(Failure::NoRanges(_)) => return None,
-            Err(Failure::Other(_)) => {}
-        }
-    }
-    None
+/// Whether libVLC closed its connection (a seek, or it stopped).
+fn gone(out: &TcpStream) -> bool {
+    let _ = out.set_read_timeout(Some(Duration::from_millis(1)));
+    matches!(out.peek(&mut [0]), Ok(0))
 }
 
-fn serve_cached(out: &mut TcpStream, remote: &Arc<Remote>, info: &Info, req: &Request) {
+/// Sends the bytes from `pos` up to `end` (inclusive) of a block as they come
+/// in, moving `pos` along. `Ok(false)` if the server's answer ended early.
+fn send_coming(out: &mut TcpStream, fetch: &Fetch, block_start: u64, pos: &mut u64, end: u64) -> std::io::Result<bool> {
+    let base = block_start + fetch.from as u64;
+    let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let at = (*pos - base) as usize;
+        let bytes = match &state.end {
+            Some(Err(Failure::NoRanges(e))) => return Err(std::io::Error::other(e.clone())),
+            Some(Err(_)) if state.bytes.len() <= at => return Ok(false),
+            Some(Ok(block)) => &block.bytes[..],
+            _ => &state.bytes[..],
+        };
+        let to = (bytes.len() as u64).min(end - base + 1) as usize;
+        if at < to {
+            let chunk = bytes[at..to.min(at + 4 * STEP)].to_vec();
+            drop(state);
+            out.write_all(&chunk)?;
+            *pos += chunk.len() as u64;
+            state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
+        } else if *pos > end || state.end.is_some() {
+            return Ok(true);
+        } else {
+            let (back, waited) = fetch.changed.wait_timeout(state, CHECK).unwrap_or_else(|e| e.into_inner());
+            state = back;
+            if waited.timed_out() && gone(out) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+        }
+    }
+}
+
+fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request) {
     let len = info.len;
     let (start, end, status) = match req.range {
         Some((a, _)) if a >= len => {
@@ -589,20 +837,44 @@ fn serve_cached(out: &mut TcpStream, remote: &Arc<Remote>, info: &Info, req: &Re
     if out.write_all(head.as_bytes()).is_err() || req.head {
         return;
     }
+    let remote = &place.remote;
     let mut pos = start;
+    // Tried a few times over several seconds: the connection to libVLC already
+    // promised the bytes, and closing it early reads as the end.
+    let mut waits = [500, 1500, 3000, 6000].into_iter();
     while pos <= end {
         let index = pos / BLOCK;
-        let Some(block) = block_patiently(remote, index) else { return };
-        // Ahead of what's needed now, once it's here, so it doesn't share
-        // the bandwidth with them.
-        remote.read_ahead(index, len);
-        let from = (pos - index * BLOCK) as usize;
-        let to = (block.len() as u64).min(end - index * BLOCK + 1) as usize;
-        if from >= to || out.write_all(&block[from..to]).is_err() {
+        let block_start = index * BLOCK;
+        let block_end = end.min(block_start + BLOCK - 1);
+        place.at(index);
+        let before = pos;
+        let sent = match remote.piece(index, (pos - block_start) as usize) {
+            Piece::Here(block) => {
+                let from = (pos - block_start) as usize - block.from;
+                let to = block.bytes.len().min((block_end - block_start + 1) as usize - block.from);
+                // Ahead of what's needed now, once it's here, so it doesn't
+                // share the bandwidth with them.
+                remote.read_ahead(index, len, place.ahead(false));
+                pos += (to.max(from) - from) as u64;
+                if from >= to { Ok(false) } else { out.write_all(&block.bytes[from..to]).map(|()| true) }
+            }
+            Piece::Coming(fetch) => send_coming(out, &fetch, block_start, &mut pos, block_end),
+        };
+        match sent {
             // libVLC moved on (a seek) and closed the connection.
-            return;
+            Err(_) => return,
+            Ok(true) if pos > block_end => {
+                remote.read_ahead(index, len, place.ahead(true));
+                waits = [500, 1500, 3000, 6000].into_iter();
+            }
+            Ok(_) => {
+                if pos > before {
+                    waits = [500, 1500, 3000, 6000].into_iter();
+                }
+                let Some(wait) = waits.next() else { return };
+                thread::sleep(Duration::from_millis(wait));
+            }
         }
-        pos = index * BLOCK + to as u64;
     }
 }
 
@@ -702,6 +974,137 @@ mod tests {
         let (head, body) = get(&local, None);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(body.len(), data.len());
+    }
+
+    /// Each request's first and last byte, and how many bytes were sent.
+    type Asked = Arc<Mutex<Vec<(u64, u64, u64)>>>;
+
+    /// Serves `data` slowly (64 KB every 20 ms). Returns its address, and
+    /// what was asked of it.
+    fn serve_slowly(data: Vec<u8>) -> (String, Asked) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow.mkv", listener.local_addr().unwrap());
+        let (data, asked) = (Arc::new(data), Asked::default());
+        let log = Arc::clone(&asked);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (data, log) = (Arc::clone(&data), Arc::clone(&log));
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut range = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("range")
+                            {
+                                range = parse_range(value);
+                            }
+                        }
+                        let (from, to) = range.unwrap();
+                        let to = to.unwrap().min(data.len() as u64 - 1);
+                        let nth = {
+                            let mut log = log.lock().unwrap();
+                            log.push((from, to, 0));
+                            log.len() - 1
+                        };
+                        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{to}/{}\r\n\r\n", to - from + 1, data.len());
+                        if stream.write_all(head.as_bytes()).is_err() {
+                            return;
+                        }
+                        for part in data[from as usize..=to as usize].chunks(64 * 1024) {
+                            thread::sleep(Duration::from_millis(20));
+                            if stream.write_all(part).is_err() {
+                                return;
+                            }
+                            log.lock().unwrap()[nth].2 += part.len() as u64;
+                        }
+                    }
+                });
+            }
+        });
+        (url, asked)
+    }
+
+    fn some_bytes(blocks: u64) -> Vec<u8> {
+        (0..blocks * BLOCK).map(|i| (i * 17 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn bytes_are_passed_on_as_they_come() {
+        let data = some_bytes(1);
+        let (url, asked) = serve_slowly(data.clone());
+        let (_, body) = get(&wrap(&url).unwrap(), Some("bytes=0-999"));
+        assert_eq!(body, &data[..1000]);
+        let sent: u64 = asked.lock().unwrap().iter().map(|a| a.2).sum();
+        assert!(sent < BLOCK / 2, "waited for {sent} bytes");
+    }
+
+    #[test]
+    fn a_seek_starts_where_it_lands_and_the_rest_is_fetched_once() {
+        let data = some_bytes(1);
+        let (url, asked) = serve_slowly(data.clone());
+        let remote = Arc::new(Remote::new(&url));
+        *remote.info.lock().unwrap() = Some(Ok(Info { len: BLOCK, content_type: String::new() }));
+        let read = |from: usize| match remote.piece(0, from) {
+            Piece::Here(block) => block,
+            Piece::Coming(fetch) => {
+                let mut state = fetch.state.lock().unwrap();
+                while state.end.is_none() {
+                    state = fetch.changed.wait(state).unwrap();
+                }
+                state.end.clone().unwrap().unwrap()
+            }
+        };
+        let end = read(BLOCK as usize / 2 + 10);
+        assert_eq!((end.from, &end.bytes[..]), (BLOCK as usize / 2, &data[BLOCK as usize / 2..]));
+        let whole = read(5);
+        assert_eq!((whole.from, &whole.bytes[..]), (0, &data[..]));
+        assert!(matches!(remote.piece(0, 0), Piece::Here(_)));
+        let ranges: Vec<_> = asked.lock().unwrap().iter().map(|a| (a.0, a.1)).collect();
+        assert_eq!(ranges, [(BLOCK / 2, BLOCK - 1), (0, BLOCK / 2 - 1)]);
+    }
+
+    #[test]
+    fn a_playing_videos_ends_are_read_without_the_rest() {
+        let data = some_bytes(3);
+        let (url, asked) = serve_slowly(data.clone());
+        assert_eq!(ends(&url, 1000), None);
+        get(&wrap(&url).unwrap(), Some(&format!("bytes=0-{}", BLOCK - 1)));
+        let (len, [first, last]) = ends(&url, 1000).unwrap();
+        assert_eq!((len, &first[..], &last[..]), (data.len() as u64, &data[..1000], &data[data.len() - 1000..]));
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|a| a.0 == 0).count(), 1, "{asked:?}");
+        assert_eq!(ends(&url, len + 1), None);
+    }
+
+    #[test]
+    fn a_seek_ends_the_reading_ahead_at_the_old_place() {
+        let data = some_bytes(20);
+        let (url, asked) = serve_slowly(data.clone());
+        let local = wrap(&url).unwrap();
+        let (host, path) = local.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut old = TcpStream::connect(host).unwrap();
+        write!(old, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes=0-\r\n\r\n").unwrap();
+        old.read_exact(&mut vec![0; BLOCK as usize + 100_000]).unwrap();
+        drop(old);
+        let at = BLOCK as usize * 12;
+        let (_, body) = get(&local, Some(&format!("bytes={at}-{}", at + BLOCK as usize - 1)));
+        assert_eq!(body, &data[at..at + BLOCK as usize]);
+        thread::sleep(Duration::from_millis(300));
+        let asked = asked.lock().unwrap().clone();
+        let ahead: Vec<_> = asked.iter().filter(|a| (BLOCK..9 * BLOCK).contains(&a.0)).collect();
+        assert!(!ahead.is_empty() && ahead.iter().all(|a| a.2 < BLOCK), "{asked:?}");
+        // Going back still gets the right bytes.
+        let at = BLOCK as usize * 3 + 77;
+        let (_, body) = get(&local, Some(&format!("bytes={at}-{}", at + 200_000)));
+        assert_eq!(body, &data[at..=at + 200_000]);
     }
 
     #[test]
@@ -870,6 +1273,24 @@ Host: attacker.example:{}
     }
 
     #[test]
+    fn what_comes_next_is_fetched_before_it_opens() {
+        let url = serve_upstream(vec![5; BLOCK as usize * 4], true).replace("video.mp4", "next.mkv");
+        prepare(&url);
+        let kept = || {
+            let sources = server().unwrap().sources.lock().unwrap();
+            let store = sources.values().find(|s| s.url == url).unwrap().store.lock().unwrap();
+            [0, 1, 2, 3].map(|i| store.blocks.contains_key(&i))
+        };
+        for _ in 0..500 {
+            if kept() == [true, true, false, true] {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{:?}", kept());
+    }
+
+    #[test]
     fn a_video_past_the_memory_limit_keeps_its_address() {
         let first = wrap(&serve_upstream(vec![3; 9000], true).replace("video.mp4", "first.mkv")).unwrap();
         for n in 0..SOURCES + 1 {
@@ -878,6 +1299,17 @@ Host: attacker.example:{}
         let (head, body) = get(&first, Some("bytes=10-"));
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert_eq!(body, vec![3; 8990]);
+    }
+
+    #[test]
+    fn a_silent_server_is_not_asked_again_at_once() {
+        let url = "http://127.0.0.1:9/silent.mkv";
+        let remote = Arc::new(Remote::new(url));
+        *remote.silent.lock().unwrap() = Some(Instant::now());
+        assert!(matches!(remote.info(), Err(Failure::Silent)));
+        // Later it is: nothing listens there, which is another failure.
+        *remote.silent.lock().unwrap() = Instant::now().checked_sub(SILENT);
+        assert!(matches!(remote.info(), Err(Failure::Other(_))));
     }
 
     #[test]

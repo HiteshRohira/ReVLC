@@ -89,6 +89,7 @@
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
   import VirtualGrid from "./VirtualGrid.svelte";
+  import VirtualGroups from "./VirtualGroups.svelte";
   import MusicView from "./MusicView.svelte";
 
   let { onopen, onopenfolder }: { onopen: () => void; onopenfolder: () => void } = $props();
@@ -115,6 +116,25 @@
     const allGroups = view === "videos" ? groups : computeGroups(player.library.items);
     const items = allGroups.find((g) => g.items.includes(item))?.items ?? [item];
     player.playFrom(items.slice(items.indexOf(item)).map((i) => i.uri));
+  }
+
+  /** One line of a folder's and a season's heading, which depends on the system's font. */
+  const line = $state({ h3: 17, h4: 15 });
+  let scrollEl = $state<HTMLElement>();
+  $effect(() => {
+    if (!groups.length) return;
+    for (const tag of ["h3", "h4"] as const) {
+      const heights = [...(scrollEl?.querySelectorAll(`.group > ${tag}`) ?? [])].map((el) => el.getBoundingClientRect().height);
+      if (heights.length) line[tag] = Math.min(...heights);
+    }
+  });
+  /** A show's or folder's height in the list, from the styles below. */
+  function groupHeight(g: Group, width: number) {
+    const cols = Math.max(1, Math.floor((width + 16) / 216));
+    const row = (((width - 16 * (cols - 1)) / cols) * 9) / 16 + 65;
+    let height = g.art ? 122 : g.title ? line.h3 + 12 : 0;
+    for (const sec of g.sections) height += (sec.label && g.sections.length > 1 ? line.h4 + 10 : 0) + Math.ceil(sec.items.length / cols) * row + 10;
+    return height;
   }
 
   const episodeCode = (i: LibraryItem) => (i.season !== null && i.episode !== null ? `S${i.season}·E${i.episode}` : i.episode !== null ? `E${i.episode}` : "");
@@ -237,7 +257,7 @@
     {:else if player.library.folders.length === 0}
       {@render dropZone("Build your library", "Add a folder of videos. ReVLC finds every video inside it, including subfolders like seasons.")}
     {:else}
-      <div class="scroll">
+      <div class="scroll" bind:this={scrollEl}>
         {#each player.library.folders as root (root)}
           {@const rootGroups = groups.filter((g) => g.root === root)}
           <div class="root">
@@ -247,7 +267,9 @@
             </div>
             <button class="btn small" data-tip="Remove from library (files are not deleted)" aria-label="Remove {root} from library" onclick={() => player.removeFolder(root)}><X size={14} />Remove</button>
           </div>
-          {#each rootGroups as g (g.key)}
+          {#if rootGroups.length}
+          <VirtualGroups items={rootGroups} keyOf={(g) => g.key} heightOf={groupHeight}>
+          {#snippet children(g)}
             {#if g.art}
               <div class="ghead">
                 <img class="poster" src={thumbUrl(g.art, player.thumbVersionFor(g.art))} alt="" loading="lazy" decoding="async" />
@@ -264,9 +286,11 @@
                 {/snippet}
               </VirtualGrid>
             {/each}
+          {/snippet}
+          </VirtualGroups>
           {:else}
             <p class="empty">No videos found in this folder.</p>
-          {/each}
+          {/if}
         {/each}
       </div>
     {/if}
@@ -472,6 +496,10 @@
     justify-content: space-between;
     gap: 16px;
     margin: 4px 0 12px;
+  }
+  /* The videos above end with their own space. */
+  .scroll :global(.vgroups + .root) {
+    margin-top: 0;
   }
   .root h2 {
     margin: 0;

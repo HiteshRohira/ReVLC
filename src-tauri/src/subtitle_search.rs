@@ -185,6 +185,9 @@ fn hash_of(uri: &str) -> Option<(u64, String)> {
     if !hashable(uri) {
         return None;
     }
+    if let Some(hash) = opensubtitles::playing_hash(uri) {
+        return Some(hash);
+    }
     let mut video = match local_path(uri) {
         Some(path) => Source::file(&path),
         None => Source::open(uri),
