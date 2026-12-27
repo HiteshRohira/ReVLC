@@ -23,8 +23,6 @@ use crate::{store, web};
 const VERSION: i32 = 1;
 /// The most a web request brings in.
 const MAX_ANSWER: usize = 32 << 20;
-/// Web requests one extension has under way at once. Others wait.
-const AT_ONCE: usize = 16;
 /// The keys in page, view and panel tables that hold their ids.
 const ID: &str = "__revlc_id";
 
@@ -148,7 +146,7 @@ fn wait_for(lua: &Lua, waiting: &Rc<RefCell<Waiting>>, commands: &Option<Sender<
 /// is called when it's time.
 fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
-    let turns = std::sync::Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
+    let turns = cx.waiting.borrow().turns.clone();
     revlc.set("fetch", lua.create_function(move |lua, (what, callback): (Value, Function)| {
         let (url, json): (String, bool) = match what {
             Value::Table(t) => (t.get("url")?, t.get::<Option<bool>>("json")?.unwrap_or(false)),
@@ -158,7 +156,8 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
         let answer = wait_for(lua, &waiting, &commands, callback)?;
         let turns = turns.clone();
         tauri::async_runtime::spawn(async move {
-            let _turn = turns.acquire_owned().await;
+            // Closed once the extension has ended: nobody waits for it then.
+            let Ok(_turn) = turns.acquire_owned().await else { return };
             answer(match web::fetch(&url, MAX_ANSWER).await {
                 Err(why) => Answer::Failed(why),
                 Ok(body) if json => serde_json::from_slice(&body).map_or_else(|_| Answer::Failed("sent something unexpected".into()), Answer::Json),

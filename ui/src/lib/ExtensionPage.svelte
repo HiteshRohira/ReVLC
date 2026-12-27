@@ -60,7 +60,7 @@
     typed = "";
     if (asked) search("");
   }
-  const empty = $derived(view?.blocks.length === 1 && view.blocks[0].kind === "empty");
+  const empty = $derived(page.views.length < 2 && view?.blocks.length === 1 && view.blocks[0].kind === "empty");
 </script>
 
 <!-- Before App's own handler, which takes every Escape. -->

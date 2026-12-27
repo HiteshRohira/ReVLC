@@ -168,12 +168,14 @@ pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switc
         let checked = check(&link.url, &link.headers).await;
         let switching = session.clone();
         let result = match checked {
+            Err(_) if session.link_pick.load(Ordering::Acquire) != pick => Ok(false),
             Err(why) => Err(why),
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
                 let same = NewLink {
                     title: if link.title.is_empty() { was.title } else { link.title },
                     art: if link.art.is_empty() { was.art } else { link.art },
                     id: if link.id.is_empty() { was.id } else { link.id },
+                    data: if link.data.is_null() { was.data } else { link.data },
                     ..link
                 };
                 let (item, kept) = item(&extension, same);

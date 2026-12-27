@@ -61,6 +61,8 @@ export interface ShownPanel {
   icon: string;
   tip: string;
   view: View;
+  /** Whether the extension opened it, for a window that comes later. */
+  open?: boolean;
 }
 
 interface State {
@@ -107,6 +109,8 @@ class Shown {
         this.#rev = state.rev;
         this.pages = state.pages;
         this.panels = state.panels.filter((p) => p.window === this.#label);
+        const open = this.panels.find((p) => p.open);
+        if (open) this.openPanel(panelKey(open));
       }
       const early = this.#early ?? [];
       this.#early = null;
@@ -156,6 +160,8 @@ class Shown {
         break;
       default:
         if (c.window === this.#label) this.#panel(c);
+        // It's in one window at a time.
+        else if (c.do !== "panelOpen") this.panels = this.panels.filter((p) => panelKey(p) !== panelKey(c));
     }
     if (ui.panelOpen !== null && !this.panels.some((p) => panelKey(p) === ui.panelOpen)) ui.panelOpen = null;
   }

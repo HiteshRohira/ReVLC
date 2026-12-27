@@ -1482,7 +1482,7 @@ impl Session {
         if self.is_closing() {
             return Err("this window is closing".into());
         }
-        self.link_pick.fetch_add(1, Ordering::AcqRel);
+        self.drop_link_check();
         self.scrub_cancel();
         self.save_progress(true);
         let (item, delta) = {
@@ -1575,7 +1575,7 @@ impl Session {
     /// `home`: nothing else is about to play, so Home shows while libVLC
     /// takes its time.
     fn stop_locked(&self, home: bool) {
-        self.link_pick.fetch_add(1, Ordering::AcqRel);
+        self.drop_link_check();
         *self.failed_link() = None;
         self.scrub_cancel();
         self.save_progress(true);
@@ -1820,6 +1820,13 @@ impl Session {
             self.prepare_next();
         }
         added
+    }
+
+    /// Something else was picked, played or stopped: a link still being
+    /// checked no longer takes over.
+    fn drop_link_check(&self) {
+        self.link_pick.fetch_add(1, Ordering::AcqRel);
+        self.link_trying.store(0, Ordering::Release);
     }
 
     /// Takes what [`Session::line_up`] added back out, if it hasn't
@@ -4657,7 +4664,7 @@ async fn playlist_remove(player: Player, index: usize) -> Res {
             (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
         };
         if was_current {
-            core.link_pick.fetch_add(1, Ordering::AcqRel);
+            core.drop_link_check();
             *core.failed_link() = None;
             core.quality().close("stopped");
             core.engine.stop();

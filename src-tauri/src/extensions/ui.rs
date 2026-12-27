@@ -253,6 +253,7 @@ fn block(mut value: Json, id: impl FnOnce() -> String) -> Result<Block, String> 
     let fields = value.as_object_mut().ok_or("a block must be a table with a kind")?;
     let own = match fields.remove("id") {
         None | Some(Json::Null) => None,
+        Some(Json::String(s)) if s.is_empty() => return Err("a block's id can't be empty".into()),
         Some(Json::String(s)) => Some(s),
         Some(Json::Number(n)) => Some(n.to_string()),
         Some(_) => return Err("a block's id must be text".into()),
@@ -338,6 +339,11 @@ struct Named {
     opened: Call,
 }
 
+fn named(value: Json) -> Result<Named, String> {
+    let named: Named = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if named.title.0.trim().is_empty() { Err("it needs a title".into()) } else { Ok(named) }
+}
+
 fn error(text: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(text.into())
 }
@@ -378,10 +384,7 @@ impl Shown {
     }
 
     pub fn page(&mut self, lua: &Lua, table: Value) -> mlua::Result<u64> {
-        let (named, functions) = self.read(lua, table, |v| serde_json::from_value::<Named>(v).map_err(|e| format!("revlc.page: {e}")))?;
-        if named.title.0.trim().is_empty() {
-            return Err(error("revlc.page: a page needs a title"));
-        }
+        let (named, functions) = self.read(lua, table, |v| named(v).map_err(|e| format!("revlc.page: {e}")))?;
         let page = self.next_id();
         self.pages.insert(page, Page { opened: functions, views: Vec::new() });
         self.changes.push(Change::Page { page, title: named.title.0, icon: named.icon.0 });
@@ -459,6 +462,9 @@ impl Shown {
     /// Replaces block `name` of view `id`, or takes it away. False if the
     /// view is gone.
     pub fn set(&mut self, lua: &Lua, id: u64, name: String, table: Value) -> mlua::Result<bool> {
+        if name.is_empty() {
+            return Err(error("a block's id can't be empty"));
+        }
         let Some(page) = self.page_of(id) else { return Ok(false) };
         let (new, functions) = if table.is_nil() {
             (None, Vec::new())
@@ -477,10 +483,7 @@ impl Shown {
     }
 
     pub fn panel(&mut self, lua: &Lua, table: Value) -> mlua::Result<u64> {
-        let (named, functions) = self.read(lua, table, |v| serde_json::from_value::<Named>(v).map_err(|e| format!("revlc.panel: {e}")))?;
-        if named.title.0.trim().is_empty() {
-            return Err(error("revlc.panel: a panel needs a title"));
-        }
+        let (named, functions) = self.read(lua, table, |v| named(v).map_err(|e| format!("revlc.panel: {e}")))?;
         let panel = self.next_id();
         self.panels.insert(panel, Panel { title: named.title.0, icon: named.icon.0, tip: named.tip.0, opened: functions, held: Vec::new() });
         Ok(panel)
