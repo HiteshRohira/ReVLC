@@ -12,6 +12,8 @@ pub(super) struct Recorder {
     pub queue: Mutex<Queue>,
     pub dialogs: Mutex<Vec<DialogView>>,
     pub data: Mutex<Option<PathBuf>>,
+    pub shown: Mutex<Vec<Change>>,
+    pub link: Mutex<Option<OpenLink>>,
 }
 
 impl Recorder {
@@ -113,6 +115,30 @@ impl Host for Recorder {
     }
     fn data_dir(&self) -> PathBuf {
         self.data.lock().unwrap().clone().unwrap_or_else(std::env::temp_dir)
+    }
+    fn shown(&self, _: &str, change: Change) {
+        self.shown.lock().unwrap().push(change);
+    }
+    fn shown_gone(&self, _: &str) {}
+    fn notify(&self, text: &str, error: bool) {
+        self.note(format!("notify {text} error={error}"));
+    }
+    fn browse(&self, url: &str) {
+        self.note(format!("browse {url}"));
+    }
+    fn play_link(&self, extension: &str, link: NewLink, play: bool) -> Result<(), String> {
+        self.note(format!("play_link {extension} {} {} {:?} {} play={play}", link.url, link.title, link.headers, link.data));
+        if link.url.is_empty() { Err("no address".into()) } else { Ok(()) }
+    }
+    fn line_up(&self, _: &str, after: &str, link: NewLink) -> bool {
+        self.note(format!("line_up {after} {}", link.url));
+        true
+    }
+    fn link(&self, _: &str) -> Option<OpenLink> {
+        self.link.lock().unwrap().clone()
+    }
+    fn switch_link(&self, _: &str, link: NewLink, done: Switched) {
+        done(if link.url.ends_with("dead") { Err("example.org took too long".into()) } else { Ok(true) });
     }
 }
 
@@ -1146,5 +1172,149 @@ fn wikipedia_lookup_reads_a_real_article() {
     assert!(html.contains("Big Buck Bunny") && html.contains("Blender"), "{html}");
     println!("{html}");
     extension.deactivate();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Runs `body` as an extension's `activate()`, and gives the changes to
+/// what it shows.
+fn showing(test: &str, body: &str) -> (Extension, Arc<Recorder>, PathBuf) {
+    let dir = folder(test);
+    let source = format!("function descriptor() return {{ title = 'T', capabilities = {{ 'link-listener' }} }} end\nfunction deactivate() end\nfunction activate()\n{body}\nend");
+    let d = describe(&script(&dir, "t.lua", &source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    *host.data.lock().unwrap() = Some(dir.join("data"));
+    let extension = Extension::activate(&d, host.clone()).unwrap();
+    (extension, host, dir)
+}
+
+fn soon(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < until, "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_page_is_shown_changed_and_gone_back_from() {
+    let (extension, host, dir) = showing("page", r#"
+      local page = revlc.page{ title = "Finds", icon = "compass", opened = function()
+        view = page_:reset{ search = { placeholder = "Search", submit = function(text) vlc.msg.info("search " .. text) end },
+          blocks = { { id = "top", kind = "row", title = 2026, busy = true }, { kind = "note", text = "Below" } } }
+        view:set("top", { kind = "row", title = "Top", items = { { title = "One" } }, open = function(i)
+          local over = page_:push{ back = "Finds", blocks = {} }
+          vlc.msg.info("open " .. i, tostring(over:is_open()))
+          page_:back()
+          vlc.msg.info(tostring(over:is_open()), tostring(over:set("x", { kind = "note" })), tostring(view:is_open()))
+        end })
+      end }
+      page_ = page
+    "#);
+    let changes = || host.shown.lock().unwrap().clone();
+    let [Change::Page { page, title, .. }] = &changes()[..] else { panic!("{:?}", changes()) };
+    assert_eq!(title, "Finds");
+    extension.used(Event::Opened { page: *page });
+    soon("the page fills", || changes().len() == 3);
+    let shown = changes();
+    let Change::Push { view, .. } = &shown[1] else { panic!("{shown:?}") };
+    assert_eq!(view.blocks.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["top", "#2"]);
+    let Change::Block { block, .. } = &shown[2] else { panic!("{shown:?}") };
+    let row = serde_json::to_value(block).unwrap();
+    assert_eq!((row["kind"].as_str(), row["items"][0]["title"].as_str()), (Some("row"), Some("One")));
+
+    let call = |function: u64, args: Vec<serde_json::Value>| extension.used(Event::Call { function, args });
+    call(view.search.as_ref().unwrap().submit.unwrap(), vec!["a b".into()]);
+    call(row["open"].as_u64().unwrap(), vec![1.into()]);
+    // One that's been replaced, or never was: nothing happens.
+    call(9_999, vec![]);
+    extension.deactivate();
+    assert_eq!(host.calls(), ["log Info search a b", "log Info open 1", "log Info true", "log Info false", "log Info false", "log Info true", "stopped t.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_mistake_in_a_table_is_the_scripts_error() {
+    let (extension, host, dir) = showing("mistakes", r#"
+      local page = revlc.page{ title = "P" }
+      local loop = { kind = "note" }
+      loop.text = loop
+      for _, blocks in ipairs{ { { kind = "rwo" } }, { { kind = "note", txt = "a" } }, { { id = "a", kind = "note" }, { id = "a", kind = "note" } }, { loop } } do
+        vlc.msg.info(tostring(select(2, pcall(page.push, page, { blocks = blocks }))))
+      end
+    "#);
+    extension.deactivate();
+    let said = host.calls().join("\n");
+    for part in ["a block of kind rwo", "unknown field `txt`", "two blocks have the id a", "holds itself"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(host.shown.lock().unwrap().len(), 1, "only the page itself");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_panel_offers_other_links_when_one_fails() {
+    let (extension, host, dir) = showing("panel", r#"
+      local panel = revlc.panel{ title = "Sources", icon = "layers" }
+      revlc.play{ url = "https://example.org/a", title = "Film", headers = { Referer = "https://r" }, data = { kind = "movie" } }
+      revlc.queue{}
+      function link_failed(why)
+        local link = revlc.link()
+        panel:show{ subtitle = link.title, blocks = { { kind = "list", items = { { title = "B", status = why, bad = true } } } } }
+        panel:open()
+        for _, url in ipairs{ "dead", "b" } do
+          revlc.switch({ url = "https://example.org/" .. url }, function(done, why) vlc.msg.info(tostring(done) .. " " .. tostring(why)) end)
+        end
+      end
+    "#);
+    *host.link.lock().unwrap() = Some(OpenLink { url: "https://example.org/a".into(), title: "Film".into(), failed: true, ..Default::default() });
+    extension.link_failed(Some("Couldn't connect".into()));
+    soon("both links are answered", || host.calls().len() == 4);
+    extension.deactivate();
+    assert_eq!(host.calls(), [
+        "play_link t.lua https://example.org/a Film [(\"Referer\", \"https://r\")] {\"kind\":\"movie\"} play=true",
+        "play_link t.lua   [] null play=false",
+        "log Info nil example.org took too long", "log Info true nil", "stopped t.lua",
+    ]);
+    let shown = host.shown.lock().unwrap().clone();
+    let [Change::Panel { view, .. }, Change::PanelOpen { open: true, .. }] = &shown[..] else { panic!("{shown:?}") };
+    assert_eq!(view.subtitle.0, "Film");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_script_goes_on_while_it_waits_and_keeps_its_settings() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut socket in server.incoming().flatten() {
+            let mut asked = [0u8; 1024];
+            let n = socket.read(&mut asked).unwrap_or(0);
+            let (status, body) = if String::from_utf8_lossy(&asked[..n]).contains("/key/list") { ("200 OK", r#"{"names":["a",null,"b"],"next":null}"#) } else { ("404 Not Found", "") };
+            let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let (extension, host, dir) = showing("waiting", &r#"
+      vlc.msg.info(tostring(revlc.load()))
+      revlc.save{ key = "k", list = { 1, 2 }, none = {} }
+      local kept = revlc.load()
+      vlc.msg.info(kept.key .. #kept.list .. #kept.none)
+      revlc.fetch({ url = "BASE/key/list", json = true }, function(answer, why)
+        vlc.msg.info(table.concat(answer.names, ",") .. tostring(answer.next) .. tostring(why))
+        revlc.fetch("BASE/key/gone", function(answer, why)
+          vlc.msg.info(tostring(answer) .. " " .. why)
+          revlc.later(0.01, function() vlc.msg.info("later") end)
+        end)
+      end)
+      vlc.msg.info("on")
+    "#.replace("BASE", &format!("http://127.0.0.1:{port}")));
+    soon("the timer runs", || host.calls().iter().any(|c| c.ends_with("later")));
+    extension.deactivate();
+    assert_eq!(host.calls(), ["log Info nil", "log Info k20", "log Info on", "log Info a,bnilnil", "log Info nil answered with an error (404)", "log Info later", "stopped t.lua"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir.join("data/t.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

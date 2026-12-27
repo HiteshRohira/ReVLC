@@ -30,6 +30,11 @@ export interface PlayerState {
   /** When the sleep timer pauses playback, in Unix ms. */
   sleepAt: number | null;
   sleepAfterItem: boolean;
+  /** What's open is an extension's link that didn't play: why, or "" while
+   *  that isn't known. Another can be picked. */
+  linkFailed: string | null;
+  /** Another link is being checked, to take over. */
+  linkTrying: boolean;
 }
 
 export interface Track {
@@ -450,6 +455,8 @@ class Player {
     loopB: null,
     sleepAt: null,
     sleepAfterItem: false,
+    linkFailed: null,
+    linkTrying: false,
   });
   tracks = $state<Tracks>({ audio: [], audioCurrent: -1, video: [], videoCurrent: -1, subtitles: [], subtitleCurrent: -1, teletext: false, teletextOn: false });
   /** Set for a moment after picking another video track: libVLC drops its

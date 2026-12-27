@@ -12,8 +12,9 @@
 //! module answers from blocks of the file kept in memory, fetching the ones
 //! it lacks with range requests over kept-alive connections and reading
 //! ahead of the playhead: the next few at once, and then on for minutes
-//! while it plays or is paused. Bytes are passed on as they arrive, and
-//! fetches nobody needs any more are ended. The seek bar shows what's kept
+//! while it plays or is paused. What's further ahead comes in long requests,
+//! since some servers count them ([`crate::web::turn`]). Bytes are passed on
+//! as they arrive, and fetches nobody needs any more are ended. The seek bar shows what's kept
 //! ([`kept`]). A server that doesn't answer range requests is passed through
 //! as is.
 //!
@@ -29,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bytes per cached block, and per request to the server.
+/// Bytes per cached block, and per request for what's needed soon.
 const BLOCK: u64 = 2 * 1024 * 1024;
 /// Blocks fetched at once ahead of the one being served.
 const AHEAD: u64 = 4;
@@ -41,6 +42,8 @@ const FAR: u64 = KEEP * 3 / 4;
 /// Fetches running at once for blocks further off than [`AHEAD`]: few, so a
 /// skip isn't kept waiting by them.
 const FAR_FETCHES: usize = 2;
+/// Blocks further off that one request brings in.
+const RUN: u64 = 16;
 /// How long the reading must have gone on from one place before blocks far
 /// ahead are fetched: libVLC looks around a file as it opens, and a run of
 /// skips passes places by.
@@ -124,6 +127,19 @@ pub fn prepare(uri: &str) {
             }
         }
     });
+}
+
+/// Whether the server of a video that would play through the cache answers;
+/// `None` if it wouldn't. What came of the video is kept, and what else
+/// opening it takes is fetched, so it starts at once if it's played next.
+pub fn answers(uri: &str) -> Option<bool> {
+    let server = wrap(uri).and_then(|_| server())?;
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri).cloned()?;
+    let video = remote.info().is_ok_and(|info| !info.content_type.starts_with("text/"));
+    if video {
+        prepare(uri);
+    }
+    Some(video)
 }
 
 /// For an audio file on the web, a local address that sends libVLC straight
@@ -276,12 +292,25 @@ struct Fetch {
     changed: Condvar,
     /// Nobody needs it any more. It's no longer in [`Store::fetching`] then.
     dropped: AtomicBool,
+    /// Its request brings other blocks first.
+    queued: AtomicBool,
 }
 
 #[derive(Default)]
 struct Coming {
     bytes: Vec<u8>,
     end: Option<Result<Block, Failure>>,
+}
+
+/// What a server answered to a request for some bytes.
+struct Answer {
+    response: reqwest::blocking::Response,
+    /// How many it gives of those asked for.
+    size: usize,
+    /// The file's size.
+    total: u64,
+    /// How long it took to answer.
+    latency: Duration,
 }
 
 /// Where to get a block's bytes from.
@@ -535,7 +564,7 @@ impl Remote {
             }
             rest = Some(block.clone());
         }
-        if let Some(fetch) = store.fetching.get(&index).filter(|f| f.from <= from) {
+        if let Some(fetch) = store.fetching.get(&index).filter(|f| f.from <= from && !f.queued.load(Ordering::Relaxed)) {
             return Piece::Coming(Arc::clone(fetch));
         }
         let from = from / STEP * STEP;
@@ -546,8 +575,10 @@ impl Remote {
             state: Mutex::default(),
             changed: Condvar::new(),
             dropped: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
         });
-        // One for only the end of this block makes way for this.
+        // One for only the end of this block makes way for this, as does one
+        // that would bring others first.
         if let Some(old) = store.fetching.insert(index, Arc::clone(&fetch)) {
             old.dropped.store(true, Ordering::Relaxed);
         }
@@ -568,7 +599,7 @@ impl Remote {
         if let Some(bytes) = kept.and_then(|b| b.bytes.get(from.checked_sub(b.from)?..from - b.from + n as usize).map(<[u8]>::to_vec)) {
             return Some(bytes);
         }
-        let fetch = Fetch { from: 0, rest: None, generation: 0, state: Mutex::default(), changed: Condvar::new(), dropped: AtomicBool::new(false) };
+        let fetch = Fetch { from: 0, rest: None, generation: 0, state: Mutex::default(), changed: Condvar::new(), dropped: AtomicBool::new(false), queued: AtomicBool::new(false) };
         let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.request(resolved.as_deref().unwrap_or(&self.url), start, start + n - 1, &fetch).ok()?;
         let bytes = std::mem::take(&mut fetch.state.lock().unwrap_or_else(|e| e.into_inner()).bytes);
@@ -623,7 +654,7 @@ impl Remote {
         for next in index + 1..=(index + ahead).min(last) {
             {
                 let store = self.store();
-                if store.fetching.len() >= FETCHES {
+                if store.fetching.values().filter(|f| !f.queued.load(Ordering::Relaxed)).count() >= FETCHES {
                     return;
                 }
                 if store.blocks.get(&next).is_some_and(|(b, _)| b.from == 0) || store.fetching.contains_key(&next) {
@@ -651,10 +682,11 @@ impl Remote {
     }
 
     /// Fetches what's missing of the blocks to come, nearest first, until
-    /// they're all here or libVLC has closed the video.
+    /// they're all here or libVLC has closed the video. Starts once there's
+    /// enough for a long request, not again for each block that's played.
     fn fetch_far(self: &Arc<Self>, len: u64) {
         let last = (len - 1) / BLOCK;
-        let mut failures = 0;
+        let (mut failures, mut filling) = (0, false);
         while failures < 3 {
             let (at, connections, settled) = {
                 let s = self.store();
@@ -669,25 +701,78 @@ impl Remote {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let missing = {
-                let store = self.store();
-                (at + 1..=(at + FAR).min(last))
-                    .find(|k| !store.blocks.get(k).is_some_and(|(b, _)| b.from == 0) && !store.fetching.contains_key(k))
+            let to = (at + FAR).min(last);
+            let run = {
+                let mut store = self.store();
+                let missing = |k: &u64| !store.blocks.get(k).is_some_and(|(b, _)| b.from == 0) && !store.fetching.contains_key(k);
+                let Some(first) = (at + 1..=to).find(missing) else { break };
+                if !filling && to < last && first + RUN > to {
+                    break;
+                }
+                let run: Vec<_> = (first..=to).take(RUN as usize).take_while(missing).map(|index| (index, self.queue(&store, index > first + 1))).collect();
+                store.fetching.extend(run.iter().map(|(index, fetch)| (*index, Arc::clone(fetch))));
+                run
             };
-            let Some(next) = missing else { break };
-            if let Piece::Coming(fetch) = self.piece(next, 0) {
-                let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
-                while state.end.is_none() {
-                    state = fetch.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                if !fetch.dropped.load(Ordering::Relaxed) && matches!(state.end, Some(Err(_))) {
-                    failures += 1;
-                    drop(state);
-                    thread::sleep(Duration::from_secs(2));
-                }
+            filling = true;
+            if self.fetch_run(&run, len).is_err() && !run.iter().any(|(_, f)| f.dropped.load(Ordering::Relaxed)) {
+                failures += 1;
+                thread::sleep(Duration::from_secs(2));
             }
         }
         self.store().fetchers -= 1;
+    }
+
+    /// A fetch of a whole block that's part of a run. `queued`: others come first.
+    fn queue(&self, store: &Store, queued: bool) -> Arc<Fetch> {
+        Arc::new(Fetch {
+            from: 0,
+            rest: None,
+            generation: store.generation,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            dropped: AtomicBool::new(false),
+            queued: AtomicBool::new(queued),
+        })
+    }
+
+    /// Fetches blocks that follow each other with one request. It ends at the
+    /// first that isn't needed any more, or that got a request of its own.
+    fn fetch_run(&self, run: &[(u64, Arc<Fetch>)], len: u64) -> Result<(), Failure> {
+        let mut done = 0;
+        let result = self.download_run(run, len, &mut done);
+        if let Err(e) = &result {
+            for (index, fetch) in &run[done..] {
+                self.ended(*index, fetch, Err(e.clone()));
+            }
+        }
+        result
+    }
+
+    fn download_run(&self, run: &[(u64, Arc<Fetch>)], len: u64, done: &mut usize) -> Result<(), Failure> {
+        let (Some((first, fetch)), Some((last, _))) = (run.first(), run.last()) else { return Ok(()) };
+        let (start, end) = (first * BLOCK, ((last + 1) * BLOCK).min(len) - 1);
+        let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let wanted = || !fetch.dropped.load(Ordering::Relaxed);
+        let mut answer = match self.ask(resolved.as_deref().unwrap_or(&self.url), start, end, true, &wanted) {
+            // As in `download`.
+            Err(_) if resolved.is_some() && wanted() => {
+                *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.ask(&self.url, start, end, true, &wanted)?
+            }
+            other => other?,
+        };
+        let mut buffer = vec![0u8; STEP];
+        for (i, (index, fetch)) in run.iter().enumerate() {
+            // This one and the next: libVLC may be about to read on into it.
+            for (_, near) in run.iter().skip(i).take(2) {
+                near.queued.store(false, Ordering::Relaxed);
+            }
+            let size = (((index + 1) * BLOCK).min(len) - index * BLOCK) as usize;
+            self.receive(&mut answer, size, size, &mut buffer, fetch)?;
+            self.ended(*index, fetch, Ok(()));
+            *done = i + 1;
+        }
+        Ok(())
     }
 
     /// When each keyframe is shown and where it is, sorted by both; empty if
@@ -760,8 +845,25 @@ impl Remote {
     /// One range request, adding the bytes it gives (from `from`) to `fetch`
     /// as they come. Returns the file's size.
     fn request_part(&self, url: &str, from: u64, end: u64, fetch: &Fetch) -> Result<u64, Failure> {
+        let mut answer = self.ask(url, from, end, false, &|| !fetch.dropped.load(Ordering::Relaxed))?;
+        let answered = Instant::now();
+        let size = answer.size;
+        self.receive(&mut answer, size, (end - from + 1) as usize, &mut vec![0u8; STEP], fetch)?;
+        if size as u64 == BLOCK {
+            let depth = 1 + answer.latency.as_micros() / answered.elapsed().as_micros().max(1);
+            self.depth.store(depth.min(AHEAD.into()) as u64, Ordering::Relaxed);
+        }
+        Ok(answer.total)
+    }
+
+    /// Asks the server for bytes `from..=end`: its answer, and how many of
+    /// those and of the whole file there are. `far`: they aren't needed yet.
+    fn ask(&self, url: &str, from: u64, end: u64, far: bool, wanted: &dyn Fn() -> bool) -> Result<Answer, Failure> {
+        if !crate::web::turn(url, far, wanted) {
+            return Err(Failure::Other("no longer needed".into()));
+        }
         let asked = Instant::now();
-        let mut response = client()
+        let response = client()
             .map_err(Failure::Other)?
             .get(url)
             .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
@@ -805,32 +907,33 @@ impl Remote {
                 *info = Some(Ok(Info { len: total, content_type }));
             }
         }
-        let want = (got_to.min(end).min(total - 1) - from + 1) as usize;
-        let mut buffer = vec![0u8; STEP];
+        let size = (got_to.min(end).min(total - 1) - from + 1) as usize;
+        Ok(Answer { response, size, total, latency: asked.elapsed() })
+    }
+
+    /// Adds the next `n` bytes of an answer to `fetch` as they come. `room`:
+    /// how many it may still get.
+    fn receive(&self, answer: &mut Answer, n: usize, room: usize, buffer: &mut [u8], fetch: &Fetch) -> Result<(), Failure> {
         let mut got = 0;
-        let (latency, answered) = (asked.elapsed(), Instant::now());
-        while got < want {
-            let n = response.read(&mut buffer[..STEP.min(want - got)]).map_err(|e| Failure::Other(e.to_string()))?;
+        while got < n {
+            let most = buffer.len().min(n - got);
+            let read = answer.response.read(&mut buffer[..most]).map_err(|e| Failure::Other(e.to_string()))?;
             // Leaving here closes the connection, so the rest isn't sent.
             if fetch.dropped.load(Ordering::Relaxed) {
                 return Err(Failure::Other("no longer needed".into()));
             }
-            if n == 0 {
-                return Err(Failure::Other(format!("got {got} of {want} bytes")));
+            if read == 0 {
+                return Err(Failure::Other(format!("got {got} of {n} bytes")));
             }
-            got += n;
+            got += read;
             let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.bytes.capacity() == 0 {
-                state.bytes.reserve_exact((end - from + 1) as usize);
+                state.bytes.reserve_exact(room);
             }
-            state.bytes.extend_from_slice(&buffer[..n]);
+            state.bytes.extend_from_slice(&buffer[..read]);
             fetch.changed.notify_all();
         }
-        if want as u64 == BLOCK {
-            let depth = 1 + latency.as_micros() / answered.elapsed().as_micros().max(1);
-            self.depth.store(depth.min(AHEAD.into()) as u64, Ordering::Relaxed);
-        }
-        Ok(total)
+        Ok(())
     }
 }
 
@@ -1298,6 +1401,55 @@ mod tests {
         (url, asked)
     }
 
+    #[test]
+    fn a_film_and_its_skips_take_few_requests() {
+        // Servers were seen to refuse an address for an hour after 300 in a minute.
+        let blocks = 4 * FAR;
+        let (url, asked) = serve_counting(blocks * BLOCK);
+        let local = wrap(&url).unwrap();
+        let (host, path) = local.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        for skip in 0..3 {
+            let from = skip * (FAR + 10);
+            let mut s = TcpStream::connect(host).unwrap();
+            write!(s, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes={}-\r\n\r\n", from * BLOCK).unwrap();
+            std::io::copy(&mut (&mut s).take(BLOCK), &mut std::io::sink()).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while kept(&url, blocks as i64 * 1000).is_none_or(|k| k.parts.iter().all(|p| p.1 < (from + FAR) as i64 * 1000)) {
+                assert!(Instant::now() < end, "{:?}", kept(&url, blocks as i64 * 1000));
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let asked = asked.load(Ordering::Relaxed);
+        assert!(asked < 60, "{asked} requests");
+    }
+
+    /// A server of a file of `len` zeros, and how often it was asked.
+    fn serve_counting(len: u64) -> (String, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a/1/counted.mkv", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&asked);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let count = Arc::clone(&count);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    while let Some(req) = read_request(&mut reader) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        let (from, to) = req.range.unwrap();
+                        let to = to.unwrap_or(len - 1).min(len - 1);
+                        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{to}/{len}\r\n\r\n", to - from + 1);
+                        let sent = stream.write_all(head.as_bytes()).and_then(|()| std::io::copy(&mut std::io::repeat(0).take(to - from + 1), &mut stream).map(drop));
+                        if sent.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, asked)
+    }
+
     fn some_bytes(blocks: u64) -> Vec<u8> {
         (0..blocks * BLOCK).map(|i| (i * 17 % 251) as u8).collect()
     }
@@ -1585,9 +1737,11 @@ mod tests {
         let kept = parts("far ahead", |p| p.len() == 1 && p[0].0 == 0 && p[0].1 >= FAR as i64 * 1000);
         assert!(!kept.waiting);
         read(60);
-        let kept = parts("further on", |p| p.last().unwrap().1 >= (61 + FAR as i64) * 1000);
+        let kept = parts("further on", |p| {
+            // Two requests at once bring it, so there's a gap at times.
+            p.len() == 1 && p[0].1 >= (61 + (FAR - RUN) as i64) * 1000
+        });
         // All of what's to come, and only the last of what was read.
-        assert_eq!(kept.parts.len(), 1, "{kept:?}");
         let (from, to) = kept.parts[0];
         assert_eq!(to - from, KEEP as i64 * 1000, "{kept:?}");
     }
