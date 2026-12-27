@@ -5,8 +5,6 @@
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
 
-  let { hidden = false }: { hidden?: boolean } = $props();
-
   const s = $derived(player.state);
   const length = $derived(s.length);
   const enabled = $derived(player.active && s.seekable && length > 0);
@@ -177,11 +175,7 @@
   let el: HTMLDivElement;
   let hover = $state<number | null>(null);
   let drag = $state<number | null>(null);
-  let shownPos = $state(0);
-  $effect(() => {
-    if (!hidden) shownPos = s.time;
-  });
-  const position = $derived(drag ?? (fineOpen ? fineT : hidden ? shownPos : s.time));
+  const position = $derived(drag ?? (fineOpen ? fineT : s.time));
 
   function openFine() {
     if (fineOpen) return;

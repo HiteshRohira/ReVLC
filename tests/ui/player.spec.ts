@@ -522,6 +522,10 @@ test("the controls stay up while the pointer rests on them, fade once it leaves,
   await expect(page.locator(".player.hidden")).toHaveCount(0);
   await page.mouse.move(640, 400);
   await expect(page.locator(".player.hidden")).toHaveCount(1, { timeout: 6000 });
+  // A screen reader still hears the right time.
+  await page.evaluate(() => window.__mock.setState({ time: 42_000 }));
+  await expect(page.locator(".player .time")).toHaveText(/^0:42/);
+  await expect(page.locator(".player [role=slider][aria-label=Seek]")).toHaveAttribute("aria-valuetext", "0:42");
   // A click on the faded video pauses, without moving the mouse first.
   await page.mouse.down();
   await page.mouse.up();
