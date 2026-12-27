@@ -9,10 +9,13 @@
 mod api;
 mod dialog;
 mod manager;
+mod revlc;
 mod stream;
 mod strings;
+mod ui;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,11 +25,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
-use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, Value, VmState};
 use sha2::{Digest, Sha256};
 
 pub use dialog::{DialogView, WidgetValue};
 pub use manager::{Listing, LogLine, Manager, MenuGroup};
+pub use ui::{Change, Event, View};
 
 /// How often a running script is checked against its limits, in Lua instructions.
 const CHECK_EVERY: u32 = 10_000;
@@ -56,6 +60,8 @@ pub struct Capabilities {
     pub input_listener: bool,
     pub meta_listener: bool,
     pub playing_listener: bool,
+    /// Its links that don't play wait in the player for it to offer another.
+    pub link_listener: bool,
 }
 
 /// What an extension's `descriptor()` returned.
@@ -158,6 +164,35 @@ pub struct NewItem {
     pub options: Vec<String>,
 }
 
+/// A link to play under a name of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewLink {
+    pub url: String,
+    pub title: String,
+    /// The address of a picture of it.
+    pub art: String,
+    /// What it's a link to. Links with one id share a place in the history.
+    pub id: String,
+    /// What its server wants to be sent.
+    pub headers: Vec<(String, String)>,
+    /// Given back with the link later, for the extension's own use.
+    pub data: serde_json::Value,
+}
+
+/// One of the extension's links, open in the player.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenLink {
+    pub url: String,
+    pub title: String,
+    pub id: String,
+    pub data: serde_json::Value,
+    /// It didn't play.
+    pub failed: bool,
+}
+
+/// Called with whether the link took over, or why it doesn't play.
+pub type Switched = Box<dyn FnOnce(Result<bool, String>) + Send>;
+
 /// What extensions can ask of the player. The app implements it; tests use
 /// a recording stand-in.
 pub trait Host: Send + Sync + 'static {
@@ -195,6 +230,23 @@ pub trait Host: Send + Sync + 'static {
     fn dialog_deleted(&self, extension: &str, id: u64);
     /// A folder extensions may keep files in: VLC's user data folder.
     fn data_dir(&self) -> PathBuf;
+    /// Something the extension shows in the window changed.
+    fn shown(&self, extension: &str, change: Change);
+    /// The extension ended: nothing it showed is left.
+    fn shown_gone(&self, extension: &str);
+    /// Says something in the window for a moment.
+    fn notify(&self, text: &str, error: bool);
+    /// Opens a web address in the browser.
+    fn browse(&self, url: &str);
+    /// Plays a link now, or adds it to the queue.
+    fn play_link(&self, extension: &str, link: NewLink, play: bool) -> Result<(), String>;
+    /// Has a link follow `after`, if that's playing and nothing else follows it.
+    fn line_up(&self, extension: &str, after: &str, link: NewLink) -> bool;
+    /// What's open, if it's one of the extension's links.
+    fn link(&self, extension: &str) -> Option<OpenLink>;
+    /// Plays a link in the place of the extension's one that's open, and
+    /// from where it was, once the new one's server has answered.
+    fn switch_link(&self, extension: &str, link: NewLink, done: Switched);
 }
 
 /// Ends a script that runs too long or is no longer wanted.
@@ -359,6 +411,7 @@ fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, String> {
                 "input-listener" => capabilities.input_listener = true,
                 "meta-listener" => capabilities.meta_listener = true,
                 "playing-listener" => capabilities.playing_listener = true,
+                "link-listener" => capabilities.link_listener = true,
                 _ => {}
             }
         }
@@ -413,7 +466,79 @@ enum Command {
     PlayingChanged(i32),
     MetaChanged,
     Dialog(DialogEvent),
+    Shown(Event),
+    /// One of its links didn't play, and why once that's known.
+    LinkFailed(Option<String>),
+    /// What a function in [`Waiting`] waited for.
+    Answer(u64, Answer),
+    /// Nothing: it's to see that it has been stopped.
+    Wake,
     Deactivate,
+}
+
+/// What came of something a script didn't wait for.
+enum Answer {
+    Nothing,
+    Bytes(Vec<u8>),
+    Json(serde_json::Value),
+    Failed(String),
+}
+
+/// The script's functions that are called when an answer comes.
+#[derive(Default)]
+struct Waiting {
+    last: u64,
+    functions: HashMap<u64, RegistryKey>,
+}
+
+impl Waiting {
+    fn add(&mut self, lua: &Lua, function: Function) -> mlua::Result<u64> {
+        self.last += 1;
+        self.functions.insert(self.last, lua.create_registry_value(function)?);
+        Ok(self.last)
+    }
+
+    fn take(&mut self, lua: &Lua, id: u64) -> Option<Function> {
+        let key = self.functions.remove(&id)?;
+        let function = lua.registry_value(&key).ok();
+        let _ = lua.remove_registry_value(key);
+        function
+    }
+}
+
+/// Calls the function that waited for `answer` with it, or with nil and why
+/// there's none.
+fn answered(lua: &Lua, function: Function, answer: Answer) -> mlua::Result<()> {
+    let given = match answer {
+        Answer::Nothing => return function.call(()),
+        Answer::Bytes(body) => lua.create_string(body).map(Value::String).map_err(|e| e.to_string()),
+        Answer::Json(value) => ui::to_lua(lua, &value).map_err(|e| e.to_string()),
+        Answer::Failed(why) => Err(why),
+    };
+    match given {
+        Ok(value) => function.call((value, Value::Nil)),
+        Err(why) => function.call((Value::Nil, why)),
+    }
+}
+
+/// What one running script has open: kept on its thread.
+#[derive(Clone, Default)]
+struct Kept {
+    dialogs: Rc<RefCell<dialog::Dialogs>>,
+    shown: Rc<RefCell<ui::Shown>>,
+    waiting: Rc<RefCell<Waiting>>,
+}
+
+impl Kept {
+    fn flush(&self, name: &str, host: &dyn Host) {
+        self.dialogs.borrow_mut().flush(name, host);
+        self.shown.borrow_mut().flush(name, host);
+    }
+
+    fn end(&self, name: &str, host: &dyn Host) {
+        self.dialogs.borrow_mut().delete_all(name, host);
+        host.shown_gone(name);
+    }
 }
 
 /// Set once the extension's thread has ended.
@@ -461,10 +586,11 @@ impl Extension {
         let alive = Arc::new(AtomicBool::new(true));
         let ended = Arc::new(Ended::default());
         let (descriptor, watching, living, ending) = (descriptor.clone(), watch.clone(), alive.clone(), ended.clone());
+        let own = commands.clone();
         let thread = thread::Builder::new()
             .name(format!("extension {}", descriptor.name))
             .spawn(move || {
-                run(&descriptor, host, &watching, limits, &inbox, &started, &living);
+                run(&descriptor, host, &watching, limits, (own, &inbox), &started, &living);
                 ending.set();
             })
             .map_err(|e| e.to_string())?;
@@ -515,6 +641,15 @@ impl Extension {
         let _ = self.commands.send(Command::Dialog(event));
     }
 
+    /// The user did something in a page or panel of the extension's.
+    pub fn used(&self, event: Event) {
+        let _ = self.commands.send(Command::Shown(event));
+    }
+
+    pub fn link_failed(&self, why: Option<String>) {
+        let _ = self.commands.send(Command::LinkFailed(why));
+    }
+
     /// Runs the script's `deactivate()` after what is already queued, and
     /// waits for it to end.
     pub fn deactivate(&self) {
@@ -543,6 +678,7 @@ impl Extension {
 impl Drop for Extension {
     fn drop(&mut self) {
         self.watch.cancelled.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Wake);
     }
 }
 
@@ -553,11 +689,11 @@ pub fn trigger(descriptor: &Descriptor, host: Arc<dyn Host>) -> Result<(), Strin
 
 fn trigger_within(descriptor: &Descriptor, host: Arc<dyn Host>, limits: Limits) -> Result<(), String> {
     let watch = Watch::new(limits.call);
-    let dialogs = Rc::new(RefCell::new(dialog::Dialogs::default()));
-    let result = prepared(descriptor, &host, &watch, limits, &Arc::new(AtomicBool::new(false)), &dialogs).and_then(|lua| {
+    let kept = Kept::default();
+    let result = prepared(descriptor, &host, &watch, limits, &Arc::new(AtomicBool::new(false)), &kept, None).and_then(|lua| {
         let result = call::<()>(&lua, "trigger", ());
         // Nothing can answer a dialog once trigger() has returned.
-        dialogs.borrow_mut().delete_all(&descriptor.name, host.as_ref());
+        kept.end(&descriptor.name, host.as_ref());
         drop(lua);
         result
     });
@@ -573,7 +709,8 @@ fn prepared(
     watch: &Arc<Watch>,
     limits: Limits,
     leaving: &Arc<AtomicBool>,
-    dialogs: &Rc<RefCell<dialog::Dialogs>>,
+    kept: &Kept,
+    commands: Option<Sender<Command>>,
 ) -> Result<Lua, String> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::IO;
     let lua = state(libs, limits.memory, watch)?;
@@ -583,34 +720,46 @@ fn prepared(
         watch: watch.clone(),
         limits,
         leaving: leaving.clone(),
-        dialogs: dialogs.clone(),
+        dialogs: kept.dialogs.clone(),
+        shown: kept.shown.clone(),
+        waiting: kept.waiting.clone(),
+        commands,
     };
-    api::install(&lua, &context).map_err(|e| e.to_string())?;
+    api::install(&lua, &context).and_then(|()| revlc::install(&lua, &context)).map_err(|e| e.to_string())?;
     load(&lua, &descriptor.path, &descriptor.source)?;
     Ok(lua)
 }
 
 /// The extension's thread: `activate()`, then one hook per command until it
 /// is told to stop, stops itself, or runs past its limits.
-fn run(descriptor: &Descriptor, host: Arc<dyn Host>, watch: &Arc<Watch>, limits: Limits, inbox: &Receiver<Command>, started: &Sender<Result<(), String>>, alive: &AtomicBool) {
+fn run(
+    descriptor: &Descriptor,
+    host: Arc<dyn Host>,
+    watch: &Arc<Watch>,
+    limits: Limits,
+    (commands, inbox): (Sender<Command>, &Receiver<Command>),
+    started: &Sender<Result<(), String>>,
+    alive: &AtomicBool,
+) {
     let name = descriptor.name.as_str();
     let leaving = Arc::new(AtomicBool::new(false));
-    let dialogs = Rc::new(RefCell::new(dialog::Dialogs::default()));
-    let lua = prepared(descriptor, &host, watch, limits, &leaving, &dialogs).and_then(|lua| {
+    let kept = Kept::default();
+    let dialogs = &kept.dialogs;
+    let lua = prepared(descriptor, &host, watch, limits, &leaving, &kept, Some(commands)).and_then(|lua| {
         watch.allow(limits.call);
         call::<()>(&lua, "activate", ()).map(|()| lua)
     });
     let lua = match lua {
         Ok(lua) => lua,
         Err(e) => {
-            dialogs.borrow_mut().delete_all(name, host.as_ref());
+            kept.end(name, host.as_ref());
             alive.store(false, Ordering::Relaxed);
             host.stopped(name);
             let _ = started.send(Err(e));
             return;
         }
     };
-    dialogs.borrow_mut().flush(name, host.as_ref());
+    kept.flush(name, host.as_ref());
     let _ = started.send(Ok(()));
 
     let capabilities = &descriptor.capabilities;
@@ -653,6 +802,25 @@ fn run(descriptor: &Descriptor, host: Arc<dyn Host>, watch: &Arc<Watch>, limits:
                 // VLC calls the script's close() when the user closes a dialog.
                 if known { call_if_defined(&lua, "close", ()) } else { Ok(()) }
             }
+            Command::Shown(event) => {
+                // Not borrowed while the function runs: it shows things too.
+                let answer = kept.shown.borrow_mut().answer(&lua, event);
+                match answer {
+                    Some((function, args)) => args
+                        .iter()
+                        .map(|arg| ui::to_lua(&lua, arg))
+                        .collect::<mlua::Result<mlua::Variadic<Value>>>()
+                        .and_then(|args| function.call::<()>(args))
+                        .map_err(|e| format!("a page's function: {e}")),
+                    None => Ok(()),
+                }
+            }
+            Command::LinkFailed(why) if capabilities.link_listener => call::<()>(&lua, "link_failed", why),
+            Command::Answer(id, answer) => {
+                let function = kept.waiting.borrow_mut().take(&lua, id);
+                function.map_or(Ok(()), |f| answered(&lua, f, answer).map_err(|e| format!("a function called later: {e}")))
+            }
+            Command::LinkFailed(_) | Command::Wake => Ok(()),
             Command::Deactivate => {
                 orderly = true;
                 break;
@@ -669,7 +837,7 @@ fn run(descriptor: &Descriptor, host: Arc<dyn Host>, watch: &Arc<Watch>, limits:
         if let Err(e) = result {
             host.log(name, Level::Warning, &e);
         }
-        dialogs.borrow_mut().flush(name, host.as_ref());
+        kept.flush(name, host.as_ref());
     }
     if orderly {
         watch.allow(limits.call);
@@ -677,7 +845,7 @@ fn run(descriptor: &Descriptor, host: Arc<dyn Host>, watch: &Arc<Watch>, limits:
             host.log(name, Level::Warning, &e);
         }
     }
-    dialogs.borrow_mut().delete_all(name, host.as_ref());
+    kept.end(name, host.as_ref());
     drop(lua);
     alive.store(false, Ordering::Relaxed);
     host.stopped(name);

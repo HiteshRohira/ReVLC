@@ -24,6 +24,11 @@ pub(super) struct Context {
     /// Set by `vlc.deactivate()`.
     pub leaving: Arc<AtomicBool>,
     pub dialogs: Rc<RefCell<Dialogs>>,
+    pub shown: Rc<RefCell<super::ui::Shown>>,
+    pub waiting: Rc<RefCell<super::Waiting>>,
+    /// Where answers to what the script doesn't wait for go. A script that
+    /// runs once has nobody there for them.
+    pub commands: Option<std::sync::mpsc::Sender<super::Command>>,
 }
 
 /// VLC's version, as `vlc.misc.version()` gives it: scripts compare it to

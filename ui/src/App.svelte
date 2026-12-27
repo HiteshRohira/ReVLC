@@ -19,6 +19,7 @@
   import { ui } from "./lib/ui.svelte";
   import { updater } from "./lib/updater.svelte";
   import { extensions } from "./lib/extensions.svelte";
+  import { shown } from "./lib/shown.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
   import { gestureList, videoInput } from "./lib/videoInput";
   import { focusTrap } from "./lib/focusTrap";
@@ -45,7 +46,7 @@
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let idleDeadline = 0;
 
-  const showPlayer = $derived(theme.onboarded && player.active);
+  const showPlayer = $derived(theme.onboarded && (player.active || player.state.linkFailed !== null));
   // On direct file launches (CLI/Finder), avoid flashing Home for a frame before
   // `snapshot` confirms active playback, and start loading PlayerView immediately.
   const expectingPlayer = $derived(!player.initialized && Boolean(getBootData()?.hasLaunchFiles));
@@ -57,7 +58,7 @@
   // Hide the controls and cursor while a picture plays and the mouse is still.
   // In a disc's menu also with the mouse on them: its buttons can be underneath.
   const controlsHidden = $derived(
-    idle && player.playing && player.showsVideo && (!ui.overControls || player.inMenu) && ui.openMenus === 0 && !ui.playlistOpen && !ui.effectsOpen && !ui.messagesOpen && !ui.settingsOpen,
+    idle && player.playing && player.showsVideo && (!ui.overControls || player.inMenu) && ui.openMenus === 0 && !ui.playlistOpen && ui.panelOpen === null && !ui.effectsOpen && !ui.messagesOpen && !ui.settingsOpen,
   );
 
   $effect(() => {
@@ -101,12 +102,18 @@
     }
     if (!player.initialized) return;
     ui.menu = null;
+    ui.panelOpen = null;
     if (wasShowingPlayer) {
       wasShowingPlayer = false;
       player.loadHistory();
       // The list on screen stays while this runs; it rescans if the last scan is old.
       player.loadLibrary(false);
     }
+  });
+
+  // The mini player has no room for the panel an extension offers others in.
+  $effect(() => {
+    if (player.state.linkFailed !== null && ui.mini) player.notify("error", "This link didn't play. See the full window for more");
   });
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
@@ -279,6 +286,7 @@
       else if (ui.menu) ui.menu = null;
       else if (ui.effectsOpen) ui.effectsOpen = false;
       else if (ui.playlistOpen) ui.playlistOpen = false;
+      else if (ui.panelOpen !== null) ui.panelOpen = null;
       else if (ui.messagesOpen) ui.messagesOpen = false;
       else if (ui.helpOpen) ui.helpOpen = false;
       else exitFullscreen();
@@ -383,6 +391,7 @@
         unlisteners.push(
           jobs.start(),
           extensions.start(),
+          shown.start(),
           getCurrentWebview().onDragDropEvent(({ payload }) => {
             if (payload.type === "enter" || payload.type === "over") dragOver();
             else if (payload.type === "leave") dragEnd();

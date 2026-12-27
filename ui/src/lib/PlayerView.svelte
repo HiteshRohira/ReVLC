@@ -6,6 +6,8 @@
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
   import { settings } from "./settings.svelte";
   import { followKept, kept } from "./kept.svelte";
+  import ExtensionIcon from "./ExtensionIcon.svelte";
+  import { panelKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
   import { enterMini } from "./mini.svelte";
   import { withKey } from "./actions";
@@ -15,6 +17,14 @@
   let { hidden, onfullscreen, onadd, menusWidth = 0 }: { hidden: boolean; onfullscreen: () => void; onadd: () => void; menusWidth?: number } = $props();
 
   const s = $derived(player.state);
+  // An extension's link that didn't play stays open for another to be picked.
+  const failed = $derived(s.linkFailed !== null);
+  const trying = $derived(failed && s.linkTrying);
+  // One panel at a time on that side.
+  $effect(() => {
+    if (ui.playlistOpen) ui.panelOpen = null;
+  });
+  const panel = $derived(shown.panels.find((p) => panelKey(p) === ui.panelOpen));
   // Leaving the player with the pointer on the bar mustn't keep the next
   // video's controls up.
   $effect(() => () => (ui.overControls = false));
@@ -95,8 +105,8 @@
 
 <!-- Text, not a label on the spinner: WebView2 leaves an empty element out
      of UI Automation. Always there, so screen readers hear it change. -->
-<div class="status" role="status">{#if spinner}Buffering{/if}</div>
-{#if spinner}
+<div class="status" role="status">{#if trying}Trying another link{:else if spinner}Buffering{/if}</div>
+{#if spinner || trying}
   <div class="loading" aria-hidden="true"><div class="ring"></div></div>
 {/if}
 
@@ -113,12 +123,25 @@
   {#if !player.showsVideo}
     <div class="audio" data-backdrop>
       <!-- Not while it opens: it may yet have a picture. -->
-      {#if !spinner || s.time > 0}{#await import("./AudioView.svelte") then { default: AudioView }}<AudioView />{/await}{/if}
+      {#if !failed && (!spinner || s.time > 0)}{#await import("./AudioView.svelte") then { default: AudioView }}<AudioView />{/await}{/if}
     </div>
   {/if}
 
   {#if player.scrubShown}
     <img class="scrubbed" src={thumbUrl(player.scrubShown, player.scrubVersion)} alt="" draggable="false" />
+  {/if}
+
+  {#if failed && !trying}
+    <div class="failed" class:beside={panel} data-backdrop>
+      <div role="alert">
+        <h2>This link didn't play</h2>
+        <p>{s.linkFailed ? `${s.linkFailed}.` : "It may have expired, or its server may be down."}</p>
+      </div>
+      <div class="acts">
+        {#if !panel}{#each shown.panels as p (panelKey(p))}<button class="btn pri" onclick={() => shown.openPanel(panelKey(p))}>{p.tip || p.title}</button>{/each}{/if}
+        <button class="btn" onclick={player.togglePause}>Try again</button>
+      </div>
+    </div>
   {/if}
 
   <div class="top" data-tauri-drag-region>
@@ -146,10 +169,13 @@
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
         <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
-          {formatTime(s.time)}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>
+          {formatTime(s.time)}{#if !failed}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>{/if}
         </button>
       </div>
       <div class="grp">
+        {#each shown.panels as p (panelKey(p))}
+          <button class="panel" class:active={p === panel} data-tip={p.tip || undefined} aria-expanded={p === panel} onclick={() => shown.togglePanel(panelKey(p))}><ExtensionIcon name={p.icon} size={18} />{p.title}</button>
+        {/each}
         <div class="menu-wrap" bind:this={menusEl}>
           <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
@@ -175,6 +201,7 @@
 </div>
 
 {#if ui.playlistOpen}{#await import("./QueuePanel.svelte") then { default: QueuePanel }}<QueuePanel {onadd} />{/await}{/if}
+{#if panel}{#await import("./ExtensionPanel.svelte") then { default: ExtensionPanel }}{#key panelKey(panel)}<ExtensionPanel {panel} />{/key}{/await}{/if}
 {#if ui.effectsOpen}{#await import("./EffectsPanel.svelte") then { default: EffectsPanel }}<EffectsPanel />{/await}{/if}
 
 <style>
@@ -270,8 +297,25 @@
   .icon:hover {
     background: rgb(255 255 255 / 0.1);
   }
-  .icon.active {
+  .icon.active,
+  .panel.active {
     color: var(--acc);
+  }
+  .panel {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    margin-right: 4px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: rgb(255 255 255 / 0.1);
+    font-size: 13px;
+    font-weight: 600;
+    color: #fff;
+  }
+  .panel:hover {
+    background: rgb(255 255 255 / 0.18);
   }
   .play {
     width: 40px;
@@ -340,6 +384,37 @@
     object-fit: contain;
     background: #000;
     pointer-events: none;
+  }
+  .failed {
+    position: absolute;
+    inset: 84px 24px 110px;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    text-align: center;
+  }
+  /* In what the panel leaves of the window. */
+  .failed.beside {
+    right: calc(min(400px, 100%) + 24px);
+  }
+  .failed h2 {
+    margin: 0 0 8px;
+    font-size: 20px;
+  }
+  .failed p {
+    max-width: 440px;
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .acts {
+    display: flex;
+    gap: 10px;
   }
   .status {
     position: absolute;

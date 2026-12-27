@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{describe, scan, DialogEvent, DialogView, Extension, Host, Level, Modes, NewItem, Playing, Position, Queue, Status};
+use super::{describe, scan, Change, DialogEvent, DialogView, Event, Extension, Host, Level, Modes, NewItem, NewLink, OpenLink, Playing, Position, Queue, Status, Switched};
 
 /// How long to wait for a busy extension's menu before showing it as busy.
 const MENU_WAIT: Duration = Duration::from_secs(3);
@@ -412,6 +412,25 @@ impl Manager {
         Ok(())
     }
 
+    pub fn used(&self, name: &str, event: Event) -> Result<(), String> {
+        self.running(name).ok_or_else(|| format!("{name} is not on"))?.used(event);
+        Ok(())
+    }
+
+    /// Whether the extension is on and offers another link when one of its
+    /// own doesn't play.
+    pub fn minds_links(&self, name: &str) -> bool {
+        let inner = self.inner();
+        inner.running.get(name).is_some_and(|e| e.is_alive()) && inner.found.get(name).is_some_and(|d| d.capabilities.link_listener)
+    }
+
+    /// A link of extension `name` didn't play, and why once that's known.
+    pub fn link_failed(&self, name: &str, why: Option<String>) {
+        if let Some(extension) = self.running(name) {
+            extension.link_failed(why);
+        }
+    }
+
     /// Something else is playing now.
     pub fn input_changed(&self) {
         self.every_running().iter().for_each(|e| e.input_changed());
@@ -584,5 +603,29 @@ impl Host for Relay {
     }
     fn data_dir(&self) -> PathBuf {
         self.host.data_dir()
+    }
+    fn shown(&self, extension: &str, change: Change) {
+        self.host.shown(extension, change)
+    }
+    fn shown_gone(&self, extension: &str) {
+        self.host.shown_gone(extension)
+    }
+    fn notify(&self, text: &str, error: bool) {
+        self.host.notify(text, error)
+    }
+    fn browse(&self, url: &str) {
+        self.host.browse(url)
+    }
+    fn play_link(&self, extension: &str, link: NewLink, play: bool) -> Result<(), String> {
+        self.host.play_link(extension, link, play)
+    }
+    fn line_up(&self, extension: &str, after: &str, link: NewLink) -> bool {
+        self.host.line_up(extension, after, link)
+    }
+    fn link(&self, extension: &str) -> Option<OpenLink> {
+        self.host.link(extension)
+    }
+    fn switch_link(&self, extension: &str, link: NewLink, done: Switched) {
+        self.host.switch_link(extension, link, done)
     }
 }

@@ -126,6 +126,19 @@ pub fn prepare(uri: &str) {
     });
 }
 
+/// Whether the server of a video that would play through the cache answers;
+/// `None` if it wouldn't. What came of the video is kept, and what else
+/// opening it takes is fetched, so it starts at once if it's played next.
+pub fn answers(uri: &str) -> Option<bool> {
+    let server = wrap(uri).and_then(|_| server())?;
+    let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri).cloned()?;
+    let video = remote.info().is_ok_and(|info| !info.content_type.starts_with("text/"));
+    if video {
+        prepare(uri);
+    }
+    Some(video)
+}
+
 /// For an audio file on the web, a local address that sends libVLC straight
 /// to where `uri`'s redirects end. Nothing is fetched until libVLC asks.
 pub fn follow(uri: &str) -> Option<String> {
