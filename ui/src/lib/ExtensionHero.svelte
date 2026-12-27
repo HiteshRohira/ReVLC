@@ -12,6 +12,7 @@
   const item = $derived(hero.items[at]);
 </script>
 
+{#if item || hero.busy}
 <div class="hero">
   {#if item}
     {#key item}
@@ -37,6 +38,7 @@
     {/if}
   {/if}
 </div>
+{/if}
 
 <style>
   .hero {

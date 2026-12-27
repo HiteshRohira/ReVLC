@@ -52,6 +52,8 @@ struct ShownPanel {
     icon: String,
     tip: String,
     view: View,
+    /// Whether the extension opened it.
+    open: bool,
 }
 
 /// Every page and panel, for a window that has just loaded. The windows
@@ -119,12 +121,18 @@ impl ShownState {
                 }
             }
             Change::Panel { panel, title, icon, tip, view } => {
-                self.panels.retain(|p| p.panel != panel || p.extension != extension || p.window != window);
-                self.panels.push(ShownPanel { window: window.into(), extension: extension.into(), panel, title, icon, tip, view });
+                // In one window at a time: the last it was shown in.
+                let open = self.panels.iter().any(|p| p.panel == panel && p.extension == extension && p.window == window && p.open);
+                self.panels.retain(|p| p.panel != panel || p.extension != extension);
+                self.panels.push(ShownPanel { window: window.into(), extension: extension.into(), panel, title, icon, tip, view, open });
                 self.panels.sort_by(|a, b| (&a.extension, a.panel).cmp(&(&b.extension, b.panel)));
             }
-            Change::PanelGone { panel } => self.panels.retain(|p| p.panel != panel || p.extension != extension || p.window != window),
-            Change::PanelOpen { .. } => {}
+            Change::PanelGone { panel } => self.panels.retain(|p| p.panel != panel || p.extension != extension),
+            Change::PanelOpen { panel, open } => {
+                if let Some(p) = self.panels.iter_mut().find(|p| p.panel == panel && p.extension == extension) {
+                    p.open = open;
+                }
+            }
         }
     }
 }

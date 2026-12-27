@@ -53,6 +53,7 @@
           {#if x.end}<span class="size tnum">{x.end}</span>{/if}
         </button>
         {@render buttons(x, i, "ic")}
+        {@render sure(x, i)}
       </li>
     {/each}
   </ul>
@@ -107,11 +108,16 @@
   }
   .card {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     padding-right: 8px;
     border-radius: 12px;
     border: 1px solid var(--border);
     background: rgb(255 255 255 / 0.035);
+  }
+  .card .sure {
+    flex-basis: 100%;
+    margin: 0 4px 10px 14px;
   }
   .card:hover,
   .card:focus-within {

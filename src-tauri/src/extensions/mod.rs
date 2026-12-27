@@ -484,11 +484,27 @@ enum Answer {
     Failed(String),
 }
 
+/// Web requests one extension has under way at once. Others wait.
+const FETCHES: usize = 16;
+
 /// The script's functions that are called when an answer comes.
-#[derive(Default)]
 struct Waiting {
     last: u64,
     functions: HashMap<u64, RegistryKey>,
+    /// Whose turn it is to fetch something.
+    turns: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self { last: 0, functions: HashMap::new(), turns: Arc::new(tokio::sync::Semaphore::new(FETCHES)) }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.turns.close();
+    }
 }
 
 impl Waiting {

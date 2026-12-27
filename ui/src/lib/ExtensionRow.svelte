@@ -47,7 +47,7 @@
   {:else}
     <div class="strip" bind:this={strip} onscroll={measure}>
       {#each row.items as tile, i (i)}<div class="cell"><PosterTile {tile} onopen={() => use(row.open, i + 1)} /></div>
-      {:else}{#each { length: 10 } as _}<div class="cell"><div class="blank-tile"></div></div>{/each}{/each}
+      {:else}{#if row.busy}{#each { length: 10 } as _}<div class="cell"><div class="blank-tile"></div></div>{/each}{/if}{/each}
     </div>
   {/if}
 </section>
