@@ -1,5 +1,5 @@
 ﻿# Makes the Windows QA fixture set; existing files are kept, so re-running
-# only adds what's missing. See docs/testing.md.
+# only adds what's missing.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\qa\windows\generate-media.ps1
 #

@@ -1,5 +1,5 @@
 // Shared helpers for driving ReVLC's WebView2 over the Chrome DevTools
-// Protocol during QA runs; see docs/testing.md.
+// Protocol during QA runs.
 //
 // The app must be started with
 //   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9223 --remote-allow-origins=*"

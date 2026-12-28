@@ -10,8 +10,7 @@
 # publish the release, then deploy the site.
 #
 # Needs the updater key in the TAURI_SIGNING_PRIVATE_KEY secret, without
-# the trailing newline (the key must not have one):
-#   tr -d '\r\n' < $REVLC_UPDATER_KEY | gh secret set TAURI_SIGNING_PRIVATE_KEY
+# a trailing newline.
 name: Release
 
 on:
@@ -140,6 +139,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
           # For finding subtitles online; without it, people enter their own.
           REVLC_OPENSUBTITLES_KEY: ${{ secrets.REVLC_OPENSUBTITLES_KEY }}
+          # Optional anonymous playback telemetry; disabled when unset.
+          REVLC_POSTHOG_KEY: ${{ secrets.REVLC_POSTHOG_KEY }}
+          REVLC_POSTHOG_HOST: ${{ secrets.REVLC_POSTHOG_HOST }}
         run: bash scripts/build-app.sh
 
       - name: Collect release files

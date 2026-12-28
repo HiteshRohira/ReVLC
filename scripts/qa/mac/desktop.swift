@@ -1,4 +1,4 @@
-// Small CGEvent helper for QA runs; see docs/testing.md.
+// Small CGEvent helper for macOS QA runs.
 // Compile once:  swiftc -O scripts/qa/mac/desktop.swift -o "$QA_RUN/bin/desktop"
 //
 //   desktop windowid            ID of ReVLC's main window (for screencapture -l)

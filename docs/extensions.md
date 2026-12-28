@@ -3,8 +3,7 @@
 ReVLC runs VLC's Lua extensions: `.lua` scripts written for VLC 3's
 extension API (`descriptor()`, `activate()`, `vlc.dialog` and so on). Most
 extensions that only need the player, dialogs, files and web requests run
-unchanged. The design and the reasons behind it are in
-[plans/extensions-design.md](../plans/extensions-design.md).
+unchanged.
 
 Extensions written for ReVLC can do more: add pages to the sidebar and
 buttons with a panel to the player, and play links they find. See

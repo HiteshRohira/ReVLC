@@ -1,0 +1,4 @@
+{
+  "buildCommand": "node inject-analytics.mjs",
+  "outputDirectory": "."
+}

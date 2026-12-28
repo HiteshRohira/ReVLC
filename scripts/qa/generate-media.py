@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes the macOS QA fixture set; existing files are kept, so re-running only
-adds what's missing. See docs/testing.md (Windows: windows/generate-media.ps1).
+adds what's missing (Windows: windows/generate-media.ps1).
 
     python3 -I scripts/qa/generate-media.py [--entry-cap | --bench]
 

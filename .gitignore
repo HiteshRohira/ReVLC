@@ -18,3 +18,14 @@ __pycache__/
 # cargo-mutants and coverage output
 src-tauri/mutants.out*/
 src-tauri/lcov.info
+
+# Local-only maintainer files, secrets and agent configs (never commit)
+AGENTS.local.md
+docs/local/
+local-extensions/
+.agents/
+.claude/
+.env
+.env.*
+site/.vercel/
+site/analytics-config.js

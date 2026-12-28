@@ -2,7 +2,7 @@
 """Backs up, seeds and restores ReVLC's data dirs around a QA run.
 
 Debug and release builds share the real data dirs, so a QA run must start
-from a backup and end with an exact restore. See docs/testing.md.
+from a backup and end with an exact restore.
 
     python3 -I scripts/qa/appdata.py backup  RUN_DIR
     python3 -I scripts/qa/appdata.py seed    RUN_DIR   # clean dirs, analytics off

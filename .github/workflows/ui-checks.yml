@@ -5,7 +5,7 @@
 # screens against saved pictures. Both run in Playwright's Linux container,
 # which has the browsers and pinned fonts. linux: the built Linux package
 # driven through Cua (scripts/qa/ci/cua_suite.py), the same suite that runs
-# on the Mac, the PC, Tart and Windows Sandbox (see docs/testing.md), split
+# on macOS, Windows and clean VMs (see docs/testing.md), split
 # into two shards that run side by side. "UI checks passed" is the one gate;
 # docs/site-only PRs pass it without running the rest.
 #

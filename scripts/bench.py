@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measures a packaged ReVLC (start, first frame, seeking, memory, CPU) and
-keeps a record in docs/benchmarks. Run by hand on a quiet Mac or PC, never in
-CI; scripts/bench.py explains the numbers.
+keeps a local record in docs/local/benchmarks (gitignored). Run by hand on a
+quiet machine, never in CI.
 
     python3 -I scripts/bench.py               # the release build in src-tauri/target
     python3 -I scripts/bench.py --app PATH    # another ReVLC.app, or revlc.exe
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MAC, WIN = sys.platform == "darwin", os.name == "nt"
 RUN = Path.home() / "revlc-qa/benchmark"
 MEDIA = Path(os.environ.get("QA_MEDIA", Path.home() / "revlc-qa/media")).expanduser() / "bench-1"
-RECORDS = ROOT / "docs/benchmarks" / ("mac.jsonl" if MAC else "windows.jsonl")
+RECORDS = ROOT / "docs/local/benchmarks" / ("mac.jsonl" if MAC else "windows.jsonl")
 SETTINGS = {"analytics": False, "autoUpdate": False, "resume": "never"}
 
 if MAC:  # a private home folder

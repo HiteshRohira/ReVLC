@@ -1,4 +1,4 @@
-# Desktop helpers for Windows QA runs; see docs/testing.md.
+# Desktop helpers for Windows QA runs.
 # Dot-source it in each PowerShell command:
 #
 #   $env:QA_RUN = "$env:USERPROFILE\revlc-qa\win-<date>"

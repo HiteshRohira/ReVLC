@@ -56,6 +56,8 @@ jobs:
       - name: Build the Mint / Ubuntu package
         env:
           REVLC_OPENSUBTITLES_KEY: ${{ secrets.REVLC_OPENSUBTITLES_KEY }}
+          REVLC_POSTHOG_KEY: ${{ secrets.REVLC_POSTHOG_KEY }}
+          REVLC_POSTHOG_HOST: ${{ secrets.REVLC_POSTHOG_HOST }}
         run: bash scripts/build-linux.sh
       - name: Collect package and checksum
         run: |

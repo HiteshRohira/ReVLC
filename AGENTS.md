@@ -1,13 +1,41 @@
-When the user asks for an audit or QA pass, follow docs/testing.md.
+# Agent guidelines
 
-Whenever you launch or test the app, keep analytics off so agent runs don't reach PostHog: set `"analytics": false` in settings.json before the first launch (`python3 -I scripts/qa/appdata.py seed <run dir>` does this after a backup), and never set `REVLC_ANALYTICS_SEND`.
+## Public vs. local separation (strict)
 
-## Saving tokens on large work
+This is a **public open-source repository**. Never commit personal, local-only,
+or internal operational information to tracked files, commit messages, or PR
+descriptions. When in doubt, leave it out of the repo.
 
-For a request that covers several features or fixes:
+Never commit:
 
-- **One release branch, one PR.** One commit per feature; no PR per feature. Open the PR early as a draft so CI checks every push.
-- **Automated tests only while building** (docs/testing.md). No computer-use testing or audit per feature or fix. Audit once, on the finished release PR, then merge and tag.
-- **One code review only at the end**, before the audit. Recheck once, and only for serious bugs.
-- **Fix in one batch with fresh agents.** Collect review findings, bugs from both platforms and small extras first. Give a new agent the short list; don't send fixes back to an agent with a long history.
-- **Wake the orchestrator less.** Start the agents, then wait for all of them. No check-ins or status reads in between.
+- **Keys, tokens, secrets, or service IDs:** API keys, analytics/PostHog keys
+  or project IDs, signing keys, local key file paths, Vercel/cloud project or
+  team IDs, webhook URLs, or credentials of any kind. Always inject service
+  keys at build or deploy time via CI/hosting secrets and environment
+  variables, defaulting to empty in source.
+- **Internal dashboards, analytics queries, or maintainer stats scripts:** No
+  PostHog/analytics setup guides, SQL/HogQL dashboard queries, or download
+  counting scripts. Public docs may only explain what anonymous data the app
+  collects and how users turn it off.
+- **Personal machine info, paths, or environments:** No local usernames or home
+  paths (`/Users/...`, `C:\Users\...`), personal hardware specs or benchmark
+  logs, local IPs/Tailscale/SSH hosts, remote environment IDs, or references to
+  personal machines.
+- **Personal agent workflows, playbooks, or scratch plans:** No QA/audit
+  playbooks tied to specific agents or tools, no T3/orchestrator tool names or
+  project UUIDs, no model names or token-saving notes, and no agent-generated
+  implementation plans or audit dumps.
+
+Put any local-only instructions, personal workflows, playbooks, or scratch
+notes in gitignored paths (`AGENTS.local.md`, `docs/local/`, or outside the
+repository).
+
+## Testing and analytics
+
+Whenever you launch or test the app locally, keep analytics off: set
+`"analytics": false` in `settings.json` before the first launch
+(`python3 -I scripts/qa/appdata.py seed <run dir>` does this after a backup),
+and never set `REVLC_ANALYTICS_SEND`.
+
+Prefer automated tests while building (see [docs/testing.md](docs/testing.md)):
+unit checks, browser UI tests, and engine tests.

@@ -27,7 +27,7 @@ runs:
         run_app_checks=false
         while IFS= read -r -d '' path; do
           case "$path" in
-            README.md|docs/*|plans/*|site/*|.github/ISSUE_TEMPLATE/*) ;;
+            README.md|docs/*|site/*|.github/ISSUE_TEMPLATE/*) ;;
             *) run_app_checks=true; break ;;
           esac
         done < "$RUNNER_TEMP/changed"

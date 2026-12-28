@@ -21,17 +21,15 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// The PostHog project's API key (also in site/analytics.js). Project keys
-/// only allow sending events, so they're meant to be public. Empty turns
-/// analytics off; REVLC_POSTHOG_KEY at build time overrides it.
-const PROJECT_KEY: &str = "";
+/// Analytics key and host, injected at build time via CI secrets. Empty turns
+/// analytics off, so local and contributor builds send nothing by default.
 const KEY: &str = match option_env!("REVLC_POSTHOG_KEY") {
     Some(key) => key,
-    None => PROJECT_KEY,
+    None => "",
 };
 const HOST: &str = match option_env!("REVLC_POSTHOG_HOST") {
     Some(host) => host,
-    None => "https://eu.i.posthog.com",
+    None => "",
 };
 
 /// Sends at least this often while events are waiting...
@@ -113,7 +111,7 @@ fn init_now(data_dir: &Path, engine: &str, send_launch: bool) {
     if previous != version {
         let _ = crate::store::write_json(&file, &saved, true);
     }
-    let sends = !KEY.is_empty() && (!cfg!(debug_assertions) || std::env::var_os("REVLC_ANALYTICS_SEND").is_some());
+    let sends = !KEY.is_empty() && !HOST.is_empty() && (!cfg!(debug_assertions) || std::env::var_os("REVLC_ANALYTICS_SEND").is_some());
     let telemetry = Telemetry {
         enabled: AtomicBool::new(true),
         sends,

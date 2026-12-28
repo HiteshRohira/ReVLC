@@ -3,18 +3,18 @@
 # updater archive and the .dmg; on Windows (Git Bash), the NSIS installer,
 # which is also the update package.
 #
-# Updates are signed with the key in $REVLC_UPDATER_KEY (or
-# $TAURI_SIGNING_PRIVATE_KEY). Installed copies only accept updates signed
-# with it, so keep it backed up and never commit it.
+# Updates are signed with $TAURI_SIGNING_PRIVATE_KEY (or a key file pointed to
+# by $REVLC_UPDATER_KEY). Installed copies only accept updates signed with it,
+# so keep it backed up and never commit it.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ "$(uname -s)" == Linux ]]; then
   exec bash "$ROOT/scripts/build-linux.sh" "$@"
 fi
-KEY="${REVLC_UPDATER_KEY:-$REVLC_UPDATER_KEY}"
+KEY="${REVLC_UPDATER_KEY:-}"
 
 if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-  [[ -f "$KEY" ]] || { echo "Updater signing key not found at $KEY" >&2; exit 1; }
+  [[ -n "$KEY" && -f "$KEY" ]] || { echo "Set TAURI_SIGNING_PRIVATE_KEY or REVLC_UPDATER_KEY to a signing key file" >&2; exit 1; }
   # $(cat) drops a trailing newline, which the key must not have.
   export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY")"
   export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"

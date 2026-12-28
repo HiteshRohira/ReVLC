@@ -88,15 +88,18 @@ Releases are built on GitHub Actions:
 cd site && vercel deploy --prod
 ```
 
-Updates are signed with the key in the `TAURI_SIGNING_PRIVATE_KEY` secret (a
-copy of `$REVLC_UPDATER_KEY`); installed copies only accept updates
-signed with it. `npm run build:app` and `scripts/release-files.sh` also build
-and collect a signed release locally.
+Updates are signed with the key in the `TAURI_SIGNING_PRIVATE_KEY` secret
+(or a local key file pointed to by `REVLC_UPDATER_KEY`); installed copies only
+accept updates signed with it. `npm run build:app` and `scripts/release-files.sh`
+also build and collect a signed release locally.
 
-"Find subtitles online…" requires an [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers)
-(free, with "Allow anonymous downloads" enabled), read from
-`REVLC_OPENSUBTITLES_KEY` at build time; the CI workflows pass the secret of
-that name. A build without one asks each person for their own key.
-OpenSubtitles' [terms](https://opensubtitles.stoplight.io/docs/opensubtitles-api/f43c0749230b3-terms-of-use-for-integrators)
-require attribution in the search window and on the site, and published releases
-must bundle the key rather than asking users to create one.
+Optional build-time secrets:
+
+- `REVLC_POSTHOG_KEY` and `REVLC_POSTHOG_HOST`: anonymous playback telemetry
+  (disabled when unset, so local and contributor builds send nothing).
+- `REVLC_OPENSUBTITLES_KEY`: [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers)
+  (free, with "Allow anonymous downloads" enabled) for "Find subtitles online…".
+  A build without one asks each person for their own key. OpenSubtitles'
+  [terms](https://opensubtitles.stoplight.io/docs/opensubtitles-api/f43c0749230b3-terms-of-use-for-integrators)
+  require attribution in the search window and on the site, and published
+  releases must bundle the key rather than asking users to create one.
