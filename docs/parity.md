@@ -1,12 +1,11 @@
-# VLC feature parity checklist
+# Features and status
 
-This is ReVLC's public roadmap. The goal is every user-facing feature of VLC
-3.0 desktop, with a modern UI. ReVLC bundles all of VLC's codecs and plugins, so it
-plays what VLC plays.
+What ReVLC supports today across macOS, Windows and experimental Linux builds,
+plus a few larger items still on the list. ReVLC bundles libVLC and its codecs
+and plugins on macOS and Windows (and uses your distribution's libVLC on Linux),
+so it plays what VLC plays.
 
-Main features come first. Ship, get feedback, then keep ticking boxes.
-
-- [x] done   - [ ] not started   *(engine)* = libVLC already does it, we only need UI
+- [x] supported   - [ ] not yet supported
 
 ## Playback
 - [x] Play / pause / stop, seek bar, jump with keyboard (±5 s, ±30 s, 0–90%)
@@ -80,7 +79,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 - [x] Always on top
 - [x] Mini player: the window made small, always on top and drawn to the corners of the screen (VLC has only its minimal interface)
 - [ ] System picture-in-picture. macOS's built-in picture-in-picture needs us to pass it video frames ourselves instead of letting libVLC draw into the window, which costs performance.
-- [ ] HDR shown as HDR on XDR displays (see plan M2). libVLC 3 appears to convert HDR to SDR on macOS, so this probably needs libVLC 4.
+- [ ] HDR shown as HDR on XDR displays. libVLC 3 converts HDR to SDR on macOS, so this likely needs libVLC 4.
 
 ## Convert, stream and record
 - [x] Convert / save to another format (VLC's profiles and your own, a queue, no re-encoding where the format allows it)
@@ -115,7 +114,7 @@ Main features come first. Ship, get feedback, then keep ticking boxes.
 
 ## Platforms
 - [x] macOS (Apple Silicon), libVLC bundled in the app
-- [ ] Signed and notarised macOS builds
+- [ ] Signed and notarised macOS builds (planned once the project takes off)
 - [x] Windows 10 and 11 (x64), libVLC bundled in the installer
-- [ ] Signed Windows builds
-- [ ] Linux
+- [ ] Signed Windows builds (planned once the project takes off)
+- [ ] Linux (experimental `.deb` available for Mint 22 / Ubuntu 24.04 x64)

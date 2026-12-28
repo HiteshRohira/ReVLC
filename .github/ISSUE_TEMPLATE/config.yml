@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Feature parity checklist
+  - name: Discussions & feedback
+    url: https://github.com/HiteshRohira/ReVLC/discussions
+    about: General feedback, questions, and Linux testing notes.
+  - name: Supported features & status
     url: https://github.com/HiteshRohira/ReVLC/blob/main/docs/parity.md
-    about: What works today and what's planned.
+    about: What works today across macOS, Windows and Linux.
