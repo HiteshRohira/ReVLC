@@ -1515,6 +1515,7 @@ impl Session {
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
+            make_room(self);
             self.history().touch(uri, title);
             self.save_history();
         }
@@ -3835,39 +3836,35 @@ async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
 /// Leaves one entry, the latest, of each episode or film that was played from
 /// several links. Now they're joined when played: this is for those from before.
 fn one_of_each(core: &Shared) {
-    let mut uris = core.history().uris();
-    let before = uris.len();
-    let mut at = 0;
-    while at < uris.len() {
-        let older = core.links.same(&uris[at], &uris[at + 1..]);
-        older.iter().for_each(|uri| core.history().remove(uri));
-        uris.retain(|uri| !older.contains(uri));
-        at += 1;
-    }
-    if uris.len() < before {
+    let mut history = core.history();
+    let older = core.links.repeats(&history.uris(), |l| &l.id);
+    older.iter().for_each(|uri| history.remove(uri));
+    drop(history);
+    if !older.is_empty() {
         core.save_history();
     }
 }
 
-/// The entries Home leaves out: of a series, say, it shows only the episode
-/// played last. Those left part-way through are kept, for when they're played
-/// again; the rest are forgotten, so they don't push others out.
-fn others_of_groups(core: &Shared) -> HashSet<String> {
-    let uris = core.history().uris();
-    let mut left_out = HashSet::new();
-    for (at, uri) in uris.iter().enumerate() {
-        if !left_out.contains(uri) {
-            left_out.extend(core.links.group(uri, &uris[at + 1..]));
+/// What Home shows of `list`, most recent first: of a series, say, only the
+/// episode played last. The others keep their place for when they're played.
+fn for_home(links: &links::Links, mut list: Vec<UiEntry>) -> Vec<UiEntry> {
+    let uris: Vec<_> = list.iter().map(|e| e.entry.uri.clone()).collect();
+    let left_out = links.repeats(&uris, |l| &l.group);
+    list.retain(|e| !left_out.contains(&e.entry.uri));
+    list
+}
+
+/// Before a full history lets go of its oldest: forgets what [`for_home`]
+/// leaves out, unless it was left part-way through.
+fn make_room(core: &Shared) {
+    let mut history = core.history();
+    if history.is_full() {
+        for uri in core.links.repeats(&history.uris(), |l| &l.group) {
+            if !history.unfinished(&uri) {
+                history.remove(&uri);
+            }
         }
     }
-    let mut history = core.history();
-    let over: Vec<_> = left_out.iter().filter(|uri| !history.unfinished(uri)).collect();
-    over.iter().for_each(|uri| history.remove(uri));
-    drop(history);
-    if !over.is_empty() {
-        core.save_history();
-    }
-    left_out
 }
 
 /// Takes `uri` out of the history, and the others it stood for.
@@ -3879,9 +3876,8 @@ fn forget(core: &Shared, uri: &str) {
 
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
     one_of_each(core);
-    let left_out = others_of_groups(core);
-    let mut list = core.history().list();
-    list.retain(|e| !left_out.contains(&e.entry.uri));
+    let list = core.history().list();
+    let mut list = for_home(&core.links, list);
     let web_missing: Vec<String> = list
         .iter()
         .filter(|e| e.thumb.is_none() && e.entry.uri.contains("://"))
@@ -5773,7 +5769,7 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
             let _ = boot_tx.send(BootData {
                 settings: settings.clone(),
                 defaults: Settings::default(),
-                history: history.list(),
+                history: for_home(&links::Links::new(&data_dir), history.list()),
                 has_launch_files,
                 library: if has_launch_files { None } else { boot_library(&cache_dir, &library.folders) },
             });
@@ -6223,7 +6219,7 @@ fn setup(
         let boot = BootData {
             settings: settings.clone(),
             defaults: Settings::default(),
-            history: history.list(),
+            history: for_home(&links::Links::new(&data_dir), history.list()),
             has_launch_files,
             library: if has_launch_files { None } else { boot_library(&cache_dir, &Library::load(&data_dir).folders) },
         };

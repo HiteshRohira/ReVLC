@@ -172,6 +172,11 @@ impl History {
         self.dirty = true;
     }
 
+    /// Whether something new pushes out the oldest.
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_ENTRIES
+    }
+
     /// What's in it, most recent first.
     pub fn uris(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.uri.clone()).collect()
