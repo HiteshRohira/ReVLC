@@ -1610,3 +1610,67 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
+    let dir = folder("bundled-addons-smoke");
+    let ext_dir = dir.join("extensions");
+    let state_file = dir.join("extensions.json");
+    let host = Arc::new(Recorder::default());
+    let manager = Manager::new(ext_dir.clone(), state_file, host.clone(), || {});
+
+    let catalog = manager.catalog();
+    assert_eq!(catalog.len(), 4);
+    for item in &catalog {
+        assert!(item.available, "bundled add-on {} should be embedded by build.rs", item.id);
+    }
+
+    for id in ["trakt-sync", "cross-device-sync", "discord-rpc", "torrent-downloader"] {
+        host.shown.lock().unwrap().clear();
+        let info = manager.install_bundled(id).unwrap_or_else(|e| panic!("install_bundled({id}) failed: {e}"));
+        manager.allow(&info.name, true, Some(&info.hash)).unwrap();
+        manager.set_active(&info.name, true).unwrap_or_else(|e| panic!("activate({id}) failed: {e}"));
+
+        // Find the page registered by this add-on and simulate opening it in the sidebar.
+        let page_id = host
+            .shown
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|change| match change {
+                Change::Page { page, .. } => Some(*page),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id} did not register a sidebar page on activate()"));
+
+        manager.used(&info.name, Event::Opened { page: page_id }).unwrap();
+        // Give the extension thread a brief moment to push its initial view.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut pushed = false;
+        while std::time::Instant::now() < deadline {
+            if host
+                .shown
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, Change::Push { page, .. } if *page == page_id))
+            {
+                pushed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pushed, "{id} did not push a view when its sidebar page opened");
+
+        manager.set_active(&info.name, false).unwrap();
+
+        let errors: Vec<_> = manager
+            .log()
+            .into_iter()
+            .filter(|l| l.extension == info.name && l.level == Level::Error)
+            .collect();
+        assert!(errors.is_empty(), "{id} logged runtime errors: {errors:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
