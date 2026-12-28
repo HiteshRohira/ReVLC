@@ -625,10 +625,10 @@
   .sleep:hover {
     color: var(--text);
   }
-  /* Left of the window buttons (138 px wide) in Windows and Linux title bars. */
+  /* Left of the window buttons (120 px wide) in Windows and Linux title bars. */
   .sleep.captions {
     top: 7px;
-    right: 152px;
+    right: 134px;
   }
   /* The corner the sleep timer uses, or below it when that's on. */
   .pills {
@@ -641,7 +641,7 @@
   }
   .pills.captions {
     top: 7px;
-    right: 152px;
+    right: 134px;
   }
   .pills.second {
     top: 34px;

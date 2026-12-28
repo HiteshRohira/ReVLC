@@ -233,7 +233,7 @@
   }
   /* As far from the left as the back button is from the top. */
   :global([data-platform="windows"]) .top {
-    padding: 0 150px 0 4px;
+    padding: 0 132px 0 4px;
   }
   /* The window controls are in the middle of it: on macOS they're moved
      there (trafficLightPosition), and Windows' own are 36px high. */
