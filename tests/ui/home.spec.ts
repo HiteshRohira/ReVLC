@@ -258,7 +258,7 @@ test("a link's hint says where it's from, never its address, which can hold a ke
       { ...entry, uri: "https://links.example/secret-key/1.mkv", title: "From an extension" },
       { ...entry, uri: "https://me:pass@www.films.example/1.mkv?key=secret", title: "Pasted" },
       { ...entry, uri: "http://[::1]:8080/1.mkv", title: "By number" },
-      { ...entry, uri: "ftp://me:pass@nas.example/1.mkv", title: "Shared" },
+      { ...entry, uri: "ftp://me:pass@nas.example/1.mkv", title: "Shared", finished: true },
     );
     window.__mock.emit("history://changed", null);
   });
