@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { ArrowUpDown, Plus, Repeat, Repeat1, Save, Search, Shuffle, Trash2, X } from "@lucide/svelte";
   import { savePlaylist, withKey } from "./actions";
+  import { comesFrom } from "./comesFrom.svelte";
   import { player, cleanTitle, type Playlist, type Repeat as RepeatMode, type SortKey } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
@@ -187,7 +188,7 @@
       {#each windowItems as { item, i } (i)}
         <li data-index={i} class:current={i === player.playlist.current} class:target={dropAt === i && dragFrom !== i}
           onpointerdown={(e) => onPress(e, i)}>
-          <button class="entry" data-tip={item.uri} ondblclick={() => player.playIndex(i)} onkeydown={(e) => e.key === "Enter" && player.playIndex(i)}>
+          <button class="entry" data-tip={comesFrom(item.uri)} ondblclick={() => player.playIndex(i)} onkeydown={(e) => e.key === "Enter" && player.playIndex(i)}>
             <span class="n tnum">{i === player.playlist.current ? "▶" : i + 1}</span>
             <span class="t">{cleanTitle(item.title)}</span>
           </button>

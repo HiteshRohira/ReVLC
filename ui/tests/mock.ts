@@ -268,7 +268,8 @@ const handlers: Record<string, (args: Json) => unknown> = {
   settings_set: (a) => {
     settings = a.settings as Json;
   },
-  history_list: () => history,
+  history_list: () => [...history],
+  link_extensions: (a) => (a.uris as string[]).map((uri) => (uri.startsWith("https://links.example/") ? "Finds" : null)),
   // Menu commands chosen before the page was ready: a test sets them with
   // an init script.
   shortcut_recording: () => {},
@@ -524,6 +525,8 @@ mockIPC(
 declare global {
   interface Window {
     __mock: {
+      /** What `history_list` answers; emit `history://changed` after a change. */
+      history: Json[];
       calls: typeof calls;
       unknown: string[];
       failing: Record<string, unknown>;
@@ -548,6 +551,7 @@ declare global {
 
 window.__mock = {
   calls,
+  history,
   unknown,
   failing,
   delays,
