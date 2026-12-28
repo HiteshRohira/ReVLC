@@ -1051,6 +1051,12 @@ kbd {
   margin-bottom: 56px;
 }
 
+.download-privacy {
+  max-width: 600px;
+  margin: 24px auto 0;
+  text-align: center;
+}
+
 /* Launch film */
 .film {
   padding: 120px 0 128px;
