@@ -38,6 +38,9 @@ pub struct Link {
     /// What it's a link to, as the extension names it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// What it's one of, such as a series: Home shows only the last one played.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// The extension's own.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub data: Value,
@@ -51,6 +54,10 @@ impl Link {
     /// Whether another link is to the same thing.
     fn is(&self, other: &Self) -> bool {
         !self.id.is_empty() && self.id == other.id && self.extension == other.extension
+    }
+
+    fn goes_with(&self, other: &Self) -> bool {
+        !self.group.is_empty() && self.group == other.group && self.extension == other.extension
     }
 }
 
@@ -92,13 +99,22 @@ impl Links {
 
     /// Which of `others` are links to what `url` is a link to.
     pub fn same(&self, url: &str, others: &[String]) -> Vec<String> {
-        let Some(this) = self.of(url).filter(|l| !l.id.is_empty()) else { return Vec::new() };
+        self.like(url, others, Link::is)
+    }
+
+    /// Which of `others` are links to others of what `url` is one of.
+    pub fn group(&self, url: &str, others: &[String]) -> Vec<String> {
+        self.like(url, others, Link::goes_with)
+    }
+
+    fn like(&self, url: &str, others: &[String], is_like: fn(&Link, &Link) -> bool) -> Vec<String> {
+        let Some(this) = self.of(url) else { return Vec::new() };
         let kept = self.kept();
-        let is_same = |other: &&String| {
+        let found = |other: &&String| {
             let link = hashed(other);
-            *other != url && kept.iter().flatten().any(|l| l.link == link && l.is(&this))
+            *other != url && kept.iter().flatten().any(|l| l.link == link && is_like(l, &this))
         };
-        others.iter().filter(is_same).cloned().collect()
+        others.iter().filter(found).cloned().collect()
     }
 
     pub fn remember(&self, link: Link) {
@@ -122,7 +138,7 @@ fn plays(url: &str) -> Res {
 
 /// The queue's item for `link`, and what's remembered of it.
 fn item(extension: &str, link: NewLink) -> (Item, Link) {
-    let kept = Link { title: link.title.clone(), art: link.art, id: link.id, data: link.data, ..Link::to(&link.url, extension) };
+    let kept = Link { title: link.title.clone(), art: link.art, id: link.id, group: link.group, data: link.data, ..Link::to(&link.url, extension) };
     let mut item = Item { options: options(&link.headers), ..Item::new(link.url) };
     if !link.title.is_empty() {
         item.title = link.title;
@@ -175,6 +191,7 @@ pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switc
                     title: if link.title.is_empty() { was.title } else { link.title },
                     art: if link.art.is_empty() { was.art } else { link.art },
                     id: if link.id.is_empty() { was.id } else { link.id },
+                    group: if link.group.is_empty() { was.group } else { link.group },
                     data: if link.data.is_null() { was.data } else { link.data },
                     ..link
                 };
@@ -362,6 +379,29 @@ mod tests {
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_shows_one_episode_of_a_series_and_the_others_keep_their_place() {
+        let (core, _mock, _ui, dir) = crate::tests::test_core("groups");
+        let link = |n: u8| format!("https://example.org/{n}");
+        // Oldest first: a film, then episodes left half-way, in the credits, at the end, and just opened.
+        for (n, group, at) in [(1, "", 60_000), (2, "show", 600_000), (3, "show", 1_150_000), (4, "show", 0), (5, "show", 0)] {
+            core.links.remember(Link { id: n.to_string(), group: group.into(), ..Link::to(&link(n), "x.lua") });
+            let mut history = core.history();
+            history.touch(&link(n), "");
+            history.update(&link(n), at, 1_200_000);
+            if n == 4 {
+                history.finish(&link(n), 0);
+            }
+        }
+        let shown = || crate::history_entries(&core).into_iter().map(|e| e.entry.uri).collect::<Vec<_>>();
+        assert_eq!(shown(), [link(5), link(1)]);
+        assert_eq!(core.history().uris(), [link(5), link(2), link(1)]);
+        assert_eq!(core.history().resume_point(&link(2)), Some(600_000));
+        crate::forget(&core, &link(5));
+        assert_eq!(core.history().uris(), [link(1)], "no other episode takes its place");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3849,9 +3849,39 @@ fn one_of_each(core: &Shared) {
     }
 }
 
+/// The entries Home leaves out: of a series, say, it shows only the episode
+/// played last. Those left part-way through are kept, for when they're played
+/// again; the rest are forgotten, so they don't push others out.
+fn others_of_groups(core: &Shared) -> HashSet<String> {
+    let uris = core.history().uris();
+    let mut left_out = HashSet::new();
+    for (at, uri) in uris.iter().enumerate() {
+        if !left_out.contains(uri) {
+            left_out.extend(core.links.group(uri, &uris[at + 1..]));
+        }
+    }
+    let mut history = core.history();
+    let over: Vec<_> = left_out.iter().filter(|uri| !history.unfinished(uri)).collect();
+    over.iter().for_each(|uri| history.remove(uri));
+    drop(history);
+    if !over.is_empty() {
+        core.save_history();
+    }
+    left_out
+}
+
+/// Takes `uri` out of the history, and the others it stood for.
+fn forget(core: &Shared, uri: &str) {
+    let all = core.history().uris();
+    let others = core.links.group(uri, &all);
+    others.iter().map(String::as_str).chain([uri]).for_each(|uri| core.history().remove(uri));
+}
+
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
     one_of_each(core);
+    let left_out = others_of_groups(core);
     let mut list = core.history().list();
+    list.retain(|e| !left_out.contains(&e.entry.uri));
     let web_missing: Vec<String> = list
         .iter()
         .filter(|e| e.thumb.is_none() && e.entry.uri.contains("://"))
@@ -4218,7 +4248,7 @@ async fn library_remove(player: Player, path: String) -> Result<LibraryList, Str
 #[tauri::command]
 async fn history_remove(player: Player, uri: String) -> Res {
     off_shared(player, move |core| {
-        core.history().remove(&uri);
+        forget(core, &uri);
         core.write_history(true)
     })
     .await?

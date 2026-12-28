@@ -293,6 +293,11 @@ impl History {
         (!e.finished && e.position > RESUME_MARGIN && before_end).then_some(e.position)
     }
 
+    /// Whether `uri` was left part-way through, and not in the credits.
+    pub fn unfinished(&self, uri: &str) -> bool {
+        self.resume_point(uri).is_some_and(|at| self.entries.iter().any(|e| e.uri == uri && at < e.length / 10 * 9))
+    }
+
     /// What to write if the history changed (and, unless `force`, the last
     /// write was a while ago), for writing without holding the history.
     /// Report a failed write with [`History::save_failed`] so it's retried.
