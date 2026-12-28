@@ -119,7 +119,7 @@ Each block has a `kind`, and an `id` to change it by:
 | Kind | Fields |
 |---|---|
 | `hero` | Titles that take turns: `items` (`title`, `logo`, `picture`, `rating`, `facts`, `text`, `button`, `icon`), `open(i)`, `busy` |
-| `row`, `grid` | Tiles: `title`, `items` (`title`, `sub`, `rating`, `picture`), `open(i)`, `near()` (called when it, or a grid's end, is nearly in view), `more()` (a row's title), `busy`, `error`, `retry()` |
+| `row`, `grid` | Tiles: `title`, `items` (`title`, `sub`, `rating`, `picture`, `progress` up to 1), `open(i)`, `near()` (called when it, or a grid's end, is nearly in view), `more()` (a row's title), `busy`, `error`, `retry()` |
 | `about` | `title`, `logo`, `picture`, `wide`, `rating`, `facts`, `tags`, `text`, `lines` (`label`, `text`) |
 | `heading` | `text`, `small`, `button`, `choice` |
 | `choice` | `label`, `options`, `picked` (from 1), `pick(i)` |
@@ -147,6 +147,7 @@ Only web and stream addresses play.
 |---|---|
 | `revlc.play(link)`, `revlc.queue(link)` | Plays it, or adds it to the queue. True, or nil and why not |
 | `revlc.line_up(url, link)` | Has `link` follow the link `url`, if that's what plays and the queue ends with it |
+| `revlc.places{ { id, time, length, at } }` | Where links were left on other devices: `time` and `length` in seconds, `at` as `os.time()` gives it. Links with that `id` go on from there, unless they were played here since. Replaces what was said before |
 | `revlc.link()` | The open link, if it's one of this extension's: `url`, `title`, `id`, `data`, `failed` |
 | `revlc.switch(link, done)` | Changes the open link for another to the same thing. What plays goes on until the other answers, which then starts from the same place. `done(true)`, `done(false)` if another was picked meanwhile, or `done(nil, why)` |
 

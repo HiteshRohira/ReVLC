@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::history::Place;
+
 use super::{describe, scan, Change, DialogEvent, DialogView, Event, Extension, Host, Level, Modes, NewItem, NewLink, OpenLink, Playing, Position, Queue, Status, Switched};
 
 /// How long to wait for a busy extension's menu before showing it as busy.
@@ -389,6 +391,14 @@ impl Manager {
             .collect()
     }
 
+    /// What each extension calls itself, by its file's name.
+    pub fn titles(&self) -> HashMap<String, String> {
+        if self.inner().found.is_empty() {
+            self.refresh();
+        }
+        self.inner().found.values().map(|d| (d.name.clone(), d.title.clone())).collect()
+    }
+
     /// Whether any extension is on, so events need sending.
     pub fn any_running(&self) -> bool {
         !self.inner().running.is_empty()
@@ -621,6 +631,9 @@ impl Host for Relay {
     }
     fn line_up(&self, extension: &str, after: &str, link: NewLink) -> bool {
         self.host.line_up(extension, after, link)
+    }
+    fn left_elsewhere(&self, extension: &str, places: HashMap<String, Place>) {
+        self.host.left_elsewhere(extension, places)
     }
     fn link(&self, extension: &str) -> Option<OpenLink> {
         self.host.link(extension)

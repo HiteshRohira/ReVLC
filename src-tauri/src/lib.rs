@@ -290,6 +290,7 @@ struct Session {
     /// An extension's link that didn't play, while the player stays on it
     /// for another to be picked.
     failed_link: Mutex<Option<FailedLink>>,
+    saved_place: Mutex<Option<(String, i64)>>,
     /// Bumped when another link is picked and when anything else is played or
     /// stopped: a link still being checked then no longer takes over.
     link_pick: AtomicU64,
@@ -1206,7 +1207,24 @@ impl Session {
         if thumbnail {
             self.queue_resume_thumbnail(&uri);
         }
-        self.history().update(&uri, self.engine.time(), self.engine.length());
+        // Paused since: it may have been played on elsewhere, which is later.
+        let place = Some((uri, self.engine.time()));
+        if self.engine.state() == State::Paused && *self.saved_place() == place {
+            return;
+        }
+        self.save_place();
+    }
+
+    /// The address and time last written to the history.
+    fn saved_place(&self) -> MutexGuard<'_, Option<(String, i64)>> {
+        self.saved_place.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save_place(&self) {
+        let Some(uri) = self.current_in_history() else { return };
+        let time = self.engine.time();
+        self.history().update(&uri, time, self.engine.length());
+        *self.saved_place() = Some((uri, time));
         self.save_history();
     }
 
@@ -1502,6 +1520,7 @@ impl Session {
         self.picture_gone();
         let user_options = self.kept_open(&item);
         if item.in_history() {
+            make_room(self);
             // Another link to the same episode may know where to resume.
             if uri.contains("://") {
                 let played = self.history().uris();
@@ -1510,12 +1529,14 @@ impl Session {
                     self.history().take_over(uri, &others);
                 }
             }
+            if let Some(place) = self.links.place(uri) {
+                self.history().played_elsewhere(uri, &place);
+            }
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
-            make_room(self);
             self.history().touch(uri, title);
             self.save_history();
         }
@@ -1558,7 +1579,13 @@ impl Session {
 
     /// What to do about `uri`'s resume point once it starts playing.
     fn set_resume(&self, uri: &str) {
-        let point = self.history().resume_point(uri);
+        let (played, mut point) = {
+            let history = self.history();
+            (history.has_played(uri), history.resume_point(uri))
+        };
+        if !played {
+            point = self.links.place(uri).and_then(|place| place.resume_point());
+        }
         let pending = match (self.settings().resume, point) {
             (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true, opened_there: false }),
             (Resume::Ask, Some(ms)) => Some(PendingSeek::Ask(ms)),
@@ -3075,10 +3102,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 core.watch_output();
             }
             core.kept_save();
-            if let Some(uri) = core.current_in_history() {
-                core.history().update(&uri, core.engine.time(), core.engine.length());
-                core.save_history();
-            }
+            core.save_place();
         }
         if [EventKind::Playing, EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged].iter().any(|&e| has(e)) {
             core.emit_chapters();
@@ -5165,6 +5189,7 @@ impl Session {
             engine,
             lined_up: Mutex::default(),
             failed_link: Mutex::default(),
+            saved_place: Mutex::default(),
             link_pick: AtomicU64::new(0),
             link_trying: AtomicU64::new(0),
             chosen_volume,
@@ -7066,6 +7091,7 @@ pub fn run() {
             podcasts::podcast_play,
             podcasts::podcast_artwork,
             pictures::web_picture,
+            extension_host::link_extensions,
             extension_host::extensions_list,
             extension_host::extension_allow,
             extension_host::extension_set_active,

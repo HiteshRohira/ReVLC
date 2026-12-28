@@ -44,6 +44,28 @@ pub struct Entry {
     pub subtitle_files: Vec<String>,
 }
 
+/// Where something was left on another device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// In ms, as `length`.
+    pub time: i64,
+    pub length: i64,
+    /// Unix time of when, in seconds.
+    pub at: u64,
+}
+
+impl Place {
+    /// In the credits it's as good as watched.
+    fn is_over(&self) -> bool {
+        self.time >= self.length / 10 * 9
+    }
+
+    /// Where to go on from.
+    pub fn resume_point(&self) -> Option<i64> {
+        (self.time > RESUME_MARGIN && !self.is_over()).then_some(self.time)
+    }
+}
+
 /// A track the user picked: by the engine's id and name, since the same
 /// media lists its tracks the same way each time it's opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +120,7 @@ pub struct History {
     pub damaged: Option<PathBuf>,
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -258,6 +280,30 @@ impl History {
         }
     }
 
+    /// `uri` was played elsewhere: goes on from there, unless it has been
+    /// played here since. Only for one that's in the history, and returns
+    /// whether it did.
+    pub fn played_elsewhere(&mut self, uri: &str, place: &Place) -> bool {
+        let played = self.has_played(uri);
+        let Some(e) = self.find(uri) else { return false };
+        if place.length <= 0 || played && e.updated >= place.at {
+            return false;
+        }
+        e.finished = place.is_over();
+        e.position = if e.finished { 0 } else { place.time.max(0) };
+        e.length = place.length;
+        e.updated = place.at;
+        // The last played first.
+        self.entries.sort_by_key(|e| std::cmp::Reverse(e.updated));
+        self.dirty = true;
+        true
+    }
+
+    /// Whether anything of `uri` was played, as far as the history knows.
+    pub fn has_played(&self, uri: &str) -> bool {
+        self.entries.iter().any(|e| e.uri == uri && (e.length > 0 || e.position > 0 || e.finished))
+    }
+
     /// Marks `uri` as watched to its end, and records its `length` when
     /// known: a short clip can end before any progress update carried it.
     pub fn finish(&mut self, uri: &str, length: i64) {
@@ -282,7 +328,7 @@ impl History {
     /// a file or stream that failed to open isn't anything to go back to.
     /// Returns whether it did.
     pub fn forget_unplayed(&mut self, uri: &str) -> bool {
-        let unplayed = self.entries.iter().any(|e| e.uri == uri && e.length == 0 && e.position == 0 && !e.finished);
+        let unplayed = self.entries.iter().any(|e| e.uri == uri) && !self.has_played(uri);
         if unplayed {
             self.remove(uri);
         }

@@ -28,6 +28,8 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, Value, VmState};
 use sha2::{Digest, Sha256};
 
+use crate::history::Place;
+
 pub use dialog::{DialogView, WidgetValue};
 pub use manager::{Listing, LogLine, Manager, MenuGroup};
 pub use ui::{Change, Event, View};
@@ -244,6 +246,8 @@ pub trait Host: Send + Sync + 'static {
     fn play_link(&self, extension: &str, link: NewLink, play: bool) -> Result<(), String>;
     /// Has a link follow `after`, if that's playing and nothing else follows it.
     fn line_up(&self, extension: &str, after: &str, link: NewLink) -> bool;
+    /// Where the extension's links were left elsewhere, by their ids.
+    fn left_elsewhere(&self, extension: &str, places: HashMap<String, Place>);
     /// What's open, if it's one of the extension's links.
     fn link(&self, extension: &str) -> Option<OpenLink>;
     /// Plays a link in the place of the extension's one that's open, and
