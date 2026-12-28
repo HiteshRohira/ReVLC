@@ -84,10 +84,12 @@
 </script>
 
 <script lang="ts">
-  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
+  import { onMount } from "svelte";
+  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Puzzle, Radio, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
   import { comesFrom } from "./comesFrom.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
+  import { extensions } from "./extensions.svelte";
   import { pageKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
@@ -106,6 +108,14 @@
   let seenMusic = $state(false);
   $effect(() => {
     if (view === "music") seenMusic = true;
+  });
+
+  onMount(() => {
+    extensions.refreshActiveCount();
+    const off = extensions.onChanged(() => extensions.refreshActiveCount());
+    return () => {
+      void off.then((f) => f());
+    };
   });
 
   const continueWatching = $derived(player.history.filter(resumable).slice(0, 4));
@@ -226,6 +236,9 @@
       <button class="nv" class:on={view === "podcasts"} aria-current={view === "podcasts" ? "page" : undefined} onclick={() => (view === "podcasts" ? ui.podcastsPicked++ : (ui.homeView = "podcasts"))}>
         <Podcast size={17} />Podcasts
       </button>
+      <button class="nv" class:on={view === "addons"} aria-current={view === "addons" ? "page" : undefined} onclick={() => (ui.homeView = "addons")}>
+        <Puzzle size={17} />Add-ons{#if extensions.activeCount}<em>{extensions.activeCount}</em>{/if}
+      </button>
       <h6>Streams</h6>
       <button class="nv" onclick={() => (ui.dialog = "url")}><Link size={17} />Open URL…</button>
       <button class="nv" onclick={() => (ui.dialog = "capture")}><Webcam size={17} />Capture device…</button>
@@ -311,6 +324,7 @@
     {:else if view === "playlists"}{#await import("./PlaylistsView.svelte") then { default: PlaylistsView }}<PlaylistsView />{/await}
     {:else if view === "network"}{#await import("./NetworkView.svelte") then { default: NetworkView }}<NetworkView />{/await}
     {:else if view === "podcasts"}{#await import("./PodcastsView.svelte") then { default: PodcastsView }}<PodcastsView />{/await}
+    {:else if view === "addons"}{#await import("./AddonsView.svelte") then { default: AddonsView }}<AddonsView />{/await}
     {:else if extensionPage}{#await import("./ExtensionPage.svelte") then { default: ExtensionPage }}{#key pageKey(extensionPage)}<ExtensionPage page={extensionPage} />{/key}{/await}
     {:else if view === "radio"}{#await import("./RadioView.svelte") then { default: RadioView }}<RadioView />{/await}
     {/if}

@@ -1,4 +1,4 @@
-export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | `extension:${string}`;
+export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | "addons" | `extension:${string}`;
 
 /** UI-only state shared between components. */
 export const ui = $state({

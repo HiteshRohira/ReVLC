@@ -19,7 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::history::Place;
 
-use super::{describe, scan, Change, DialogEvent, DialogView, Event, Extension, Host, Level, Modes, NewItem, NewLink, OpenLink, Playing, Position, Queue, Status, Switched};
+use super::catalog::{self, CatalogItem};
+use super::{
+    describe, scan, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Level,
+    Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
+    TorrentManager,
+};
 
 /// How long to wait for a busy extension's menu before showing it as busy.
 const MENU_WAIT: Duration = Duration::from_secs(3);
@@ -132,10 +137,47 @@ pub struct Manager {
     inner: Mutex<Inner>,
 }
 
+/// Maximum `.lua` file size accepted by add-on install commands (2 MiB).
+const MAX_INSTALL_BYTES: usize = 2 << 20;
+
 /// Only a `.lua` file directly in the extensions folder can be named.
 fn checked_name(name: &str) -> Result<&str, String> {
     let plain = Path::new(name).file_name().is_some_and(|n| n == name) && !name.contains(['/', '\\']);
     if plain && name.to_ascii_lowercase().ends_with(".lua") { Ok(name) } else { Err(format!("“{name}” is not an extension file")) }
+}
+
+/// Turns a raw filename or title into a safe `.lua` file name.
+fn safe_lua_filename(raw: &str) -> Option<String> {
+    let stem = raw
+        .trim()
+        .strip_suffix(".lua")
+        .or_else(|| raw.trim().strip_suffix(".LUA"))
+        .unwrap_or(raw.trim());
+    let mut clean = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            clean.push(ch);
+        } else if ch.is_whitespace() && !clean.ends_with('-') {
+            clean.push('-');
+        }
+    }
+    let clean = clean.trim_matches(['.', '-', '_']);
+    if clean.is_empty() {
+        return None;
+    }
+    let candidate = format!("{clean}.lua");
+    checked_name(&candidate).ok().map(str::to_string)
+}
+
+/// Extracts a safe `.lua` file name from a web URL, if its path ends with one.
+fn filename_from_url(url: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next()?;
+    let last = without_query.rsplit('/').next()?;
+    if last.to_ascii_lowercase().ends_with(".lua") {
+        safe_lua_filename(last)
+    } else {
+        None
+    }
 }
 
 impl Manager {
@@ -198,27 +240,175 @@ impl Manager {
         let extensions = inner
             .found
             .values()
-            .map(|d| {
-                let allowed = Self::is_allowed(&inner, d);
-                Info {
-                    name: d.name.clone(),
-                    title: d.title.clone(),
-                    version: d.version.clone(),
-                    author: d.author.clone(),
-                    description: d.description.clone(),
-                    shortdesc: d.shortdesc.clone(),
-                    url: d.url.clone(),
-                    trigger: d.capabilities.trigger,
-                    allowed,
-                    changed: !allowed && inner.saved.allowed.contains_key(&d.name),
-                    active: inner.running.get(&d.name).is_some_and(|e| e.is_alive()),
-                    error: inner.errors.get(&d.name).cloned(),
-                    hash: d.hash.clone(),
-                }
-            })
+            .map(|d| Self::info_for(&inner, d))
             .collect();
         let failed = inner.failed.iter().map(|(file, error)| Failed { file: file.clone(), error: error.clone() }).collect();
         Listing { folder: self.folder.to_string_lossy().into_owned(), extensions, failed }
+    }
+
+    fn info_for(inner: &Inner, d: &super::Descriptor) -> Info {
+        let allowed = Self::is_allowed(inner, d);
+        Info {
+            name: d.name.clone(),
+            title: d.title.clone(),
+            version: d.version.clone(),
+            author: d.author.clone(),
+            description: d.description.clone(),
+            shortdesc: d.shortdesc.clone(),
+            url: d.url.clone(),
+            trigger: d.capabilities.trigger,
+            allowed,
+            changed: !allowed && inner.saved.allowed.contains_key(&d.name),
+            active: inner.running.get(&d.name).is_some_and(|e| e.is_alive()),
+            error: inner.errors.get(&d.name).cloned(),
+            hash: d.hash.clone(),
+        }
+    }
+
+    /// Built-in catalog enriched with live installed/allowed/active status.
+    pub fn catalog(&self) -> Vec<CatalogItem> {
+        let listing = self.list();
+        catalog::catalog_items(&listing)
+    }
+
+    /// Validates `bytes` as a Lua source extension and installs it as `file_name`.
+    pub fn install_bytes(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
+        let file_name = checked_name(file_name)?;
+        if bytes.is_empty() {
+            return Err("the add-on file is empty".into());
+        }
+        if bytes.len() > MAX_INSTALL_BYTES {
+            return Err("the add-on file is too large (2 MB max)".into());
+        }
+        if bytes.first() == Some(&0x1b) {
+            return Err("compiled Lua is not supported; the extension must be a .lua source file".into());
+        }
+
+        std::fs::create_dir_all(&self.folder).map_err(|e| format!("could not create extensions folder: {e}"))?;
+        let tmp_name = format!(".install-{}-{}.lua.tmp", std::process::id(), uuid::Uuid::new_v4());
+        let tmp_path = self.folder.join(tmp_name);
+        std::fs::write(&tmp_path, bytes).map_err(|e| format!("could not write add-on file: {e}"))?;
+        let desc = describe(&tmp_path);
+        let desc = match desc {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("not a valid add-on: {e}"));
+            }
+        };
+
+        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let running = {
+            let mut inner = self.inner();
+            inner.running.remove(file_name)
+        };
+        if let Some(ext) = running {
+            self.end(file_name, ext);
+        }
+
+        let target = self.folder.join(file_name);
+        if let Err(e) = std::fs::rename(&tmp_path, &target) {
+            // Fallback across devices / Windows overwrite edge cases.
+            if let Err(w) = std::fs::write(&target, bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("could not save add-on: {e} / {w}"));
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+
+        let mut descriptor = desc;
+        descriptor.path = target;
+        descriptor.name = file_name.to_string();
+
+        let info = {
+            let mut inner = self.inner();
+            inner.errors.remove(file_name);
+            inner.failed.retain(|(f, _)| f != file_name);
+            inner.found.insert(file_name.to_string(), descriptor.clone());
+            Self::info_for(&inner, &descriptor)
+        };
+        (self.changed)();
+        Ok(info)
+    }
+
+    /// Installs a bundled add-on from the built-in catalog by id or file name.
+    pub fn install_bundled(&self, id: &str) -> Result<Info, String> {
+        let spec = catalog::find_spec(id).ok_or_else(|| format!("unknown add-on “{id}”"))?;
+        let source = catalog::bundled_source(&spec.file)
+            .ok_or_else(|| format!("{} is not bundled in this build yet", spec.title))?;
+        self.install_bytes(&spec.file, source.as_bytes())
+    }
+
+    /// Installs downloaded bytes fetched from `url`, deriving a safe `.lua` filename.
+    pub fn install_url_bytes(&self, url: &str, bytes: &[u8]) -> Result<Info, String> {
+        if bytes.is_empty() {
+            return Err("downloaded file is empty".into());
+        }
+        if bytes.len() > MAX_INSTALL_BYTES {
+            return Err("the add-on file is too large (2 MB max)".into());
+        }
+        if bytes.first() == Some(&0x1b) {
+            return Err("compiled Lua is not supported; the extension must be a .lua source file".into());
+        }
+        let file_name = filename_from_url(url).or_else(|| {
+            // Probe descriptor title in a temp file if the URL didn't end with .lua.
+            let tmp = std::env::temp_dir().join(format!("revlc-probe-{}.lua", uuid::Uuid::new_v4()));
+            std::fs::write(&tmp, bytes).ok()?;
+            let title = describe(&tmp).ok().map(|d| d.title);
+            let _ = std::fs::remove_file(&tmp);
+            title.and_then(|t| safe_lua_filename(&t))
+        }).ok_or_else(|| "could not determine a valid .lua file name for this URL".to_string())?;
+        self.install_bytes(&file_name, bytes)
+    }
+
+    /// Installs a local `.lua` file by copying it into the extensions folder.
+    pub fn install_file(&self, path: &Path) -> Result<Info, String> {
+        if !path.is_file() {
+            return Err("selected path is not a file".into());
+        }
+        let raw_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "invalid file name".to_string())?;
+        if !raw_name.to_ascii_lowercase().ends_with(".lua") {
+            return Err("only .lua extension files can be installed".into());
+        }
+        let file_name = checked_name(raw_name)
+            .map(str::to_string)
+            .or_else(|_| safe_lua_filename(raw_name).ok_or_else(|| format!("“{raw_name}” is not a valid extension file name")))?;
+        let meta = std::fs::metadata(path).map_err(|e| format!("could not read file: {e}"))?;
+        if meta.len() as usize > MAX_INSTALL_BYTES {
+            return Err("the add-on file is too large (2 MB max)".into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("could not read file: {e}"))?;
+        self.install_bytes(&file_name, &bytes)
+    }
+
+    /// Stops, forgets permissions, and deletes an installed extension file.
+    pub fn uninstall(&self, name: &str) -> Result<(), String> {
+        let name = checked_name(name)?;
+        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let stopping = {
+            let mut inner = self.inner();
+            inner.saved.allowed.remove(name);
+            inner.saved.active.retain(|n| n != name);
+            inner.found.remove(name);
+            inner.errors.remove(name);
+            inner.failed.retain(|(f, _)| f != name);
+            self.save(&inner);
+            inner.running.remove(name)
+        };
+        if let Some(ext) = stopping {
+            self.end(name, ext);
+        }
+        let path = self.folder.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not delete {name}: {e}")),
+        }
+        (self.changed)();
+        Ok(())
     }
 
     /// The extension's descriptor, read from its file now.
@@ -640,5 +830,26 @@ impl Host for Relay {
     }
     fn switch_link(&self, extension: &str, link: NewLink, done: Switched) {
         self.host.switch_link(extension, link, done)
+    }
+    fn history(&self) -> Vec<HistoryEntry> {
+        self.host.history()
+    }
+    fn merge_history(&self, entries: Vec<HistoryEntry>) -> Result<usize, String> {
+        self.host.merge_history(entries)
+    }
+    fn playlists(&self) -> Vec<PlaylistEntry> {
+        self.host.playlists()
+    }
+    fn merge_playlists(&self, lists: Vec<PlaylistEntry>) -> Result<usize, String> {
+        self.host.merge_playlists(lists)
+    }
+    fn open_path(&self, path: &str) -> Result<(), String> {
+        self.host.open_path(path)
+    }
+    fn add_library_folder(&self, path: &str) -> Result<(), String> {
+        self.host.add_library_folder(path)
+    }
+    fn torrent_manager(&self) -> Option<Arc<TorrentManager>> {
+        self.host.torrent_manager()
     }
 }

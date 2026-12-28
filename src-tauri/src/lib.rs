@@ -7104,6 +7104,11 @@ pub fn run() {
             extension_host::extension_used,
             extension_host::extensions_log,
             extension_host::extensions_open_folder,
+            extension_host::extensions_catalog,
+            extension_host::extension_install_bundled,
+            extension_host::extension_install_url,
+            extension_host::extension_install_file,
+            extension_host::extension_uninstall,
         ])
         .build(context)
     {

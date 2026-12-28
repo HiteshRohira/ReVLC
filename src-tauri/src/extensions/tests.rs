@@ -14,6 +14,9 @@ pub(super) struct Recorder {
     pub data: Mutex<Option<PathBuf>>,
     pub shown: Mutex<Vec<Change>>,
     pub link: Mutex<Option<OpenLink>>,
+    pub history: Mutex<Vec<HistoryEntry>>,
+    pub playlists: Mutex<Vec<PlaylistEntry>>,
+    pub torrents: Mutex<Option<Arc<TorrentManager>>>,
 }
 
 impl Recorder {
@@ -142,6 +145,61 @@ impl Host for Recorder {
     }
     fn switch_link(&self, _: &str, link: NewLink, done: Switched) {
         done(if link.url.ends_with("dead") { Err("example.org took too long".into()) } else { Ok(true) });
+    }
+    fn history(&self) -> Vec<HistoryEntry> {
+        self.history.lock().unwrap().clone()
+    }
+    fn merge_history(&self, entries: Vec<HistoryEntry>) -> Result<usize, String> {
+        let mut h = self.history.lock().unwrap();
+        let mut merged = 0;
+        for e in entries {
+            if let Some(old) = h.iter_mut().find(|x| x.uri == e.uri) {
+                if e.updated > old.updated {
+                    *old = e;
+                    merged += 1;
+                }
+            } else if !e.uri.is_empty() {
+                h.push(e);
+                merged += 1;
+            }
+        }
+        Ok(merged)
+    }
+    fn playlists(&self) -> Vec<PlaylistEntry> {
+        self.playlists.lock().unwrap().clone()
+    }
+    fn merge_playlists(&self, lists: Vec<PlaylistEntry>) -> Result<usize, String> {
+        let mut p = self.playlists.lock().unwrap();
+        let mut merged = 0;
+        for l in lists {
+            if let Some(old) = p.iter_mut().find(|x| x.id == l.id || x.name.eq_ignore_ascii_case(&l.name)) {
+                if l.updated > old.updated {
+                    *old = l;
+                    merged += 1;
+                }
+            } else if !l.name.is_empty() {
+                p.push(l);
+                merged += 1;
+            }
+        }
+        Ok(merged)
+    }
+    fn open_path(&self, path: &str) -> Result<(), String> {
+        if !Path::new(path).exists() {
+            return Err("missing path".into());
+        }
+        self.note(format!("open_path {path}"));
+        Ok(())
+    }
+    fn add_library_folder(&self, path: &str) -> Result<(), String> {
+        if !Path::new(path).is_dir() {
+            return Err("not a directory".into());
+        }
+        self.note(format!("add_library_folder {path}"));
+        Ok(())
+    }
+    fn torrent_manager(&self) -> Option<Arc<TorrentManager>> {
+        self.torrents.lock().unwrap().clone()
     }
 }
 
@@ -1337,5 +1395,218 @@ fn a_script_goes_on_while_it_waits_and_keeps_its_settings() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.join("data/t.json")).unwrap().permissions().mode() & 0o777, 0o600);
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn revlc_v2_env_json_sync_paths_and_torrents() {
+    let dir = folder("revlc-v2");
+    let lib_dir = dir.join("media");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let sample_file = lib_dir.join("clip.mp4");
+    std::fs::write(&sample_file, b"demo").unwrap();
+
+    let host = Arc::new(Recorder::default());
+    *host.data.lock().unwrap() = Some(dir.join("data"));
+    *host.torrents.lock().unwrap() = Some(Arc::new(TorrentManager::new(dir.join("torrents"))));
+    host.history.lock().unwrap().push(HistoryEntry {
+        uri: "https://example.org/a.mp4".into(),
+        title: "Alpha".into(),
+        position: 42.5,
+        length: 120.0,
+        updated: 1000,
+        finished: false,
+    });
+    host.playlists.lock().unwrap().push(PlaylistEntry {
+        id: "pl-1".into(),
+        name: "Favorites".into(),
+        updated: 1000,
+        items: vec![PlaylistItem { uri: "https://example.org/a.mp4".into(), title: "Alpha".into() }],
+    });
+
+    let lua_src = format!(
+        r#"
+        function descriptor() return {{ title = "V2 Test" }} end
+        function activate()
+          assert(revlc.version == 2, "expected version 2")
+          assert(revlc.platform == "macos" or revlc.platform == "windows" or revlc.platform == "linux")
+          assert(type(revlc.pid()) == "number" and revlc.pid() > 0)
+
+          local enc, eerr = revlc.json_encode({{ hello = "world", nums = {{ 1, 2, 3 }}, flag = true }})
+          assert(enc ~= nil and eerr == nil)
+          local dec, derr = revlc.json_decode(enc)
+          assert(derr == nil and dec.hello == "world" and dec.nums[2] == 2 and dec.flag == true)
+          local bad_enc, bad_eerr = revlc.json_encode(function() end)
+          assert(bad_enc == nil and bad_eerr ~= nil)
+          local bad_dec, bad_derr = revlc.json_decode("{{broken")
+          assert(bad_dec == nil and bad_derr ~= nil)
+
+          local hist = revlc.history()
+          assert(#hist == 1 and hist[1].uri == "https://example.org/a.mp4" and hist[1].position == 42.5)
+          local merged_h, mh_err = revlc.merge_history({{
+            {{ uri = "https://example.org/a.mp4", title = "Alpha", position = 90.0, length = 120.0, updated = 2000, finished = false }},
+            {{ uri = "https://example.org/b.mp4", title = "Beta", position = 0, length = 60.0, updated = 2001, finished = true }},
+          }})
+          assert(mh_err == nil and merged_h == 2)
+          assert(#revlc.history() == 2)
+
+          local pls = revlc.playlists()
+          assert(#pls == 1 and pls[1].name == "Favorites" and #pls[1].items == 1)
+          local merged_p, mp_err = revlc.merge_playlists({{
+            {{ id = "pl-1", name = "Favorites", updated = 2500, items = {{ {{ uri = "https://example.org/b.mp4", title = "Beta" }} }} }},
+            {{ id = "pl-2", name = "Queue", updated = 2600, items = {{}} }},
+          }})
+          assert(mp_err == nil and merged_p == 2)
+          assert(#revlc.playlists() == 2)
+
+          local ok1, err1 = revlc.open_path({file_lit:?})
+          assert(ok1 == true and err1 == nil)
+          local ok2, err2 = revlc.open_path("/definitely/does/not/exist-revlc-test")
+          assert(ok2 == nil and err2 ~= nil)
+
+          local ok3, err3 = revlc.add_library_folder({dir_lit:?})
+          assert(ok3 == true and err3 == nil)
+          local ok4, err4 = revlc.add_library_folder({file_lit:?})
+          assert(ok4 == nil and err4 ~= nil)
+
+          -- Lazy torrent manager: list/get work without starting a session.
+          assert(#revlc.torrent.list() == 0)
+          assert(revlc.torrent.get(0) == nil)
+          vlc.msg.info("v2-ok")
+        end
+        function deactivate() end
+        "#,
+        file_lit = sample_file.to_string_lossy(),
+        dir_lit = lib_dir.to_string_lossy(),
+    );
+
+    let path = script(&dir, "v2.lua", &lua_src);
+    let desc = describe(&path).unwrap();
+    let ext = Extension::activate(&desc, host.clone()).unwrap();
+    ext.deactivate();
+
+    let calls = host.calls();
+    assert!(calls.iter().any(|c| c == "log Info v2-ok"), "calls: {calls:?}");
+    assert!(calls.iter().any(|c| c.starts_with("open_path ")));
+    assert!(calls.iter().any(|c| c.starts_with("add_library_folder ")));
+    assert_eq!(host.history.lock().unwrap().len(), 2);
+    assert_eq!(host.playlists.lock().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn revlc_ipc_connect_over_unix_socket() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = folder("revlc-ipc");
+    let sock_path = dir.join("test.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hello");
+            stream.write_all(b"world!").unwrap();
+            stream.flush().unwrap();
+            // Hold open briefly so client timeout check sees timeout before close.
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+
+    let lua_src = format!(
+        r#"
+        function descriptor() return {{ title = "IPC Test" }} end
+        function activate()
+          local conn, err = revlc.ipc_connect({sock:?})
+          assert(conn ~= nil and err == nil, tostring(err))
+          local wok, werr = conn:write("hello")
+          assert(wok == true and werr == nil, tostring(werr))
+          local part, rerr = conn:read_exact(6, 1000)
+          assert(part == "world!" and rerr == nil, tostring(rerr))
+          local timed, terr = conn:read(8, 60)
+          assert(timed == nil and terr == "timeout", "expected timeout, got " .. tostring(terr))
+          conn:close()
+          conn:close()
+          local after, aerr = conn:write("x")
+          assert(after == nil and aerr == "closed")
+          vlc.msg.info("ipc-ok")
+        end
+        function deactivate() end
+        "#,
+        sock = sock_path.to_string_lossy(),
+    );
+
+    let host = Arc::new(Recorder::default());
+    let path = script(&dir, "ipc.lua", &lua_src);
+    let desc = describe(&path).unwrap();
+    let ext = Extension::activate(&desc, host.clone()).unwrap();
+    ext.deactivate();
+    let _ = server.join();
+    assert!(host.calls().iter().any(|c| c == "log Info ipc-ok"), "calls: {:?}", host.calls());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn manager_catalog_install_and_uninstall_lifecycle() {
+    let dir = folder("catalog-lifecycle");
+    let ext_dir = dir.join("extensions");
+    let state_file = dir.join("extensions.json");
+    let host = Arc::new(Recorder::default());
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = changes.clone();
+    let manager = Manager::new(ext_dir.clone(), state_file, host, move || {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    // Built-in catalog contains all 4 official add-ons.
+    let catalog = manager.catalog();
+    assert_eq!(catalog.len(), 4);
+    for id in ["trakt-sync", "cross-device-sync", "discord-rpc", "torrent-downloader"] {
+        assert!(catalog.iter().any(|item| item.id == id), "missing {id}");
+    }
+
+    // Rejects bytecode and broken Lua.
+    assert!(manager.install_bytes("bad.lua", b"\x1bLuaQ").is_err());
+    assert!(manager.install_bytes("broken.lua", b"function descriptor( end").is_err());
+    assert!(manager.install_bytes("../escape.lua", b"function descriptor() return { title = 'x' } end").is_err());
+
+    // Install from local file.
+    let src_file = dir.join("custom_addon.lua");
+    let valid_lua = r#"
+      function descriptor() return { title = "Custom Add-on", version = "1.2.0", author = "Tester" } end
+      function activate() end
+      function deactivate() end
+    "#;
+    std::fs::write(&src_file, valid_lua).unwrap();
+    let info = manager.install_file(&src_file).unwrap();
+    assert_eq!(info.name, "custom_addon.lua");
+    assert_eq!(info.title, "Custom Add-on");
+    assert!(!info.allowed);
+    assert!(!info.active);
+    assert!(ext_dir.join("custom_addon.lua").exists());
+
+    // Install via URL bytes (deriving filename from URL path).
+    let info_url = manager
+        .install_url_bytes("https://example.org/addons/trakt-sync.lua?v=1", valid_lua.as_bytes())
+        .unwrap();
+    assert_eq!(info_url.name, "trakt-sync.lua");
+    let catalog_after = manager.catalog();
+    let trakt = catalog_after.iter().find(|c| c.id == "trakt-sync").unwrap();
+    assert!(trakt.installed);
+    assert!(!trakt.allowed);
+
+    // Allow, activate, then uninstall cleanly removes permissions and file.
+    manager.allow("custom_addon.lua", true, Some(&info.hash)).unwrap();
+    manager.set_active("custom_addon.lua", true).unwrap();
+    assert!(manager.list().extensions.iter().any(|e| e.name == "custom_addon.lua" && e.active));
+
+    manager.uninstall("custom_addon.lua").unwrap();
+    assert!(!ext_dir.join("custom_addon.lua").exists());
+    assert!(!manager.list().extensions.iter().any(|e| e.name == "custom_addon.lua"));
+    assert!(changes.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+
     let _ = std::fs::remove_dir_all(dir);
 }

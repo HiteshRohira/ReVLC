@@ -376,6 +376,133 @@ impl History {
             })
             .collect()
     }
+
+    /// Raw history entries, most recent first.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Merges remote history entries (last-write-wins by `updated`).
+    /// Returns how many entries were updated or inserted.
+    pub fn merge_entries(&mut self, incoming: &[MergeEntry]) -> usize {
+        let max_updated = now().saturating_add(86_400);
+        let mut merged = 0usize;
+
+        for remote in incoming {
+            if remote.uri.is_empty() || remote.updated > max_updated {
+                continue;
+            }
+            let pos_ms = if remote.position.is_finite() {
+                (remote.position * 1000.0).round().max(0.0) as i64
+            } else {
+                0
+            };
+            let len_ms = if remote.length.is_finite() {
+                (remote.length * 1000.0).round().max(0.0) as i64
+            } else {
+                0
+            };
+
+            let matched_idx = self
+                .entries
+                .iter()
+                .position(|e| e.uri == remote.uri)
+                .or_else(|| {
+                    if remote.uri.contains("://") {
+                        return None;
+                    }
+                    let base = file_basename(&remote.uri)?;
+                    let mut found = None;
+                    for (idx, existing) in self.entries.iter().enumerate() {
+                        if existing.uri.contains("://") {
+                            continue;
+                        }
+                        if file_basename(&existing.uri).is_some_and(|b| same_basename(b, base)) {
+                            if found.is_some() {
+                                // Ambiguous basename match: skip.
+                                return None;
+                            }
+                            found = Some(idx);
+                        }
+                    }
+                    found
+                });
+
+            if let Some(idx) = matched_idx {
+                let existing = &mut self.entries[idx];
+                if remote.updated > existing.updated {
+                    existing.finished = remote.finished;
+                    existing.position = if remote.finished { 0 } else { pos_ms };
+                    if len_ms > 0 {
+                        existing.length = len_ms;
+                    }
+                    existing.updated = remote.updated;
+                    if existing.title.is_empty() && !remote.title.is_empty() {
+                        existing.title = remote.title.clone();
+                    }
+                    merged += 1;
+                }
+            } else if is_syncable_stream(&remote.uri) || (!remote.uri.contains("://") && Path::new(&remote.uri).exists()) {
+                let title = if remote.title.is_empty() {
+                    file_basename(&remote.uri).unwrap_or(&remote.uri).to_string()
+                } else {
+                    remote.title.clone()
+                };
+                self.entries.push(Entry {
+                    uri: remote.uri.clone(),
+                    title,
+                    position: if remote.finished { 0 } else { pos_ms },
+                    length: len_ms,
+                    updated: remote.updated,
+                    finished: remote.finished,
+                    audio: None,
+                    subtitle: None,
+                    subtitle_files: Vec::new(),
+                });
+                merged += 1;
+            }
+        }
+
+        if merged > 0 {
+            self.entries.sort_by_key(|e| std::cmp::Reverse(e.updated));
+            for old in self.entries.drain(MAX_ENTRIES.min(self.entries.len())..) {
+                let _ = std::fs::remove_file(self.thumbs.join(thumb_name(&old.uri)));
+            }
+            self.dirty = true;
+        }
+        merged
+    }
+}
+
+/// One remote history entry to merge into [`History`], with times in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeEntry {
+    pub uri: String,
+    pub title: String,
+    pub position: f64,
+    pub length: f64,
+    pub updated: u64,
+    pub finished: bool,
+}
+
+fn file_basename(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).find(|part| !part.is_empty())
+}
+
+fn same_basename(a: &str, b: &str) -> bool {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn is_syncable_stream(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
 }
 
 pub fn library_thumb_path_in(thumbs: &Path, uri: &str) -> PathBuf {
@@ -549,5 +676,44 @@ mod tests {
         h.touch("b", "B");
         h.touch("a", "A");
         assert_eq!(h.entries.iter().map(|e| e.uri.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn merge_entries_matches_exact_unique_basename_and_streams() {
+        let dir = std::env::temp_dir().join(format!("revlc-history-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_file = dir.join("Movie.mkv");
+        std::fs::write(&existing_file, b"ok").unwrap();
+
+        let mut h = History::load(dir.join("data"), dir.join("cache"));
+        h.touch("/local/Series/Episode01.mkv", "Episode 1");
+        h.update("/local/Series/Episode01.mkv", 10_000, 1_800_000);
+        // Set deterministic old timestamp on local entry.
+        h.entries[0].updated = 1_000;
+
+        let future = now() + 200_000;
+        let merged = h.merge_entries(&[
+            // Ignored: empty uri and far-future timestamp.
+            MergeEntry { uri: "".into(), title: "Empty".into(), position: 10.0, length: 100.0, updated: 2_000, finished: false },
+            MergeEntry { uri: "https://example.org/future.mp4".into(), title: "Future".into(), position: 10.0, length: 100.0, updated: future, finished: false },
+            // Basename match from another OS path, newer updated wins.
+            MergeEntry { uri: r"C:\Shows\Episode01.mkv".into(), title: "Ep 1".into(), position: 300.0, length: 1800.0, updated: 2_000, finished: false },
+            // New stream inserted.
+            MergeEntry { uri: "https://example.org/stream.m3u8".into(), title: "Stream".into(), position: 50.0, length: 500.0, updated: 3_000, finished: false },
+            // Existing local file on disk inserted.
+            MergeEntry { uri: existing_file.to_string_lossy().into_owned(), title: "Movie".into(), position: 0.0, length: 7200.0, updated: 4_000, finished: true },
+            // Non-existent local file not inserted.
+            MergeEntry { uri: "/nonexistent/other.mkv".into(), title: "Gone".into(), position: 5.0, length: 60.0, updated: 5_000, finished: false },
+        ]);
+        assert_eq!(merged, 3);
+        assert_eq!(h.entries.len(), 3);
+        assert_eq!(h.entries[0].uri, existing_file.to_string_lossy());
+        assert!(h.entries[0].finished);
+        assert_eq!(h.entries[1].uri, "https://example.org/stream.m3u8");
+        assert_eq!(h.entries[2].uri, "/local/Series/Episode01.mkv");
+        assert_eq!(h.entries[2].position, 300_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

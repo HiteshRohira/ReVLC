@@ -29,6 +29,26 @@ export interface Listing {
   failed: { file: string; error: string }[];
 }
 
+/** Mirrors `CatalogItem` in src-tauri/src/extensions/catalog.rs. */
+export interface CatalogItem {
+  id: string;
+  file: string;
+  title: string;
+  version: string;
+  author: string;
+  category: string;
+  icon: string;
+  description: string;
+  url: string | null;
+  installed: boolean;
+  active: boolean;
+  allowed: boolean;
+  available: boolean;
+  updateAvailable: boolean;
+  installedVersion: string | null;
+  hash: string | null;
+}
+
 /** One allowed extension in the Extensions panel. */
 export interface MenuGroup {
   name: string;
@@ -84,6 +104,8 @@ const key = (d: { extension: string; dialog: { id: number } }) => `${d.extension
 class Extensions {
   /** This window's extension dialogs, by extension and id. */
   dialogs = $state<Record<string, ShownDialog>>({});
+  /** Number of currently active add-ons, shown as a badge in the sidebar. */
+  activeCount = $state(0);
   #started = false;
 
   /** Starts showing this window's extension dialogs. */
@@ -117,7 +139,12 @@ class Extensions {
     return invoke("extension_dialog_event", { extension: d.extension, dialog: d.dialog.id, input: { kind: "closed" } });
   }
 
-  list = () => invoke<Listing>("extensions_list");
+  list = async () => {
+    const listing = await invoke<Listing>("extensions_list");
+    this.activeCount = listing.extensions.filter((x) => x.active).length;
+    return listing;
+  };
+  catalog = () => invoke<CatalogItem[]>("extensions_catalog");
   menus = () => invoke<MenuGroup[]>("extensions_menus");
   log = () => invoke<LogLine[]>("extensions_log");
   /** Allows the extension as listed (`hash`), or takes that back. */
@@ -126,10 +153,23 @@ class Extensions {
   trigger = (name: string) => invoke("extension_trigger", { name });
   menuItem = (name: string, id: number) => invoke("extension_menu_item", { name, id });
   openFolder = () => invoke("extensions_open_folder");
+  installBundled = (id: string) => invoke<ExtensionInfo>("extension_install_bundled", { id });
+  installUrl = (url: string) => invoke<ExtensionInfo>("extension_install_url", { url });
+  installFile = (path: string) => invoke<ExtensionInfo>("extension_install_file", { path });
+  uninstall = (name: string) => invoke("extension_uninstall", { name });
+  refreshActiveCount = () => {
+    this.list().catch(() => {});
+  };
   /** Settings, on its Extensions tab. */
   manage = () => {
     ui.settingsTab = "extensions";
     ui.settingsOpen = true;
+  };
+  /** Opens the Add-ons sidebar page. */
+  openAddons = () => {
+    ui.settingsOpen = false;
+    ui.dialog = null;
+    ui.homeView = "addons";
   };
   /** Calls `changed` whenever extensions are turned on or off, or allowed. */
   onChanged = (changed: () => void) => listen("extensions://changed", changed);

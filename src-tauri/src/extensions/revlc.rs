@@ -18,12 +18,12 @@ use serde_json::Value as Json;
 
 use super::api::Context;
 use super::ui::{Text, plain, to_lua};
-use super::{Answer, Command, NewLink, Waiting};
+use super::{Answer, Command, HistoryEntry, NewLink, PlaylistEntry, PlaylistItem, Waiting};
 use crate::history::Place;
 use crate::{store, web};
 
 /// Goes up when something is added a script may want to ask for.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 /// The most a web request brings in.
 const MAX_ANSWER: usize = 32 << 20;
 /// The keys in page, view and panel tables that hold their ids.
@@ -58,11 +58,44 @@ fn object(lua: &Lua, id: u64, methods: &Table) -> mlua::Result<Table> {
 pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
     let revlc = lua.create_table()?;
     revlc.set("version", VERSION)?;
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+    revlc.set("platform", platform)?;
+    revlc.set("pid", lua.create_function(|_, ()| Ok(std::process::id() as f64))?)?;
+    revlc.set("json_encode", lua.create_function(|lua, value: Value| {
+        match plain(lua, value).and_then(|json| serde_json::to_string(&json).map_err(|e| err(e.to_string()))) {
+            Ok(text) => Ok((Value::String(lua.create_string(text)?), Value::Nil)),
+            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+        }
+    })?)?;
+    revlc.set("json_decode", lua.create_function(|lua, text: String| {
+        match serde_json::from_str::<Json>(&text) {
+            Ok(json) => match to_lua(lua, &json) {
+                Ok(val) => Ok((val, Value::Nil)),
+                Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+            },
+            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+        }
+    })?)?;
+    revlc.set("ipc_connect", lua.create_function(|lua, path: String| {
+        match super::ipc::IpcConn::connect(&path) {
+            Ok(conn) => Ok((Value::UserData(lua.create_userdata(conn)?), Value::Nil)),
+            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e)?))),
+        }
+    })?)?;
     pages(lua, cx, &revlc)?;
     panels(lua, cx, &revlc)?;
     waiting(lua, cx, &revlc)?;
     saved(lua, cx, &revlc)?;
     links(lua, cx, &revlc)?;
+    sync_primitives(lua, cx, &revlc)?;
+    dialogs_and_paths(lua, cx, &revlc)?;
+    torrents(lua, cx, &revlc)?;
     let h = cx.host.clone();
     revlc.set("notify", lua.create_function(move |lua, (text, kind): (Value, Option<String>)| {
         let text = lua.coerce_string(text)?.map(|s| s.to_string_lossy()).unwrap_or_default();
@@ -301,4 +334,275 @@ fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
         }));
         Ok(())
     })?)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawHistoryEntry {
+    uri: Text,
+    title: Text,
+    position: f64,
+    length: f64,
+    updated: f64,
+    finished: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawPlaylistItem {
+    uri: Text,
+    title: Text,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawPlaylist {
+    id: Text,
+    name: Text,
+    updated: f64,
+    items: Vec<RawPlaylistItem>,
+}
+
+fn sync_primitives(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+    let h = cx.host.clone();
+    revlc.set("history", lua.create_function(move |lua, ()| {
+        let list = h.history();
+        let out = lua.create_table_with_capacity(list.len(), 0)?;
+        for (i, entry) in list.into_iter().enumerate() {
+            let t = lua.create_table_with_capacity(0, 6)?;
+            t.set("uri", entry.uri)?;
+            t.set("title", entry.title)?;
+            t.set("position", entry.position)?;
+            t.set("length", entry.length)?;
+            t.set("updated", entry.updated as f64)?;
+            t.set("finished", entry.finished)?;
+            out.raw_set(i + 1, t)?;
+        }
+        Ok(out)
+    })?)?;
+
+    let h = cx.host.clone();
+    revlc.set("merge_history", lua.create_function(move |lua, entries: Value| {
+        let raw: Vec<RawHistoryEntry> = match plain(lua, entries)? {
+            Json::Object(none) if none.is_empty() => Vec::new(),
+            val => serde_json::from_value(val).map_err(|e| err(format!("revlc.merge_history: {e}")))?,
+        };
+        let mapped = raw
+            .into_iter()
+            .map(|r| HistoryEntry {
+                uri: r.uri.0,
+                title: r.title.0,
+                position: r.position,
+                length: r.length,
+                updated: if r.updated.is_finite() && r.updated >= 0.0 { r.updated as u64 } else { 0 },
+                finished: r.finished,
+            })
+            .collect();
+        match h.merge_history(mapped) {
+            Ok(count) => Ok((Value::Number(count as f64), Value::Nil)),
+            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e)?))),
+        }
+    })?)?;
+
+    let h = cx.host.clone();
+    revlc.set("playlists", lua.create_function(move |lua, ()| {
+        let lists = h.playlists();
+        let out = lua.create_table_with_capacity(lists.len(), 0)?;
+        for (i, list) in lists.into_iter().enumerate() {
+            let t = lua.create_table_with_capacity(0, 4)?;
+            t.set("id", list.id)?;
+            t.set("name", list.name)?;
+            t.set("updated", list.updated as f64)?;
+            let items = lua.create_table_with_capacity(list.items.len(), 0)?;
+            for (j, item) in list.items.into_iter().enumerate() {
+                let it = lua.create_table_with_capacity(0, 2)?;
+                it.set("uri", item.uri)?;
+                it.set("title", item.title)?;
+                items.raw_set(j + 1, it)?;
+            }
+            t.set("items", items)?;
+            out.raw_set(i + 1, t)?;
+        }
+        Ok(out)
+    })?)?;
+
+    let h = cx.host.clone();
+    revlc.set("merge_playlists", lua.create_function(move |lua, lists: Value| {
+        let raw: Vec<RawPlaylist> = match plain(lua, lists)? {
+            Json::Object(none) if none.is_empty() => Vec::new(),
+            val => serde_json::from_value(val).map_err(|e| err(format!("revlc.merge_playlists: {e}")))?,
+        };
+        let mapped = raw
+            .into_iter()
+            .map(|r| PlaylistEntry {
+                id: r.id.0,
+                name: r.name.0,
+                updated: if r.updated.is_finite() && r.updated >= 0.0 { r.updated as u64 } else { 0 },
+                items: r.items.into_iter().map(|it| PlaylistItem { uri: it.uri.0, title: it.title.0 }).collect(),
+            })
+            .collect();
+        match h.merge_playlists(mapped) {
+            Ok(count) => Ok((Value::Number(count as f64), Value::Nil)),
+            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e)?))),
+        }
+    })?)
+}
+
+fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+    let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
+    revlc.set("pick_folder", lua.create_function(move |lua, (title, callback): (Option<String>, Function)| {
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        let title = title.unwrap_or_default();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if !title.is_empty() {
+                dialog = dialog.set_title(&title);
+            }
+            let picked = dialog.pick_folder().map(|p| p.to_string_lossy().into_owned());
+            answer(Answer::Json(picked.map_or(Json::Null, Json::String)));
+        });
+        Ok(())
+    })?)?;
+
+    let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
+    revlc.set("pick_file", lua.create_function(move |lua, (opts, callback): (Value, Function)| {
+        let (title, extensions) = match opts {
+            Value::Nil => (String::new(), Vec::new()),
+            Value::String(s) => (s.to_string_lossy(), Vec::new()),
+            Value::Table(t) => {
+                let title = t.get::<Option<String>>("title")?.unwrap_or_default();
+                let mut exts = Vec::new();
+                if let Some(list) = t.get::<Option<Table>>("extensions")? {
+                    for ext in list.sequence_values::<String>() {
+                        let e = ext?;
+                        let clean = e.trim().trim_start_matches('.').to_string();
+                        if !clean.is_empty() {
+                            exts.push(clean);
+                        }
+                    }
+                }
+                (title, exts)
+            }
+            _ => return Err(err("revlc.pick_file: expected a title or options table")),
+        };
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if !title.is_empty() {
+                dialog = dialog.set_title(&title);
+            }
+            if !extensions.is_empty() {
+                let refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                dialog = dialog.add_filter("Files", &refs);
+            }
+            let picked = dialog.pick_file().map(|p| p.to_string_lossy().into_owned());
+            answer(Answer::Json(picked.map_or(Json::Null, Json::String)));
+        });
+        Ok(())
+    })?)?;
+
+    let h = cx.host.clone();
+    revlc.set("open_path", lua.create_function(move |lua, path: String| outcome(lua, h.open_path(&path)))?)?;
+
+    let h = cx.host.clone();
+    revlc.set("add_library_folder", lua.create_function(move |lua, path: String| outcome(lua, h.add_library_folder(&path)))?)
+}
+
+fn torrent_id_arg(lua: &Lua, val: Value) -> mlua::Result<String> {
+    match val {
+        Value::Integer(n) if n >= 0 => Ok(n.to_string()),
+        Value::Number(n) if n.is_finite() && n >= 0.0 => Ok((n as u64).to_string()),
+        Value::String(s) => Ok(s.to_string_lossy()),
+        other => lua
+            .coerce_string(other)?
+            .map(|s| s.to_string_lossy())
+            .ok_or_else(|| err("revlc.torrent: expected a torrent id or info hash")),
+    }
+}
+
+fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+    let table = lua.create_table()?;
+
+    let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+    table.set("add", lua.create_function(move |lua, (opts, callback): (Table, Function)| {
+        let source: String = opts.get("source").map_err(|_| err("revlc.torrent.add: source is required"))?;
+        let folder: String = opts.get("folder").map_err(|_| err("revlc.torrent.add: folder is required"))?;
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        let Some(manager) = h.torrent_manager() else {
+            answer(Answer::Failed("torrent engine is not available".into()));
+            return Ok(());
+        };
+        tauri::async_runtime::spawn(async move {
+            match manager.add(source, folder).await {
+                Ok(info) => match serde_json::to_value(info) {
+                    Ok(v) => answer(Answer::Json(v)),
+                    Err(e) => answer(Answer::Failed(e.to_string().as_str().into())),
+                },
+                Err(e) => answer(Answer::Failed(e.as_str().into())),
+            }
+        });
+        Ok(())
+    })?)?;
+
+    let h = cx.host.clone();
+    table.set("list", lua.create_function(move |lua, ()| {
+        let list = h.torrent_manager().map(|m| m.list()).unwrap_or_default();
+        let val = serde_json::to_value(list).map_err(|e| err(e.to_string()))?;
+        to_lua(lua, &val)
+    })?)?;
+
+    let h = cx.host.clone();
+    table.set("get", lua.create_function(move |lua, id: Value| {
+        let id = torrent_id_arg(lua, id)?;
+        let Some(info) = h.torrent_manager().and_then(|m| m.get(&id)) else {
+            return Ok(Value::Nil);
+        };
+        let val = serde_json::to_value(info).map_err(|e| err(e.to_string()))?;
+        to_lua(lua, &val)
+    })?)?;
+
+    for (name, is_pause) in [("pause", true), ("resume", false)] {
+        let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+        table.set(name, lua.create_function(move |lua, (id, callback): (Value, Function)| {
+            let id = torrent_id_arg(lua, id)?;
+            let answer = wait_for(lua, &waiting, &commands, callback)?;
+            let Some(manager) = h.torrent_manager() else {
+                answer(Answer::Failed("torrent engine is not available".into()));
+                return Ok(());
+            };
+            tauri::async_runtime::spawn(async move {
+                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id).await };
+                match res {
+                    Ok(()) => answer(Answer::Json(Json::Bool(true))),
+                    Err(e) => answer(Answer::Failed(e.as_str().into())),
+                }
+            });
+            Ok(())
+        })?)?;
+    }
+
+    let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+    table.set("remove", lua.create_function(move |lua, (id, delete_or_done, maybe_done): (Value, Value, Option<Function>)| {
+        let id = torrent_id_arg(lua, id)?;
+        let (delete_files, callback) = match (delete_or_done, maybe_done) {
+            (Value::Function(cb), None) => (false, cb),
+            (Value::Boolean(del), Some(cb)) => (del, cb),
+            (Value::Nil, Some(cb)) => (false, cb),
+            _ => return Err(err("revlc.torrent.remove: expected (id, delete_files, done)")),
+        };
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        let Some(manager) = h.torrent_manager() else {
+            answer(Answer::Failed("torrent engine is not available".into()));
+            return Ok(());
+        };
+        tauri::async_runtime::spawn(async move {
+            match manager.remove(&id, delete_files).await {
+                Ok(()) => answer(Answer::Json(Json::Bool(true))),
+                Err(e) => answer(Answer::Failed(e.as_str().into())),
+            }
+        });
+        Ok(())
+    })?)?;
+
+    revlc.set("torrent", table)
 }

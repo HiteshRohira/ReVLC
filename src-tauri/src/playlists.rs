@@ -161,6 +161,57 @@ impl Playlists {
         let list = self.lists.iter().find(|l| l.id == id).ok_or("That playlist no longer exists")?;
         Ok(list.items.iter().cloned().map(Item::from).collect())
     }
+
+    /// Merges remote saved playlists by `id` (or case-insensitive `name`),
+    /// last-write-wins by `updated`. Saves if any changed and returns the count.
+    pub fn merge_lists(&mut self, incoming: &[Saved]) -> Result<usize, String> {
+        let mut next = self.lists.clone();
+        let mut merged = 0usize;
+        for remote in incoming {
+            let name = remote.name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.is_empty() || name.chars().count() > MAX_NAME {
+                continue;
+            }
+            let matched_idx = next
+                .iter()
+                .position(|l| !remote.id.is_empty() && l.id == remote.id)
+                .or_else(|| next.iter().position(|l| l.name.to_lowercase() == name.to_lowercase()));
+
+            if let Some(idx) = matched_idx {
+                if remote.updated > next[idx].updated {
+                    let name_taken_by_other = next
+                        .iter()
+                        .enumerate()
+                        .any(|(i, l)| i != idx && l.name.to_lowercase() == name.to_lowercase());
+                    if !name_taken_by_other {
+                        next[idx].name = name;
+                    }
+                    next[idx].items = remote.items.clone();
+                    next[idx].updated = remote.updated;
+                    merged += 1;
+                }
+            } else {
+                let id = if remote.id.is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    remote.id.clone()
+                };
+                next.push(Saved {
+                    id,
+                    name,
+                    items: remote.items.clone(),
+                    updated: remote.updated,
+                });
+                merged += 1;
+            }
+        }
+        if merged > 0 {
+            next.sort_by_key(|l| std::cmp::Reverse(l.updated));
+            crate::store::write_json(&self.file, &next, false)?;
+            self.lists = next;
+        }
+        Ok(merged)
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +295,41 @@ mod tests {
         let id = lists.create("Mix", vec![item("/a.mp3")]).unwrap();
         lists.delete(&id).unwrap();
         assert!(Playlists::load(&dir).lists.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_lists_updates_newer_and_inserts_new() {
+        let dir = dir("merge");
+        let mut lists = Playlists::load(&dir);
+        let id = lists.create("Road Trip", vec![item("/a.mp3")]).unwrap();
+        lists.lists[0].updated = 1_000;
+
+        let merged = lists
+            .merge_lists(&[
+                // Older update ignored.
+                Saved { id: id.clone(), name: "Road Trip".into(), updated: 500, items: vec![] },
+                // Case-insensitive name match with newer updated wins.
+                Saved {
+                    id: "other-id".into(),
+                    name: "road trip".into(),
+                    updated: 2_000,
+                    items: vec![Entry { uri: "/b.mp3".into(), title: "B".into(), options: vec![] }],
+                },
+                // Brand new playlist inserted.
+                Saved {
+                    id: "remote-2".into(),
+                    name: "Workout".into(),
+                    updated: 3_000,
+                    items: vec![Entry { uri: "/c.mp3".into(), title: "C".into(), options: vec![] }],
+                },
+            ])
+            .unwrap();
+        assert_eq!(merged, 2);
+        assert_eq!(lists.lists.len(), 2);
+        assert_eq!(lists.lists[0].name, "Workout");
+        assert_eq!(lists.lists[1].items.len(), 1);
+        assert_eq!(lists.lists[1].items[0].uri, "/b.mp3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

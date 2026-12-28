@@ -7,11 +7,14 @@
 //! remembers which ones the user allowed, and starts and stops them.
 
 mod api;
+pub mod catalog;
 mod dialog;
+mod ipc;
 mod manager;
 mod revlc;
 mod stream;
 mod strings;
+pub mod torrent;
 mod ui;
 
 use std::cell::RefCell;
@@ -30,8 +33,10 @@ use sha2::{Digest, Sha256};
 
 use crate::history::Place;
 
+pub use catalog::CatalogItem;
 pub use dialog::{DialogView, WidgetValue};
-pub use manager::{Listing, LogLine, Manager, MenuGroup};
+pub use manager::{Info, Listing, LogLine, Manager, MenuGroup};
+pub use torrent::TorrentManager;
 pub use ui::{Change, Event, View};
 
 /// How often a running script is checked against its limits, in Lua instructions.
@@ -194,6 +199,36 @@ pub struct OpenLink {
     pub failed: bool,
 }
 
+/// A live history entry exposed to extensions (`revlc.history` / `revlc.merge_history`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HistoryEntry {
+    pub uri: String,
+    pub title: String,
+    /// In seconds.
+    pub position: f64,
+    /// In seconds.
+    pub length: f64,
+    /// Unix seconds.
+    pub updated: u64,
+    pub finished: bool,
+}
+
+/// One item in a saved playlist exposed to extensions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaylistItem {
+    pub uri: String,
+    pub title: String,
+}
+
+/// A saved playlist exposed to extensions (`revlc.playlists` / `revlc.merge_playlists`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaylistEntry {
+    pub id: String,
+    pub name: String,
+    pub updated: u64,
+    pub items: Vec<PlaylistItem>,
+}
+
 /// Called with whether the link took over, or why it doesn't play.
 pub type Switched = Box<dyn FnOnce(Result<bool, String>) + Send>;
 
@@ -253,6 +288,34 @@ pub trait Host: Send + Sync + 'static {
     /// Plays a link in the place of the extension's one that's open, and
     /// from where it was, once the new one's server has answered.
     fn switch_link(&self, extension: &str, link: NewLink, done: Switched);
+    /// Live history entries, most recent first.
+    fn history(&self) -> Vec<HistoryEntry> {
+        Vec::new()
+    }
+    /// Merges remote history entries into the live history. Returns merged count.
+    fn merge_history(&self, _entries: Vec<HistoryEntry>) -> Result<usize, String> {
+        Ok(0)
+    }
+    /// Live saved playlists.
+    fn playlists(&self) -> Vec<PlaylistEntry> {
+        Vec::new()
+    }
+    /// Merges remote saved playlists. Returns merged count.
+    fn merge_playlists(&self, _lists: Vec<PlaylistEntry>) -> Result<usize, String> {
+        Ok(0)
+    }
+    /// Opens a local file or folder in the OS file manager / default app.
+    fn open_path(&self, _path: &str) -> Result<(), String> {
+        Err("not available".into())
+    }
+    /// Adds a local folder to ReVLC's media library.
+    fn add_library_folder(&self, _path: &str) -> Result<(), String> {
+        Err("not available".into())
+    }
+    /// Shared lazy BitTorrent manager, if available.
+    fn torrent_manager(&self) -> Option<Arc<TorrentManager>> {
+        None
+    }
 }
 
 /// Ends a script that runs too long or is no longer wanted.

@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::{
-    Change, DialogEvent, DialogView, Event, Host, Level, Listing, LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Playing,
-    Position, Queue, QueueItem, Status, Switched, View, WidgetValue,
+    CatalogItem, Change, DialogEvent, DialogView, Event, HistoryEntry, Host, Info, Level, Listing,
+    LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry,
+    PlaylistItem, Position, Queue, QueueItem, Status, Switched, TorrentManager, View, WidgetValue,
 };
-use crate::history::Place;
+use crate::history::{MergeEntry, Place};
 use crate::links;
 use crate::playlist::{Item, Repeat};
 use crate::playlist_file::{file_uri, file_uri_path};
+use crate::playlists::{Entry as SavedPlaylistItem, Saved as SavedPlaylist};
 use crate::{off_shared, open_externally, playlist_clear_now, previous_now, set_volume_now, toggle_pause_now, EventKind, Player, Res, Session, Shared, State, UiEvents};
 
 /// The extensions folder, inside the app's data folder.
@@ -143,6 +145,7 @@ pub struct Extensions {
     manager: Arc<Manager>,
     dialogs: Arc<Shown>,
     shown: Arc<Mutex<ShownState>>,
+    torrents: Arc<TorrentManager>,
 }
 
 impl std::ops::Deref for Extensions {
@@ -157,9 +160,23 @@ impl Extensions {
     pub fn new(shared: Weak<Shared>, ui: Arc<dyn UiEvents>, data_dir: &Path) -> Self {
         let dialogs = Arc::new(Shown::default());
         let shown = Arc::new(Mutex::new(ShownState::default()));
-        let host = Arc::new(AppHost { shared, ui: ui.clone(), data: folder(data_dir).join("data"), dialogs: dialogs.clone(), shown: shown.clone() });
+        let torrents = Arc::new(TorrentManager::new(folder(data_dir).join("data").join("torrents")));
+        let host = Arc::new(AppHost {
+            shared,
+            ui: ui.clone(),
+            data: folder(data_dir).join("data"),
+            dialogs: dialogs.clone(),
+            shown: shown.clone(),
+            torrents: torrents.clone(),
+        });
         let manager = Manager::new(folder(data_dir), data_dir.join("extensions.json"), host, move || ui.emit_json("extensions://changed", serde_json::Value::Null));
-        Self { manager, dialogs, shown }
+        Self { manager, dialogs, shown, torrents }
+    }
+
+    /// Stops every running extension and shuts down the lazy torrent session if started.
+    pub fn shutdown(&self) {
+        self.manager.shutdown();
+        self.torrents.shutdown();
     }
 
     /// The dialogs window `label` shows.
@@ -189,6 +206,7 @@ struct AppHost {
     data: PathBuf,
     dialogs: Arc<Shown>,
     shown: Arc<Mutex<ShownState>>,
+    torrents: Arc<TorrentManager>,
 }
 
 impl AppHost {
@@ -498,6 +516,112 @@ impl Host for AppHost {
             None => done(Err("there is no player window".into())),
         }
     }
+
+    fn history(&self) -> Vec<HistoryEntry> {
+        let Some(shared) = self.shared.upgrade() else { return Vec::new() };
+        let history = shared.history.lock().unwrap_or_else(|e| e.into_inner());
+        history
+            .entries()
+            .iter()
+            .map(|e| HistoryEntry {
+                uri: e.uri.clone(),
+                title: e.title.clone(),
+                position: e.position as f64 / 1000.0,
+                length: e.length as f64 / 1000.0,
+                updated: e.updated,
+                finished: e.finished,
+            })
+            .collect()
+    }
+
+    fn merge_history(&self, entries: Vec<HistoryEntry>) -> Result<usize, String> {
+        let shared = self.shared.upgrade().ok_or("app state unavailable")?;
+        let incoming: Vec<MergeEntry> = entries
+            .into_iter()
+            .map(|e| MergeEntry {
+                uri: e.uri,
+                title: e.title,
+                position: e.position,
+                length: e.length,
+                updated: e.updated,
+                finished: e.finished,
+            })
+            .collect();
+        let merged = {
+            let mut history = shared.history.lock().unwrap_or_else(|e| e.into_inner());
+            history.merge_entries(&incoming)
+        };
+        if merged > 0 {
+            shared.write_history(true)?;
+            shared.emit("history://changed", ());
+        }
+        Ok(merged)
+    }
+
+    fn playlists(&self) -> Vec<PlaylistEntry> {
+        let Some(shared) = self.shared.upgrade() else { return Vec::new() };
+        let lists = shared.playlists();
+        lists
+            .lists
+            .iter()
+            .map(|l| PlaylistEntry {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                updated: l.updated,
+                items: l
+                    .items
+                    .iter()
+                    .map(|it| PlaylistItem { uri: it.uri.clone(), title: it.title.clone() })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn merge_playlists(&self, lists: Vec<PlaylistEntry>) -> Result<usize, String> {
+        let shared = self.shared.upgrade().ok_or("app state unavailable")?;
+        let incoming: Vec<SavedPlaylist> = lists
+            .into_iter()
+            .map(|l| SavedPlaylist {
+                id: l.id,
+                name: l.name,
+                updated: l.updated,
+                items: l
+                    .items
+                    .into_iter()
+                    .map(|it| SavedPlaylistItem { uri: it.uri, title: it.title, options: Vec::new() })
+                    .collect(),
+            })
+            .collect();
+        let merged = shared.playlists().merge_lists(&incoming)?;
+        if merged > 0 {
+            shared.emit("playlists://changed", ());
+        }
+        Ok(merged)
+    }
+
+    fn open_path(&self, path: &str) -> Result<(), String> {
+        let target = Path::new(path);
+        if !target.exists() {
+            return Err("that path does not exist".into());
+        }
+        open_externally(dunce::simplified(target));
+        Ok(())
+    }
+
+    fn add_library_folder(&self, path: &str) -> Result<(), String> {
+        let target = Path::new(path);
+        if !target.is_dir() {
+            return Err("that folder does not exist".into());
+        }
+        let shared = self.shared.upgrade().ok_or("app state unavailable")?;
+        shared.library().add(path)?;
+        shared.emit("library://folders-changed", ());
+        Ok(())
+    }
+
+    fn torrent_manager(&self) -> Option<Arc<TorrentManager>> {
+        Some(self.torrents.clone())
+    }
 }
 
 /// Whether the link `uri` is from an extension that offers another when it
@@ -660,6 +784,32 @@ pub async fn extensions_open_folder(player: Player) -> Res {
         Ok(())
     })
     .await?
+}
+
+#[tauri::command]
+pub async fn extensions_catalog(player: Player) -> Result<Vec<CatalogItem>, String> {
+    off_shared(player, |shared| shared.extensions.catalog()).await
+}
+
+#[tauri::command]
+pub async fn extension_install_bundled(player: Player, id: String) -> Result<Info, String> {
+    off_shared(player, move |shared| shared.extensions.install_bundled(&id)).await?
+}
+
+#[tauri::command]
+pub async fn extension_install_url(player: Player, url: String) -> Result<Info, String> {
+    let bytes = crate::web::fetch(&url, 2 << 20).await?;
+    off_shared(player, move |shared| shared.extensions.install_url_bytes(&url, &bytes)).await?
+}
+
+#[tauri::command]
+pub async fn extension_install_file(player: Player, path: String) -> Result<Info, String> {
+    off_shared(player, move |shared| shared.extensions.install_file(Path::new(&path))).await?
+}
+
+#[tauri::command]
+pub async fn extension_uninstall(player: Player, name: String) -> Res {
+    off_shared(player, move |shared| shared.extensions.uninstall(&name)).await?
 }
 
 #[cfg(test)]
