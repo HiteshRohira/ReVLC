@@ -61,7 +61,8 @@ parts! {
     /// `near`: called when it's nearly in view, or for a grid when its end
     /// is. `more`: the row's title opens it.
     Tiles { title: Text, items: Vec<Tile>, busy: bool, error: Text, open: Call, near: Call, more: Call, retry: Call }
-    Tile { title: Text, sub: Text, rating: Text, picture: Text }
+    /// `progress`: how much of it was watched, up to 1.
+    Tile { title: Text, sub: Text, rating: Text, picture: Text, progress: f64 }
     /// What a page is about. `wide`: its picture is a still, not a poster.
     About { title: Text, logo: Text, picture: Text, wide: bool, rating: Text, facts: Text, tags: Vec<Text>, text: Text, lines: Vec<Line> }
     Line { label: Text, text: Text }

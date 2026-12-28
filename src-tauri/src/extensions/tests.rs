@@ -134,6 +134,9 @@ impl Host for Recorder {
         self.note(format!("line_up {after} {}", link.url));
         true
     }
+    fn left_elsewhere(&self, _: &str, places: HashMap<String, Place>) {
+        self.note(format!("left_elsewhere {places:?}"));
+    }
     fn link(&self, _: &str) -> Option<OpenLink> {
         self.link.lock().unwrap().clone()
     }
