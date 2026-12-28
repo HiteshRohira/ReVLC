@@ -70,5 +70,7 @@
     stroke: currentColor;
     stroke-width: 1;
     shape-rendering: crispEdges;
+    /* At 125% and the like the right and bottom lines are drawn past 10px. */
+    overflow: visible;
   }
 </style>

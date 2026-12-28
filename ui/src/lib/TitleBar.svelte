@@ -128,9 +128,9 @@
     border-bottom: 1px solid var(--border);
     box-sizing: border-box;
   }
-  /* After the player's back button (12px in, 36px wide). */
+  /* After the player's back button (4px in, 36px wide). */
   header.overlay {
-    inset: 0 auto auto 54px;
+    inset: 0 auto auto 46px;
     padding: 0;
     background: none;
     border: 0;
