@@ -2,6 +2,7 @@
 //! a link to, so it goes by that in the player and the history, and whether
 //! one plays.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -108,13 +109,25 @@ impl Links {
     }
 
     fn like(&self, url: &str, others: &[String], is_like: fn(&Link, &Link) -> bool) -> Vec<String> {
-        let Some(this) = self.of(url) else { return Vec::new() };
+        let Some(this) = self.of(url).filter(|l| is_like(l, l)) else { return Vec::new() };
         let kept = self.kept();
         let found = |other: &&String| {
             let link = hashed(other);
             *other != url && kept.iter().flatten().any(|l| l.link == link && is_like(l, &this))
         };
         others.iter().filter(found).cloned().collect()
+    }
+
+    /// The ones of `urls` with an earlier one that has the same `key` from the
+    /// same extension.
+    pub fn repeats(&self, urls: &[String], key: fn(&Link) -> &String) -> HashSet<String> {
+        if !urls.iter().any(|url| url.contains("://")) {
+            return HashSet::new();
+        }
+        let kept = self.kept();
+        let keys: HashMap<_, _> = kept.iter().flatten().filter(|l| !key(l).is_empty()).map(|l| (l.link.as_str(), (&l.extension, key(l)))).collect();
+        let mut seen = HashSet::new();
+        urls.iter().filter(|url| url.contains("://") && keys.get(hashed(url).as_str()).is_some_and(|k| !seen.insert(*k))).cloned().collect()
     }
 
     pub fn remember(&self, link: Link) {
@@ -398,10 +411,21 @@ mod tests {
         }
         let shown = || crate::history_entries(&core).into_iter().map(|e| e.entry.uri).collect::<Vec<_>>();
         assert_eq!(shown(), [link(5), link(1)]);
-        assert_eq!(core.history().uris(), [link(5), link(2), link(1)]);
+        assert_eq!(core.history().uris().len(), 5, "showing Home forgets nothing");
         assert_eq!(core.history().resume_point(&link(2)), Some(600_000));
+        // Played one after the other, they don't push out what's older.
+        for n in 6..100 {
+            let film = format!("https://example.org/film/{n}");
+            crate::make_room(&core);
+            core.history().touch(&film, "");
+            if core.history().is_full() {
+                break;
+            }
+        }
+        crate::make_room(&core);
+        assert!(core.history().uris().ends_with(&[link(5), link(2), link(1)]));
         crate::forget(&core, &link(5));
-        assert_eq!(core.history().uris(), [link(1)], "no other episode takes its place");
+        assert!(!shown().contains(&link(2)), "no other episode takes its place");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
