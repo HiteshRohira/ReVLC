@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::extensions::{NewLink, Switched};
-use crate::history::Place;
+use crate::history::{self, Place};
 use crate::playlist::Item;
 use crate::{Res, Session, Shared, store, web};
 
@@ -188,13 +188,26 @@ pub fn play(session: &Session, extension: &str, link: NewLink, play: bool) -> Re
 /// Takes in where `extension`'s links were left elsewhere, for those in the
 /// history and those played later. `places` go by the links' ids, and replace
 /// what it said before.
-pub fn left_elsewhere(core: &Shared, extension: &str, places: HashMap<String, Place>) {
-    core.links.places().insert(extension.to_string(), places);
+pub fn left_elsewhere(core: &Shared, extension: &str, mut places: HashMap<String, Place>) {
+    let now = history::now();
+    // No clock is a day ahead: that's no time in seconds.
+    places.retain(|id, place| !id.is_empty() && place.at < now + 24 * 60 * 60);
+    let mut said = core.links.places();
+    let before = said.remove(extension).unwrap_or_default();
+    for (id, place) in &mut places {
+        // By a clock that's ahead: it's from when it was first heard of, or it
+        // would undo what's played here until then.
+        if place.at > now {
+            place.at = before.get(id).filter(|b| (b.time, b.length) == (place.time, place.length)).map_or(now, |b| b.at);
+        }
+    }
+    said.insert(extension.to_string(), places);
+    drop(said);
     let mut history = core.history();
     let mut moved = false;
     for uri in history.uris().iter().filter(|uri| uri.contains("://")) {
         if let Some(place) = core.links.place(uri) {
-            moved |= history.played_elsewhere(uri, "", &place);
+            moved |= history.played_elsewhere(uri, &place);
         }
     }
     drop(history);
@@ -472,26 +485,31 @@ mod tests {
         for n in 1..=4 {
             core.links.remember(Link { id: n.to_string(), ..Link::to(&link(n), "x.lua") });
         }
+        let now = history::now();
+        let place = |time, at| Place { time, length: 1_200_000, at };
+        let say = |extension: &str, list: &[(&str, Place)]| left_elsewhere(&core, extension, list.iter().map(|(id, p)| (id.to_string(), p.clone())).collect());
         for n in 1..=3 {
             core.history().touch(&link(n), "");
-            core.history().update(&link(n), 60_000, 1_200_000);
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let place = |time, at| Place { time, length: 1_200_000, at };
+        say("x.lua", &["1", "2", "3"].map(|id| (id, place(60_000, now - 100))));
         // Later elsewhere, to its end elsewhere, earlier elsewhere, and only elsewhere.
-        let places = [("1", place(600_000, now + 5)), ("2", place(1_190_000, now + 5)), ("3", place(600_000, now - 60)), ("4", place(300_000, now - 60))];
-        let ids = |list: &[(&str, Place)]| list.iter().map(|(id, p)| (id.to_string(), p.clone())).collect::<HashMap<_, _>>();
-        left_elsewhere(&core, "other.lua", ids(&places));
+        let places = [("1", place(600_000, now - 50)), ("2", place(1_190_000, now - 60)), ("3", place(600_000, now - 200)), ("4", place(300_000, now - 60))];
+        say("other.lua", &places);
         assert_eq!(core.history().resume_point(&link(1)), Some(60_000), "another extension's say nothing of it");
-        left_elsewhere(&core, "x.lua", ids(&places));
+        say("x.lua", &places);
         assert!(ui.events().iter().any(|(e, _)| e == "history://changed"));
         let resume = |n| core.history().resume_point(&link(n));
         assert_eq!([resume(1), resume(2), resume(3)], [Some(600_000), None, Some(60_000)]);
         assert_eq!(core.history().uris().len(), 3, "what was never opened here isn't in the history");
-        let place = core.links.place(&link(4)).unwrap();
-        core.history().played_elsewhere(&link(4), "Four", &place);
-        assert_eq!(resume(4), Some(300_000));
-        assert_eq!(core.history().uris().last(), Some(&link(4)), "it's as old as it was played");
+        assert_eq!(core.history().uris(), [link(1), link(2), link(3)], "the last played first");
+        assert_eq!(core.links.place(&link(4)).unwrap().resume_point(), Some(300_000));
+        // By a clock that's ahead, it doesn't undo what's played here after.
+        let ahead = [("1", place(700_000, now + 60))];
+        say("x.lua", &ahead);
+        assert_eq!(core.history().resume_point(&link(1)), Some(700_000));
+        core.history().update(&link(1), 900_000, 1_200_000);
+        say("x.lua", &ahead);
+        assert_eq!(core.history().resume_point(&link(1)), Some(900_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -257,10 +257,14 @@ test("a link's hint says where it's from, never its address, which can hold a ke
     window.__mock.history.push(
       { ...entry, uri: "https://links.example/secret-key/1.mkv", title: "From an extension" },
       { ...entry, uri: "https://me:pass@www.films.example/1.mkv?key=secret", title: "Pasted" },
+      { ...entry, uri: "http://[::1]:8080/1.mkv", title: "By number" },
+      { ...entry, uri: "ftp://me:pass@nas.example/1.mkv", title: "Shared" },
     );
     window.__mock.emit("history://changed", null);
   });
   await expect(page.getByRole("button", { name: /^Play From an extension/ })).toHaveAttribute("data-tip", "From the Finds extension");
   await expect(page.getByRole("button", { name: /^Play Pasted/ })).toHaveAttribute("data-tip", "External link · films.example");
+  await expect(page.getByRole("button", { name: /^Play By number/ })).toHaveAttribute("data-tip", "External link · [::1]");
+  await expect(page.getByRole("button", { name: /^Play Shared/ })).toHaveAttribute("data-tip", "ftp://nas.example/1.mkv");
   await expect(page.getByRole("button", { name: /^Play Big Buck Bunny/ })).toHaveAttribute("data-tip", /Big Buck Bunny/);
 });

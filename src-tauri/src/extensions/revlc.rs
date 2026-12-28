@@ -267,11 +267,13 @@ fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)?;
     let (h, name) = (cx.host.clone(), cx.name.clone());
     revlc.set("places", lua.create_function(move |lua, places: Value| {
-        let raw: Vec<RawPlace> = match plain(lua, places)? {
+        let mut raw: Vec<RawPlace> = match plain(lua, places)? {
             // Lua's empty table can be either.
             Json::Object(none) if none.is_empty() => Vec::new(),
             places => serde_json::from_value(places).map_err(|e| err(format!("a place: {e}")))?,
         };
+        // The latest of one id counts.
+        raw.sort_by(|a, b| a.at.total_cmp(&b.at));
         let ms = |s: f64| (s * 1000.0) as i64;
         h.left_elsewhere(&name, raw.into_iter().map(|p| (p.id, Place { time: ms(p.time), length: ms(p.length), at: p.at as u64 })).collect());
         Ok(())

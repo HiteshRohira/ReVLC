@@ -567,7 +567,7 @@ pub async fn link_extensions(player: Player, uris: Vec<String>) -> Result<Vec<Op
         if found.iter().all(Option::is_none) {
             return vec![None; found.len()];
         }
-        let names: HashMap<_, _> = core.extensions.list().extensions.into_iter().map(|e| (e.name, e.title)).collect();
+        let names = core.extensions.manager.titles();
         let title = |link: links::Link| names.get(&link.extension).cloned().unwrap_or_else(|| link.extension.trim_end_matches(".lua").to_string());
         found.into_iter().map(|link| link.map(title)).collect()
     })
