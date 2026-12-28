@@ -18,17 +18,21 @@
 
 <div class="caption" class:hidden>
   <button aria-label="Minimise" data-tip="Minimise" onclick={() => win.minimize()}>
-    <svg viewBox="0 0 10 10"><path d="M0 5h10" /></svg>
+    <i><svg viewBox="0 0 12 12"><path d="M1 6h10" /></svg></i>
   </button>
   <button aria-label={maximized ? "Restore" : "Maximise"} data-tip={maximized ? "Restore" : "Maximise"} onclick={() => win.toggleMaximize()}>
-    {#if maximized}
-      <svg viewBox="0 0 10 10"><path d="M2.5 2.5V.5h7v7h-2M.5 2.5h7v7h-7z" /></svg>
-    {:else}
-      <svg viewBox="0 0 10 10"><path d="M.5.5h9v9h-9z" /></svg>
-    {/if}
+    <i>
+      <svg viewBox="0 0 12 12">
+        {#if maximized}
+          <rect x="0.8" y="3.4" width="7.8" height="7.8" rx="2.2" /><path d="M4 .9h4.6a2.6 2.6 0 0 1 2.6 2.6v4.6" />
+        {:else}
+          <rect x="1" y="1" width="10" height="10" rx="2.6" />
+        {/if}
+      </svg>
+    </i>
   </button>
   <button class="close" aria-label="Close" data-tip="Close" onclick={() => win.close()}>
-    <svg viewBox="0 0 10 10"><path d="M.5.5l9 9M9.5.5l-9 9" /></svg>
+    <i><svg viewBox="0 0 12 12"><path d="M1.4 1.4l9.2 9.2M10.6 1.4l-9.2 9.2" /></svg></i>
   </button>
 </div>
 
@@ -45,32 +49,52 @@
     opacity: 0;
     pointer-events: none;
   }
+  /* The buttons meet and reach the window's edges, so the corner closes it;
+     what's drawn of them is the tile inside. */
   button {
     display: grid;
     place-items: center;
-    width: 46px;
+    width: 40px;
     height: 36px;
     border-radius: 0;
     color: var(--text, #fff);
   }
-  button:hover {
-    background: rgb(255 255 255 / 0.1);
+  i {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 28px;
+    border-radius: 8px;
+    transition: background 0.13s;
   }
-  button:active {
-    background: rgb(255 255 255 / 0.06);
+  button:hover i {
+    background: rgb(255 255 255 / 0.13);
   }
-  .close:hover {
-    background: #c42b1c;
+  button:active i {
+    background: rgb(255 255 255 / 0.08);
+  }
+  button:focus-visible {
+    outline: none;
+  }
+  button:focus-visible i {
+    outline: 2px solid var(--acc);
+    outline-offset: -2px;
+  }
+  .close:hover i {
+    background: #e5484d;
     color: #fff;
   }
+  .close:active i {
+    background: #c93d42;
+  }
   svg {
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1;
-    shape-rendering: crispEdges;
-    /* At 125% and the like the right and bottom lines are drawn past 10px. */
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
     overflow: visible;
   }
 </style>
