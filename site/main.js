@@ -80,7 +80,8 @@ if (dialog && typeof dialog.showModal === "function" && fallback) {
     link.className = "download-option";
     link.href = card.querySelector("a").href;
     const title = document.createElement("strong");
-    title.textContent = card.querySelector("h3").textContent;
+    const h3 = card.querySelector("h3");
+    title.textContent = card.dataset.os === "linux" ? "Linux (experimental)" : h3.textContent;
     const detail = document.createElement("span");
     detail.textContent = card.querySelector(".platform-req").textContent;
     const arrow = document.createElement("span");

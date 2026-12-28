@@ -1197,6 +1197,16 @@ kbd {
   font-weight: 600;
 }
 
+.platform-note code {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: rgb(255 255 255 / 0.05);
+  color: var(--muted);
+  font: 500 0.88em/1.4 var(--mono);
+  white-space: nowrap;
+}
+
 /* Footer */
 .footer {
   padding: 40px 0 56px;
