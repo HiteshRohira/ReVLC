@@ -30,18 +30,49 @@ fn client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-/// Fetches `url`, up to `limit` bytes. Errors read on from a name: "took too
-/// long to answer".
+/// What to ask a server.
+#[derive(Default)]
+pub struct Request {
+    pub url: String,
+    pub method: reqwest::Method,
+    pub headers: reqwest::header::HeaderMap,
+    pub body: Option<Vec<u8>>,
+}
+
+/// Why there's no answer, and the status of one that's an error. The reason
+/// reads on from a name: "took too long to answer".
+#[derive(Debug, PartialEq)]
+pub struct Failure {
+    pub why: String,
+    pub status: Option<u16>,
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Self {
+        Self { why: why.into(), status: None }
+    }
+}
+
+/// Fetches `url`, up to `limit` bytes. Errors are as a [`Failure`]'s.
 pub async fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    ask(Request { url: url.into(), ..Request::default() }, limit).await.map_err(|e| e.why)
+}
+
+/// What the server answers to `request`, up to `limit` bytes.
+pub async fn ask(request: Request, limit: usize) -> Result<Vec<u8>, Failure> {
     let offline = "couldn't be reached";
-    if !is_http(url) {
+    if !is_http(&request.url) {
         return Err("isn't a web address".into());
     }
     let failed = |e: reqwest::Error| if e.is_timeout() { "took too long to answer" } else { offline };
-    let mut response = client().ok_or(offline)?.get(url).send().await.map_err(failed)?;
+    let mut asking = client().ok_or(offline)?.request(request.method, &request.url).headers(request.headers);
+    if let Some(body) = request.body {
+        asking = asking.body(body);
+    }
+    let mut response = asking.send().await.map_err(failed)?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("answered with an error ({})", status.as_u16()));
+        return Err(Failure { why: format!("answered with an error ({})", status.as_u16()), status: Some(status.as_u16()) });
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {

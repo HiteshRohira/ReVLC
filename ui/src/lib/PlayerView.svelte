@@ -228,11 +228,12 @@
     padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
-  :global([data-platform="windows"]) .top {
-    padding: 0 150px 0 12px;
-  }
   :global(.fullscreen) .top {
     padding-left: 12px;
+  }
+  /* As far from the left as the back button is from the top. */
+  :global([data-platform="windows"]) .top {
+    padding: 0 132px 0 4px;
   }
   /* The window controls are in the middle of it: on macOS they're moved
      there (trafficLightPosition), and Windows' own are 36px high. */
@@ -254,7 +255,7 @@
     color: #fff;
   }
   :global([data-platform="windows"]) .back {
-    height: 32px;
+    height: 28px;
   }
   .back:hover {
     background: rgb(255 255 255 / 0.12);

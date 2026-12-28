@@ -1288,9 +1288,24 @@ fn a_script_goes_on_while_it_waits_and_keeps_its_settings() {
     let port = server.local_addr().unwrap().port();
     thread::spawn(move || {
         for mut socket in server.incoming().flatten() {
-            let mut asked = [0u8; 1024];
-            let n = socket.read(&mut asked).unwrap_or(0);
-            let (status, body) = if String::from_utf8_lossy(&asked[..n]).contains("/key/list") { ("200 OK", r#"{"names":["a",null,"b"],"next":null}"#) } else { ("404 Not Found", "") };
+            let mut asked = Vec::new();
+            let mut part = [0u8; 1024];
+            let asked = loop {
+                let n = socket.read(&mut part).unwrap_or(0);
+                asked.extend_from_slice(&part[..n]);
+                let text = String::from_utf8_lossy(&asked).into_owned();
+                if text.ends_with("\r\n\r\n") && !text.starts_with("POST") || text.ends_with('}') || text.is_empty() {
+                    break text;
+                }
+            };
+            let sent = asked.to_lowercase();
+            let (status, body) = if asked.contains("/key/list") {
+                ("200 OK", r#"{"names":["a",null,"b"],"next":null}"#)
+            } else if asked.starts_with("POST /key/save") && sent.contains("\r\nx-key: k\r\n") && sent.contains("\r\ncontent-type: application/json\r\n") && asked.ends_with(r#"{"at":[1700000000000]}"#) {
+                ("200 OK", "")
+            } else {
+                ("404 Not Found", "")
+            };
             let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     });
@@ -1301,16 +1316,19 @@ fn a_script_goes_on_while_it_waits_and_keeps_its_settings() {
       vlc.msg.info(kept.key .. #kept.list .. #kept.none)
       revlc.fetch({ url = "BASE/key/list", json = true }, function(answer, why)
         vlc.msg.info(table.concat(answer.names, ",") .. tostring(answer.next) .. tostring(why))
-        revlc.fetch("BASE/key/gone", function(answer, why)
-          vlc.msg.info(tostring(answer) .. " " .. why)
-          revlc.later(0.01, function() vlc.msg.info("later") end)
+        revlc.fetch("BASE/key/gone", function(answer, why, status)
+          vlc.msg.info(tostring(answer) .. " " .. why .. " " .. status)
+          revlc.fetch({ url = "BASE/key/save", headers = { ["X-Key"] = "k" }, body = { at = { 1700000000 * 1000 } } }, function(answer, why)
+            vlc.msg.info("sent [" .. tostring(answer) .. "] " .. tostring(why))
+            revlc.later(0.01, function() vlc.msg.info("later") end)
+          end)
         end)
       end)
       vlc.msg.info("on")
     "#.replace("BASE", &format!("http://127.0.0.1:{port}")));
     soon("the timer runs", || host.calls().iter().any(|c| c.ends_with("later")));
     extension.deactivate();
-    assert_eq!(host.calls(), ["log Info nil", "log Info k20", "log Info on", "log Info a,bnilnil", "log Info nil answered with an error (404)", "log Info later", "stopped t.lua"]);
+    assert_eq!(host.calls(), ["log Info nil", "log Info k20", "log Info on", "log Info a,bnilnil", "log Info nil answered with an error (404) 404", "log Info sent [] nil", "log Info later", "stopped t.lua"]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

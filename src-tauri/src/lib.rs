@@ -1515,6 +1515,7 @@ impl Session {
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
+            make_room(self);
             self.history().touch(uri, title);
             self.save_history();
         }
@@ -3835,23 +3836,48 @@ async fn history_list(player: Player) -> Result<Vec<UiEntry>, String> {
 /// Leaves one entry, the latest, of each episode or film that was played from
 /// several links. Now they're joined when played: this is for those from before.
 fn one_of_each(core: &Shared) {
-    let mut uris = core.history().uris();
-    let before = uris.len();
-    let mut at = 0;
-    while at < uris.len() {
-        let older = core.links.same(&uris[at], &uris[at + 1..]);
-        older.iter().for_each(|uri| core.history().remove(uri));
-        uris.retain(|uri| !older.contains(uri));
-        at += 1;
-    }
-    if uris.len() < before {
+    let mut history = core.history();
+    let older = core.links.repeats(&history.uris(), |l| &l.id);
+    older.iter().for_each(|uri| history.remove(uri));
+    drop(history);
+    if !older.is_empty() {
         core.save_history();
     }
 }
 
+/// What Home shows of `list`, most recent first: of a series, say, only the
+/// episode played last. The others keep their place for when they're played.
+fn for_home(links: &links::Links, mut list: Vec<UiEntry>) -> Vec<UiEntry> {
+    let uris: Vec<_> = list.iter().map(|e| e.entry.uri.clone()).collect();
+    let left_out = links.repeats(&uris, |l| &l.group);
+    list.retain(|e| !left_out.contains(&e.entry.uri));
+    list
+}
+
+/// Before a full history lets go of its oldest: forgets what [`for_home`]
+/// leaves out, unless it was left part-way through.
+fn make_room(core: &Shared) {
+    let mut history = core.history();
+    if history.is_full() {
+        for uri in core.links.repeats(&history.uris(), |l| &l.group) {
+            if !history.unfinished(&uri) {
+                history.remove(&uri);
+            }
+        }
+    }
+}
+
+/// Takes `uri` out of the history, and the others it stood for.
+fn forget(core: &Shared, uri: &str) {
+    let all = core.history().uris();
+    let others = core.links.group(uri, &all);
+    others.iter().map(String::as_str).chain([uri]).for_each(|uri| core.history().remove(uri));
+}
+
 fn history_entries(core: &Shared) -> Vec<UiEntry> {
     one_of_each(core);
-    let mut list = core.history().list();
+    let list = core.history().list();
+    let mut list = for_home(&core.links, list);
     let web_missing: Vec<String> = list
         .iter()
         .filter(|e| e.thumb.is_none() && e.entry.uri.contains("://"))
@@ -4218,7 +4244,7 @@ async fn library_remove(player: Player, path: String) -> Result<LibraryList, Str
 #[tauri::command]
 async fn history_remove(player: Player, uri: String) -> Res {
     off_shared(player, move |core| {
-        core.history().remove(&uri);
+        forget(core, &uri);
         core.write_history(true)
     })
     .await?
@@ -5743,7 +5769,7 @@ fn spawn_preload() -> Option<(mpsc::Receiver<BootData>, thread::JoinHandle<Prelo
             let _ = boot_tx.send(BootData {
                 settings: settings.clone(),
                 defaults: Settings::default(),
-                history: history.list(),
+                history: for_home(&links::Links::new(&data_dir), history.list()),
                 has_launch_files,
                 library: if has_launch_files { None } else { boot_library(&cache_dir, &library.folders) },
             });
@@ -6193,7 +6219,7 @@ fn setup(
         let boot = BootData {
             settings: settings.clone(),
             defaults: Settings::default(),
-            history: history.list(),
+            history: for_home(&links::Links::new(&data_dir), history.list()),
             has_launch_files,
             library: if has_launch_files { None } else { boot_library(&cache_dir, &Library::load(&data_dir).folders) },
         };
