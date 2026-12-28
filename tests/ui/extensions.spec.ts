@@ -223,7 +223,7 @@ test.describe("extension dialogs", () => {
 
 test.describe("what extensions add to the window", () => {
   const button = { title: "", icon: "", tip: "", disabled: false, copy: "", confirm: "", pressed: null };
-  const tile = (title: string) => ({ title, sub: "2008", rating: "", picture: "" });
+  const tile = (title: string) => ({ title, sub: "2008", rating: "", picture: "", progress: 0.4 });
   const tiles = { title: "", items: [], busy: false, error: "", open: null, near: null, more: null, retry: null };
   const item = (title: string, more: object = {}) => ({
     picture: "", icon: "", label: "", title, sub: "", text: title, small: "", end: "", status: "", bad: false, busy: false, current: false, dim: false, switch: null, buttons: [], ...more,

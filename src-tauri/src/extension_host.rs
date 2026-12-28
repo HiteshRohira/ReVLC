@@ -13,6 +13,7 @@ use crate::extensions::{
     Change, DialogEvent, DialogView, Event, Host, Level, Listing, LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Playing,
     Position, Queue, QueueItem, Status, Switched, View, WidgetValue,
 };
+use crate::history::Place;
 use crate::links;
 use crate::playlist::{Item, Repeat};
 use crate::playlist_file::{file_uri, file_uri_path};
@@ -477,6 +478,12 @@ impl Host for AppHost {
         self.with(|s| links::line_up(s, extension, after, link))
     }
 
+    fn left_elsewhere(&self, extension: &str, places: HashMap<String, Place>) {
+        if let Some(shared) = self.shared.upgrade() {
+            links::left_elsewhere(&shared, extension, places);
+        }
+    }
+
     fn link(&self, extension: &str) -> Option<OpenLink> {
         let session = self.session()?;
         let url = session.current_uri()?;
@@ -550,6 +557,21 @@ pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) 
     if title_changed || events.contains(&EventKind::Playing) {
         manager.meta_changed();
     }
+}
+
+/// The extension that each of `uris` is a link of, by the name it goes by.
+#[tauri::command]
+pub async fn link_extensions(player: Player, uris: Vec<String>) -> Result<Vec<Option<String>>, String> {
+    off_shared(player, move |core| {
+        let found: Vec<_> = uris.iter().map(|uri| core.links.of(uri)).collect();
+        if found.iter().all(Option::is_none) {
+            return vec![None; found.len()];
+        }
+        let names: HashMap<_, _> = core.extensions.list().extensions.into_iter().map(|e| (e.name, e.title)).collect();
+        let title = |link: links::Link| names.get(&link.extension).cloned().unwrap_or_else(|| link.extension.trim_end_matches(".lua").to_string());
+        found.into_iter().map(|link| link.map(title)).collect()
+    })
+    .await
 }
 
 #[tauri::command]

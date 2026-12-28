@@ -1502,6 +1502,7 @@ impl Session {
         self.picture_gone();
         let user_options = self.kept_open(&item);
         if item.in_history() {
+            make_room(self);
             // Another link to the same episode may know where to resume.
             if uri.contains("://") {
                 let played = self.history().uris();
@@ -1510,12 +1511,14 @@ impl Session {
                     self.history().take_over(uri, &others);
                 }
             }
+            if let Some(place) = self.links.place(uri) {
+                self.history().played_elsewhere(uri, title, &place);
+            }
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
-            make_room(self);
             self.history().touch(uri, title);
             self.save_history();
         }
@@ -7066,6 +7069,7 @@ pub fn run() {
             podcasts::podcast_play,
             podcasts::podcast_artwork,
             pictures::web_picture,
+            extension_host::link_extensions,
             extension_host::extensions_list,
             extension_host::extension_allow,
             extension_host::extension_set_active,

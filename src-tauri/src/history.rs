@@ -44,6 +44,16 @@ pub struct Entry {
     pub subtitle_files: Vec<String>,
 }
 
+/// Where something was left on another device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// In ms, as `length`.
+    pub time: i64,
+    pub length: i64,
+    /// Unix time of when, in seconds.
+    pub at: u64,
+}
+
 /// A track the user picked: by the engine's id and name, since the same
 /// media lists its tracks the same way each time it's opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +266,28 @@ impl History {
             e.updated = now();
             self.dirty = true;
         }
+    }
+
+    /// `uri` was played elsewhere: goes on from there, unless it has been
+    /// played here since. One that's new is added. Returns whether it did.
+    pub fn played_elsewhere(&mut self, uri: &str, title: &str, place: &Place) -> bool {
+        let known = self.entries.iter().position(|e| e.uri == uri);
+        if place.length <= 0 || known.is_some_and(|i| self.entries[i].updated >= place.at) {
+            return false;
+        }
+        if known.is_none() {
+            self.touch(uri, title);
+        }
+        let mut entry = self.entries.remove(known.unwrap_or(0));
+        // In the credits it's as good as watched.
+        entry.finished = place.time >= place.length / 10 * 9;
+        entry.position = if entry.finished { 0 } else { place.time.max(0) };
+        entry.length = place.length;
+        entry.updated = place.at.min(now());
+        let before = self.entries.iter().position(|e| e.updated <= entry.updated).unwrap_or(self.entries.len());
+        self.entries.insert(before, entry);
+        self.dirty = true;
+        true
     }
 
     /// Marks `uri` as watched to its end, and records its `length` when

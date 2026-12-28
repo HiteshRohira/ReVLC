@@ -9,6 +9,7 @@
 <div class="tile">
   <button class="poster" aria-label="{tile.title}{tile.sub ? `, ${tile.sub}` : ''}" onclick={onopen}>
     <WebPicture url={tile.picture}><span class="none"><Clapperboard size={26} strokeWidth={1.4} />{tile.title}</span></WebPicture>
+    {#if tile.progress > 0}<span class="pg"><b style="width: {Math.min(tile.progress, 1) * 100}%"></b></span>{/if}
   </button>
   <div class="n" data-tip={tile.title}>{tile.title}</div>
   <div class="m">{tile.sub}{#if tile.rating}<span class="r"><Star size={11} fill="currentColor" />{tile.rating}</span>{/if}</div>
@@ -39,6 +40,17 @@
   }
   .poster:hover::after {
     background: rgb(255 255 255 / 0.1);
+  }
+  .pg {
+    position: absolute;
+    inset: auto 0 0;
+    height: 3px;
+    background: rgb(255 255 255 / 0.25);
+  }
+  .pg b {
+    display: block;
+    height: 100%;
+    background: var(--acc);
   }
   .none {
     display: grid;
