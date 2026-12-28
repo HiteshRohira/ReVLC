@@ -249,3 +249,18 @@ test("a stream opens with options, which are checked first", async ({ page }) =>
     options: ":file-caching=3000 :live-caching=3000 :disc-caching=3000 :network-caching=3000 :start-time=90 :stop-time=3720 :no-audio",
   });
 });
+
+test("a link's hint says where it's from, never its address, which can hold a key", async ({ page }) => {
+  await open(page, "home");
+  await page.evaluate(() => {
+    const entry = { position: 60_000, length: 600_000, updated: 1_790_000_001, finished: false, thumb: null };
+    window.__mock.history.push(
+      { ...entry, uri: "https://links.example/secret-key/1.mkv", title: "From an extension" },
+      { ...entry, uri: "https://me:pass@www.films.example/1.mkv?key=secret", title: "Pasted" },
+    );
+    window.__mock.emit("history://changed", null);
+  });
+  await expect(page.getByRole("button", { name: /^Play From an extension/ })).toHaveAttribute("data-tip", "From the Finds extension");
+  await expect(page.getByRole("button", { name: /^Play Pasted/ })).toHaveAttribute("data-tip", "External link · films.example");
+  await expect(page.getByRole("button", { name: /^Play Big Buck Bunny/ })).toHaveAttribute("data-tip", /Big Buck Bunny/);
+});

@@ -86,6 +86,7 @@
 <script lang="ts">
   import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Radio, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
+  import { comesFrom } from "./comesFrom.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import { pageKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
@@ -164,7 +165,7 @@
 
 {#snippet historyTile(e: HistoryEntry, withProgress: boolean)}
   <div class="tile">
-    {@render thumb(thumbUrl(e.thumb, player.thumbVersionFor(e.uri)), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), e.uri, cleanTitle(e.title))}
+    {@render thumb(thumbUrl(e.thumb, player.thumbVersionFor(e.uri)), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), comesFrom(e.uri), cleanTitle(e.title))}
     <button class="forget" data-tip="Remove from history" aria-label="Remove {cleanTitle(e.title)} from history" onclick={() => player.forget(e.uri)}><X size={14} /></button>
     <!-- The tip has the whole name, quality and all. -->
     <div class="n" data-tip={e.title}>{cleanTitle(e.title)}</div>

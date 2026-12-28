@@ -7,6 +7,7 @@
   import { onMount } from "svelte";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { ChevronLeft, FileDown, ListMusic, Pencil, Play, Plus, Trash2, X } from "@lucide/svelte";
+  import { comesFrom } from "./comesFrom.svelte";
   import Dialog from "./Dialog.svelte";
   import Page from "./Page.svelte";
   import VirtualList from "./VirtualList.svelte";
@@ -99,7 +100,7 @@
           {#snippet children(item, i)}
             {@const label = cleanTitle(item.title)}
             <li class="row">
-              <button class="main" data-tip={item.uri} onclick={() => player.playPlaylist(open.id, i)}>
+              <button class="main" data-tip={comesFrom(item.uri)} onclick={() => player.playPlaylist(open.id, i)}>
                 <span class="num tnum">{i + 1}</span>
                 <span class="t">{label}</span>
               </button>
