@@ -14,7 +14,7 @@ body:
     attributes:
       label: ReVLC version
       description: Settings → General → Updates shows it.
-      placeholder: 0.2.5-alpha
+      placeholder: 0.2.17
     validations:
       required: true
   - type: dropdown
@@ -25,13 +25,14 @@ body:
         - macOS (Apple Silicon)
         - Windows 10
         - Windows 11
+        - Linux (experimental)
     validations:
       required: true
   - type: input
     id: os-version
     attributes:
       label: OS version
-      placeholder: macOS 15.1, Windows 11 24H2
+      placeholder: macOS 15.1, Windows 11 24H2, Linux Mint 22.1
   - type: textarea
     id: media
     attributes:
