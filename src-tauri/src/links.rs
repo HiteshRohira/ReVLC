@@ -14,8 +14,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::extensions::{NewLink, Switched};
+use crate::history::Place;
 use crate::playlist::Item;
-use crate::{Res, Session, store, web};
+use crate::{Res, Session, Shared, store, web};
 
 /// Links remembered.
 const MAX_LINKS: usize = 200;
@@ -66,6 +67,9 @@ impl Link {
 pub struct Links {
     file: PathBuf,
     kept: Mutex<Option<Vec<Link>>>,
+    /// Where things were left elsewhere, by the extension that says so and the
+    /// id of its links to them.
+    places: Mutex<HashMap<String, HashMap<String, Place>>>,
 }
 
 pub fn hashed(text: &str) -> String {
@@ -74,7 +78,7 @@ pub fn hashed(text: &str) -> String {
 
 impl Links {
     pub fn new(data_dir: &Path) -> Self {
-        Self { file: data_dir.join("extension-links.json"), kept: Mutex::new(None) }
+        Self { file: data_dir.join("extension-links.json"), kept: Mutex::new(None), places: Mutex::default() }
     }
 
     fn kept(&self) -> MutexGuard<'_, Option<Vec<Link>>> {
@@ -96,6 +100,19 @@ impl Links {
     /// The address of a picture for the link `url`.
     pub fn art(&self, url: &str) -> Option<String> {
         self.of(url).map(|l| l.art).filter(|art| web::is_http(art))
+    }
+
+    fn places(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, Place>>> {
+        self.places.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where what `url` is a link to was left elsewhere.
+    pub fn place(&self, url: &str) -> Option<Place> {
+        if self.places().is_empty() {
+            return None;
+        }
+        let link = self.of(url)?;
+        self.places().get(&link.extension)?.get(&link.id).cloned()
     }
 
     /// Which of `others` are links to what `url` is a link to.
@@ -166,6 +183,25 @@ pub fn play(session: &Session, extension: &str, link: NewLink, play: bool) -> Re
     session.links.remember(kept);
     session.drop_lined_up();
     session.add_items(vec![item], play)
+}
+
+/// Takes in where `extension`'s links were left elsewhere, for those in the
+/// history and those played later. `places` go by the links' ids, and replace
+/// what it said before.
+pub fn left_elsewhere(core: &Shared, extension: &str, places: HashMap<String, Place>) {
+    core.links.places().insert(extension.to_string(), places);
+    let mut history = core.history();
+    let mut moved = false;
+    for uri in history.uris().iter().filter(|uri| uri.contains("://")) {
+        if let Some(place) = core.links.place(uri) {
+            moved |= history.played_elsewhere(uri, "", &place);
+        }
+    }
+    drop(history);
+    if moved {
+        core.save_history();
+        core.emit("history://changed", ());
+    }
 }
 
 /// Has `link` follow the link `after`, if that's open and the queue ends
@@ -426,6 +462,36 @@ mod tests {
         assert!(core.history().uris().ends_with(&[link(5), link(2), link(1)]));
         crate::forget(&core, &link(5));
         assert!(!shown().contains(&link(2)), "no other episode takes its place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_goes_on_from_where_it_was_left_last_here_or_elsewhere() {
+        let (core, _mock, ui, dir) = crate::tests::test_core("places");
+        let link = |n: u8| format!("https://example.org/{n}");
+        for n in 1..=4 {
+            core.links.remember(Link { id: n.to_string(), ..Link::to(&link(n), "x.lua") });
+        }
+        for n in 1..=3 {
+            core.history().touch(&link(n), "");
+            core.history().update(&link(n), 60_000, 1_200_000);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let place = |time, at| Place { time, length: 1_200_000, at };
+        // Later elsewhere, to its end elsewhere, earlier elsewhere, and only elsewhere.
+        let places = [("1", place(600_000, now + 5)), ("2", place(1_190_000, now + 5)), ("3", place(600_000, now - 60)), ("4", place(300_000, now - 60))];
+        let ids = |list: &[(&str, Place)]| list.iter().map(|(id, p)| (id.to_string(), p.clone())).collect::<HashMap<_, _>>();
+        left_elsewhere(&core, "other.lua", ids(&places));
+        assert_eq!(core.history().resume_point(&link(1)), Some(60_000), "another extension's say nothing of it");
+        left_elsewhere(&core, "x.lua", ids(&places));
+        assert!(ui.events().iter().any(|(e, _)| e == "history://changed"));
+        let resume = |n| core.history().resume_point(&link(n));
+        assert_eq!([resume(1), resume(2), resume(3)], [Some(600_000), None, Some(60_000)]);
+        assert_eq!(core.history().uris().len(), 3, "what was never opened here isn't in the history");
+        let place = core.links.place(&link(4)).unwrap();
+        core.history().played_elsewhere(&link(4), "Four", &place);
+        assert_eq!(resume(4), Some(300_000));
+        assert_eq!(core.history().uris().last(), Some(&link(4)), "it's as old as it was played");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -19,6 +19,7 @@ use serde_json::Value as Json;
 use super::api::Context;
 use super::ui::{Text, plain, to_lua};
 use super::{Answer, Command, NewLink, Waiting};
+use crate::history::Place;
 use crate::{store, web};
 
 /// Goes up when something is added a script may want to ask for.
@@ -235,6 +236,16 @@ struct RawLink {
     data: Json,
 }
 
+/// Where a script says a link was left, in seconds.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPlace {
+    id: String,
+    time: f64,
+    length: f64,
+    at: f64,
+}
+
 fn new_link(lua: &Lua, table: Value) -> mlua::Result<NewLink> {
     let raw: RawLink = serde_json::from_value(plain(lua, table)?).map_err(|e| err(format!("a link: {e}")))?;
     let headers = raw.headers.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
@@ -253,6 +264,17 @@ fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     revlc.set("line_up", lua.create_function(move |lua, (after, link): (String, Value)| {
         let link = new_link(lua, link)?;
         Ok(h.line_up(&name, &after, link))
+    })?)?;
+    let (h, name) = (cx.host.clone(), cx.name.clone());
+    revlc.set("places", lua.create_function(move |lua, places: Value| {
+        let raw: Vec<RawPlace> = match plain(lua, places)? {
+            // Lua's empty table can be either.
+            Json::Object(none) if none.is_empty() => Vec::new(),
+            places => serde_json::from_value(places).map_err(|e| err(format!("a place: {e}")))?,
+        };
+        let ms = |s: f64| (s * 1000.0) as i64;
+        h.left_elsewhere(&name, raw.into_iter().map(|p| (p.id, Place { time: ms(p.time), length: ms(p.length), at: p.at as u64 })).collect());
+        Ok(())
     })?)?;
     let (h, name) = (cx.host.clone(), cx.name.clone());
     revlc.set("link", lua.create_function(move |lua, ()| {

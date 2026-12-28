@@ -12,7 +12,7 @@ type Call = number | null;
 
 export interface Button { title: string; icon: string; tip: string; disabled: boolean; copy: string; confirm: string; pressed: Call }
 export interface Hero { items: { title: string; logo: string; picture: string; rating: string; facts: string; text: string; button: string; icon: string }[]; busy: boolean; open: Call }
-export interface Tile { title: string; sub: string; rating: string; picture: string }
+export interface Tile { title: string; sub: string; rating: string; picture: string; progress: number }
 export interface Tiles { title: string; items: Tile[]; busy: boolean; error: string; open: Call; near: Call; more: Call; retry: Call }
 export interface About { title: string; logo: string; picture: string; wide: boolean; rating: string; facts: string; tags: string[]; text: string; lines: { label: string; text: string }[] }
 export interface Choice { label: string; options: string[]; picked: number; pick: Call }
