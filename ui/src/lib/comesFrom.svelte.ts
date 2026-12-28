@@ -3,30 +3,35 @@ import { SvelteMap } from "svelte/reactivity";
 import { shownLocation } from "./location";
 import { isWindows } from "./platform";
 
-/** The extension each web address is a link of, or null. */
-const extensions = new SvelteMap<string, string | null>();
-let asking = new Set<string>();
+/** The extension each address that's a link of one is from. */
+const extensions = new SvelteMap<string, string>();
+/** The addresses asked about, once each. */
+const asked = new Set<string>();
+let asking: string[] = [];
 
 function ask(uri: string) {
-  if (!asking.size) {
+  if (asked.has(uri)) return;
+  asked.add(uri);
+  if (!asking.length) {
     // All that are drawn at once are asked about together.
     setTimeout(async () => {
-      const uris = [...asking];
-      asking = new Set();
+      const uris = asking;
+      asking = [];
       const names = await invoke<(string | null)[]>("link_extensions", { uris }).catch(() => []);
-      uris.forEach((uri, i) => extensions.set(uri, names[i] ?? null));
+      names.forEach((name, i) => name && extensions.set(uris[i], name));
     });
   }
-  asking.add(uri);
+  asking.push(uri);
 }
 
 /** Where a media address leads, in a few words for a hint: a link's own
- *  address is long, says little and can hold a key. Files show their path. */
+ *  address is long, says little and can hold a key. Files show their path,
+ *  and what's on a share its address without the password. */
 export function comesFrom(uri: string): string {
-  if (!/^(https?|rtmps?|rtsp):\/\//i.test(uri)) return shownLocation(uri, isWindows);
+  if (!/^(https?|rtmp\w*|rtsp\w*|mms\w*|rtp|udp|srt|rist):\/\//i.test(uri)) return shownLocation(uri.replace(/^(\w+:\/\/)[^/?#]*@/, "$1"), isWindows);
+  ask(uri);
   const extension = extensions.get(uri);
-  if (extension === undefined) ask(uri);
   if (extension) return `From the ${extension} extension`;
-  const host = /^\w+:\/\/(?:[^/?#]*@)?([^/?#:]+)/.exec(uri)?.[1].replace(/^www\./, "");
+  const host = /^[^:]+:\/\/(?:[^/?#]*@)?(\[[^\]]*\]|[^/?#:]+)/.exec(uri)?.[1].replace(/^www\./, "");
   return host ? `External link · ${host}` : "External link";
 }

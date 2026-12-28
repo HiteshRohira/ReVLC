@@ -391,6 +391,14 @@ impl Manager {
             .collect()
     }
 
+    /// What each extension calls itself, by its file's name.
+    pub fn titles(&self) -> HashMap<String, String> {
+        if self.inner().found.is_empty() {
+            self.refresh();
+        }
+        self.inner().found.values().map(|d| (d.name.clone(), d.title.clone())).collect()
+    }
+
     /// Whether any extension is on, so events need sending.
     pub fn any_running(&self) -> bool {
         !self.inner().running.is_empty()
