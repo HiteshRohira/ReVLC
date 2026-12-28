@@ -172,6 +172,11 @@ impl History {
         self.dirty = true;
     }
 
+    /// Whether something new pushes out the oldest.
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_ENTRIES
+    }
+
     /// What's in it, most recent first.
     pub fn uris(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.uri.clone()).collect()
@@ -291,6 +296,11 @@ impl History {
         let e = self.entries.iter().find(|e| e.uri == uri)?;
         let before_end = e.length > 0 && e.position < e.length - RESUME_MARGIN;
         (!e.finished && e.position > RESUME_MARGIN && before_end).then_some(e.position)
+    }
+
+    /// Whether `uri` was left part-way through, and not in the credits.
+    pub fn unfinished(&self, uri: &str) -> bool {
+        self.resume_point(uri).is_some_and(|at| self.entries.iter().any(|e| e.uri == uri && at < e.length / 10 * 9))
     }
 
     /// What to write if the history changed (and, unless `force`, the last

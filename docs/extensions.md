@@ -135,10 +135,12 @@ small copies of them.
 
 ### Links
 
-A link is `{ url, title, art, id, headers, data }`. `title` and `art` (a
+A link is `{ url, title, art, id, group, headers, data }`. `title` and `art` (a
 picture's address) are what it goes by in the player and the history. `id`
 says what it's a link to: two links with one `id` are the same film, say, so
-they share a place in the history. `data` is a table of the extension's own.
+they share a place in the history. `group` says
+what it's one of, such as a series: Home shows only the one played last, and
+others left part-way keep their place. `data` is a table of the extension's own.
 Only web and stream addresses play.
 
 | Call | What it does |
@@ -156,7 +158,7 @@ known. The player stays open and says so meanwhile.
 
 | Call | What it does |
 |---|---|
-| `revlc.fetch(url, done)`, `revlc.fetch({ url, json = true }, done)` | Gets something from the web while the script goes on: `done(answer)` or `done(nil, why)`. 16 at once and 32 MB each at most |
+| `revlc.fetch(url, done)`, `revlc.fetch({ url, json = true }, done)` | Gets something from the web while the script goes on: `done(answer)` or `done(nil, why)`. A server's error also gives its status: `done(nil, why, 404)`. `headers` and `body` are sent along, a table as JSON; `method` is then `POST` unless it says otherwise. 16 at once and 32 MB each at most |
 | `revlc.later(seconds, done)` | Calls `done()` then |
 | `revlc.save(table)`, `revlc.load()` | One table kept for the extension, in a file only you can read |
 | `revlc.notify(text)`, `revlc.notify(text, "error")` | A short message in the window |
