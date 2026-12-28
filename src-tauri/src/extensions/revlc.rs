@@ -11,6 +11,8 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use mlua::{Function, Lua, Table, Value};
+use reqwest::Method;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value as Json;
 
@@ -142,15 +144,40 @@ fn wait_for(lua: &Lua, waiting: &Rc<RefCell<Waiting>>, commands: &Option<Sender<
     })
 }
 
+/// What a script asks a server: the address, and what it sends along.
+fn request(lua: &Lua, t: &Table) -> mlua::Result<web::Request> {
+    let mut headers = HeaderMap::new();
+    for pair in t.get::<Option<Table>>("headers")?.iter().flat_map(|h| h.pairs::<String, String>()) {
+        let (name, value) = pair?;
+        let bad = |_| err(format!("revlc.fetch: the header {name} can't be sent"));
+        headers.insert(HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad(()))?, HeaderValue::from_str(&value).map_err(|_| bad(()))?);
+    }
+    let body = match t.get("body")? {
+        Value::Nil => None,
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        // A table is sent as JSON.
+        table => {
+            headers.entry(CONTENT_TYPE).or_insert(HeaderValue::from_static("application/json"));
+            Some(plain(lua, table)?.to_string().into_bytes())
+        }
+    };
+    let method = match t.get::<Option<String>>("method")? {
+        Some(m) => Method::from_bytes(m.to_uppercase().as_bytes()).map_err(|_| err("revlc.fetch: that isn't a method"))?,
+        None if body.is_some() => Method::POST,
+        None => Method::GET,
+    };
+    Ok(web::Request { url: t.get("url")?, method, headers, body })
+}
+
 /// `revlc.fetch()` and `revlc.later()`: the script goes on, and its function
 /// is called when it's time.
 fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
     let turns = cx.waiting.borrow().turns.clone();
     revlc.set("fetch", lua.create_function(move |lua, (what, callback): (Value, Function)| {
-        let (url, json): (String, bool) = match what {
-            Value::Table(t) => (t.get("url")?, t.get::<Option<bool>>("json")?.unwrap_or(false)),
-            Value::String(s) => (s.to_string_lossy(), false),
+        let (request, json) = match what {
+            Value::Table(t) => (request(lua, &t)?, t.get::<Option<bool>>("json")?.unwrap_or(false)),
+            Value::String(s) => (web::Request { url: s.to_string_lossy(), ..Default::default() }, false),
             _ => return Err(err("revlc.fetch: an address was expected")),
         };
         let answer = wait_for(lua, &waiting, &commands, callback)?;
@@ -158,8 +185,8 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
         tauri::async_runtime::spawn(async move {
             // Closed once the extension has ended: nobody waits for it then.
             let Ok(_turn) = turns.acquire_owned().await else { return };
-            answer(match web::fetch(&url, MAX_ANSWER).await {
-                Err(why) => Answer::Failed(why),
+            answer(match web::ask(request, MAX_ANSWER).await {
+                Err(failure) => Answer::Failed(failure),
                 Ok(body) if json => serde_json::from_slice(&body).map_or_else(|_| Answer::Failed("sent something unexpected".into()), Answer::Json),
                 Ok(body) => Answer::Bytes(body),
             });
@@ -203,6 +230,7 @@ struct RawLink {
     title: Text,
     art: Text,
     id: Text,
+    group: Text,
     headers: Json,
     data: Json,
 }
@@ -210,7 +238,7 @@ struct RawLink {
 fn new_link(lua: &Lua, table: Value) -> mlua::Result<NewLink> {
     let raw: RawLink = serde_json::from_value(plain(lua, table)?).map_err(|e| err(format!("a link: {e}")))?;
     let headers = raw.headers.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
-    Ok(NewLink { url: raw.url.0, title: raw.title.0, art: raw.art.0, id: raw.id.0, headers, data: raw.data })
+    Ok(NewLink { url: raw.url.0, title: raw.title.0, art: raw.art.0, id: raw.id.0, group: raw.group.0, headers, data: raw.data })
 }
 
 fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
@@ -244,7 +272,7 @@ fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
         h.switch_link(&name, link, Box::new(move |result| {
             answer(match result {
                 Ok(done) => Answer::Json(Json::Bool(done)),
-                Err(why) => Answer::Failed(why),
+                Err(why) => Answer::Failed(why.as_str().into()),
             });
         }));
         Ok(())

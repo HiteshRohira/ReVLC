@@ -173,6 +173,8 @@ pub struct NewLink {
     pub art: String,
     /// What it's a link to. Links with one id share a place in the history.
     pub id: String,
+    /// What it's one of, such as a series: Home shows only the last one played.
+    pub group: String,
     /// What its server wants to be sent.
     pub headers: Vec<(String, String)>,
     /// Given back with the link later, for the extension's own use.
@@ -481,7 +483,7 @@ enum Answer {
     Nothing,
     Bytes(Vec<u8>),
     Json(serde_json::Value),
-    Failed(String),
+    Failed(crate::web::Failure),
 }
 
 /// Web requests one extension has under way at once. Others wait.
@@ -525,15 +527,19 @@ impl Waiting {
 /// Calls the function that waited for `answer` with it, or with nil and why
 /// there's none.
 fn answered(lua: &Lua, function: Function, answer: Answer) -> mlua::Result<()> {
+    let mut status = None;
     let given = match answer {
         Answer::Nothing => return function.call(()),
         Answer::Bytes(body) => lua.create_string(body).map(Value::String).map_err(|e| e.to_string()),
         Answer::Json(value) => ui::to_lua(lua, &value).map_err(|e| e.to_string()),
-        Answer::Failed(why) => Err(why),
+        Answer::Failed(failure) => {
+            status = failure.status;
+            Err(failure.why)
+        }
     };
     match given {
         Ok(value) => function.call((value, Value::Nil)),
-        Err(why) => function.call((Value::Nil, why)),
+        Err(why) => function.call((Value::Nil, why, status)),
     }
 }
 
