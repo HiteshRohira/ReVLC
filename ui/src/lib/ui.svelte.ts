@@ -15,6 +15,8 @@ export const ui = $state({
   /** The media information dialog's tab. */
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
+  /** The floating tap-to-sync subtitle bar over the video. */
+  subSyncOpen: false,
   /** The log, VLC's Messages window. */
   messagesOpen: false,
   helpOpen: false,

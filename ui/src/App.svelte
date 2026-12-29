@@ -103,6 +103,7 @@
     if (!player.initialized) return;
     ui.menu = null;
     ui.panelOpen = null;
+    ui.subSyncOpen = false;
     if (wasShowingPlayer) {
       wasShowingPlayer = false;
       player.loadHistory();
@@ -284,6 +285,7 @@
     } else if (e.key === "Escape") {
       if (ui.mini) leaveMini();
       else if (ui.menu) ui.menu = null;
+      else if (ui.subSyncOpen) ui.subSyncOpen = false;
       else if (ui.effectsOpen) ui.effectsOpen = false;
       else if (ui.playlistOpen) ui.playlistOpen = false;
       else if (ui.panelOpen !== null) ui.panelOpen = null;
