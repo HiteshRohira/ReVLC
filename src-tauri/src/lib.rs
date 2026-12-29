@@ -4144,9 +4144,42 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
 }
 
 /// Opens a web page or folder in the system's app for it.
+#[cfg(not(windows))]
 fn open_externally(target: impl AsRef<std::ffi::OsStr>) {
-    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(target).spawn();
+}
+
+/// Opens a web page or folder in the system's app for it. Asks Windows itself:
+/// `explorer` opens Documents instead of an address with a "=" in it.
+#[cfg(windows)]
+fn open_externally(target: impl AsRef<std::ffi::OsStr>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let target: Vec<u16> = target.as_ref().encode_wide().chain([0]).collect();
+    // Its own thread: the app it opens can take a while to answer.
+    thread::spawn(move || {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            // This thread ends right after, so it has to be done by then.
+            fMask: SEE_MASK_NOASYNC,
+            lpFile: target.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        // SAFETY: `target` ends in a NUL and outlives the call, the fields left
+        // out may be null, and COM is only closed if this thread opened it.
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ShellExecuteExW(&mut info);
+            if com.is_ok() {
+                CoUninitialize();
+            }
+        }
+    });
 }
 
 #[tauri::command]
