@@ -1674,3 +1674,59 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn torrent_urls_bypass_webcache_and_kept_handles_unknown_urls() {
+    let url = "http://127.0.0.1:45678/torrent/0/1/Sample%20Movie.mkv";
+    assert!(torrent::is_torrent_url(url));
+    assert_eq!(crate::webcache::wrap(url), None);
+    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/0/2/Track.mp3"), None);
+    assert_eq!(torrent::kept(url, 120_000), None);
+    assert_eq!(torrent::kept("https://example.org/movie.mkv", 120_000), None);
+}
+
+#[test]
+fn torrent_downloader_addon_activates_and_opens_page_cleanly() {
+    let dir = folder("torrent-addon-smoke");
+    let ext_dir = dir.join("extensions");
+    let state_file = dir.join("extensions.json");
+    let host = Arc::new(Recorder::default());
+    *host.torrents.lock().unwrap() = Some(Arc::new(TorrentManager::new(dir.join("torrents"))));
+    let manager = Manager::new(ext_dir, state_file, host.clone(), || {});
+
+    let info = manager
+        .install_bundled("torrent-downloader")
+        .expect("torrent-downloader should install from bundle");
+    manager.allow(&info.name, true, Some(&info.hash)).unwrap();
+    manager.set_active(&info.name, true).unwrap();
+
+    let page_id = host
+        .shown
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|c| match c {
+            Change::Page { page, .. } => Some(*page),
+            _ => None,
+        })
+        .expect("torrent-downloader should register a sidebar page");
+
+    manager.used(&info.name, Event::Opened { page: page_id }).unwrap();
+    wait_for(|| {
+        host.shown
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, Change::Push { page, .. } if *page == page_id))
+    });
+
+    manager.set_active(&info.name, false).unwrap();
+    let errors: Vec<_> = manager
+        .log()
+        .into_iter()
+        .filter(|l| l.extension == info.name && l.level == Level::Error)
+        .collect();
+    assert!(errors.is_empty(), "torrent-downloader logged errors: {errors:?}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

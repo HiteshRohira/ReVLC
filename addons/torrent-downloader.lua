@@ -69,6 +69,7 @@ local rt = {
     download_folder = nil,
     auto_add_library = false,
     auto_resume = true,
+    sequential = true,
     library_folders = {},
     saved_torrents = {},
   },
@@ -439,6 +440,7 @@ local function persist_prefs()
     download_folder = rt.prefs.download_folder or "",
     auto_add_library = rt.prefs.auto_add_library == true,
     auto_resume = rt.prefs.auto_resume == true,
+    sequential = rt.prefs.sequential == true,
     library_folders = lib_list,
     saved_torrents = saved_list,
   }
@@ -466,6 +468,11 @@ local function load_prefs()
     rt.prefs.auto_resume = data.auto_resume
   else
     rt.prefs.auto_resume = true
+  end
+  if type(data.sequential) == "boolean" then
+    rt.prefs.sequential = data.sequential
+  else
+    rt.prefs.sequential = true
   end
 
   rt.prefs.library_folders = {}
@@ -734,12 +741,23 @@ local function make_main_fingerprint(entries, filter)
     local e = entries[i]
     if e.live then
       local t = e.info
+      local ready_stream = false
+      if not t.finished and type(t.files) == "table" then
+        for j = 1, #t.files do
+          local f = t.files[j]
+          if f.ready_to_play and type(f.stream_url) == "string" and f.stream_url ~= "" and media_kind(f.name or f.path) ~= nil then
+            ready_stream = true
+            break
+          end
+        end
+      end
       parts[#parts + 1] = table.concat({
         "L",
         tostring(t.id or ""),
         tostring(t.name or ""),
         tostring(t.state or ""),
         tostring(t.finished == true),
+        tostring(ready_stream),
         tostring(torrent_percent(t)),
         tostring(math.floor(safe_number(t.downloaded))),
         tostring(math.floor(safe_number(t.total))),
@@ -765,6 +783,7 @@ local function make_detail_fingerprint(info)
     tostring(info.folder or ""),
     tostring(info.state or ""),
     tostring(info.finished == true),
+    tostring(info.sequential == true),
     tostring(torrent_percent(info)),
     tostring(math.floor(safe_number(info.downloaded))),
     tostring(math.floor(safe_number(info.total))),
@@ -777,11 +796,14 @@ local function make_detail_fingerprint(info)
   for i = 1, #files do
     local f = files[i]
     parts[#parts + 1] = table.concat({
+      tostring(f.index or (i - 1)),
       tostring(f.name or ""),
       tostring(f.path or ""),
       tostring(math.floor(safe_number(f.size))),
       tostring(math.floor(safe_number(f.downloaded))),
       tostring(f.finished == true),
+      tostring(f.ready_to_play == true),
+      tostring(f.stream_url or ""),
     }, "|")
   end
   return table.concat(parts, ";")
@@ -898,6 +920,74 @@ local function add_folder_to_library(path, silent_success)
   return true
 end
 
+local function has_stream_url(file)
+  return type(file) == "table" and type(file.stream_url) == "string" and trim(file.stream_url) ~= ""
+end
+
+local function clean_media_title(file)
+  if type(file) ~= "table" then
+    return "Torrent stream"
+  end
+  local raw = (type(file.name) == "string" and file.name ~= "") and basename(file.name) or basename(file.path or "")
+  if raw == "" then
+    return "Torrent stream"
+  end
+  return raw
+end
+
+local function play_torrent_stream(info, file, queue_only)
+  if not has_stream_url(file) then
+    notify("Stream URL is not available for this file yet.", true)
+    return
+  end
+  local fn = queue_only and (revlc and revlc.queue) or (revlc and revlc.play)
+  if type(fn) ~= "function" then
+    notify("Streaming playback API is unavailable.", true)
+    return
+  end
+  local title = clean_media_title(file)
+  local hash_or_id = (info and type(info.info_hash) == "string" and info.info_hash ~= "") and info.info_hash or tostring(info and info.id or "")
+  local idx = (type(file.index) == "number") and math.floor(file.index) or 0
+  local link = {
+    url = file.stream_url,
+    title = title,
+    id = "torrent:" .. hash_or_id .. ":" .. tostring(idx),
+  }
+  local ok, err = fn(link)
+  if not ok then
+    notify("Couldn't " .. (queue_only and "queue" or "stream") .. " file: " .. tostring(err or "unknown error"), true)
+    return
+  end
+  if queue_only then
+    notify("Queued '" .. title .. "' for streaming.")
+  else
+    notify("Streaming '" .. title .. "'…")
+  end
+end
+
+local function find_primary_streamable_file(info, ready_only)
+  if not info or type(info.files) ~= "table" then
+    return nil
+  end
+  local best = nil
+  local best_rank = -1
+  local best_size = -1
+  for i = 1, #info.files do
+    local f = info.files[i]
+    local kind = media_kind(f.name or f.path)
+    if kind ~= nil and has_stream_url(f) and (not ready_only or f.ready_to_play == true) then
+      local rank = (kind == "video") and 2 or 1
+      local size = safe_number(f.size)
+      if rank > best_rank or (rank == best_rank and size > best_size) then
+        best = f
+        best_rank = rank
+        best_size = size
+      end
+    end
+  end
+  return best
+end
+
 local function play_local_file(file, queue_only)
   if not file or type(file.path) ~= "string" or trim(file.path) == "" then
     notify("File path is not available yet.", true)
@@ -1004,7 +1094,11 @@ local function start_torrent_download(source, folder, opts)
     end
   end
 
-  revlc.torrent.add({ source = source, folder = target_folder }, function(info, err)
+  revlc.torrent.add({
+    source = source,
+    folder = target_folder,
+    sequential = rt.prefs.sequential == true,
+  }, function(info, err)
     if not rt.active then
       return
     end
@@ -1421,6 +1515,20 @@ local function build_live_torrent_item(info)
   local target_folder = (type(info.folder) == "string" and info.folder ~= "") and info.folder or rt.prefs.download_folder
 
   local buttons = {}
+  if not finished then
+    local ready_media = find_primary_streamable_file(info, true)
+    if ready_media then
+      buttons[#buttons + 1] = {
+        icon = "play",
+        title = "Stream",
+        tip = "Stream '" .. clean_media_title(ready_media) .. "' while downloading",
+        pressed = function()
+          play_torrent_stream(info, ready_media, false)
+        end,
+      }
+    end
+  end
+
   if paused or is_err then
     buttons[#buttons + 1] = {
       icon = "play",
@@ -1589,6 +1697,22 @@ local function build_prefs_list_block()
     label = "Preferences",
     items = {
       {
+        icon = "play",
+        title = "Sequential streaming",
+        sub = "Download media pieces in playback order so videos can stream immediately while downloading",
+        switch = {
+          on = rt.prefs.sequential,
+          tip = "Download pieces sequentially for live streaming",
+          changed = function(on)
+            rt.prefs.sequential = (on == true)
+            persist_prefs()
+            if rt.main_view and rt.main_view:is_open() and rt.main_mode == "main" then
+              rt.main_view:set("prefs_list", build_prefs_list_block())
+            end
+          end,
+        },
+      },
+      {
         icon = "film",
         title = "Auto-add download folder to Library",
         sub = "Automatically register your chosen download folder in ReVLC's media library",
@@ -1741,6 +1865,9 @@ local function build_detail_about_block(info)
   local state_lbl = torrent_state_label(info)
 
   local tags = { state_lbl }
+  if info.sequential == true and not finished then
+    tags[#tags + 1] = "Sequential"
+  end
   if not finished and info.state == "live" then
     tags[#tags + 1] = format_speed(info.download_speed) .. " ↓"
   end
@@ -1843,6 +1970,7 @@ local function build_detail_files_heading(info)
       playable_finished = playable_finished + 1
     end
   end
+  local ready_stream = (playable_finished == 0) and find_primary_streamable_file(info, true) or nil
 
   local block = {
     id = "detail_files_heading",
@@ -1856,6 +1984,15 @@ local function build_detail_files_heading(info)
       tip = "Play finished media files in ReVLC",
       pressed = function()
         play_all_finished_files(files)
+      end,
+    }
+  elseif ready_stream then
+    block.button = {
+      title = "Stream now",
+      icon = "play",
+      tip = "Stream '" .. clean_media_title(ready_stream) .. "' while downloading",
+      pressed = function()
+        play_torrent_stream(info, ready_stream, false)
       end,
     }
   end
@@ -1918,43 +2055,90 @@ local function build_detail_files_block(info)
       icon = "check"
     end
 
+    local can_stream = has_stream_url(f)
+    local ready = (f.ready_to_play == true)
     local sub
+    local status_text = nil
+    local item_busy = false
     if f.finished then
       sub = "Ready · " .. format_bytes(f.size)
+    elseif kind ~= nil and can_stream then
+      sub = size_str
+      if ready then
+        status_text = "Ready to stream · " .. tostring(pct) .. "%"
+      else
+        status_text = "Buffering initial pieces (" .. tostring(pct) .. "%)…"
+        item_busy = is_torrent_active(info)
+      end
     else
       sub = tostring(pct) .. "% · " .. size_str
     end
 
     local buttons = {}
     if kind ~= nil then
-      buttons[#buttons + 1] = {
-        title = "Play",
-        disabled = not has_path,
-        pressed = function()
-          if f.finished then
+      if f.finished then
+        buttons[#buttons + 1] = {
+          icon = "play",
+          title = "Play",
+          disabled = not has_path,
+          pressed = function()
             rt.detail_play_warn = nil
             play_local_file(f, false)
-          else
+          end,
+        }
+        buttons[#buttons + 1] = {
+          title = "Queue",
+          disabled = not has_path,
+          pressed = function()
+            play_local_file(f, true)
+          end,
+        }
+      elseif can_stream then
+        buttons[#buttons + 1] = {
+          icon = "play",
+          title = ready and "Stream now" or "Play",
+          tip = ready
+            and "Stream immediately while downloading"
+            or "Start streaming now (may buffer while initial pieces download)",
+          pressed = function()
+            rt.detail_play_warn = nil
+            play_torrent_stream(info, f, false)
+          end,
+        }
+        buttons[#buttons + 1] = {
+          title = "Queue",
+          tip = "Add stream to queue",
+          pressed = function()
+            play_torrent_stream(info, f, true)
+          end,
+        }
+      else
+        buttons[#buttons + 1] = {
+          title = "Play",
+          disabled = not has_path,
+          pressed = function()
             rt.detail_play_warn = { name = fname, path = f.path, pct = pct }
             render_detail_view(info, true)
-          end
-        end,
-      }
-      buttons[#buttons + 1] = {
-        title = "Queue",
-        disabled = not has_path,
-        pressed = function()
-          play_local_file(f, true)
-        end,
-      }
+          end,
+        }
+        buttons[#buttons + 1] = {
+          title = "Queue",
+          disabled = not has_path,
+          pressed = function()
+            play_local_file(f, true)
+          end,
+        }
+      end
     end
 
     items[i] = {
       icon = icon,
       title = fname,
       sub = sub,
+      status = status_text,
+      busy = item_busy,
       ["end"] = f.finished and "100%" or (tostring(pct) .. "%"),
-      dim = (not f.finished) and (safe_number(f.downloaded) == 0),
+      dim = (not f.finished) and (not ready) and (safe_number(f.downloaded) == 0),
       buttons = buttons,
     }
   end
@@ -1976,6 +2160,9 @@ local function build_detail_files_block(info)
         if f.finished then
           rt.detail_play_warn = nil
           play_local_file(f, false)
+        elseif has_stream_url(f) then
+          rt.detail_play_warn = nil
+          play_torrent_stream(info, f, false)
         else
           rt.detail_play_warn = { name = fname, path = f.path, pct = file_percent(f) }
           render_detail_view(info, true)

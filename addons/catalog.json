@@ -10,14 +10,14 @@
     "description": "Automatically scrobble movies and episodes you watch to Trakt and keep your watch history in sync."
   },
   {
-    "id": "cross-device-sync",
-    "file": "cross-device-sync.lua",
-    "title": "Cross-Device Sync",
+    "id": "watch-party",
+    "file": "watch-party.lua",
+    "title": "Watch Party",
     "version": "1.0.0",
     "author": "ReVLC",
-    "category": "Sync",
+    "category": "Social",
     "icon": "sync",
-    "description": "Keep your playback progress, watch history, and saved playlists synchronized across your devices."
+    "description": "Watch local movies together in real-time sync with friends using your own Watch Party server."
   },
   {
     "id": "discord-rpc",

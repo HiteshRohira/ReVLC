@@ -527,13 +527,14 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     table.set("add", lua.create_function(move |lua, (opts, callback): (Table, Function)| {
         let source: String = opts.get("source").map_err(|_| err("revlc.torrent.add: source is required"))?;
         let folder: String = opts.get("folder").map_err(|_| err("revlc.torrent.add: folder is required"))?;
+        let sequential: bool = opts.get::<Option<bool>>("sequential")?.unwrap_or(true);
         let answer = wait_for(lua, &waiting, &commands, callback)?;
         let Some(manager) = h.torrent_manager() else {
             answer(Answer::Failed("torrent engine is not available".into()));
             return Ok(());
         };
         tauri::async_runtime::spawn(async move {
-            match manager.add(source, folder).await {
+            match manager.add(source, folder, sequential).await {
                 Ok(info) => match serde_json::to_value(info) {
                     Ok(v) => answer(Answer::Json(v)),
                     Err(e) => answer(Answer::Failed(e.to_string().as_str().into())),

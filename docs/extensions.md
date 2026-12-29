@@ -186,8 +186,8 @@ known. The player stays open and says so meanwhile.
 | `revlc.pick_folder(title, done)`, `revlc.pick_file(opts, done)` | Opens a native folder or file picker asynchronously and calls `done(path_or_nil)`. `opts` may be a title string or `{ title, extensions = { "torrent" } }` |
 | `revlc.open_path(path)` | Opens an existing local file or folder with the OS default handler |
 | `revlc.add_library_folder(path)` | Adds an existing directory to ReVLC's media library |
-| `revlc.torrent.add({ source, folder }, done)` | Starts a BitTorrent download from a magnet URI, HTTP(S) `.torrent` URL, or local `.torrent` path into `folder`, calling `done(info, nil)` or `done(nil, err)` |
-| `revlc.torrent.list()`, `revlc.torrent.get(id)` | Returns current torrent snapshots (`{ id, info_hash, name, folder, state, finished, progress, downloaded, total, download_speed, upload_speed, peers, error, files }`) |
+| `revlc.torrent.add({ source, folder, sequential? }, done)` | Starts a BitTorrent download from a magnet URI, HTTP(S) `.torrent` URL, or local `.torrent` path into `folder`, calling `done(info, nil)` or `done(nil, err)`. `sequential` defaults to `true`, prioritizing media pieces in playback order (including container end metadata) so files can stream immediately |
+| `revlc.torrent.list()`, `revlc.torrent.get(id)` | Returns current torrent snapshots (`{ id, info_hash, name, folder, state, finished, sequential, progress, downloaded, total, download_speed, upload_speed, peers, error, files }`). Each file entry includes `{ index, name, path, size, downloaded, finished, stream_url, ready_to_play }`: pass `stream_url` to `revlc.play()` to stream while downloading with live downloaded-range seek bar highlights and buffering indicator |
 | `revlc.torrent.pause(id, done)`, `revlc.torrent.resume(id, done)`, `revlc.torrent.remove(id, delete_files, done)` | Controls an active torrent asynchronously, calling `done(true, nil)` or `done(nil, err)` |
 
 ## Tests
