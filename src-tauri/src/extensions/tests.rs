@@ -1564,7 +1564,7 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
     // Built-in catalog contains all 4 official add-ons.
     let catalog = manager.catalog();
     assert_eq!(catalog.len(), 4);
-    for id in ["trakt-sync", "cross-device-sync", "discord-rpc", "torrent-downloader"] {
+    for id in ["trakt-sync", "watch-party", "discord-rpc", "torrent-downloader"] {
         assert!(catalog.iter().any(|item| item.id == id), "missing {id}");
     }
 
@@ -1625,7 +1625,7 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
         assert!(item.available, "bundled add-on {} should be embedded by build.rs", item.id);
     }
 
-    for id in ["trakt-sync", "cross-device-sync", "discord-rpc", "torrent-downloader"] {
+    for id in ["trakt-sync", "watch-party", "discord-rpc", "torrent-downloader"] {
         host.shown.lock().unwrap().clear();
         let info = manager.install_bundled(id).unwrap_or_else(|e| panic!("install_bundled({id}) failed: {e}"));
         manager.allow(&info.name, true, Some(&info.hash)).unwrap();

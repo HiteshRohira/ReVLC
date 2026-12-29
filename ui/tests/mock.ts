@@ -221,7 +221,7 @@ const extensionList: Json[] = [
 ];
 const catalogSpecs: Json[] = [
   { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.0.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Automatically scrobble movies and episodes you watch to Trakt and keep your watch history in sync.", url: null },
-  { id: "cross-device-sync", file: "cross-device-sync.lua", title: "Cross-Device Sync", version: "1.0.0", author: "ReVLC", category: "Sync", icon: "sync", description: "Keep your playback progress, watch history, and saved playlists synchronized across your devices.", url: null },
+  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.0.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch local movies together in real-time sync with friends using your own Watch Party server.", url: null },
   { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Show what you are watching or listening to in ReVLC as your Discord status with playback progress.", url: null },
   { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.0.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Download magnets and .torrent files directly into your library with live progress and quick playback.", url: null },
 ];

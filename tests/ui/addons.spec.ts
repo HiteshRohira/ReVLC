@@ -9,14 +9,14 @@ test.describe("Add-ons sidebar page", () => {
   });
 
   test("Explore lists all 4 catalog add-ons and filters by category and search", async ({ page }) => {
-    for (const title of ["Trakt Sync", "Cross-Device Sync", "Discord Rich Presence", "Torrent Downloader"]) {
+    for (const title of ["Trakt Sync", "Watch Party", "Discord Rich Presence", "Torrent Downloader"]) {
       await expect(page.getByRole("heading", { level: 3, name: title })).toBeVisible();
     }
 
-    await page.getByRole("button", { name: "Sync", exact: true }).click();
-    await expect(page.getByRole("heading", { level: 3, name: "Trakt Sync" })).toBeVisible();
-    await expect(page.getByRole("heading", { level: 3, name: "Cross-Device Sync" })).toBeVisible();
-    await expect(page.getByRole("heading", { level: 3, name: "Discord Rich Presence" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Social", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 3, name: "Watch Party" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 3, name: "Discord Rich Presence" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 3, name: "Trakt Sync" })).toHaveCount(0);
 
     await page.getByRole("button", { name: "Downloads", exact: true }).click();
     await expect(page.getByRole("heading", { level: 3, name: "Torrent Downloader" })).toBeVisible();
