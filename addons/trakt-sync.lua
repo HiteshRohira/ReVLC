@@ -586,6 +586,24 @@ local function parse_movie_from_string(raw, fallback_year)
   }
 end
 
+local AUDIO_ONLY_EXTS = {
+  mp3 = true, flac = true, m4a = true, m4b = true, aac = true, ogg = true,
+  oga = true, opus = true, wav = true, wma = true, aiff = true, aif = true,
+  ape = true, wv = true, mka = true, tta = true, mpc = true, ac3 = true, dts = true,
+}
+
+local VIDEO_EXTS = {
+  mp4 = true, m4v = true, mkv = true, webm = true, mov = true, avi = true,
+  ts = true, m2ts = true, mpg = true, mpeg = true, wmv = true, flv = true,
+  ogv = true, ["3gp"] = true, mts = true, vob = true, divx = true, mxf = true,
+}
+
+local function uri_ext_lower(uri)
+  if type(uri) ~= "string" then return "" end
+  local clean = uri:match("^([^?#]+)") or uri
+  return (clean:match("%.([%w]+)$") or ""):lower()
+end
+
 local function parse_media_info(uri, name, metas)
   metas = type(metas) == "table" and metas or {}
   local meta_show = text(metas.show_name or metas.showName)
@@ -595,6 +613,16 @@ local function parse_media_info(uri, name, metas)
   local meta_filename = text(metas.filename)
   local meta_date = text(metas.date)
   local meta_year = tonumber(meta_date:match("([12][09]%d%d)"))
+
+  -- Never scrobble audio-only music/podcast files as movies.
+  local ext = uri_ext_lower(uri)
+  if ext == "" and meta_filename ~= "" then ext = uri_ext_lower(meta_filename) end
+  if AUDIO_ONLY_EXTS[ext] then return nil end
+  if not VIDEO_EXTS[ext] and meta_show == "" then
+    if text(metas.artist) ~= "" or text(metas.album) ~= "" or text(metas.track_number) ~= "" then
+      return nil
+    end
+  end
 
   -- 1. Structured VLC show/season/episode metadata
   if meta_show ~= "" and meta_season and meta_episode then
@@ -1023,6 +1051,7 @@ end
 local function pick_best_search_match(results, kind, target_title, target_year)
   if type(results) ~= "table" or #results == 0 then return nil end
   local target_norm = normalize_match_title(target_title)
+  if target_norm == "" then return nil end
   local best, best_score = nil, -1
 
   for idx, item in ipairs(results) do
@@ -1031,33 +1060,31 @@ local function pick_best_search_match(results, kind, target_title, target_year)
       local cand_title = text(obj.title)
       local cand_norm = normalize_match_title(cand_title)
       local cand_year = tonumber(obj.year)
-      local score = (tonumber(item.score) or 0)
 
-      -- Prefer exact title match
+      -- Require an exact normalized title match so unrelated filenames never
+      -- scrobble the wrong movie or show to the user's Trakt account.
       if cand_norm == target_norm then
-        score = score + 1000
-      elseif cand_norm:find(target_norm, 1, true) or target_norm:find(cand_norm, 1, true) then
-        score = score + 250
-      end
+        local year_ok = true
+        local score = 1000 + (tonumber(item.score) or 0)
 
-      -- Year proximity bonus
-      if target_year and cand_year then
-        local diff = math.abs(cand_year - target_year)
-        if diff == 0 then
-          score = score + 500
-        elseif diff == 1 then
-          score = score + 150
-        else
-          score = score - 200
+        if target_year and cand_year then
+          local diff = math.abs(cand_year - target_year)
+          if diff == 0 then
+            score = score + 500
+          elseif diff == 1 then
+            score = score + 150
+          else
+            year_ok = false
+          end
         end
-      end
 
-      -- Slight tie-breaker for earlier Trakt rank
-      score = score - (idx * 0.5)
-
-      if score > best_score then
-        best_score = score
-        best = obj
+        if year_ok then
+          score = score - (idx * 0.5)
+          if score > best_score then
+            best_score = score
+            best = obj
+          end
+        end
       end
     end
   end
@@ -1418,8 +1445,9 @@ local function schedule_tick()
           sess.started = true
           send_scrobble(sess, "start", metrics.progress, false)
         end
-        -- Near end of video and past threshold: proactively scrobble once so abrupt exits do not lose it
-        if not sess.scrobbled and metrics.progress >= math.max(state.cfg.threshold, 95) then
+        -- Once past the user's scrobble threshold, proactively scrobble once so quitting
+        -- before the very end never loses the watch.
+        if not sess.scrobbled and metrics.progress >= state.cfg.threshold then
           send_scrobble(sess, "stop", metrics.progress, false)
         end
       end

@@ -523,20 +523,26 @@ local function record_saved_torrent(source, folder, info)
   local hash = (info and type(info.info_hash) == "string") and info.info_hash or ""
   local name = (info and type(info.name) == "string") and info.name or ""
   local paused = (info and info.state == "paused") == true
+  local finished = (info and info.finished == true) == true
   local idx = find_saved_index(source, hash)
   local entry = {
     source = source,
-    folder = folder or (info and info.folder) or rt.prefs.download_folder or "",
+    folder = folder or rt.prefs.download_folder or (info and info.folder) or "",
     name = name,
     info_hash = hash,
     paused = paused,
+    finished = finished,
   }
   if idx then
+    local prev = rt.prefs.saved_torrents[idx]
     if entry.name == "" then
-      entry.name = rt.prefs.saved_torrents[idx].name or ""
+      entry.name = prev.name or ""
     end
     if entry.info_hash == "" then
-      entry.info_hash = rt.prefs.saved_torrents[idx].info_hash or ""
+      entry.info_hash = prev.info_hash or ""
+    end
+    if type(prev.folder) == "string" and prev.folder ~= "" and (folder == nil or folder == "") then
+      entry.folder = prev.folder
     end
     rt.prefs.saved_torrents[idx] = entry
   else
@@ -568,13 +574,14 @@ local function update_saved_from_live(torrents)
         e.info_hash = t.info_hash
         dirty = true
       end
-      if type(t.folder) == "string" and t.folder ~= "" and e.folder ~= t.folder then
-        e.folder = t.folder
-        dirty = true
-      end
       local now_paused = (t.state == "paused")
       if e.paused ~= now_paused then
         e.paused = now_paused
+        dirty = true
+      end
+      local now_finished = (t.finished == true)
+      if e.finished ~= now_finished then
+        e.finished = now_finished
         dirty = true
       end
     end
@@ -2383,7 +2390,7 @@ local function auto_restore_on_launch()
   local unrestored = get_unrestored_saved(live)
   for i = 1, #unrestored do
     local entry = unrestored[i]
-    if not entry.paused then
+    if not entry.paused and not entry.finished then
       restore_saved_entry(entry, true)
     end
   end
@@ -2438,6 +2445,14 @@ end
 function deactivate()
   rt.active = false
   stop_polling()
+  if has_torrent_api() and type(revlc.torrent.pause) == "function" then
+    local live = fetch_torrents()
+    for i = 1, #live do
+      if live[i].state == "live" or live[i].state == "initializing" then
+        pcall(revlc.torrent.pause, live[i].id, function() end)
+      end
+    end
+  end
   rt.main_view = nil
   rt.main_mode = nil
   rt.detail_view = nil

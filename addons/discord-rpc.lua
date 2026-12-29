@@ -1142,7 +1142,7 @@ local function inspect_playback()
     uri = uri,
     ext = ext,
     is_stream = stream,
-    host = stream and extract_host(uri) or nil,
+    host = nil, -- never leak loopback or private stream server hostnames to Discord
     media_kind = media_kind,
     elapsed = elapsed,
     duration = duration,

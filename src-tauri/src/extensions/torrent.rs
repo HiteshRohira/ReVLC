@@ -21,6 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const ADD_TIMEOUT: Duration = Duration::from_secs(45);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WAITING_THRESHOLD: Duration = Duration::from_millis(120);
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -303,6 +304,7 @@ pub struct TorrentManager {
     default_dir: PathBuf,
     active: Mutex<Option<Arc<TorrentRuntime>>>,
     init: tokio::sync::Mutex<()>,
+    owners: Mutex<HashSet<String>>,
     closed: AtomicBool,
 }
 
@@ -312,6 +314,7 @@ impl TorrentManager {
             default_dir,
             active: Mutex::new(None),
             init: tokio::sync::Mutex::new(()),
+            owners: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -394,6 +397,7 @@ impl TorrentManager {
         source: String,
         folder: String,
         sequential: bool,
+        owner: Option<String>,
     ) -> Result<TorrentInfo, String> {
         let source = source.trim().to_string();
         if source.is_empty() {
@@ -406,30 +410,88 @@ impl TorrentManager {
         std::fs::create_dir_all(&folder)
             .map_err(|e| format!("could not create download folder: {e}"))?;
 
-        let add = if is_remote_source(&source) {
-            AddTorrent::from_url(source)
-        } else {
-            let bytes =
-                std::fs::read(&source).map_err(|e| format!("could not read torrent file: {e}"))?;
-            AddTorrent::from_bytes(bytes)
+        let make_add = |src: &str| -> Result<AddTorrent<'static>, String> {
+            if is_remote_source(src) {
+                Ok(AddTorrent::from_url(src.to_string()))
+            } else {
+                let bytes = std::fs::read(src)
+                    .map_err(|e| format!("could not read torrent file: {e}"))?;
+                Ok(AddTorrent::from_bytes(bytes))
+            }
         };
 
         let rt = self.runtime().await?;
+
+        // Resolve metadata first (with timeout so dead magnets never hang the UI)
+        // so we can place every torrent inside its own subfolder and never overwrite
+        // or delete unrelated user files in the chosen download folder.
+        let list_opts = AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+        let preview = tokio::time::timeout(
+            ADD_TIMEOUT,
+            rt.session.add_torrent(make_add(&source)?, Some(list_opts)),
+        )
+        .await
+        .map_err(|_| "Timed out waiting for torrent metadata (no peers or unreachable tracker)".to_string())?
+        .map_err(|e| e.to_string())?;
+
+        let (info_hash_hex, target_dir) = match preview {
+            AddTorrentResponse::ListOnly(list) => {
+                let hash = list.info_hash.as_string();
+                let name = list.info.name().map(|s| s.into_owned()).unwrap_or_default();
+                let expected: HashSet<PathBuf> = list
+                    .info
+                    .iter_file_details()
+                    .map(|d| d.filename.to_pathbuf())
+                    .collect();
+                let dir = safe_torrent_dir(Path::new(&folder), &name, &hash, &expected)?;
+                (hash, dir)
+            }
+            AddTorrentResponse::AlreadyManaged(_, handle) | AddTorrentResponse::Added(_, handle) => {
+                if let Some(ext) = owner {
+                    self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(ext);
+                }
+                rt.set_sequential(handle.clone(), sequential);
+                return Ok(snapshot(&rt, &handle));
+            }
+        };
+
+        // If already managed under this info_hash, return existing handle cleanly.
+        if let Ok(key) = TorrentIdOrHash::parse(&info_hash_hex)
+            && let Some(existing) = rt.session.get(key)
+        {
+            if let Some(ext) = owner {
+                self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(ext);
+            }
+            rt.set_sequential(existing.clone(), sequential);
+            return Ok(snapshot(&rt, &existing));
+        }
+
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("could not create torrent folder: {e}"))?;
+
         let opts = AddTorrentOptions {
-            output_folder: Some(folder),
+            output_folder: Some(target_dir.to_string_lossy().into_owned()),
             overwrite: true,
             ..Default::default()
         };
-        let response = rt
-            .session
-            .add_torrent(add, Some(opts))
-            .await
-            .map_err(|e| e.to_string())?;
+        let response = tokio::time::timeout(
+            ADD_TIMEOUT,
+            rt.session.add_torrent(make_add(&source)?, Some(opts)),
+        )
+        .await
+        .map_err(|_| "Timed out starting torrent download".to_string())?
+        .map_err(|e| e.to_string())?;
         let handle = match response {
             AddTorrentResponse::Added(_, handle)
             | AddTorrentResponse::AlreadyManaged(_, handle) => handle,
             AddTorrentResponse::ListOnly(_) => return Err("torrent was not added".into()),
         };
+        if let Some(ext) = owner {
+            self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(ext);
+        }
         rt.set_sequential(handle.clone(), sequential);
         Ok(snapshot(&rt, &handle))
     }
@@ -438,13 +500,42 @@ impl TorrentManager {
         let Some(rt) = self.current() else {
             return Vec::new();
         };
-        let mut items = rt.session.with_torrents(|torrents| {
-            torrents
-                .map(|(_, handle)| snapshot(&rt, handle))
-                .collect::<Vec<_>>()
-        });
+        // Collect handles and release librqbit's session read lock BEFORE calling
+        // `snapshot()` (which calls `api_dump_haves` and acquires the same read lock),
+        // preventing writer-starvation deadlocks with concurrent add/remove calls.
+        let handles: Vec<Arc<ManagedTorrent>> = rt
+            .session
+            .with_torrents(|torrents| torrents.map(|(_, handle)| handle.clone()).collect());
+        let mut items: Vec<TorrentInfo> = handles.iter().map(|h| snapshot(&rt, h)).collect();
         items.sort_by_key(|t| t.id);
         items
+    }
+
+    /// Pauses all active torrents when an extension that started transfers stops
+    /// or is uninstalled, so background transfers never keep running unseen.
+    pub fn pause_for_owner(&self, extension: &str) {
+        let had = self
+            .owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(extension);
+        if !had {
+            return;
+        }
+        let Some(rt) = self.current() else {
+            return;
+        };
+        let handles: Vec<Arc<ManagedTorrent>> = rt
+            .session
+            .with_torrents(|torrents| torrents.map(|(_, handle)| handle.clone()).collect());
+        for handle in &handles {
+            rt.stop_prereader(handle.id());
+        }
+        tauri::async_runtime::spawn(async move {
+            for handle in handles {
+                let _ = rt.session.pause(&handle).await;
+            }
+        });
     }
 
     pub fn get(&self, id: &str) -> Option<TorrentInfo> {
@@ -1260,6 +1351,72 @@ async fn serve_range_stream<R, W, S, OpenFut, OpenFn, WaitFn, WaitGuard>(
 }
 
 // --- Helpers & snapshot building ---------------------------------------------
+
+fn sanitize_folder_name(name: &str, hash: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    let truncated: String = trimmed.chars().take(80).collect();
+    let truncated = truncated.trim().trim_matches('.').trim();
+    if truncated.is_empty() || truncated == "." || truncated == ".." {
+        let short: String = hash.chars().take(12).collect();
+        if short.is_empty() { "torrent".into() } else { format!("torrent-{short}") }
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// Returns true if `dir` already contains an entry whose top-level name isn't
+/// part of `expected` (meaning it holds unrelated user files).
+fn has_unrelated_entries(dir: &Path, expected: &HashSet<PathBuf>) -> bool {
+    let expected_roots: HashSet<String> = expected
+        .iter()
+        .filter_map(|p| p.components().next())
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !expected_roots.is_empty() && !expected_roots.contains(&name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Chooses an isolated per-torrent subfolder under `base` so downloads never
+/// overwrite or delete unrelated user files in the chosen download folder.
+fn safe_torrent_dir(
+    base: &Path,
+    name: &str,
+    hash: &str,
+    expected: &HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
+    let sub = sanitize_folder_name(name, hash);
+    let candidate = base.join(&sub);
+    if !candidate.exists() {
+        return Ok(candidate);
+    }
+    if candidate.is_dir() && !has_unrelated_entries(&candidate, expected) {
+        return Ok(candidate);
+    }
+    let short: String = hash.chars().take(8).collect();
+    let fallback = base.join(format!("{sub}-{short}"));
+    if fallback.exists() && !fallback.is_dir() {
+        return Err(format!("download path collides with an existing file: {}", fallback.display()));
+    }
+    Ok(fallback)
+}
 
 fn is_remote_source(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();

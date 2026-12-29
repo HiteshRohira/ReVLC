@@ -582,6 +582,11 @@ local function apply_remote_playback(st, seek_threshold, apply_play_state)
 
   local changed = false
   S.suppress_until = now_mono() + C.ECHO_SUPPRESS_SECONDS
+  if apply_play_state ~= false then
+    S.expected_remote_playing = target_playing
+  else
+    S.expected_remote_playing = nil
+  end
 
   if math.abs(pb.time - target_time) > thresh then
     local ok = pcall(vlc.var.set, inp, "time", math.floor(target_time * 1000000 + 0.5))
@@ -1012,6 +1017,12 @@ local function rejoin_room_silent(my_gen)
       S.room_seq = tonumber(data.seq) or 0
       if type(data.state) == "table" then S.room_state = data.state end
       if type(data.members) == "table" then S.room_members = data.members end
+      if S.cfg.auto_sync and type(S.room_state) == "table" and (tonumber(S.room_state.updatedAt) or 0) > 0 then
+        local cur_pb = read_local_playback()
+        if cur_pb.has_media then
+          apply_remote_playback(S.room_state, 0.8, true)
+        end
+      end
       append_room_log("info", "Reconnected to room " .. S.active_room, "")
       refresh_ui(true)
       start_long_poll(my_gen)
@@ -2525,10 +2536,13 @@ function input_changed()
   report_file_if_changed(pb)
   refresh_ui(true)
 
-  -- If the user just opened a video while already in an active room, align to room state after libVLC settles.
-  if pb.has_media and (not had_media) and S.cfg.auto_sync
+  -- If the user just opened a video while already in an active room, suppress outgoing
+  -- playback events immediately so 0:00 doesn't pull the room before alignment settles.
+  if (not had_media) and S.cfg.auto_sync
     and type(S.room_state) == "table" and (tonumber(S.room_state.updatedAt) or 0) > 0
   then
+    S.suppress_until = now_mono() + 2.0
+    S.expected_remote_playing = nil
     S.input_sync_gen = S.input_sync_gen + 1
     local my_sync = S.input_sync_gen
     if revlc and revlc.later then
@@ -2567,8 +2581,14 @@ function playing_changed()
   end
 
   if now < S.suppress_until then
-    record_local_observation(pb)
-    return
+    -- Only suppress the echo matching the remote state we just applied; if the user
+    -- deliberately toggled to the opposite play state right after, let it broadcast.
+    if S.expected_remote_playing == nil or pb.playing == S.expected_remote_playing then
+      record_local_observation(pb)
+      return
+    end
+    S.suppress_until = 0
+    S.expected_remote_playing = nil
   end
 
   if not pb.has_media then

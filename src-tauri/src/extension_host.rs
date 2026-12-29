@@ -279,7 +279,9 @@ impl Host for AppHost {
         }
     }
 
-    fn stopped(&self, _extension: &str) {}
+    fn stopped(&self, extension: &str) {
+        self.torrents.pause_for_owner(extension);
+    }
 
     fn playing(&self) -> Option<Playing> {
         let session = self.session()?;

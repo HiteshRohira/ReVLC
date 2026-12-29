@@ -10,6 +10,7 @@ use mlua::{Lua, UserData, UserDataMethods, Value};
 
 /// Maximum bytes readable in a single `read` or `read_exact` call (1 MiB).
 const MAX_READ: usize = 1 << 20;
+#[cfg(unix)]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_READ_TIMEOUT_MS: u64 = 1_000;
 const MIN_READ_TIMEOUT_MS: u64 = 50;
@@ -64,6 +65,77 @@ fn read_timeout(timeout_ms: Option<f64>) -> Duration {
     Duration::from_millis(ms)
 }
 
+#[cfg(windows)]
+fn wait_pipe_readable(stream: &std::fs::File, deadline: std::time::Instant) -> io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let handle = stream.as_raw_handle();
+    loop {
+        let mut avail: u32 = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle as _,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+        }
+        if avail > 0 {
+            return Ok(avail as usize);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+        }
+        let left = deadline.saturating_duration_since(now);
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+fn read_some(stream: &mut Stream, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        let _ = stream.set_read_timeout(Some(timeout));
+        stream.read(buf)
+    }
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        let avail = wait_pipe_readable(stream, deadline)?;
+        let to_read = buf.len().min(avail);
+        stream.read(&mut buf[..to_read])
+    }
+}
+
+fn read_exact_within(stream: &mut Stream, buf: &mut [u8], timeout: Duration) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = stream.set_read_timeout(Some(timeout));
+        stream.read_exact(buf)
+    }
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut filled = 0;
+        while filled < buf.len() {
+            let avail = wait_pipe_readable(stream, deadline)?;
+            let want = (buf.len() - filled).min(avail);
+            let n = stream.read(&mut buf[filled..filled + want])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"));
+            }
+            filled += n;
+        }
+        Ok(())
+    }
+}
+
 fn read_err(e: io::Error) -> String {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "timeout".into(),
@@ -100,12 +172,8 @@ impl UserData for IpcConn {
             let Some(stream) = guard.as_mut() else {
                 return lua_err(lua, "closed");
             };
-            #[cfg(unix)]
-            let _ = stream.set_read_timeout(Some(read_timeout(timeout_ms)));
-            #[cfg(windows)]
-            let _ = timeout_ms;
             let mut buf = vec![0u8; cap];
-            match stream.read(&mut buf) {
+            match read_some(stream, &mut buf, read_timeout(timeout_ms)) {
                 Ok(0) => lua_err(lua, "closed"),
                 Ok(n) => Ok((Value::String(lua.create_string(&buf[..n])?), Value::Nil)),
                 Err(e) => lua_err(lua, read_err(e)),
@@ -123,12 +191,8 @@ impl UserData for IpcConn {
             let Some(stream) = guard.as_mut() else {
                 return lua_err(lua, "closed");
             };
-            #[cfg(unix)]
-            let _ = stream.set_read_timeout(Some(read_timeout(timeout_ms)));
-            #[cfg(windows)]
-            let _ = timeout_ms;
             let mut buf = vec![0u8; n];
-            match stream.read_exact(&mut buf) {
+            match read_exact_within(stream, &mut buf, read_timeout(timeout_ms)) {
                 Ok(()) => Ok((Value::String(lua.create_string(&buf)?), Value::Nil)),
                 Err(e) => lua_err(lua, read_err(e)),
             }

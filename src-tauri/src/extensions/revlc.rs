@@ -523,7 +523,7 @@ fn torrent_id_arg(lua: &Lua, val: Value) -> mlua::Result<String> {
 fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let table = lua.create_table()?;
 
-    let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+    let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
     table.set("add", lua.create_function(move |lua, (opts, callback): (Table, Function)| {
         let source: String = opts.get("source").map_err(|_| err("revlc.torrent.add: source is required"))?;
         let folder: String = opts.get("folder").map_err(|_| err("revlc.torrent.add: folder is required"))?;
@@ -533,8 +533,9 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             answer(Answer::Failed("torrent engine is not available".into()));
             return Ok(());
         };
+        let owner = ext_name.clone();
         tauri::async_runtime::spawn(async move {
-            match manager.add(source, folder, sequential).await {
+            match manager.add(source, folder, sequential, Some(owner)).await {
                 Ok(info) => match serde_json::to_value(info) {
                     Ok(v) => answer(Answer::Json(v)),
                     Err(e) => answer(Answer::Failed(e.to_string().as_str().into())),

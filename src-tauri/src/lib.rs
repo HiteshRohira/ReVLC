@@ -3326,7 +3326,12 @@ impl Session {
         if uri.contains("://") {
             // Only the native decoders (Windows, macOS) make them: the
             // fallbacks would download all of it alongside playback.
-            if !cfg!(any(windows, target_os = "macos")) || !scrub::previewable_url(&uri) {
+            // Skip loopback torrent streams so keyframe reads don't compete
+            // with sequential playback or trigger false buffering indicators.
+            if !cfg!(any(windows, target_os = "macos"))
+                || !scrub::previewable_url(&uri)
+                || extensions::torrent::is_torrent_url(&uri)
+            {
                 return None;
             }
         } else if !Path::new(&uri).is_file() {

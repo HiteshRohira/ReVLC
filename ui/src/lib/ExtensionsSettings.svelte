@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { FolderOpen, Puzzle, RotateCw, TriangleAlert } from "@lucide/svelte";
   import { extensions, type ExtensionInfo, type Listing, type LogLine } from "./extensions.svelte";
+  import { player } from "./player.svelte";
 
   let listing = $state<Listing | null>(null);
   let log = $state<LogLine[]>([]);
@@ -57,7 +58,9 @@
   <code>.lua</code> files in the extensions folder and allow the ones you trust here.
 </p>
 <div class="bar">
-  <button class="btn" onclick={() => extensions.openAddons()}><Puzzle size={14} /> Open Add-ons</button>
+  {#if !player.active}
+    <button class="btn" onclick={() => extensions.openAddons()}><Puzzle size={14} /> Open Add-ons</button>
+  {/if}
   <button class="btn" onclick={() => extensions.openFolder().catch((e) => (error = String(e)))}><FolderOpen size={14} /> Open extensions folder</button>
   <button class="btn" disabled={busy} onclick={load}><RotateCw size={14} /> Reload</button>
 </div>
