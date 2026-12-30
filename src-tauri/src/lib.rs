@@ -348,8 +348,10 @@ struct Session {
     /// or call into libVLC on the OS UI thread.
     active_playback: AtomicBool,
     /// What the menu bar was last told: whether something is playing or
-    /// paused, and whether anything is queued.
+    /// paused, whether the player says why it didn't play, and whether
+    /// anything is queued.
     menu_playing: AtomicBool,
+    menu_failed: AtomicBool,
     menu_queued: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
@@ -1555,7 +1557,9 @@ impl Session {
         now_playing::changed(self, &state);
         // This runs many times a second; the menu bar only hears of a change.
         let playing = matches!(state.state, State::Opening | State::Buffering | State::Playing | State::Paused);
-        if self.menu_playing.swap(playing, Ordering::AcqRel) != playing {
+        let failed = state.failure.is_some() || state.link_failed.is_some();
+        let changed = self.menu_playing.swap(playing, Ordering::AcqRel) != playing;
+        if self.menu_failed.swap(failed, Ordering::AcqRel) != failed || changed {
             self.ui.menu_changed();
         }
         self.emit("player://state", state);
@@ -1569,7 +1573,11 @@ impl Session {
 
     #[cfg(target_os = "macos")]
     fn menu_has(&self) -> menu::Has {
-        menu::Has { playing: self.menu_playing.load(Ordering::Acquire), queued: self.menu_queued.load(Ordering::Acquire) }
+        menu::Has {
+            playing: self.menu_playing.load(Ordering::Acquire),
+            queued: self.menu_queued.load(Ordering::Acquire),
+            failed: self.menu_failed.load(Ordering::Acquire),
+        }
     }
 
     fn emit_tracks(&self) {
@@ -5569,6 +5577,7 @@ impl Session {
             claimed: AtomicBool::new(false),
             active_playback: AtomicBool::new(false),
             menu_playing: AtomicBool::new(false),
+            menu_failed: AtomicBool::new(false),
             menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
             going_back: Mutex::default(),

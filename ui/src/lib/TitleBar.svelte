@@ -21,7 +21,7 @@
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
   const items = $derived(open === null ? [] : MENUS[open].items);
-  const enabled = (id: string) => menuEnabled(id, player.active, player.playlist.items.length > 0);
+  const enabled = (id: string) => menuEnabled(id, player.active, player.playlist.items.length > 0, player.failed);
 
   // A dialog has the window to itself: what a menu opened would replace it.
   const blocked = $derived(ui.dialog !== null || Object.keys(extensions.dialogs).length > 0);
