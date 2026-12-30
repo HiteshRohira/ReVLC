@@ -493,6 +493,16 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
     await page.mouse.up();
     await expect(page.locator(".strip:not(.peek)")).toBeVisible();
   };
+  // In front of the panels, whichever is open.
+  const close = page.getByRole("button", { name: "Close precise seeking" });
+  for (const panel of ["queue", "messages"]) {
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+    await expect(page.locator(`.${panel}`)).toBeVisible();
+    await pullUp();
+    await close.click({ trial: true });
+    await page.keyboard.press("Escape");
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+  }
   await pullUp();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
   // The arrow keys move the chosen spot, not the video under it.

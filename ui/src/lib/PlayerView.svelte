@@ -276,14 +276,24 @@
     font-weight: 400;
     color: var(--muted);
   }
+  /* Without a z-index: the shade, the seek bar and the row each have one, so
+     the seek bar can come in front of a panel by itself. */
   .bottom {
     position: absolute;
-    z-index: 2;
     inset: auto 0 0;
     padding: 40px var(--edge) calc(8 * var(--u));
+  }
+  .bottom::before {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    inset: 0;
     background: linear-gradient(transparent, rgb(0 0 0 / 0.5) 40%, rgb(0 0 0 / 0.78));
   }
+  /* Its menus open over the seek bar. */
   .row {
+    position: relative;
+    z-index: 3;
     display: flex;
     align-items: center;
     justify-content: space-between;
