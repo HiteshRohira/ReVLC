@@ -326,6 +326,8 @@ pub trait Engine: Send + Sync {
     fn generation(&self) -> u64;
     /// Subscribes `tx` to engine events.
     fn subscribe(&self, tx: Sender<EngineEvent>);
+    /// Has what's open now count as failed, as [`EventKind::Error`] does.
+    fn fail(&self);
     /// Stops playback and ends the event stream, so its reader finishes.
     /// The player is released once the last reference to it goes.
     fn shutdown(&self);
@@ -598,6 +600,11 @@ impl Engine for LazyEngine {
     }
     fn generation(&self) -> u64 {
         self.live.get().map_or(0, |e| e.generation())
+    }
+    fn fail(&self) {
+        if let Some(e) = self.live.get() {
+            e.fail();
+        }
     }
     fn subscribe(&self, tx: Sender<EngineEvent>) {
         if let Some(e) = self.live.get() {
@@ -1208,6 +1215,9 @@ pub mod mock {
         }
         fn generation(&self) -> u64 {
             self.generation.load(Ordering::Acquire)
+        }
+        fn fail(&self) {
+            self.send_event(EventKind::Error, 0.0, -1);
         }
         fn subscribe(&self, tx: Sender<EngineEvent>) {
             *self.tx.lock().unwrap() = Some(tx);

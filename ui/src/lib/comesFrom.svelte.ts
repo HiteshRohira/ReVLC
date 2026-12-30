@@ -32,6 +32,8 @@ export function comesFrom(uri: string): string {
   ask(uri);
   const extension = extensions.get(uri);
   if (extension) return `From the ${extension} add-on`;
+  // One that's forgotten: the address is one of ReVLC's own.
+  if (/^http:\/\/127\.0\.0\.1:\d+\/torrent\//.test(uri)) return "From an add-on's download";
   const host = /^[^:]+:\/\/(?:[^/?#]*@)?(\[[^\]]*\]|[^/?#:]+)/.exec(uri)?.[1].replace(/^www\./, "");
   return host ? `External link · ${host}` : "External link";
 }

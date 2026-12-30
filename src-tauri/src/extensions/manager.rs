@@ -23,6 +23,7 @@ use super::catalog::{self, CatalogItem, CatalogSpec, Official};
 use super::fault::{self, Fault, Kind, stumbled};
 use super::revlc::saved_file;
 use super::site::{NoFile, Site};
+use super::torrent::Trouble;
 use super::{
     describe, describe_source, scan, Change, Described, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host,
     Level, Limits, Modes, NewItem, NewLink, NotStarted, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
@@ -624,7 +625,7 @@ impl Manager {
     }
 
     fn erase_data(&self, name: &str) -> std::io::Result<()> {
-        if let Some(torrents) = self.host.torrent_manager() {
+        if let Some(torrents) = self.torrents() {
             torrents.forget_all_of(name);
         }
         self.host.forget_links(name);
@@ -852,6 +853,16 @@ impl Manager {
         self.inner().found.values().map(|d| (d.name.clone(), d.title.clone())).collect()
     }
 
+    /// What extension `name` is called. One that isn't there any more goes by
+    /// its file's name.
+    pub fn title_of(&self, name: &str) -> String {
+        self.titles().remove(name).unwrap_or_else(|| {
+            let words = name.trim_end_matches(".lua").split(['-', '_', ' ']).filter(|word| !word.is_empty());
+            let titled = words.map(|word| word.chars().take(1).flat_map(char::to_uppercase).chain(word.chars().skip(1)).collect::<String>());
+            titled.collect::<Vec<_>>().join(" ")
+        })
+    }
+
     /// Whether any extension is on, so events need sending.
     pub fn any_running(&self) -> bool {
         !self.inner().running.is_empty()
@@ -990,9 +1001,39 @@ impl Manager {
         });
     }
 
-    /// Why `uri` didn't play, if it's from an add-on's download.
-    pub fn download_trouble(&self, uri: &str) -> Option<&'static str> {
-        self.host.torrent_manager()?.trouble(uri)
+    /// Why `uri` didn't play, if it's from an add-on's download. `from` is
+    /// the add-on it was a link of.
+    pub fn download_trouble(&self, uri: &str, from: Option<String>) -> Option<String> {
+        let (trouble, of) = self.torrents()?.trouble(uri)?;
+        match trouble {
+            Trouble::Downloading => return Some("It's still downloading, and this part of it isn't there yet. Try again in a moment.".into()),
+            Trouble::Unknown => return Some("It may not be downloaded to the end. Look at it in your downloads, and go on with it there if it isn't finished.".into()),
+            _ => {}
+        }
+        let half = matches!(trouble, Trouble::Stopped);
+        let on = |name: &&String| self.running(name).is_some_and(|e| e.is_alive());
+        let (titles, mut of) = (self.titles(), of.into_iter().chain(from).collect::<Vec<_>>());
+        if of.iter().any(|name| on(&name)) {
+            return Some(if half {
+                "It isn't downloaded to the end yet, and its download isn't running. Go on with it in your downloads, then try again.".into()
+            } else {
+                "It was played while it was still downloading. Play it from your downloads again.".into()
+            });
+        }
+        of.sort_by_key(|name| !titles.contains_key(name));
+        let Some(name) = of.first() else { return Some("It came from an add-on's download that isn't there any more.".into()) };
+        let title = self.title_of(name);
+        Some(match (titles.contains_key(name), half) {
+            (true, true) => format!("It came from “{title}”, which is off, and it isn't downloaded to the end yet. Turn it on, then try again."),
+            (true, false) => format!("It came from “{title}”, which is off. Turn it on, then play it from your downloads again."),
+            (false, true) => format!("It came from “{title}”, which isn't installed, and it isn't downloaded to the end yet. Install it to go on with the download."),
+            (false, false) => format!("It came from “{title}”, which isn't installed. Install it to download this again."),
+        })
+    }
+
+    /// The downloads of add-ons.
+    pub fn torrents(&self) -> Option<Arc<TorrentManager>> {
+        self.host.torrent_manager()
     }
 
     pub fn log(&self) -> Vec<LogLine> {
