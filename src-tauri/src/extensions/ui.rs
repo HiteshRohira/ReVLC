@@ -18,6 +18,9 @@ use super::Host;
 /// How deep a table may go, and how many values one description may hold.
 const MAX_DEPTH: usize = 24;
 const MAX_VALUES: usize = 200_000;
+/// How much text counts as one more value: a table can hold one long text
+/// many times over, which takes no more of Lua's memory.
+const VALUE_TEXT: usize = 512;
 
 /// The number the window calls one of the script's functions by.
 type Call = Option<u64>;
@@ -188,10 +191,13 @@ pub(super) fn plain(lua: &Lua, value: Value) -> mlua::Result<Json> {
 }
 
 fn walk(lua: &Lua, value: Value, function: &mut dyn FnMut(&Lua, Function) -> mlua::Result<Json>, depth: usize, left: &mut usize) -> mlua::Result<Json> {
-    if depth > MAX_DEPTH || *left == 0 {
-        return Err(mlua::Error::runtime("the table is too big, or holds itself"));
+    let too_big = || mlua::Error::runtime("the table is too big, or holds itself");
+    let takes = |s: &mlua::LuaString| 1 + s.as_bytes().len() / VALUE_TEXT;
+    let value_takes = if let Value::String(s) = &value { takes(s) } else { 1 };
+    if depth > MAX_DEPTH {
+        return Err(too_big());
     }
-    *left -= 1;
+    *left = left.checked_sub(value_takes).ok_or_else(too_big)?;
     Ok(match value {
         Value::Nil => Json::Null,
         Value::Boolean(b) => b.into(),
@@ -204,7 +210,7 @@ fn walk(lua: &Lua, value: Value, function: &mut dyn FnMut(&Lua, Function) -> mlu
         Value::Table(t) => {
             let length = t.raw_len();
             if length > 0 {
-                let mut list = Vec::with_capacity(length);
+                let mut list = Vec::with_capacity(length.min(*left));
                 for i in 1..=length {
                     list.push(walk(lua, t.raw_get(i)?, function, depth + 1, left)?);
                 }
@@ -214,6 +220,7 @@ fn walk(lua: &Lua, value: Value, function: &mut dyn FnMut(&Lua, Function) -> mlu
             for pair in t.pairs::<Value, Value>() {
                 let (key, value) = pair?;
                 let key = lua.coerce_string(key)?.ok_or_else(|| mlua::Error::runtime("a table's keys must be text"))?;
+                *left = left.checked_sub(takes(&key) - 1).ok_or_else(too_big)?;
                 map.insert(key.to_string_lossy(), walk(lua, value, function, depth + 1, left)?);
             }
             // An empty table is as good as an empty list.

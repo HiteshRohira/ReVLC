@@ -52,6 +52,20 @@ const CHECK_EVERY: u32 = 1_000;
 /// other (see [`PRELUDE`]) it needs more than a thread usually has.
 const STACK: usize = 64 << 20;
 
+/// The longest text of a script's that's kept, in bytes: what it says of
+/// itself, and each line under Messages.
+const LONGEST: usize = 10_000;
+
+/// `text`, or as much of it as is kept.
+fn clip(mut text: String) -> String {
+    if text.len() > LONGEST {
+        text.truncate(text.floor_char_boundary(LONGEST));
+        text.push('…');
+        text.shrink_to_fit();
+    }
+    text
+}
+
 /// What a script may use before it is stopped.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -565,7 +579,7 @@ fn describe_here(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descrip
     {
         return Err(Fault::new(Kind::TooNew, format!("it needs revlc.version {needs}; this is {}", revlc::VERSION)));
     }
-    let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten() };
+    let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten().map(clip) };
     let name = file_name(path);
     let mut capabilities = Capabilities::default();
     if let Ok(Some(list)) = table.get::<Option<Table>>("capabilities") {

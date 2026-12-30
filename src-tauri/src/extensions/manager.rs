@@ -930,14 +930,14 @@ impl Manager {
         if inner.log.len() >= LOG_LINES {
             inner.log.pop_front();
         }
-        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: text.to_string() });
+        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: super::clip(text.to_string()) });
     }
 
     fn note(&self, extension: &str, level: Level, text: &str) {
         let mut inner = self.inner();
         Self::write_down(&mut inner, extension, level, text);
         if level == Level::Error {
-            inner.errors.insert(extension.to_string(), text.to_string());
+            inner.errors.insert(extension.to_string(), super::clip(text.to_string()));
         }
     }
 
