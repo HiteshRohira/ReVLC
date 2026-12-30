@@ -9,7 +9,15 @@
   let copied = $state<number | null>(null);
 
   const stop = (id: number) => invoke("stream_stop", { id }).catch(() => {});
-  const retry = (id: number) => invoke("stream_retry", { id }).catch((e) => player.notify("error", String(e)));
+  async function retry(id: number) {
+    try {
+      // The new one, if it was played here too.
+      const here = await invoke<number | null>("stream_retry", { id });
+      if (here) player.playStream(here);
+    } catch (e) {
+      player.notify("error", String(e));
+    }
+  }
 
   async function copy(stream: Stream, e: MouseEvent) {
     const input = (e.currentTarget as HTMLElement).parentElement!.querySelector("input")!;
