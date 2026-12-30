@@ -3,7 +3,7 @@
   import { player, formatTime, parseTime } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
-  let text = $state(formatTime(player.state.time));
+  let text = $state(formatTime(player.chosenTime ?? player.state.time));
   let input: HTMLInputElement;
 
   const length = $derived(player.state.length);
@@ -15,7 +15,7 @@
   });
 
   function submit() {
-    if (ms !== null) player.seek(ms);
+    if (ms !== null) player.seekTo(ms);
     ui.dialog = null;
   }
 </script>

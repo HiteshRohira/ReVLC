@@ -340,7 +340,7 @@
               onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") rename(b.time, e.currentTarget.value); if (e.key === "Escape") editing = null; }}
               onblur={(e) => rename(b.time, e.currentTarget.value)} />
           {:else}
-            <button class="it" data-tip="Jump here · double-click to rename" onclick={() => player.seek(b.time)} ondblclick={() => (editing = b.time)}>
+            <button class="it" data-tip="Jump here · double-click to rename" onclick={() => player.seekTo(b.time)} ondblclick={() => (editing = b.time)}>
               <span class="lab">{b.name}</span><em class="tnum">{formatTime(b.time)}</em>
             </button>
           {/if}

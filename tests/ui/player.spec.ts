@@ -516,6 +516,10 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
   await expect(spot).toHaveText("4:53");
   await page.keyboard.press("5");
   await expect(spot).toHaveText("4:58");
+  await page.evaluate(() => window.__mock.emit("menu://action", "jumpToTime"));
+  await page.getByRole("dialog").getByRole("textbox").fill("4:53");
+  await page.keyboard.press("Enter");
+  await expect(spot).toHaveText("4:53");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
