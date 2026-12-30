@@ -92,6 +92,11 @@
     const file = await openDialog({ multiple: false, title: "Add subtitles", filters: [{ name: "Subtitles", extensions: SUBTITLE_EXTENSIONS }] });
     if (typeof file === "string") player.addSubtitle(file);
   }
+  // A delay slider reaches further for a longer delay, but not while it's
+  // dragged: its range would change under the pointer.
+  let draggedLimit = $state<number | null>(null);
+  const delayLimit = (ms: number) => Math.max(5000, Math.ceil(Math.abs(ms) / 5000) * 5000);
+
   const fmtDelay = (ms: number) => `${ms > 0 ? "+" : ""}${(ms / 1000).toFixed(2)} s`;
 
   const hasChapters = $derived(player.chapters.length > 1 || player.titles.length > 1);
@@ -132,17 +137,17 @@
 {/snippet}
 
 {#snippet delay(label: string, ms: number, set: (v: number) => void, bare = false)}
-  {@const limit = Math.max(5000, Math.ceil(Math.abs(ms) / 5000) * 5000)}
+  {@const limit = draggedLimit ?? delayLimit(ms)}
   {@const pct = Math.max(0, Math.min(100, ((ms + limit) / (limit * 2)) * 100))}
   <div class="delay" {@attach (el) => { if (bare) el.scrollIntoView({ block: "nearest" }); }}>
     {#if !bare}<div class="row"><span>{label}</span><button class="val tnum" data-tip="Reset" aria-label="Reset {label}, now {fmtDelay(ms)}" onclick={() => set(0)}>{fmtDelay(ms)}</button></div>{/if}
     <input type="range" min={-limit} max={limit} step={ms % 50 === 0 ? 50 : 10} value={ms} style="--progress: {pct}%"
-      aria-label={label} oninput={(e) => set(Number(e.currentTarget.value))} />
+      aria-label={label} onpointerdown={() => (draggedLimit = delayLimit(ms))} oninput={(e) => set(Number(e.currentTarget.value))} onchange={() => (draggedLimit = null)} />
     <div class="ends"><span>Earlier</span>{#if bare}<button class="mini" disabled={ms === 0} onclick={() => set(0)}>Reset</button>{/if}<span>Later</span></div>
   </div>
 {/snippet}
 
-<svelte:window onkeydowncapture={onKey} />
+<svelte:window onkeydowncapture={onKey} onpointerup={() => (draggedLimit = null)} onpointercancel={() => (draggedLimit = null)} />
 
 <div class="menu" role="menu" tabindex="-1" aria-label={kind === "subtitles" ? "Subtitles" : "Settings"} bind:this={el} {@attach takeFocus}>
   {#if page === "root"}
