@@ -1779,16 +1779,16 @@ impl Session {
                 let played = self.history().uris();
                 let others = self.links.same(uri, &played);
                 if !others.is_empty() {
-                    self.history().take_over(uri, &others);
+                    self.history().take_over(known_as, &others);
                 }
             }
             if let Some(place) = self.links.place(uri) {
-                self.history().played_elsewhere(uri, &place);
+                self.history().played_elsewhere(known_as, &place);
             }
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
-                self.set_resume(known_as);
+                self.set_resume(uri);
             }
             let mut history = self.history();
             let before = history.entries().iter().find(|e| e.uri == *known_as).map(|e| (known_as.clone(), e.updated));
@@ -1837,9 +1837,10 @@ impl Session {
 
     /// What to do about `uri`'s resume point once it starts playing.
     fn set_resume(&self, uri: &str) {
+        let known_as = self.in_history_as(uri);
         let (played, mut point) = {
             let history = self.history();
-            (history.has_played(uri), history.resume_point(uri))
+            (history.has_played(&known_as), history.resume_point(&known_as))
         };
         if !played {
             point = self.links.place(uri).and_then(|place| place.resume_point());
@@ -3294,7 +3295,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 // Its media is new to libVLC: the delays start over.
                 core.kept_reopened();
                 if let Some(uri) = core.current_uri() {
-                    core.set_resume(&core.in_history_as(&uri));
+                    core.set_resume(&uri);
                 }
             }
             SubitemExpansion::Replace(subitems) => {
@@ -9081,6 +9082,20 @@ mod tests {
         let known = || core.history().uris();
         core.add(vec![stream.clone()], true).unwrap();
         assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
+
+        // Another link to it, from an earlier start, was played further: the
+        // file goes on from there, and only that is in the history.
+        let old = "http://127.0.0.1:1/torrent/a1/0/0/film.mkv";
+        for link in [old, &stream] {
+            let mut kept = links::Link::to(link, "t.lua");
+            kept.id = "film".into();
+            core.links.remember(kept);
+        }
+        core.history().touch(old, "Film");
+        core.history().update(old, 200_000, 600_000);
+        core.add(vec![stream.clone()], true).unwrap();
+        assert_eq!(known(), [film.path.clone()]);
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 200_000, .. })));
 
         // Picked from the history, it goes on, and still waits for what isn't there.
         core.history().update(&film.path, 120_000, 600_000);
