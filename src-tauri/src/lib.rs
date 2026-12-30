@@ -1870,6 +1870,12 @@ impl Session {
     /// (on the command line or under More options, like ":start-time=30").
     fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
+        let empty = items.is_empty() && subtitles.is_empty() && failed.is_empty();
+        match folders.len() {
+            1 if empty => self.notice("info", "No videos or music in this folder."),
+            2.. if empty => self.notice("info", "No videos or music in these folders."),
+            _ => {}
+        }
         // A folder joins the library even if nothing in it, or in the rest, can play.
         let mut added_folders = false;
         for folder in folders {
@@ -9090,6 +9096,19 @@ mod tests {
         assert_eq!((session.current_uri(), mock.opened_uris.lock().unwrap().len()), (Some(film), 1), "still what plays");
         play_saved(&session, &id, Some(1), false).unwrap();
         assert_eq!((queue(), session.playlist().current), (vec!["a.mp4".into(), "b.mp4".into()], Some(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_a_folder_with_nothing_to_play_says_so() {
+        let (shared, _, ui, dir) = test_shared("empty-folder");
+        let (session, _, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let folder = dir.join("Papers");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), "").unwrap();
+        session.add(vec![folder.to_string_lossy().into_owned()], true).unwrap();
+        let told = ui.events().into_iter().any(|(event, notice)| event == "player://notice" && notice["text"] == "No videos or music in this folder.");
+        assert!(told && session.current_uri() == Some(film));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
