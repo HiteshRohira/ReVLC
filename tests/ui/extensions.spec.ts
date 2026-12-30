@@ -57,7 +57,12 @@ test.describe("the player's Add-ons panel", () => {
     await expect(page.getByRole("heading", { level: 1, name: "Add-ons" })).toBeVisible();
   });
 
-  test("Escape closes it", async ({ page }) => {
+  test("Escape closes it, but only Settings when that's on top", async ({ page }) => {
+    await page.evaluate(() => window.__mock.emit("ui://open-settings", null));
+    await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
+    await expect(page.getByRole("dialog", { name: "Add-ons" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Add-ons" })).toHaveCount(0);
   });

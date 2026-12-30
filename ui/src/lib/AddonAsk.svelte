@@ -3,6 +3,7 @@
   import type { AddonControls, Ask } from "./addonControls.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import { focusTrap } from "./focusTrap";
+  import { ui } from "./ui.svelte";
 
   // What needs an answer first: whether to trust an add-on, and with what,
   // or whether to delete it.
@@ -16,7 +17,9 @@
   function opened(dialog: HTMLElement) {
     const before = document.activeElement as HTMLElement | null;
     dialog.focus();
+    ui.asking = true;
     return () => {
+      ui.asking = false;
       if (before?.isConnected && before !== document.body) before.focus();
     };
   }

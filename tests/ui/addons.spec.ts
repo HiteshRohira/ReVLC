@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { test, expect, open, calls } from "./fixtures";
+import { test, expect, open, calls, isMacProject } from "./fixtures";
 
 test.describe("Add-ons sidebar page", () => {
   test.beforeEach(async ({ page }) => {
@@ -221,6 +221,28 @@ test.describe("Add-ons sidebar page", () => {
     await ask.getByRole("button", { name: "Run" }).click();
     expect(await calls(page, "extension_allow")).toEqual([{ name: "note_timestamp.lua", allowed: true, hash: "hash-note_timestamp.lua" }]);
     await expect.poll(() => calls(page, "extension_trigger")).toEqual([{ name: "note_timestamp.lua" }]);
+  });
+
+  test("the title strip's menus open from the keyboard, but not over a modal window", async ({ page }, info) => {
+    test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
+    const menus = page.locator("header").getByRole("menu");
+    const alone = async (name: string) => {
+      await expect(page.getByRole(name.startsWith("Get") ? "alertdialog" : "dialog", { name })).toBeVisible();
+      await page.keyboard.press("Alt");
+      await expect(menus, name).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole(name.startsWith("Get") ? "alertdialog" : "dialog", { name })).toHaveCount(0);
+    };
+    await page.keyboard.press("Alt");
+    await expect(menus.getByRole("menuitem").first()).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menus).toHaveCount(0);
+    await page.evaluate(() => window.__mock.emit("ui://open-settings", null));
+    await alone("Settings");
+    await page.keyboard.press("?");
+    await alone("Keyboard shortcuts");
+    await page.getByRole("button", { name: "Get Trakt Sync" }).click();
+    await alone("Get Trakt Sync?");
   });
 
   test("nothing is cut off or overlaps in the smallest window", async ({ page }) => {

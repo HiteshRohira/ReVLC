@@ -4,7 +4,7 @@
   import { extensions, type MenuGroup } from "./extensions.svelte";
   import { focusFirst, focusTrap } from "./focusTrap";
   import { player } from "./player.svelte";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
 
   let groups = $state<MenuGroup[] | null>(null);
   // The extension being turned on or off, or run.
@@ -42,7 +42,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") close();
+    if (e.key === "Escape" && !covered(e)) close();
   }
 
   onMount(() => {

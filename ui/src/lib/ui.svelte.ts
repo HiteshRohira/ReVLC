@@ -17,6 +17,8 @@ export const ui = $state({
   infoTab: "general" as "general" | "codec" | "stats",
   /** The subtitles menu was asked for to sync them, so it shows that part. */
   syncAsked: false,
+  /** An add-on's question is open: whether to trust it, or to delete it. */
+  asking: false,
   helpOpen: false,
   settingsOpen: false,
   fullscreen: false,
