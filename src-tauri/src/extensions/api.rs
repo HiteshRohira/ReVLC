@@ -505,7 +505,7 @@ fn misc(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
         let until = Instant::now() + Duration::from_micros((deadline - mdate()).clamp(0.0, limits.call.as_micros() as f64) as u64);
         while Instant::now() < until {
             if watch.cancelled.load(Ordering::Relaxed) {
-                return Err(err("the extension is stopping"));
+                return Err(err("the add-on is stopping"));
             }
             std::thread::sleep((until - Instant::now()).min(Duration::from_millis(50)));
         }

@@ -1,64 +1,66 @@
-# Extensions
+# Add-ons
+
+Add-ons are Lua scripts that add things to ReVLC. They used to be called
+extensions, as VLC calls its own, and the code and the names of folders
+still do.
 
 ReVLC runs VLC's Lua extensions: `.lua` scripts written for VLC 3's
 extension API (`descriptor()`, `activate()`, `vlc.dialog` and so on). Most
-extensions that only need the player, dialogs, files and web requests run
-unchanged.
+that only need the player, dialogs, files and web requests run unchanged.
 
-Extensions written for ReVLC can do more: add pages to the sidebar and
+Add-ons written for ReVLC can do more: add pages to the sidebar and
 buttons with a panel to the player, and play links they find. See
-[ReVLC's own API](#revlcs-own-api). None come with ReVLC, and without one
-that adds them there are no such pages or buttons.
+[ReVLC's own API](#revlcs-own-api). None is on until you turn it on, and
+without one that adds them there are no such pages or buttons.
 
-## Using an extension
+## Using add-ons
 
-The easiest way to discover, install and manage add-ons is **Add-ons** in the
-sidebar:
+Everything is under **Add-ons** in the sidebar. (Settings → Add-ons leads
+there too.)
 
-- **Yours** shows every `.lua` add-on in your extensions folder, with a
-  switch to turn it on or off (or a **Run** button). One that still needs
-  something, such as signing in, says so under it. The **…** menu has its
-  version and file, takes back its permission, and uninstalls it.
+- **Yours** shows every add-on you have, with a switch to turn it on or off
+  (or a **Run** button). One that still needs something, such as signing
+  in, says so under it. The **…** menu has its version and file, takes back
+  its permission, and uninstalls it.
 - **More add-ons** lists those that come with ReVLC. **Get** says what one
   does with your things first, then installs it and turns it on.
 - **Install it…** installs any other `.lua` file, from a web address or from
-  disk.
+  disk. Compiled `.luac` files can't be used: ask the author for the source.
+  You can also put a file in the folder yourself (**Open add-ons folder**):
+  it's listed when you come back to ReVLC.
 
-Files that couldn't be read and extension messages are listed below those.
+The first time you turn one on, ReVLC asks whether you trust it: it never
+runs an add-on you haven't allowed, and if its file changes afterwards it
+asks again. Turning one off keeps your permission; **Remove permission** in
+its **…** menu takes it back. Add-ons that are on stay on the next time
+ReVLC starts.
 
-You can also manage installed extensions from **Settings → Extensions**:
+Uninstalling deletes the add-on's file and forgets its permission. If it
+saved anything, such as a sign-in or its settings, you can tick **Also
+delete what it saved**; otherwise that stays, in case you install it again.
+This covers what it kept with `revlc.save()`, not other files it wrote.
 
-1. Open **Settings → Extensions** and click **Open extensions folder** (or
-   **Install it…** → **Open add-ons folder** in **Add-ons**).
-2. Put the extension's `.lua` file in that folder. It's listed when you come
-   back to ReVLC. Compiled `.luac` files can't be used: ask the author for the source.
-3. Turn on its switch. The first time, ReVLC asks whether you trust it:
-   it never runs an extension you haven't allowed, and if its file changes
-   afterwards it asks again. Turning one off keeps your permission; **Remove
-   permission** in its **…** menu takes it back.
-4. Open **Extensions…** (in the player's ⚙ menu, Window → Extensions… on
-   macOS, Tools → Extensions… on Windows) to pick its entries. Extensions
-   that run each time you choose them have a **Run** button instead of a
-   switch.
+While something plays, open **Add-ons…** (in the player's ⚙ menu, Window →
+Add-ons… on macOS, Tools → Add-ons… on Windows) to turn them on and off and
+to pick their entries. Add-ons that run each time you choose them have a
+**Run** button instead of a switch. An add-on acts on the player window that
+last had the focus, and its dialogs open in that window.
 
-Extensions that are on stay on the next time ReVLC starts. An extension
-acts on the player window that last had the focus, and its dialogs open in
-that window.
-
-Messages extensions write with `vlc.msg` are listed under **Messages** in
-Settings → Extensions, which is the place to look when one misbehaves.
+When a file can't be used, the page says why in a sentence. The technical
+reason is under **Messages** at the bottom of the page, with everything
+add-ons write with `vlc.msg`: the place to look when one misbehaves.
 
 The folder is `extensions` in ReVLC's data folder:
 `~/Library/Application Support/app.revlc/extensions` on macOS,
 `%APPDATA%\app.revlc\extensions` on Windows and
-`~/.local/share/app.revlc/extensions` on Linux. Extensions keep their
+`~/.local/share/app.revlc/extensions` on Linux. Add-ons keep their
 own files in its `data` subfolder (`vlc.config.userdatadir()`).
 
-## What an extension can do
+## What an add-on can do
 
-An extension you allow runs with your permissions, as in VLC: it can read
+An add-on you allow runs with your permissions, as in VLC: it can read
 and change your files, start programs and use the network. Only allow
-extensions from people you trust.
+add-ons from people you trust.
 
 ReVLC adds a few limits VLC doesn't have:
 
@@ -72,21 +74,23 @@ ReVLC adds a few limits VLC doesn't have:
   on the network. A script that runs past that is stopped and turned off;
   `pcall` and coroutines can't catch that. A single long call into C (a
   program started with `os.execute`, say) can't be interrupted: an
-  extension turned off during one ends when the call returns, and can't be
+  add-on turned off during one ends when the call returns, and can't be
   turned on again until then.
-- Each extension has 64 MB of Lua memory.
+- Each add-on has 64 MB of Lua memory.
 - Compiled Lua (bytecode) is refused everywhere, since Lua 5.1 doesn't
   check it. `os.exit`, `string.dump`, `debug`, `package` and `require` are
   not available.
 
-Every extension runs on its own thread, so a slow one can't stall playback
+Every add-on runs on its own thread, so a slow one can't stall playback
 or the window.
 
 ## ReVLC's own API
 
 The global table `revlc` has what VLC's API doesn't. VLC has no such table,
 so a script for both asks `if revlc then`. `revlc.version` is 3. This part is
-**experimental**: it may change between releases.
+**experimental**: it may change between releases. An add-on that needs a
+version says so in its descriptor, `revlc = 3`: an older ReVLC then asks the
+user to update instead of failing.
 
 A script describes what it shows as tables, and ReVLC draws it. Text is
 always shown as text, never as HTML. A field that doesn't exist is an error,
@@ -130,7 +134,8 @@ A view has `back` (what its back button says), `subtitle` (panels),
 `backdrop` (a picture's address), `search = { placeholder, text, submit }`,
 `buttons` and `blocks`. A button has `title`, `icon`, `tip`, `disabled`,
 `pressed`, `copy` (copies this instead) and, in a list, `confirm` (asks this
-first).
+first). In a list, one with an `icon` shows only that, with its `tip` or
+`title` as a tooltip; leave the icon out to show the words.
 
 Each block has a `kind`, and an `id` to change it by:
 
@@ -141,9 +146,9 @@ Each block has a `kind`, and an `id` to change it by:
 | `about` | `title`, `logo`, `picture`, `wide`, `rating`, `facts`, `tags`, `text`, `lines` (`label`, `text`) |
 | `heading` | `text`, `small`, `button`, `choice` |
 | `choice` | `label`, `options`, `picked` (from 1), `pick(i)` |
-| `list` | `label`, `look` (`cards`, `rows` or none), `open(i)`, `items` (`picture`, `icon`, `label`, `title`, `sub`, `text`, `small`, `end`, `status`, `bad`, `busy`, `current`, `dim`, `buttons`, `switch = { on, tip, changed(on) }`) |
+| `list` | `label`, `look` (`cards`, `rows` or none), `open(i)`, `items` (`picture`, `icon`, `label`, `title`, `sub`, `text`, `small`, `end`, `status`, `bad`, `busy`, `current`, `dim`, `buttons`, `switch = { on, tip, changed(on) }`). `cards` are for a few big choices: a title with a line under it, or a `text`. `rows` are for settings, people and messages. `busy` shows that something is being done |
 | `note` | `text`, `busy`, `error`, `button` |
-| `form` | `label`, `placeholder`, `button`, `secret`, `busy`, `error`, `submit(text)` |
+| `form` | `label`, `placeholder`, `button`, `secret`, `busy`, `error`, `submit(text)`. The label is above the field, except in an `empty`, whose text says what it's for |
 | `empty` | `icon`, `title`, `text`, `form`, `button` |
 
 Icons: `activity`, `check`, `cloud`, `compass`, `down`, `download`, `external`,
@@ -180,9 +185,9 @@ known. The player stays open and says so meanwhile.
 |---|---|
 | `revlc.fetch(url, done)`, `revlc.fetch({ url, json = true }, done)` | Gets something from the web while the script goes on: `done(answer)` or `done(nil, why)`. A server's error also gives its status: `done(nil, why, 404)`. `headers` and `body` are sent along, a table as JSON; `method` is then `POST` unless it says otherwise. 16 at once and 32 MB each at most |
 | `revlc.later(seconds, done)` | Calls `done()` then |
-| `revlc.save(table)`, `revlc.load()` | One table kept for the extension, in a file only you can read |
+| `revlc.save(table)`, `revlc.load()` | One table kept for the add-on, in a file only you can read. Uninstalling can delete it |
 | `revlc.notify(text)`, `revlc.notify(text, "error")` | A short message in the window |
-| `revlc.setup(text)` | What the user still has to do before the extension works, shown under it in the list of add-ons with a button that opens its page: `"sign in to Trakt to start syncing"` shows as “One more step: sign in to Trakt to start syncing.” 120 characters at most. `revlc.setup(nil)` once it's done. Added in version 3 |
+| `revlc.setup(text)` | What the user still has to do before the extension works, shown under it on the Add-ons page with a button that opens its page: `"sign in to Trakt to start syncing"` shows as “One more step: sign in to Trakt to start syncing.” 120 characters at most. `revlc.setup(nil)` once it's done. Added in version 3 |
 | `revlc.browse(url)` | Opens a web page in the browser |
 | `revlc.platform` | Operating system string: `"macos"`, `"windows"`, or `"linux"` |
 | `revlc.pid()` | Current ReVLC process ID |

@@ -122,7 +122,7 @@
       <Info size={18} /><span class="lab">Media information…</span><em>{key("mediaInfo")}</em>
     </button>
     <button class="it" onclick={() => { ui.dialog = "extensions"; onclose(); }}>
-      <Puzzle size={18} /><span class="lab">Extensions…</span><em>{key("extensions")}</em>
+      <Puzzle size={18} /><span class="lab">Add-ons…</span><em>{key("extensions")}</em>
     </button>
     <button class="it" onclick={() => { ui.settingsOpen = true; onclose(); }}>
       <Settings2 size={18} /><span class="lab">More settings…</span><em>{formatBinding("Cmd+,")}</em>

@@ -234,7 +234,7 @@ pub fn line_up(session: &Session, extension: &str, after: &str, link: NewLink) -
 /// something else was picked or played meanwhile.
 pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switched) {
     let open = session.current_uri().and_then(|uri| Some((session.links.of(&uri)?, uri))).filter(|(l, _)| l.extension == extension);
-    let Some((was, from)) = open else { return done(Err("Nothing of this extension's is open".into())) };
+    let Some((was, from)) = open else { return done(Err("Nothing of this add-on's is open".into())) };
     if let Err(why) = plays(&link.url) {
         return done(Err(why));
     }

@@ -196,7 +196,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
             &item("mediaInfo", "Media Information…")?,
             &item("codecInfo", "Codec Information…")?,
             &item("messages", "Messages")?,
-            &item("extensions", "Extensions…")?,
+            &item("extensions", "Add-ons…")?,
         ],
     )?;
     let help = Submenu::with_items(
