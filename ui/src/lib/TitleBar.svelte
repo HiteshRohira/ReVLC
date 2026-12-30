@@ -2,7 +2,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import { untrack } from "svelte";
   import { ACTION_BY_ID, effectiveBindings, formatBinding, type Host } from "./actions";
-  import { MENUS } from "./menus";
+  import { MENUS, menuEnabled } from "./menus";
+  import { player } from "./player.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
   import icon from "../../../assets/icon/favicon.svg";
@@ -21,6 +22,7 @@
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
   const items = $derived(open === null ? [] : MENUS[open].items);
+  const enabled = (id: string) => menuEnabled(id, player.active, player.playlist.items.length > 0);
 
   // An open menu keeps the player's controls (and these menus) showing.
   // Written, not depended on, as in PlayerView.
@@ -38,7 +40,7 @@
   function next(from: number, step: number, list = items) {
     for (let i = 1; i <= list.length; i++) {
       const at = (from + step * i + list.length * i) % list.length;
-      if (list[at][0] !== "-") return at;
+      if (list[at][0] !== "-" && enabled(list[at][0])) return at;
     }
     return -1;
   }
@@ -48,9 +50,9 @@
     const action = ACTION_BY_ID.get(id);
     if (action) action.run(host);
     else if (id === "settings") ui.settingsOpen = true;
+    else if (id === "about") ui.dialog = "about";
     // Hidden, the home screen still has them, to show them again.
     else if (id === "playerMenus") settings.set({ playerMenus: settings.value?.playerMenus === false });
-    else if (id === "about") ui.dialog = "about";
     else invoke("app_menu_item", { id });
   }
 
@@ -65,7 +67,7 @@
     else if (e.key === "ArrowUp") active = next(active < 0 ? 0 : active, -1);
     else if (e.key === "ArrowRight") show((open + 1) % MENUS.length, true);
     else if (e.key === "ArrowLeft") show((open + MENUS.length - 1) % MENUS.length, true);
-    else if ((e.key === "Enter" || e.key === " ") && active >= 0) run(items[active][0]);
+    else if ((e.key === "Enter" || e.key === " ") && active >= 0 && enabled(items[active][0])) run(items[active][0]);
   }
 
   function onKeyUp(e: KeyboardEvent) {
@@ -103,7 +105,7 @@
           <div class="dd" role="menu">
             {#each m.items as [id, label], j}
               {#if id === "-"}<hr />{:else}
-                <button role="menuitem" class:on={active === j} onpointerenter={() => (active = j)} onclick={() => run(id)}>
+                <button role="menuitem" disabled={!enabled(id)} class:on={active === j} onpointerenter={() => (active = j)} onclick={() => run(id)}>
                   {id === "playerMenus" && settings.value?.playerMenus === false ? "Show Menus While Playing" : label}<kbd>{id === "settings" ? formatBinding("Cmd+,") : formatBinding(bindings[id] ?? "")}</kbd>
                 </button>
               {/if}

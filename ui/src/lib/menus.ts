@@ -9,6 +9,25 @@ export interface MenuDef {
   items: [id: string, label: string][];
 }
 
+/**
+ * What only does something while something is playing or paused, and what
+ * needs something in the queue: greyed out without it. In step with
+ * src-tauri/src/menu.rs, as a test there checks.
+ */
+const NEEDS_PLAYING = new Set([
+  "stop", "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "jumpToTime", "abLoop", "record",
+  "nextChapter", "previousChapter", "nextTitle", "previousTitle", "discMenu", "addBookmark", "sleepTimer", "faster", "slower", "normalSpeed",
+  "cycleAudio", "cycleStereo", "audioDelayUp", "audioDelayDown",
+  "miniPlayer", "snapshot", "cycleAspect", "cycleCrop", "deinterlace", "cycleVideo", "cycleZoom", "zoomIn", "zoomOut", "resetZoom",
+  "toggleSubtitles", "addSubtitle", "findSubtitles", "subSync", "subtitleDelayUp", "subtitleDelayDown",
+  "queue", "effects", "mediaInfo", "codecInfo",
+]);
+const NEEDS_QUEUE = new Set(["playPause", "next", "previous", "savePlaylist"]);
+
+/** Whether a menu item has anything to do now. */
+export const menuEnabled = (id: string, playing: boolean, queued: boolean) =>
+  playing || !(NEEDS_PLAYING.has(id) || (NEEDS_QUEUE.has(id) && !queued));
+
 const SEP: [string, string] = ["-", ""];
 
 export const MENUS: MenuDef[] = [
@@ -18,7 +37,7 @@ export const MENUS: MenuDef[] = [
       ["newWindow", "New Window"],
       SEP,
       ["open", "Open File…"],
-      ["openFolder", "Open Folder…"],
+      ["openFolder", "Add Folder…"],
       ["openDisc", "Open Disc…"],
       ["openUrl", "Open Network Stream…"],
       ["openCapture", "Open Capture Device…"],
@@ -102,6 +121,7 @@ export const MENUS: MenuDef[] = [
       ["toggleSubtitles", "Subtitles On / Off"],
       ["addSubtitle", "Add Subtitle File…"],
       ["findSubtitles", "Find Subtitles Online…"],
+      ["subSync", "Tap to Sync"],
       SEP,
       ["subtitleDelayUp", "Increase Subtitle Delay"],
       ["subtitleDelayDown", "Decrease Subtitle Delay"],
