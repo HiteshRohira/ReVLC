@@ -683,5 +683,31 @@ fn torrents(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
         Ok(())
     })?)?;
 
+    let h = cx.host.clone();
+    table.set("files", lua.create_function(move |lua, (hash, folder): (String, String)| {
+        let Some(files) = h.torrent_manager().and_then(|m| m.files(&hash, &folder)) else {
+            return Ok(Value::Nil);
+        };
+        let val = serde_json::to_value(files).map_err(|e| err(e.to_string()))?;
+        to_lua(lua, &val)
+    })?)?;
+
+    let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
+    table.set("delete_files", lua.create_function(move |lua, (hash, folder, callback): (String, String, Function)| {
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        let Some(manager) = h.torrent_manager() else {
+            answer(Answer::Failed("torrent engine is not available".into()));
+            return Ok(());
+        };
+        let (h, name) = (h.clone(), ext_name.clone());
+        tauri::async_runtime::spawn(async move {
+            match manager.delete_files(&hash, &folder).await {
+                Ok(()) => answer(Answer::Json(Json::Bool(true))),
+                Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
+            }
+        });
+        Ok(())
+    })?)?;
+
     revlc.set("torrent", table)
 }

@@ -83,7 +83,7 @@
   }
 </script>
 
-<Dialog title={more ? "Open with options" : "Open network stream"} text="HTTP(S), HLS, DASH, RTSP, RTMP or UDP{more ? ", or a file" : ""}." canSubmit={target !== null && !problem} onsubmit={submit}>
+<Dialog title={more ? "Open with options" : "Open URL"} text="HTTP(S), HLS, DASH, RTSP, RTMP or UDP{more ? ", or a file" : ""}." canSubmit={target !== null && !problem} onsubmit={submit}>
   <div class="with">
     <input bind:this={input} bind:value={url} type="text" aria-label={more ? "Address or file" : "Stream address"} placeholder="https://example.com/video.m3u8" spellcheck="false" autocomplete="off" />
     {#if more}<button type="button" class="btn" onclick={choose}>Choose file…</button>{/if}

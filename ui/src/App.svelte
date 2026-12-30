@@ -10,6 +10,7 @@
   import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
+  import { choiceKeys } from "./lib/choiceKeys";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
@@ -189,12 +190,15 @@
     if (!idleTimer) idleTimer = setTimeout(scheduleIdle, IDLE_HIDE_MS);
   }
 
-  async function openFiles() {
-    const files = await openDialog({ multiple: true, title: "Open media" });
+  /** Asks for files and plays them, or adds them to the end of the queue. */
+  async function openFiles(add = false) {
+    const files = await openDialog({ multiple: true, title: add ? "Add to queue" : "Open media" });
     if (!files) return;
     const list = Array.isArray(files) ? files : [files];
     // Together, so subtitles go with the video opened along with them.
-    await player.open(list);
+    // Subtitles alone go to what's playing, not in the queue.
+    if (add && !list.every(isSubtitle)) await player.enqueue(list);
+    else await player.open(list, !add);
   }
 
   async function toggleFullscreen() {
@@ -228,6 +232,8 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    // The player's menus have the arrow keys for their rows.
+    if (!ui.menu && choiceKeys(e)) return wake();
     if (ui.settingsOpen) {
       if (e.key === "Escape") {
         ui.settingsOpen = false;
@@ -275,7 +281,7 @@
       else if (ui.helpOpen) ui.helpOpen = false;
       else exitFullscreen();
     } else if (!action && /^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
-      player.seek((Number(e.key) / 10) * player.state.length);
+      player.seekTo((Number(e.key) / 10) * player.state.length);
     } else {
       // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself
       // (except ⌘ and a + key, which it doesn't take for ⌘=).
@@ -422,11 +428,11 @@
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
     ></div>
     {#await playerViewPromise ?? import("./lib/PlayerView.svelte") then { default: PlayerView }}
-      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} />
+      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={() => openFiles(true)} />
     {/await}
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
-    <Home onopen={openFiles} onopenfolder={addFolder} />
+    <Home onopen={() => openFiles()} onopenfolder={addFolder} />
   {/if}
 
   {#if ui.side === "messages" && theme.onboarded}

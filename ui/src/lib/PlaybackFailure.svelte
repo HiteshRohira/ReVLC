@@ -16,7 +16,7 @@
   async function locate() {
     if (!failure) return;
     const { uri, title } = failure;
-    const path = await openDialog({ title: `Find ${title}` });
+    const path = await openDialog({ title: `Find ${title}`, defaultPath: (await player.closestFolder(uri)) ?? undefined });
     if (typeof path === "string") await player.locate(uri, path);
   }
 

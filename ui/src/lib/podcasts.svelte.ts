@@ -59,8 +59,6 @@ class Podcasts {
   #showKeys = $derived(new Set((this.shows ?? []).map((s) => feedKey(s.url))));
   /** Their shows' names, those still subscribed to. */
   failed = $derived((this.shows ?? []).filter((s) => this.#failedSet.has(s.url)).map((s) => s.title));
-  /** Episodes picked to play one after another. */
-  queue = $state.raw<Episode[]>([]);
 
   #run = 0;
 
@@ -104,11 +102,6 @@ class Podcasts {
   async import(path: string) {
     this.shows = await invoke<Subscription[]>("podcasts_import", { path });
     void this.refresh();
-  }
-
-  toggleQueued(episode: Episode) {
-    const rest = this.queue.filter((e) => e.url !== episode.url);
-    this.queue = rest.length < this.queue.length ? rest : [...rest, episode];
   }
 }
 

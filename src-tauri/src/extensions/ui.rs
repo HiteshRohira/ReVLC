@@ -185,6 +185,18 @@ fn json(lua: &Lua, value: Value, functions: &mut Functions, made: &mut Vec<u64>)
     }, 0, &mut left)
 }
 
+/// Takes out the characters that turn the text after them around, with which
+/// a file's name can look like another one. What's shown goes through this.
+fn unturned(value: &mut Json) {
+    const TURNING: [std::ops::RangeInclusive<char>; 2] = ['\u{202a}'..='\u{202e}', '\u{2066}'..='\u{2069}'];
+    match value {
+        Json::String(s) if s.contains(|c| TURNING.iter().any(|range| range.contains(&c))) => s.retain(|c| !TURNING.iter().any(|range| range.contains(&c))),
+        Json::Array(list) => list.iter_mut().for_each(unturned),
+        Json::Object(map) => map.values_mut().for_each(unturned),
+        _ => {}
+    }
+}
+
 /// A Lua value as JSON, for what holds no functions.
 pub(super) fn plain(lua: &Lua, value: Value) -> mlua::Result<Json> {
     walk(lua, value, &mut |_, _| Err(mlua::Error::runtime("a function can't be saved")), 0, &mut { MAX_VALUES })
@@ -366,7 +378,10 @@ impl Shown {
     /// dropped again if the table is wrong.
     fn read<T>(&mut self, lua: &Lua, table: Value, read: impl FnOnce(Json) -> Result<T, String>) -> mlua::Result<(T, Vec<u64>)> {
         let mut made = Vec::new();
-        let result = json(lua, table, &mut self.functions, &mut made).and_then(|value| read(value).map_err(error));
+        let result = json(lua, table, &mut self.functions, &mut made).and_then(|mut value| {
+            unturned(&mut value);
+            read(value).map_err(error)
+        });
         match result {
             Ok(read) => Ok((read, made)),
             Err(e) => {

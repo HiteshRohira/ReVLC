@@ -290,6 +290,22 @@ test("errors from the backend show as notices", async ({ page }) => {
   await expect(page.getByText("Could not play Sintel.mkv")).toBeVisible();
 });
 
+test("the arrow keys go through tabs and choices, and leave the video alone", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  const tab = (name: string) => page.getByRole("tab", { name });
+  await tab("Equaliser").focus();
+  for (const [key, name] of [["ArrowRight", "Audio"], ["ArrowLeft", "Equaliser"], ["ArrowLeft", "Overlays"], ["Home", "Equaliser"], ["End", "Overlays"], ["ArrowDown", "Equaliser"]]) {
+    await page.keyboard.press(key);
+    await expect(tab(name)).toBeFocused();
+    await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+  }
+  await page.evaluate(() => window.__mock.emit("menu://action", "openDisc"));
+  await page.getByRole("radio", { name: "DVD" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "Blu-ray" })).toBeChecked();
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "set_volume"))]).toEqual([]);
+});
+
 test("effects: a filter switch sends the filter", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: /^Effects and filters/ }).click();
@@ -307,6 +323,10 @@ test("Up next lists the queue and removes an item", async ({ page }) => {
   await expect(queue).toContainText("Sintel");
   await queue.getByRole("button", { name: "Remove Sintel.mkv" }).click();
   await expect.poll(() => calls(page, "playlist_remove")).toEqual([{ index: 1 }]);
+  // Added to the end, leaving what's playing alone.
+  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = ["/media/New.mp4"]));
+  await queue.getByRole("button", { name: "Add" }).click();
+  await expect.poll(() => calls(page, "open")).toEqual([{ uris: ["/media/New.mp4"], play: false }]);
 });
 
 test("clearing the queue keeps what's playing, and can be undone", async ({ page }) => {
@@ -489,10 +509,37 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
     await page.mouse.up();
     await expect(page.locator(".strip:not(.peek)")).toBeVisible();
   };
+  // In front of the panels, whichever is open.
+  const close = page.getByRole("button", { name: "Close precise seeking" });
+  for (const panel of ["queue", "messages"]) {
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+    await expect(page.locator(`.${panel}`)).toBeVisible();
+    await pullUp();
+    await close.click({ trial: true });
+    await page.keyboard.press("Escape");
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+  }
   await pullUp();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  // The arrow keys move the chosen spot, not the video under it.
+  const spot = page.locator(".strip .when");
+  await expect(spot).toHaveText("4:58");
+  await page.keyboard.press("ArrowRight");
+  await expect(spot).toHaveText("5:03");
+  await expect(page.locator(".time")).toHaveText("5:03 / 9:56");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(spot).toHaveText("4:53");
+  await page.keyboard.press("5");
+  await expect(spot).toHaveText("4:58");
+  await page.evaluate(() => window.__mock.emit("menu://action", "jumpToTime"));
+  await page.getByRole("dialog").getByRole("textbox").fill("4:53");
+  await page.keyboard.press("Enter");
+  await expect(spot).toHaveText("4:53");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek"))]).toEqual([]);
 
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
@@ -773,9 +820,10 @@ test("what didn't play says why, and offers what helps", async ({ page }) => {
   await fail({ why: "The file isn't there.", missing: true });
   await expect(page.getByRole("alert")).toContainText("The file isn't there.");
 
-  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = "/media/Moved.mp4"));
+  await page.evaluate(() => Object.assign(window.__mock.answers, { closest_folder: "/media", "plugin:dialog|open": "/media/Moved.mp4" }));
   await page.getByRole("button", { name: "Locate…" }).click();
   await expect.poll(() => calls(page, "locate_file")).toEqual([{ uri: failure.uri, path: "/media/Moved.mp4" }]);
+  expect(await calls(page, "plugin:dialog|open")).toMatchObject([{ options: { defaultPath: "/media" } }]);
   await page.getByRole("button", { name: "Try again" }).click();
   await expect.poll(async () => (await calls(page, "toggle_pause")).length).toBe(1);
 

@@ -45,11 +45,11 @@
   import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Puzzle, Radio, Search, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
   import { comesFrom } from "./comesFrom.svelte";
-  import ContextMenu, { asksForMenu, type MenuSpot } from "./ContextMenu.svelte";
+  import ContextMenu from "./ContextMenu.svelte";
+  import { contextMenu, playMenu } from "./menus.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import { extensions } from "./extensions.svelte";
   import { pageKey, shown } from "./shown.svelte";
-  import { isMac, isWindows } from "./platform";
   import Select from "./Select.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
@@ -109,26 +109,6 @@
     });
   });
 
-  /** The video a right-click menu is open for, and where. */
-  let menu = $state.raw<{ at: MenuSpot; uri: string; name: string; items: [string, () => unknown][] } | null>(null);
-
-  function openMenu(e: Event, at: MenuSpot, item: LibraryItem, name: string) {
-    e.preventDefault();
-    const items: [string, () => unknown][] = [
-      ["Play", () => playFromFolder(item)],
-      ["Add to queue", () => player.enqueue([item.uri])],
-      [isMac ? "Show in Finder" : isWindows ? "Show in Explorer" : "Show in folder", () => player.showInFolder(item.uri)],
-    ];
-    menu = { at, uri: item.uri, name, items };
-  }
-
-  function menuKey(e: KeyboardEvent, item: LibraryItem, name: string) {
-    if (!asksForMenu(e)) return;
-    e.stopPropagation();
-    const r = (e.target as Element).getBoundingClientRect();
-    openMenu(e, { x: r.left + 12, y: r.top + 12 }, item, name);
-  }
-
   const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
   const left = (e: HistoryEntry) => `${Math.max(1, Math.round((e.length - e.position) / 60000))} min left`;
 
@@ -177,7 +157,8 @@
 {/snippet}
 
 {#snippet historyTile(e: HistoryEntry, withProgress: boolean)}
-  <div class="tile">
+  {@const menu = contextMenu.on(`history ${e.uri}`, cleanTitle(e.title), () => playMenu(() => player.open([e.uri]), () => player.enqueue([e.uri]), e.uri))}
+  <div class="tile" class:picked={contextMenu.isFor(`history ${e.uri}`)} role="presentation" {...menu}>
     {@render thumb(thumbUrl(e.thumb, player.thumbVersionFor(e.uri)), e.length, withProgress && e.length > 0 ? e.position / e.length : null, () => player.open([e.uri]), comesFrom(e.uri), cleanTitle(e.title))}
     <button class="forget" data-tip="Remove from history" aria-label="Remove {cleanTitle(e.title)} from history" onclick={() => player.forget(e.uri)}><X size={14} /></button>
     <!-- The tip has the whole name, quality and all. -->
@@ -187,7 +168,8 @@
 {/snippet}
 
 {#snippet libraryTile(item: LibraryItem, name: string, sub: string)}
-  <div class="tile" class:picked={menu?.uri === item.uri} role="presentation" oncontextmenu={(e) => openMenu(e, { x: e.clientX, y: e.clientY }, item, name)} onkeydown={(e) => menuKey(e, item, name)}>
+  {@const menu = contextMenu.on(item.uri, name, () => playMenu(() => playFromFolder(item), () => player.enqueue([item.uri]), item.uri))}
+  <div class="tile" class:picked={contextMenu.isFor(item.uri)} role="presentation" {...menu}>
     {@render thumb(thumbUrl(item.thumb ?? item.art, player.thumbVersionFor(item.uri)), item.duration, null, () => playFromFolder(item), item.uri, name)}
     <div class="n" data-tip={name}>{name}</div>
     <div class="m">{sub}</div>
@@ -368,8 +350,9 @@
   </main>
 </div>
 
-{#if menu}
-  {#key menu}<ContextMenu at={menu.at} label={menu.name} items={menu.items} onclose={() => (menu = null)} />{/key}
+{#if contextMenu.shown}
+  {@const menu = contextMenu.shown}
+  {#key menu}<ContextMenu at={menu.at} label={menu.name} items={menu.items} onclose={contextMenu.close} />{/key}
 {/if}
 
 <style>

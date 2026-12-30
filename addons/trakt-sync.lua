@@ -977,7 +977,7 @@ function start_device_auth()
     if not state.auth_flow or state.auth_flow.id ~= aid then return end
     if type(answer) ~= "table" or text(answer.device_code) == "" or text(answer.user_code) == "" then
       log_warn("Could not start signing in: " .. tostring(why) .. " " .. tostring(status or ""))
-      return fail_flow(status == 403 and "Trakt doesn't know that Client ID. Choose Start over and paste it again."
+      return fail_flow((status == 400 or status == 401 or status == 403) and "Trakt doesn't know that Client ID. Choose Start over and paste it again."
         or "Trakt didn't answer. Check that you're online and try again.")
     end
 
@@ -1949,6 +1949,8 @@ local function save_credential(field, err_field, name, val)
   local cleaned = trim(val)
   if cleaned == "" then
     state[err_field] = "Paste the " .. name .. " first."
+  elseif #cleaned ~= 64 or not cleaned:match("^%w+$") then
+    state[err_field] = "That isn't the whole " .. name .. ", which is 64 letters and digits. Copy it from Trakt again."
   else
     state.cfg[field] = cleaned
     state[err_field] = ""

@@ -134,7 +134,7 @@ export const ACTIONS: Action[] = [
   { id: "newWindow", label: "New window", group: "App", keys: "Shift+Cmd+N", run: () => invoke("app_menu_item", { id: "newWindow" }) },
   { id: "open", label: "Open files", group: "App", keys: "Cmd+O", run: (h) => h.openFiles() },
   { id: "openFolder", label: "Add folder", group: "App", keys: "Shift+Cmd+O", run: (h) => h.openFolder() },
-  { id: "openUrl", label: "Open network stream", group: "App", keys: "Cmd+N", run: () => (ui.dialog = "url") },
+  { id: "openUrl", label: "Open URL", group: "App", keys: "Cmd+N", run: () => (ui.dialog = "url") },
   { id: "openDisc", label: "Open disc", group: "App", keys: "Cmd+D", run: () => (ui.dialog = "disc") },
   { id: "openCapture", label: "Open capture device", group: "App", keys: "", run: () => (ui.dialog = "capture") },
   { id: "convert", label: "Convert / save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },

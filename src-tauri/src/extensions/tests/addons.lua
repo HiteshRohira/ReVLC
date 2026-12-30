@@ -173,6 +173,21 @@ answer("/sync/history", {})
 answer("/sync/playback", { { type = "movie", progress = 50, paused_at = "2026-01-01T00:00:00.000Z", movie = { title = "Film", year = 2001 } } })
 expect(app.said[1]:find("couldn't be saved", 1, true) and not app.said[1]:find("disk full", 1, true), app.said[1])
 
+-- Half a Client ID is told apart at once, and a wrong one from being offline.
+start("trakt-sync.lua")
+app.open()
+block(app.main, "client_id").submit("abc")
+expect(block(app.main, "client_id").error:find("64 letters and digits", 1, true), "half a Client ID was taken")
+block(app.main, "client_id").submit(("a1"):rep(32))
+block(app.main, "client_secret").submit(("b2"):rep(32))
+for _, item in ipairs(block(app.main, "step_rows").items) do
+  for _, button in ipairs(item.buttons) do
+    if button.title == "Sign in" then button.pressed() end
+  end
+end
+answer("/oauth/device/code", nil, 401)
+expect(block(app.main, "auth_error").text:find("Trakt doesn't know that Client ID", 1, true), block(app.main, "auth_error").text)
+
 -- Watch Party -------------------------------------------------------------------
 
 local me = { clientId = "me", name = "Me" }
@@ -245,6 +260,105 @@ table.remove(asked, 1) -- the one waiting for news
 expect(answer("/event", { seq = 6 }).body.text == ("日"):rep(500), "the message was cut wrongly")
 expect(not block(app.main, "room_chat_form").busy, "it stays busy")
 
+-- In a room, with a film of `length` seconds just opened; the other one has
+-- one of 6000 seconds open.
+local function opens(length, seq, state)
+  local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" })
+  app.open()
+  block(app.main, "lobby_room_form").submit("room")
+  other.file, other.duration = "one.mkv", 6000
+  answer("/join", { seq = seq, state = state, serverTime = 1000, members = { me, other }, messages = {} })
+  player.uri, player.status, player.length = "file:///mine.mkv", "playing", length
+  env.input_changed()
+  return env
+end
+local function sent(kind)
+  for _, request in ipairs(asked) do
+    if request.body and request.body.type == kind then return request.body end
+  end
+end
+local there = { playing = true, time = 4000, rate = 1, updatedAt = 1000, updatedBy = "other" }
+
+-- Another film than the room's is left where it is, and doesn't move the others.
+env = opens(20, 5, there)
+tick()
+expect(player.time == 0, "the wrong film was moved to " .. player.time)
+expect(block(app.main, "room_overview").items[2].status:find("Only films of about the same length", 1, true), "it doesn't say so")
+player.status = "paused"
+player.clock = player.clock + 3
+env.playing_changed(3)
+expect(not sent("pause"), "the wrong film paused the others")
+-- The right one goes there, also where it's a little shorter, but never to its end.
+opens(5990, 5, there)
+tick()
+expect(player.time == 4000, "it didn't catch up")
+opens(5990, 5, { playing = false, time = 5989, rate = 1, updatedAt = 1000, updatedBy = "other" })
+tick()
+expect(player.time == 0, "it was moved to its end")
+
+-- Nobody has moved the room: the first to open the film says where they are
+-- once someone else has it, and where a film resumes isn't a jump.
+opens(6000, 5)
+answer("/event", { seq = 6 })
+player.time, player.clock = 500, player.clock + 3
+tick()
+expect(not sent("seek") and not sent("sync"), "the second one moved the first")
+local function news(events) answer("/events", { seq = 9, members = { me, other }, events = events }) end
+opens(6000, 5)
+player.time, player.clock = 500, player.clock + 3
+tick()
+news({ { seq = 6, type = "file", clientId = "me", file = "mine.mkv" }, { seq = 7, type = "file", clientId = "other", file = "again.mkv" } })
+expect(sent("sync") and sent("sync").time == 500, "the first one didn't say where they are")
+
+-- A jump right after someone else did something is told all the same.
+env = opens(6000, 5, there)
+tick()
+news({ { seq = 6, type = "seek", clientId = "other", name = "Other", time = 100, playing = true, rate = 1, at = 1000 } })
+expect(player.time == 100, "it didn't follow the other one")
+player.time, player.clock = 403, player.clock + 0.3
+env.playing_changed(2)
+tick()
+player.clock = player.clock + 2
+player.time = 405
+tick()
+expect(sent("seek") and sent("seek").time == 405, "the jump was lost")
+
+-- A second window with another film: the room stays with the first one.
+env = opens(6000, 5, there)
+tick()
+player.uri, player.time, player.length = "file:///second.mkv", 0, 6010
+env.input_changed()
+env.playing_changed(2)
+asked = { asked[#asked - 1], asked[#asked] }
+news({ { seq = 6, type = "seek", clientId = "other", name = "Other", time = 100, playing = true, rate = 1, at = 1000 } })
+player.status, player.clock = "paused", player.clock + 3
+env.playing_changed(3)
+tick()
+expect(player.time == 0 and not sent("pause") and not sent("seek"), "the second window is in the room")
+player.uri, player.time, player.length, player.status = "file:///mine.mkv", 4003, 6000, "playing"
+env.input_changed()
+tick()
+expect(player.time == 103, "back in front, it didn't catch up")
+
+-- Another speed is told as soon as ReVLC says that something changed.
+env = party()
+player.rate = 1.25
+env.playing_changed(2)
+expect(sent("rate") and block(app.main, "room_log_list").items[1].title == "You set the speed to 1.25×", "the speed wasn't told")
+
+-- The password changes: the film stays where it is until the right one is
+-- typed, which can be done right there.
+env = opens(6000, 5, there)
+tick()
+answer("/events", nil, 401)
+player.time, player.clock = 100, player.clock + 9
+tick()
+expect(player.time == 100, "it still follows the room")
+block(app.main, "room_conn_note_password").submit("new")
+expect(app.saved.token == "new", "the password wasn't saved")
+answer("/join", { seq = 9, state = there, members = { me, other }, messages = {} })
+expect(player.time == 4009, "it isn't back in the room")
+
 -- Torrent Downloader ------------------------------------------------------------
 
 local function downloader()
@@ -287,3 +401,39 @@ for _, why in ipairs({
     expect(block(app.main, "add_form").error == why, block(app.main, "add_form").error)
   end
 end
+
+-- A finished download is the same before and after a restart, which doesn't
+-- start it: only whether it's shared differs.
+local function row(torrents, saved, files, deleted)
+  start("torrent-downloader.lua", { download_folder = "/d", saved_torrents = { saved } }, { torrent = {
+    list = function() return torrents end,
+    add = function() error("it was started") end,
+    remove = function() error("it isn't running") end,
+    files = function(hash, folder) return hash == "aa" and folder == "/d/A" and files or nil end,
+    delete_files = function(hash, folder, done) deleted[#deleted + 1] = hash .. folder; done(true) end,
+  } })
+  app.open()
+  return block(app.main, "downloads_list").items[1]
+end
+local function tips(item)
+  local all = {}
+  for i, b in ipairs(item.buttons) do all[i] = b.tip end
+  return table.concat(all, ", ")
+end
+local files = { { index = 0, name = "a.mkv", path = "/d/A/a.mkv", size = 2048, downloaded = 2048, finished = true } }
+local entry = { source = "magnet:a", folder = "/d", name = "A", info_hash = "aa" }
+local running = row({ { id = 0, info_hash = "aa", name = "A", folder = "/d/A", state = "live", finished = true, total = 2048, files = files } }, entry, files)
+expect(running.sub == "Finished · 2.0 KB · Sharing", running.sub)
+expect(tips(running) == "Play, Stop sharing, Files and details, Open its folder, Remove from the list", tips(running))
+local deleted = {}
+local after = row({}, app.saved.saved_torrents[1], files, deleted)
+expect(after.title == running.title and after.sub == "Finished · 2.0 KB", after.sub)
+expect(tips(after) == "Play, Share again, Files and details, Open its folder, Remove from the list", tips(after))
+after.buttons[3].pressed()
+local controls = block(app.pushed, "detail_controls").items
+expect(controls[2].sub == "/d/A", "it opens the wrong folder")
+controls[3].buttons[2].pressed()
+expect(deleted[1] == "aa/d/A" and #app.saved.saved_torrents == 0, "its files weren't deleted")
+-- Its files are gone: there's nothing to play.
+local gone = row({}, { source = "magnet:a", folder = "/d", own_folder = "/d/A", name = "A", info_hash = "aa", finished = true })
+expect(gone.sub == "Finished · Its files were moved or deleted" and not tips(gone):find("Play"), gone.sub)
