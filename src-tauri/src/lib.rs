@@ -8908,6 +8908,7 @@ mod tests {
             core.state().failure.is_some_and(|f| f.uri == bad_2 && f.missing && f.why.is_some())
         }));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
+        assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "2.mp4"));
         // Neither played, so neither stays in the history.
         assert!(wait_until(Duration::from_secs(2), || {
             core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)

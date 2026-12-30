@@ -440,7 +440,7 @@
   {/if}
 
   <div class="notices" aria-live="polite">
-    {#if player.skipped.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
+    {#if player.skippedToShow.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
     {#each player.notices as notice (notice.id)}
       <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}

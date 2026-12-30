@@ -841,6 +841,11 @@ test("what the queue skipped stays readable until it's dismissed", async ({ page
   await skip("Two");
   await skip("One");
   await expect(page.getByText("Skipped 2 items that didn't play")).toBeVisible();
+  // Not what the player itself says didn't play.
+  const failure = { uri: "/media/One", title: "One", kind: "video", why: "The file is empty.", played: false, missing: false, inHistory: false };
+  await page.evaluate((failure) => window.__mock.setState({ state: "error", failure }), failure);
+  await expect(page.getByText("Skipped 1 item that didn't play")).toBeVisible();
+  await page.evaluate(() => window.__mock.setState({ state: "playing", failure: null }));
   await page.getByRole("button", { name: "Dismiss" }).click();
   await expect(page.getByText("Skipped 2 items")).toHaveCount(0);
 });

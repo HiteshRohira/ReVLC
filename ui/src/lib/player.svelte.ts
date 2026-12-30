@@ -550,6 +550,8 @@ class Player {
   notices = $state<Notice[]>([]);
   /** What the queue went on without, and why, until that's dismissed. */
   skipped = $state<{ title: string; text: string }[]>([]);
+  /** Those of them that the player isn't already saying didn't play. */
+  skippedToShow = $derived(this.skipped.filter((s) => s.title !== this.state.failure?.title));
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
   /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
