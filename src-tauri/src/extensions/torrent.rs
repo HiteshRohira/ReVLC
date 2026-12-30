@@ -655,6 +655,7 @@ impl TorrentManager {
             rt.forget(&handle).await;
             return Err(OFF.into());
         }
+        self.folders.add_owner(handle.output_folder(), &hash, &owner.extension);
         rt.set_sequential(handle.clone(), sequential);
         Ok(snapshot(&rt, &handle))
     }
@@ -757,6 +758,7 @@ impl TorrentManager {
         if !self.claim(&handle.info_hash().as_string(), &owner) {
             return Err(OFF.into());
         }
+        self.folders.add_owner(handle.output_folder(), &handle.info_hash().as_string(), &owner.extension);
         rt.session.unpause(&handle).await.map_err(|e| Failed::new("The download couldn't go on. Check that its folder is still there and the disk isn't full, then try again.", format!("{e:#}")))?;
         if rt.is_sequential(handle.id()) {
             rt.start_prereader(handle);
@@ -2451,6 +2453,12 @@ mod tests {
         drop(player);
         assert!((0..500).any(|_| delete().is_ok() || { std::thread::sleep(Duration::from_millis(10)); false }));
         assert!(!Path::new(&show.folder).exists());
+
+        // Added by two, it's the other's still when one is uninstalled with what it saved.
+        let show = add("t.lua");
+        add("other.lua");
+        manager.forget_all_of("t.lua");
+        assert!(manager.files(&show.info_hash, &show.folder).is_some());
         manager.shutdown();
     }
 

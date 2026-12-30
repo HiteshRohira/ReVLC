@@ -353,6 +353,16 @@ impl Folders {
         self.write(&folders);
     }
 
+    /// Remembers that `extension` had what's in `folder` downloaded too.
+    pub fn add_owner(&self, folder: &Path, hash: &str, extension: &str) {
+        let _changing = self.changing();
+        let mut folders = self.read();
+        let made = key(folder).ok().and_then(|key| folders.get_mut(&key)).filter(|made| made.torrent == hash);
+        if made.is_some_and(|made| made.of.insert(extension.into())) {
+            self.write(&folders);
+        }
+    }
+
     /// The add-ons that had torrent `hash` downloaded.
     pub fn owners(&self, hash: &str) -> BTreeSet<String> {
         self.read().into_values().filter(|made| made.torrent == hash).flat_map(|made| made.of).collect()
