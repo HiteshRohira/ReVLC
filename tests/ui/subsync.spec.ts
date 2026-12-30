@@ -48,6 +48,7 @@ test("Heard-first then Saw-second shifts subtitle delay earlier", async ({ page 
 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: -1500 });
   await expect(syncBar.getByRole("status")).toHaveText("Subtitles moved 1.50 s earlier");
+  await page.evaluate(() => window.__mock.setState({ subtitleDelay: -1500 }));
   await expect(page.getByRole("button", { name: /^Custom delay/ })).toContainText("-1.50 s");
 
   // Then a last adjustment by ear.
@@ -81,6 +82,7 @@ test("Saw-first then Heard-second shifts subtitle delay later via 1 and 2 keys w
 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 2250 });
   await expect(syncBar.getByRole("status")).toHaveText("Subtitles moved 2.25 s later");
+  await page.evaluate(() => window.__mock.setState({ subtitleDelay: 2250 }));
   await expect(page.getByRole("button", { name: /^Custom delay/ })).toContainText("+2.25 s");
   // Number keys 1 and 2 were consumed by SubSync, not percentage seek.
   expect(await calls(page, "seek")).toEqual([]);

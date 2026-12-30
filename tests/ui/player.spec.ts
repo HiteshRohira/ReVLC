@@ -233,6 +233,7 @@ test("one panel is open beside the video, clear of the control bar", async ({ pa
 test("the settings menu works from the keyboard", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   const menu = page.getByRole("menu", { name: "Settings" });
+  await expect(menu).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
   await page.keyboard.press("ArrowRight");
