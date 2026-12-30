@@ -290,6 +290,22 @@ test("errors from the backend show as notices", async ({ page }) => {
   await expect(page.getByText("Could not play Sintel.mkv")).toBeVisible();
 });
 
+test("the arrow keys go through tabs and choices, and leave the video alone", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  const tab = (name: string) => page.getByRole("tab", { name });
+  await tab("Equaliser").focus();
+  for (const [key, name] of [["ArrowRight", "Audio"], ["ArrowLeft", "Equaliser"], ["ArrowLeft", "Overlays"], ["Home", "Equaliser"], ["End", "Overlays"], ["ArrowDown", "Equaliser"]]) {
+    await page.keyboard.press(key);
+    await expect(tab(name)).toBeFocused();
+    await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+  }
+  await page.evaluate(() => window.__mock.emit("menu://action", "openDisc"));
+  await page.getByRole("radio", { name: "DVD" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "Blu-ray" })).toBeChecked();
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "set_volume"))]).toEqual([]);
+});
+
 test("effects: a filter switch sends the filter", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: /^Effects and filters/ }).click();
