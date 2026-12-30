@@ -75,15 +75,19 @@
     "id": "torrent-downloader",
     "file": "torrent-downloader.lua",
     "title": "Torrent Downloader",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "author": "ReVLC",
     "category": "Downloads",
     "icon": "download",
-    "description": "Downloads magnets and .torrent files into your library.",
+    "description": "Downloads magnets and .torrent files into the folder you choose.",
     "uses": [
       {
         "icon": "folder",
         "text": "Saves files in the folder you choose"
+      },
+      {
+        "icon": "search",
+        "text": "Can look for new .torrent files in a folder you choose"
       },
       {
         "icon": "users",

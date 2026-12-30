@@ -641,13 +641,13 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   await expect(menu.locator("dl")).toHaveText(/Speed\s*1.5×\s*Audio delay\s*-0.25 s/);
   // Leaving the options field by clicking something saves both, in order.
   await page.evaluate(() => (window.__mock.delays.keep_video_settings = [300, 0, 300, 0]));
-  await menu.getByLabel("libVLC options").fill(":start-time=30");
+  await menu.getByLabel("Advanced options").fill(":start-time=30");
   await menu.getByRole("menuitemcheckbox", { name: "The volume too" }).click();
   await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(1)).toEqual([
     { on: true, volume: false, options: ":start-time=30" },
     { on: true, volume: true, options: ":start-time=30" },
   ]);
-  await menu.getByLabel("libVLC options").fill(":start-time=60");
+  await menu.getByLabel("Advanced options").fill(":start-time=60");
   await menu.getByRole("button", { name: "Forget" }).click();
   await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(3)).toEqual([
     { on: true, volume: true, options: ":start-time=60" },

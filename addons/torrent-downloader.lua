@@ -1,14 +1,15 @@
 -- Torrent Downloader add-on for ReVLC.
 -- Point a folder and download torrent files (magnet links, .torrent URLs,
 -- or local .torrent files) directly into ReVLC with live progress and playback.
+-- It can also watch a folder and download the .torrent files put there.
 
 function descriptor()
   return {
     title = "Torrent Downloader",
-    version = "1.1.0",
+    version = "1.2.0",
     author = "ReVLC",
     shortdesc = "Downloads magnets and .torrent files",
-    description = "Downloads magnet links and .torrent files into the folder you choose. You can start watching before they're finished.",
+    description = "Downloads magnet links and .torrent files into the folder you choose. You can start watching before they're finished. It can also look for new .torrent files in a folder and download them by itself.",
     capabilities = {},
   }
 end
@@ -16,6 +17,14 @@ end
 -- Constants -------------------------------------------------------------------
 
 local POLL_INTERVAL = 1.5
+
+-- Seconds until the watch folder is looked at again: usually, when something in
+-- it may still be being written, and when a folder can't be opened.
+local WATCH_INTERVAL = 5
+local WATCH_SOON = 2
+local WATCH_LOST = 15
+-- Past this many names, those of files that are gone are forgotten.
+local WATCH_NAMES = 1000
 
 local FILTER_ALL = 1
 local FILTER_ACTIVE = 2
@@ -54,6 +63,7 @@ local rt = {
   detail_controls_key = nil,
   detail_fingerprint = nil,
   main_fingerprint = nil,
+  folders_key = nil,
 
   filter = FILTER_ALL,
   add_busy = false,
@@ -62,11 +72,18 @@ local rt = {
   poll_token = 0,
   poll_scheduled = false,
 
+  -- What's known of the watch folder since it was last started. See start_watching().
+  watch = nil,
+
   -- Maps live torrent id -> original source string
   id_to_source = {},
   -- Persisted settings and saved torrent sources
   prefs = {
     download_folder = nil,
+    watch_folder = nil,
+    -- The .torrent files in it that were dealt with: name -> size and date,
+    -- after a "!" if it couldn't be downloaded. nil until it was looked at once.
+    watch_seen = nil,
     auto_add_library = false,
     auto_resume = true,
     sequential = true,
@@ -433,6 +450,7 @@ local function persist_prefs()
         name = type(entry.name) == "string" and entry.name or "",
         info_hash = type(entry.info_hash) == "string" and entry.info_hash or "",
         paused = entry.paused == true,
+        finished = entry.finished == true,
       }
     end
   end
@@ -446,6 +464,8 @@ local function persist_prefs()
 
   local payload = {
     download_folder = rt.prefs.download_folder or "",
+    watch_folder = rt.prefs.watch_folder,
+    watch_seen = rt.prefs.watch_seen,
     auto_add_library = rt.prefs.auto_add_library == true,
     auto_resume = rt.prefs.auto_resume == true,
     sequential = rt.prefs.sequential == true,
@@ -470,6 +490,14 @@ local function load_prefs()
     rt.prefs.download_folder = data.download_folder
   else
     rt.prefs.download_folder = nil
+  end
+  rt.prefs.watch_folder = nil
+  rt.prefs.watch_seen = nil
+  if type(data.watch_folder) == "string" and trim(data.watch_folder) ~= "" then
+    rt.prefs.watch_folder = data.watch_folder
+    if type(data.watch_seen) == "table" then
+      rt.prefs.watch_seen = data.watch_seen
+    end
   end
   rt.prefs.auto_add_library = data.auto_add_library == true
   if type(data.auto_resume) == "boolean" then
@@ -504,6 +532,7 @@ local function load_prefs()
           name = type(item.name) == "string" and item.name or "",
           info_hash = type(item.info_hash) == "string" and item.info_hash or "",
           paused = item.paused == true,
+          finished = item.finished == true,
         }
       end
     end
@@ -700,9 +729,13 @@ local function build_entries(live_torrents)
   for i = 1, #sorted do
     entries[#entries + 1] = { live = true, info = sorted[i] }
   end
-  local unrestored = get_unrestored_saved(live_torrents)
-  for i = 1, #unrestored do
-    entries[#entries + 1] = { live = false, saved = unrestored[i] }
+  local saved = get_unrestored_saved(live_torrents)
+  local unrestored = {}
+  for i = 1, #saved do
+    entries[#entries + 1] = { live = false, saved = saved[i] }
+    if not saved[i].finished then
+      unrestored[#unrestored + 1] = saved[i]
+    end
   end
   return entries, unrestored
 end
@@ -712,7 +745,7 @@ local function entry_matches_filter(entry, filter)
     return true
   end
   if not entry.live then
-    return filter == FILTER_PAUSED
+    return filter == (entry.saved.finished and FILTER_COMPLETED or FILTER_PAUSED)
   end
   local info = entry.info
   if filter == FILTER_ACTIVE then
@@ -733,7 +766,8 @@ local function count_filters(entries)
   for i = 1, #entries do
     local e = entries[i]
     if not e.live then
-      counts[FILTER_PAUSED] = counts[FILTER_PAUSED] + 1
+      local kind = e.saved.finished and FILTER_COMPLETED or FILTER_PAUSED
+      counts[kind] = counts[kind] + 1
     else
       local info = e.info
       if is_torrent_active(info) then
@@ -831,6 +865,8 @@ local refresh_live_views
 local ensure_polling
 local open_detail_view
 local render_detail_view
+local show_folders
+local start_watching
 
 -- Polling lifecycle -----------------------------------------------------------
 
@@ -1076,7 +1112,10 @@ end
 
 -- Torrent actions -------------------------------------------------------------
 
-local function start_torrent_download(source, folder, opts)
+-- `opts`: `from_form`; `silent`; `info_hash`, for one saved earlier; and
+-- `done(info, err, already)`, which is told instead of the user.
+local start_torrent_download
+start_torrent_download = function(source, folder, opts)
   opts = opts or {}
   if not has_torrent_api() then
     notify("This needs a newer version of ReVLC.", true)
@@ -1109,6 +1148,11 @@ local function start_torrent_download(source, folder, opts)
     end
   end
 
+  local before = {}
+  for _, t in ipairs(fetch_torrents()) do
+    before[tostring(t.id)] = true
+  end
+
   revlc.torrent.add({
     source = source,
     folder = target_folder,
@@ -1122,7 +1166,16 @@ local function start_torrent_download(source, folder, opts)
     end
     if not info then
       local msg = tostring(err or "Something went wrong.")
-      if opts.from_form then
+      if opts.done then
+        opts.done(nil, msg)
+      elseif opts.info_hash and not string.find(source, "^magnet:") then
+        -- Its .torrent file may have been cleaned up: go on without it.
+        log_warn("Failed to restore from '" .. source .. "', trying its magnet link: " .. msg)
+        if not opts.silent then
+          notify("Looking for it another way. This can take a moment.")
+        end
+        start_torrent_download("magnet:?xt=urn:btih:" .. opts.info_hash, target_folder, { silent = opts.silent })
+      elseif opts.from_form then
         rt.add_error = msg
         render_main_view(false)
       else
@@ -1138,9 +1191,19 @@ local function start_torrent_download(source, folder, opts)
     if opts.from_form then
       rt.add_error = nil
     end
-    record_saved_torrent(source, target_folder, info)
+    -- One that's here already stays as it is, in the folder it's in.
+    local already = before[tostring(info.id)] == true
+    if not already then
+      record_saved_torrent(source, target_folder, info)
+    end
 
-    if not opts.silent then
+    if opts.done then
+      opts.done(info, nil, already)
+      return
+    end
+    if already and not opts.silent then
+      notify("'" .. torrent_display_name(info) .. "' is already in your downloads.")
+    elseif not opts.silent then
       notify("Downloading '" .. torrent_display_name(info) .. "'.")
     end
     local latest = fetch_torrents()
@@ -1172,11 +1235,245 @@ local function pick_download_folder(after_pick)
       notify("Download folder set to '" .. basename(path) .. "'.")
     end
 
+    if rt.prefs.watch_folder then
+      start_watching(nil, rt.watch and rt.watch.old)
+    end
     render_main_view(false)
     if type(after_pick) == "function" then
       after_pick(path)
     end
   end)
+end
+
+-- Watch folder ----------------------------------------------------------------
+
+local function can_watch()
+  return has_torrent_api() and type(revlc.list_dir) == "function" and type(revlc.later) == "function"
+end
+
+-- Sorts out what's in the watch folder: gives what's to be downloaded now, and
+-- whether to look again soon. A new file waits until it's the same twice, so
+-- one that's still being written is left alone.
+local function look_through(watch, files)
+  local first = rt.prefs.watch_seen == nil
+  local seen = rt.prefs.watch_seen or {}
+  local pending, found, soon, here = {}, {}, false, {}
+  watch.failed = {}
+  for _, f in ipairs(files) do
+    local name = f.name
+    local mark = string.format("%.0f:%.0f", safe_number(f.size), safe_number(f.modified))
+    here[name] = true
+    if string.sub(name, 1, 1) == "." or seen[name] == mark then
+      -- A hidden file, or nothing new.
+    elseif first then
+      seen[name] = mark
+      watch.old[#watch.old + 1] = name
+    elseif seen[name] == "!" .. mark and watch.tried[name] == mark then
+      watch.failed[#watch.failed + 1] = name
+    elseif safe_number(f.size) > 0 then
+      pending[name] = mark
+      if watch.pending[name] == mark then
+        found[#found + 1] = { name = name, path = f.path, mark = mark }
+      else
+        soon = true
+      end
+    end
+  end
+  watch.pending = pending
+  for i = #watch.old, 1, -1 do
+    if not here[watch.old[i]] then
+      table.remove(watch.old, i)
+    end
+  end
+
+  local names = 0
+  for _ in pairs(seen) do
+    names = names + 1
+  end
+  if names > WATCH_NAMES and #files > 0 then
+    for name in pairs(seen) do
+      if not here[name] then
+        seen[name] = nil
+      end
+    end
+  end
+  if first then
+    rt.prefs.watch_seen = seen
+    persist_prefs()
+  end
+  return found, soon
+end
+
+-- Says once what came of the new files, however many there were.
+local function tell_watched(started, already, failed)
+  local said = {}
+  if #started == 1 then
+    said[1] = "Downloading '" .. started[1] .. "'."
+  elseif #started > 1 then
+    said[1] = "Downloading " .. tostring(#started) .. " new torrents."
+  end
+  if #already == 1 then
+    said[#said + 1] = "'" .. already[1] .. "' is already in your downloads."
+  elseif #already > 1 then
+    said[#said + 1] = tostring(#already) .. " torrents are already in your downloads."
+  end
+  if #failed == 1 then
+    said[#said + 1] = "'" .. failed[1] .. "' couldn't be downloaded. It may be damaged."
+  elseif #failed > 1 then
+    said[#said + 1] = tostring(#failed) .. " .torrent files couldn't be downloaded. They may be damaged."
+  end
+  if #said > 0 then
+    notify(table.concat(said, " "), #failed > 0)
+  end
+end
+
+-- Downloads the `found` files one after the other, then calls `finished()`.
+local function download_found(watch, found, finished)
+  local started, already, failed = {}, {}, {}
+  local function step(i)
+    local f = found[i]
+    if not f then
+      if #started > 0 or #already > 0 then
+        local latest = fetch_torrents()
+        render_main_view(false, latest)
+        ensure_polling(latest)
+      end
+      tell_watched(started, already, failed)
+      finished()
+      return
+    end
+    local function dealt_with(mark)
+      rt.prefs.watch_seen[f.name] = mark
+      persist_prefs()
+      step(i + 1)
+    end
+    start_torrent_download(f.path, rt.prefs.download_folder, { done = function(info, err, known)
+      if rt.watch ~= watch then
+        if info then
+          render_main_view(false)
+        end
+        return
+      end
+      if info then
+        watch.no_downloads = false
+        local list = known and already or started
+        list[#list + 1] = torrent_display_name(info)
+        dealt_with(f.mark)
+        return
+      end
+      if not watch.no_downloads then
+        log_warn("Failed to download '" .. f.path .. "' from the watch folder: " .. err)
+      end
+      -- With the download folder gone, the file isn't to blame: it waits.
+      revlc.list_dir({ path = rt.prefs.download_folder, extensions = { "torrent" } }, function(ok)
+        if not rt.active or rt.watch ~= watch then
+          return
+        end
+        if not ok then
+          watch.no_downloads = true
+          step(#found + 1)
+          return
+        end
+        watch.no_downloads = false
+        -- It's tried again when ReVLC next starts, without another message.
+        if rt.prefs.watch_seen[f.name] ~= "!" .. f.mark then
+          failed[#failed + 1] = f.name
+        end
+        watch.tried[f.name] = f.mark
+        watch.failed[#watch.failed + 1] = f.name
+        dealt_with("!" .. f.mark)
+      end)
+    end })
+  end
+  step(1)
+end
+
+local function look_in_watch_folder(watch)
+  local function again(seconds)
+    show_folders()
+    revlc.later(seconds, function()
+      if rt.active and rt.watch == watch then
+        look_in_watch_folder(watch)
+      end
+    end)
+  end
+  revlc.list_dir({ path = rt.prefs.watch_folder, extensions = { "torrent" } }, function(files, why)
+    if not rt.active or rt.watch ~= watch then
+      return
+    end
+    if not files then
+      if not watch.lost then
+        log_warn("Can't open the watch folder: " .. tostring(why))
+      end
+      watch.lost = true
+      again(WATCH_LOST)
+      return
+    end
+    watch.lost = false
+    local found, soon = look_through(watch, files)
+    if #found == 0 then
+      watch.no_downloads = false
+    end
+    download_found(watch, found, function()
+      again(watch.no_downloads and WATCH_LOST or soon and WATCH_SOON or WATCH_INTERVAL)
+    end)
+  end)
+end
+
+-- Starts looking for new files, from the beginning: what was still going on for
+-- an earlier start sees that `rt.watch` is another, and ends. `pending` are
+-- files to download without waiting, `old` those that were there from before.
+start_watching = function(pending, old)
+  rt.watch = nil
+  if not rt.prefs.watch_folder or not rt.prefs.download_folder or not can_watch() then
+    return
+  end
+  rt.watch = {
+    pending = pending or {}, -- name -> size and date when last looked at
+    tried = {}, -- the same, of those that failed since this start
+    failed = {}, -- names of those in the folder now that failed
+    old = old or {}, -- names of those that were there when it was chosen
+    lost = false, -- whether the folder can't be opened
+    no_downloads = false, -- whether the download folder can't be
+  }
+  look_in_watch_folder(rt.watch)
+end
+
+local function pick_watch_folder()
+  if type(rt.prefs.download_folder) ~= "string" then
+    pick_download_folder(pick_watch_folder)
+    return
+  end
+  revlc.pick_folder("Choose a folder to watch for .torrent files", function(path)
+    if not rt.active or type(path) ~= "string" or trim(path) == "" or path == rt.prefs.watch_folder then
+      return
+    end
+    rt.prefs.watch_folder = path
+    rt.prefs.watch_seen = nil
+    persist_prefs()
+    start_watching()
+    notify("Watching '" .. basename(path) .. "' for new .torrent files.")
+    show_folders()
+  end)
+end
+
+local function stop_watching()
+  rt.prefs.watch_folder = nil
+  rt.prefs.watch_seen = nil
+  rt.watch = nil
+  persist_prefs()
+  show_folders()
+end
+
+local function download_old_ones()
+  local pending = {}
+  for _, name in ipairs(rt.watch and rt.watch.old or {}) do
+    pending[name] = rt.prefs.watch_seen[name]
+    rt.prefs.watch_seen[name] = nil
+  end
+  persist_prefs()
+  start_watching(pending)
+  show_folders()
 end
 
 local function pick_torrent_file()
@@ -1317,16 +1614,17 @@ local function remove_torrent(info, delete_files, from_detail)
 end
 
 local function restore_saved_entry(entry, silent)
+  local info_hash = entry.info_hash ~= "" and entry.info_hash or nil
   local folder = (type(entry.folder) == "string" and entry.folder ~= "") and entry.folder or rt.prefs.download_folder
   if type(folder) ~= "string" or trim(folder) == "" then
     if not silent then
       pick_download_folder(function(picked)
-        start_torrent_download(entry.source, picked, { silent = silent })
+        start_torrent_download(entry.source, picked, { silent = silent, info_hash = info_hash })
       end)
     end
     return
   end
-  start_torrent_download(entry.source, folder, { silent = silent })
+  start_torrent_download(entry.source, folder, { silent = silent, info_hash = info_hash })
 end
 
 local function restore_all_unrestored()
@@ -1363,6 +1661,59 @@ local function build_add_form_block()
   return block
 end
 
+local function build_watch_folder_item()
+  local folder = rt.prefs.watch_folder
+  if not folder then
+    return {
+      icon = "search",
+      title = "Watch folder",
+      sub = "New .torrent files you put there download by themselves",
+      buttons = { { title = "Choose folder", tip = "Choose a folder to watch for .torrent files", pressed = pick_watch_folder } },
+    }
+  end
+  local item = {
+    icon = "search",
+    title = "Watch folder",
+    sub = folder,
+    buttons = {
+      {
+        icon = "folder",
+        title = "Open folder",
+        tip = "Open the watch folder",
+        pressed = function()
+          open_folder_path(folder)
+        end,
+      },
+      { title = "Change", tip = "Choose another folder to watch", pressed = pick_watch_folder },
+      { title = "Stop", tip = "Stop watching this folder", pressed = stop_watching },
+    },
+  }
+  local watch = rt.watch
+  if not watch then
+    return item
+  end
+  if watch.lost then
+    item.status = "This folder can't be opened right now. ReVLC keeps trying."
+    item.bad = true
+  elseif #watch.failed > 0 then
+    item.status = (#watch.failed == 1)
+      and ("'" .. watch.failed[1] .. "' couldn't be downloaded. It may be damaged.")
+      or (tostring(#watch.failed) .. " .torrent files couldn't be downloaded. They may be damaged.")
+    item.bad = true
+  elseif #watch.old > 0 then
+    item.status = (#watch.old == 1) and "1 .torrent file was already there"
+      or (tostring(#watch.old) .. " .torrent files were already there")
+  end
+  if #watch.old > 0 and not watch.lost then
+    table.insert(item.buttons, 1, {
+      title = (#watch.old == 1) and "Download it" or "Download them",
+      tip = "Download what was already there",
+      pressed = download_old_ones,
+    })
+  end
+  return item
+end
+
 local function build_folder_card_block()
   local folder = rt.prefs.download_folder
   local has_folder = type(folder) == "string" and folder ~= ""
@@ -1397,21 +1748,41 @@ local function build_folder_card_block()
 
   local item = {
     icon = "folder",
-    title = has_folder and basename(folder) or "No download folder yet",
+    title = "Download folder",
     sub = has_folder and folder or "Choose where your downloads go",
     buttons = buttons,
   }
   if has_folder and is_folder_in_library(folder) then
     item["end"] = "In your library"
   end
+  if rt.watch and rt.watch.no_downloads then
+    item.status = "This folder can't be opened right now. New downloads wait until it can."
+    item.bad = true
+  end
 
   return {
     id = "folder_card",
     kind = "list",
     look = "rows",
-    label = "Download folder",
-    items = { item },
+    label = "Folders",
+    items = can_watch() and { item, build_watch_folder_item() } or { item },
   }
+end
+
+-- What the folders' rows say that can change by itself.
+local function folders_key()
+  local w = rt.watch
+  if not w then
+    return tostring(rt.prefs.watch_folder)
+  end
+  return table.concat({ rt.prefs.watch_folder, tostring(w.lost), tostring(w.no_downloads), tostring(#w.old), table.concat(w.failed, "|") }, "|")
+end
+
+show_folders = function()
+  if rt.main_view and rt.main_view:is_open() and rt.main_mode == "main" and folders_key() ~= rt.folders_key then
+    rt.folders_key = folders_key()
+    rt.main_view:set("folder_card", build_folder_card_block())
+  end
 end
 
 local function build_downloads_heading_block(entries, unrestored)
@@ -1610,22 +1981,15 @@ local function build_saved_torrent_item(saved)
   local name = (type(saved.name) == "string" and saved.name ~= "") and saved.name
     or ((type(saved.info_hash) == "string" and saved.info_hash ~= "") and ("Torrent " .. short_hash(saved.info_hash)) or "Saved torrent")
   local folder = (type(saved.folder) == "string" and saved.folder ~= "") and saved.folder or (rt.prefs.download_folder or "")
-  local sub = (folder ~= "") and ("Paused · " .. folder) or "Paused"
+  local state = saved.finished and "Finished" or "Paused"
+  local sub = (folder ~= "") and (state .. " · " .. folder) or state
 
-  return {
-    icon = "pause",
+  local item = {
+    icon = saved.finished and "check" or "pause",
     title = name,
     sub = sub,
-    dim = true,
+    dim = not saved.finished,
     buttons = {
-      {
-        icon = "play",
-        title = "Resume",
-        tip = "Go on downloading it",
-        pressed = function()
-          restore_saved_entry(saved, false)
-        end,
-      },
       {
         icon = "folder",
         title = "Open folder",
@@ -1647,6 +2011,17 @@ local function build_saved_torrent_item(saved)
       },
     },
   }
+  if not saved.finished then
+    table.insert(item.buttons, 1, {
+      icon = "play",
+      title = "Resume",
+      tip = "Go on downloading it",
+      pressed = function()
+        restore_saved_entry(saved, false)
+      end,
+    })
+  end
+  return item
 end
 
 local function build_downloads_list_block(entries)
@@ -1697,6 +2072,8 @@ local function build_downloads_list_block(entries)
       end
       if picked.live then
         open_detail_view(picked.info.id)
+      elseif picked.saved.finished then
+        open_folder_path(picked.saved.folder)
       else
         restore_saved_entry(picked.saved, false)
       end
@@ -1804,13 +2181,14 @@ local function build_main_view_spec(live_torrents)
   end
 
   rt.main_fingerprint = make_main_fingerprint(entries, rt.filter)
+  rt.folders_key = folders_key()
 
   local blocks = { build_add_form_block(), build_downloads_heading_block(entries, unrestored) }
   if #entries > 0 then
     blocks[#blocks + 1] = build_filter_chips_block(count_filters(entries))
   end
   blocks[#blocks + 1] = build_downloads_list_block(entries)
-  blocks[#blocks + 1] = { id = "folder_heading", kind = "heading", small = true, text = "Download folder" }
+  blocks[#blocks + 1] = { id = "folder_heading", kind = "heading", small = true, text = "Folders" }
   blocks[#blocks + 1] = build_folder_card_block()
   blocks[#blocks + 1] = { id = "prefs_heading", kind = "heading", small = true, text = "Options" }
   blocks[#blocks + 1] = build_prefs_list_block()
@@ -2357,14 +2735,18 @@ function activate()
   })
 
   auto_restore_on_launch()
+  start_watching()
   log_info("Activated Torrent Downloader add-on.")
 end
 
 function deactivate()
   rt.active = false
   stop_polling()
+  rt.watch = nil
   if has_torrent_api() and type(revlc.torrent.pause) == "function" then
     local live = fetch_torrents()
+    -- What finished with the page closed isn't gone on with next time.
+    update_saved_from_live(live)
     for i = 1, #live do
       if live[i].state == "live" or live[i].state == "initializing" then
         pcall(revlc.torrent.pause, live[i].id, function() end)

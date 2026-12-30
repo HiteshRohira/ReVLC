@@ -20,7 +20,7 @@ const SECOND = "/media/Sintel.mkv";
 const settingsDefaults: Json = {
   stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
   wheelHorizontal: "seek", gestures: false, gestureButton: "left",
-  autoUpdate: false, analytics: false,
+  autoUpdate: false, analytics: params.get("analytics") === "on",
   video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
@@ -225,7 +225,7 @@ const catalogSpecs: Json[] = [
   { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.1.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Marks what you watch on Trakt and keeps your history in sync.", uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "globe", text: "Connects to trakt.tv" }, { icon: "history", text: "Reads and updates your watch history" }] },
   { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.1.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch the same film in time with friends, on your own server.", uses: [{ icon: "play", text: "Sees and controls what you play" }, { icon: "server", text: "Connects to the Watch Party server you choose" }, { icon: "users", text: "Shows your name, chat and progress to everyone in the room" }] },
   { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Shows what you're watching as your Discord status.", uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "activity", text: "Talks to the Discord app on this computer" }, { icon: "users", text: "Shows what's playing to people who can see your Discord status" }] },
-  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.1.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into your library.", uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
+  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.2.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into the folder you choose.", uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "search", text: "Can look for new .torrent files in a folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
 ];
 /** Changes what's on offer, as the site does. `installs`: the hash of what's installed instead, as when the site can't be reached. */
 function offer(id: string, patch: Json) {

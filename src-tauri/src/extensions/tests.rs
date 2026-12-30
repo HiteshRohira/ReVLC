@@ -1410,6 +1410,7 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
     std::fs::create_dir_all(&lib_dir).unwrap();
     let sample_file = lib_dir.join("clip.mp4");
     std::fs::write(&sample_file, b"demo").unwrap();
+    std::fs::create_dir_all(lib_dir.join("Sub.mp4")).unwrap();
 
     let host = Arc::new(Recorder::default());
     *host.data.lock().unwrap() = Some(dir.join("data"));
@@ -1474,6 +1475,19 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
           local ok4, err4 = revlc.add_library_folder({file_lit:?})
           assert(ok4 == nil and err4 ~= nil)
 
+          revlc.list_dir({dir_lit:?}, function(all, why)
+            assert(why == nil and #all == 2)
+            assert(all[1].name == "clip.mp4" and all[1].size == 4 and all[1].modified > 0 and not all[1].is_dir)
+            assert(all[2].name == "Sub.mp4" and all[2].is_dir)
+            revlc.list_dir({{ path = {dir_lit:?}, extensions = {{ ".MP4" }} }}, function(files)
+              assert(#files == 1 and files[1].path == {file_lit:?})
+              revlc.list_dir("/definitely/does/not/exist-revlc-test", function(none, reason)
+                assert(none == nil and reason ~= nil)
+                vlc.msg.info("listed")
+              end)
+            end)
+          end)
+
           -- Lazy torrent manager: list/get work without starting a session.
           assert(#revlc.torrent.list() == 0)
           assert(revlc.torrent.get(0) == nil)
@@ -1488,10 +1502,12 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
     let path = script(&dir, "v2.lua", &lua_src);
     let desc = describe(&path).unwrap();
     let ext = Extension::activate(&desc, host.clone()).unwrap();
+    wait_for(|| host.calls().iter().any(|c| c == "log Info listed" || c.starts_with("log Warning")));
     ext.deactivate();
 
     let calls = host.calls();
     assert!(calls.iter().any(|c| c == "log Info v2-ok"), "calls: {calls:?}");
+    assert!(calls.iter().any(|c| c == "log Info listed"), "calls: {calls:?}");
     assert!(calls.iter().any(|c| c.starts_with("open_path ")));
     assert!(calls.iter().any(|c| c.starts_with("add_library_folder ")));
     assert_eq!(host.history.lock().unwrap().len(), 2);
@@ -2042,5 +2058,75 @@ fn a_bad_entry_in_the_sites_catalogue_is_left_out_and_the_others_stay() {
         wait_for(|| manager.log().iter().any(|l| l.extension == "Add-ons" && l.text.contains("isn't a list of add-ons") && l.text.len() < 200));
         assert_eq!(manager.catalog().len(), 4);
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The real add-on with downloads that are only noted (what's in a .torrent
+/// file is its name) and a clock a hundred times as fast.
+#[test]
+fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
+    let dir = folder("torrent-watch");
+    // One folder can be both.
+    let inbox = dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/t.json"), serde_json::json!({ "download_folder": inbox, "watch_folder": inbox }).to_string()).unwrap();
+    let source = r#"
+      if revlc then
+        local later, live = revlc.later, {}
+        revlc.later = function(seconds, done) later(seconds / 100, done) end
+        revlc.torrent = {
+          list = function() return live end,
+          add = function(opts, done)
+            later(0, function()
+              local file = io.open(opts.source)
+              local name = file and file:read("*a") or "bad"
+              if file then file:close() end
+              if name == "bad" then return done(nil, "bencode error") end
+              for _, t in ipairs(live) do if t.name == name then return done(t) end end
+              live[#live + 1] = { id = #live, name = name, info_hash = name, state = "paused", files = {} }
+              done(live[#live])
+            end)
+          end,
+        }
+      end
+    "#
+    .to_string()
+        + include_str!("../../../addons/torrent-downloader.lua");
+    let descriptor = describe(&script(&dir, "t.lua", &source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    *host.data.lock().unwrap() = Some(dir.join("data"));
+    let put = |name: &str, what: &str| std::fs::write(inbox.join(name), what).unwrap();
+    let said = || host.calls().into_iter().filter(|c| c.starts_with("notify")).collect::<Vec<_>>();
+    let says = |what: &str| soon(what, || said().last().is_some_and(|c| c.contains(what)));
+
+    put("old.torrent", "Old");
+    let extension = Extension::activate(&descriptor, host.clone()).unwrap();
+    soon("what was there is noted", || std::fs::read_to_string(dir.join("data/t.json")).unwrap().contains("old.torrent"));
+    // A browser may make the file before it has what's in it.
+    put("a.torrent", "");
+    thread::sleep(Duration::from_millis(200));
+    put("a.torrent", "One");
+    says("Downloading 'One'.");
+    put("a (1).torrent", "One");
+    says("'One' is already in your downloads.");
+    put("bad.torrent", "bad");
+    says("'bad.torrent' couldn't be downloaded. It may be damaged.");
+
+    // The folder goes away, and comes back with another file in it.
+    std::fs::rename(&inbox, dir.join("away")).unwrap();
+    soon("it's missed", || host.calls().iter().any(|c| c.contains("Can't open the watch folder")));
+    std::fs::write(dir.join("away/b.torrent"), "Two").unwrap();
+    std::fs::rename(dir.join("away"), &inbox).unwrap();
+    says("Downloading 'Two'.");
+
+    // One put there while ReVLC is closed is found; the rest isn't said again.
+    extension.deactivate();
+    put("c.torrent", "Three");
+    let extension = Extension::activate(&descriptor, host.clone()).unwrap();
+    says("Downloading 'Three'.");
+    thread::sleep(Duration::from_millis(300));
+    extension.deactivate();
+    assert_eq!(said().len(), 5, "{:?}", said());
     let _ = std::fs::remove_dir_all(dir);
 }

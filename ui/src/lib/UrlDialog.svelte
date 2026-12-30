@@ -100,7 +100,7 @@
       <input id="open-slave" type="text" placeholder="File or address" bind:value={slave} spellcheck="false" autocomplete="off" />
       <button type="button" class="btn" aria-label="Choose the file to play along" onclick={chooseSlave}>Choose…</button>
     </div>
-    <label for="open-extra">libVLC options</label>
+    <label for="open-extra">Advanced options</label>
     <input id="open-extra" type="text" placeholder=":network-caching=3000 :no-audio" bind:value={extra} spellcheck="false" autocomplete="off" />
     {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
   {/if}

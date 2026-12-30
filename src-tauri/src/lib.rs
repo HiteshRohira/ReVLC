@@ -6378,7 +6378,7 @@ fn start_macos_direct_playback(
         session.notice("error", format!("Ignored command-line options: {}", p.cli.ignored.join(" ")));
     }
     if !shared.engine.rejected_args().is_empty() {
-        session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        session.notice("error", format!("These start-up options don't work, so ReVLC started without them: {}", shared.engine.rejected_args().join(" ")));
     }
     if let Some(text) = advanced::take_notice() {
         session.notice("error", text);
@@ -6717,7 +6717,7 @@ fn setup(
             session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
         }
         if !shared.engine.rejected_args().is_empty() {
-            session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+            session.notice("error", format!("These start-up options don't work, so ReVLC started without them: {}", shared.engine.rejected_args().join(" ")));
         }
         if let Some(text) = advanced::take_notice() {
             session.notice("error", text);
@@ -6953,7 +6953,7 @@ fn setup(
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
     }
     if !shared.engine.rejected_args().is_empty() {
-        session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        session.notice("error", format!("These start-up options don't work, so ReVLC started without them: {}", shared.engine.rejected_args().join(" ")));
     }
     if let Some(text) = advanced::take_notice() {
         session.notice("error", text);

@@ -26,7 +26,6 @@ export interface Settings {
 
   video: boolean;
   startFullscreen: boolean;
-  /** Windows and Linux: the menus in the player's top row. */
   alwaysOnTop: boolean;
   deinterlace: number;
   deinterlaceMode: string;

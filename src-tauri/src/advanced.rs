@@ -214,7 +214,7 @@ pub fn load_engine(
             for options in [&mut active, &mut saved.options] {
                 options.retain(|n, _| !misfits.contains(n));
             }
-            notice = Some(format!("This libVLC doesn't take the advanced settings {}, so they've been removed", misfits.join(", ")));
+            notice = Some(format!("These advanced settings no longer work, so they've been removed: {}", misfits.join(", ")));
             engine = load(&active);
         }
         // Nothing to blame, or the others fail too: they all wait.
@@ -224,7 +224,7 @@ pub fn load_engine(
             }
             active.clear();
             saved.suspended = !saved.options.is_empty();
-            notice = Some("libVLC didn't start with your advanced settings, so they're turned off for now. See Settings › Advanced".into());
+            notice = Some("ReVLC couldn't start with your advanced settings, so they're turned off for now. See Settings › Advanced".into());
         }
         if let Err(e) = saved.save(dir) {
             eprintln!("revlc: {e}");
@@ -531,10 +531,10 @@ enum Place {
 }
 
 const WINDOW: &str = "It would take the picture out of ReVLC's window";
-const INTERFACE: &str = "It's about VLC's own interface, which ReVLC doesn't have";
-const PLUGINS: &str = "ReVLC decides where libVLC finds its plugins";
+const INTERFACE: &str = "It changes a part of the interface that ReVLC doesn't have";
+const PLUGINS: &str = "ReVLC looks after this itself";
 const STREAMING: &str = "It would send everything somewhere else instead of playing it";
-const PLAYLIST: &str = "It's about VLC's own playlist; ReVLC has its own";
+const PLAYLIST: &str = "ReVLC has its own playlist, which this doesn't change";
 
 /// What ReVLC's own settings change in libVLC, from the one list of them.
 static OWN: LazyLock<Vec<&'static str>> = LazyLock::new(|| vlc_config(&Settings::default(), &[]).into_iter().map(|(name, _)| name).collect());
@@ -667,14 +667,14 @@ pub async fn advanced_options() -> Result<Page, String> {
 #[tauri::command]
 pub async fn advanced_set(name: String, value: Option<Value>) -> Result<Values, String> {
     with_state(move |state, known| {
-        let option = known.iter().find(|o| o.name == name).ok_or("libVLC doesn't have that option")?;
+        let option = known.iter().find(|o| o.name == name).ok_or("That setting doesn't exist")?;
         if !matches!(rule(&name), Rule::Editable) {
-            return Err("that option can't be changed here".into());
+            return Err("That setting can't be changed here".into());
         }
         let mut next = state.saved.clone();
         match value {
             Some(value) => {
-                let value = option.accept(&value).ok_or("that isn't a value this option takes")?;
+                let value = option.accept(&value).ok_or("That isn't a value this setting takes")?;
                 if value == option.default { next.options.remove(&name) } else { next.options.insert(name, value) };
             }
             None => {

@@ -4,7 +4,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 export async function open(
   page: Page,
   scenario: "home" | "playing" | "engine-error" | "settings-error" | "large-library" | "many-folders",
-  opts: { settings?: boolean; onboarded?: boolean; boot?: boolean; noKey?: boolean } = {},
+  opts: { settings?: boolean; onboarded?: boolean; boot?: boolean; noKey?: boolean; analytics?: boolean } = {},
 ) {
   const onboarded = opts.onboarded ?? true;
   await page.addInitScript((done) => {
@@ -14,7 +14,7 @@ export async function open(
   const view = opts.settings ? "&view=settings" : "";
   const boot = opts.boot ? "&boot=1" : "";
   const key = opts.noKey ? "&key=none" : "";
-  await page.goto(`/tests/harness.html?scenario=${scenario}${view}${boot}${key}`);
+  await page.goto(`/tests/harness.html?scenario=${scenario}${view}${boot}${key}${opts.analytics ? "&analytics=on" : ""}`);
 }
 
 export const calls = (page: Page, cmd: string) => page.evaluate((c) => window.__mock.callsTo(c), cmd);

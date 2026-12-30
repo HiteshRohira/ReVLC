@@ -71,6 +71,7 @@
   {/snippet}
 
   <div class="scroll">
+    <p class="early"><span>Experimental</span>Add-ons are new, so they may change or need an update after ReVLC does.</p>
     {#if controls.error && !(installOpen && installFailed)}<p class="banner" role="alert">{controls.error}</p>{/if}
 
     {#if !controls.listing}
@@ -187,6 +188,24 @@
   }
   .search input:focus {
     border-color: var(--acc);
+  }
+  .early {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    margin: 0 4px 16px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  .early span {
+    flex: none;
+    padding: 1px 8px;
+    border-radius: 99px;
+    background: var(--acc-soft);
+    color: var(--acc);
+    font-size: 11.5px;
+    font-weight: 600;
   }
   .scroll .sec.sec {
     margin: 22px 4px 8px;
