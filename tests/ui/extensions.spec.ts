@@ -221,7 +221,7 @@ test.describe("what extensions add to the window", () => {
 
     // It goes on to a view, which Escape leaves.
     await change(page, { do: "push", page: 1, id: 3, view: view([{ id: "n", kind: "note", text: "Loading Sintel…", busy: true, error: false, button: null }], { back: "Films" }) });
-    await expect(page.getByRole("status")).toHaveText("Loading Sintel…");
+    await expect(page.getByRole("main").getByRole("status")).toHaveText("Loading Sintel…");
     await change(page, { do: "block", page: 1, id: 3, block: { id: "n", kind: "note", text: "Couldn't load it", busy: false, error: true, button: null } });
     await expect(page.getByRole("alert")).toHaveText("Couldn't load it");
     await page.keyboard.press("Escape");

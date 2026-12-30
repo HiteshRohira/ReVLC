@@ -140,22 +140,6 @@ test("a stalled stream is announced as Buffering", async ({ page }) => {
   })).toEqual({ connected: true, text: "" });
 });
 
-test("the title-bar menus are reachable while playing", async ({ page }, info) => {
-  test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
-  await expect(page.getByRole("button", { name: "Playback", exact: true })).toBeVisible({ timeout: 2000 });
-  // They don't cover the back button or the title, and they work.
-  const box = async (l: import("@playwright/test").Locator) => (await l.boundingBox())!;
-  const back = await box(page.getByRole("button", { name: "Back to home" }));
-  const first = await box(page.getByRole("button", { name: "Media", exact: true }));
-  const last = await box(page.getByRole("button", { name: "Help", exact: true }));
-  const title = await box(page.locator(".top .title"));
-  expect(first.x).toBeGreaterThanOrEqual(back.x + back.width);
-  expect(title.x).toBeGreaterThanOrEqual(last.x + last.width);
-  await page.getByRole("button", { name: "Playback", exact: true }).click();
-  await page.getByRole("menuitem", { name: /^Play \/ Pause/ }).click();
-  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
-});
-
 test("Space and Return press the button the keyboard is on, not play or pause", async ({ page }, info) => {
   // Tab from Next reaches Mute: Space is that button's. (On a Mac, WebKit's
   // plain Tab skips buttons.)

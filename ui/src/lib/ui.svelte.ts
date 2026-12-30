@@ -19,8 +19,6 @@ export const ui = $state({
   syncAsked: false,
   helpOpen: false,
   settingsOpen: false,
-  /** The tab Settings opens on, when something asks for one. */
-  settingsTab: null as string | null,
   fullscreen: false,
   /** This window is the mini player now (see mini.svelte.ts). */
   mini: false,

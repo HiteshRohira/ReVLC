@@ -32,11 +32,7 @@
     { id: "extensions", label: "Add-ons", icon: Puzzle },
   ] as const;
   type Tab = (typeof TABS)[number]["id"];
-  const isTab = (t: string | null): t is Tab => TABS.some((x) => x.id === t);
-  // The tab asked for when Settings opened, if any.
-  const asked = ui.settingsTab;
-  ui.settingsTab = null;
-  let tab = $state<Tab>(isTab(asked) ? asked : "general");
+  let tab = $state<Tab>("general");
   let version = $state("");
   getVersion().then((v) => (version = v));
   // The main window shows the result too, but it may be behind this one.
