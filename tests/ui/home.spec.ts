@@ -69,6 +69,9 @@ test("an engine failure is explained on Home", async ({ page }) => {
   await open(page, "engine-error");
   await expect(page.getByRole("heading", { name: "The playback engine couldn't start" })).toBeVisible();
   await expect(page.getByText("LoadLibraryExW failed")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy details" })).toBeEnabled();
+  await page.getByRole("button", { name: "Try again" }).click();
+  expect(await calls(page, "engine_retry")).toHaveLength(1);
 });
 
 test("Settings says why it can't load instead of Loading… forever", async ({ page }) => {

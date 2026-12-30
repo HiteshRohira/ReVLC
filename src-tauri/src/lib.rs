@@ -19,6 +19,7 @@ mod convert;
 mod disc;
 mod effects;
 mod engine;
+mod engine_error;
 mod extension_host;
 mod extensions;
 mod history;
@@ -6969,6 +6970,8 @@ pub fn run() {
             play_index,
             toggle_pause,
             stop,
+            engine_error::engine_details,
+            engine_error::engine_retry,
             history_list,
             history_remove,
             settings_get,

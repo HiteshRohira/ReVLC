@@ -277,6 +277,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   settings_set: (a) => {
     settings = a.settings as Json;
   },
+  engine_details: () => "ReVLC 0.2.18\nWindows 11 (26100.4061), x86_64\nThe playback engine couldn't start: Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed",
   history_list: () => [...history],
   link_extensions: (a) => (a.uris as string[]).map((uri) => (uri.startsWith("https://links.example/") ? "Finds" : null)),
   // Menu commands chosen before the page was ready: a test sets them with
@@ -560,7 +561,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "convert_start", "convert_stop", "engine_retry", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle", "resume_at",
