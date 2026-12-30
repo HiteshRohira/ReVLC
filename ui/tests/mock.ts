@@ -213,7 +213,7 @@ const containers = [
 /** The extensions folder: one with a menu, one run each time, one not allowed. */
 const extension = (name: string, title: string, more: Json = {}): Json => ({
   name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
-  trigger: false, allowed: true, changed: false, active: false, error: null, setup: null, hash: `hash-${name}`, hasData: false, ...more,
+  trigger: false, allowed: true, changed: false, active: false, error: null, setup: null, hash: `hash-${name}`, hasData: false, official: null, ...more,
 });
 const extensionList: Json[] = [
   extension("discover.lua", "Discover", { version: "1.0.0", author: "ReVLC", description: "Browse and play curated streams and catalogues.", allowed: true, active: false, hasData: true }),
@@ -222,11 +222,18 @@ const extensionList: Json[] = [
   extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
 ];
 const catalogSpecs: Json[] = [
-  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.1.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Marks what you watch on Trakt and keeps your history in sync.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "globe", text: "Connects to trakt.tv" }, { icon: "history", text: "Reads and updates your watch history" }] },
-  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.1.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch the same film in time with friends, on your own server.", url: null, uses: [{ icon: "play", text: "Sees and controls what you play" }, { icon: "server", text: "Connects to the Watch Party server you choose" }, { icon: "users", text: "Shows your name, chat and progress to everyone in the room" }] },
-  { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Shows what you're watching as your Discord status.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "activity", text: "Talks to the Discord app on this computer" }, { icon: "users", text: "Shows what's playing to people who can see your Discord status" }] },
-  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.1.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into your library.", url: null, uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
+  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.1.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Marks what you watch on Trakt and keeps your history in sync.", uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "globe", text: "Connects to trakt.tv" }, { icon: "history", text: "Reads and updates your watch history" }] },
+  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.1.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch the same film in time with friends, on your own server.", uses: [{ icon: "play", text: "Sees and controls what you play" }, { icon: "server", text: "Connects to the Watch Party server you choose" }, { icon: "users", text: "Shows your name, chat and progress to everyone in the room" }] },
+  { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Shows what you're watching as your Discord status.", uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "activity", text: "Talks to the Discord app on this computer" }, { icon: "users", text: "Shows what's playing to people who can see your Discord status" }] },
+  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.1.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into your library.", uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
 ];
+/** Changes what's on offer, as the site does. `installs`: the hash of what's installed instead, as when the site can't be reached. */
+function offer(id: string, patch: Json) {
+  const spec = catalogSpecs.find((s) => s.id === id);
+  if (spec) Object.assign(spec, patch);
+  else catalogSpecs.push({ id, file: `${id}.lua`, version: "1.0", author: "ReVLC", category: "Test", icon: "tv", description: "", uses: [], ...patch });
+  void push("extensions://changed", null);
+}
 /** What's left to do once they're on. */
 const setups: Record<string, string> = { "trakt-sync.lua": "sign in to Trakt to start syncing" };
 const extensionMenus: Record<string, [number, string][]> = { "now_playing.lua": [[1, "Show details"], [2, "Show on video"]] };
@@ -515,15 +522,16 @@ const handlers: Record<string, (args: Json) => unknown> = {
     catalogSpecs.map((spec) => {
       const installed = extensionList.find((x) => x.name === spec.file);
       return {
-        ...spec,
         installed: Boolean(installed),
         active: Boolean(installed?.active),
         allowed: Boolean(installed?.allowed),
         available: true,
         updateAvailable: false,
+        builtIn: true,
         installedVersion: (installed?.version as string | null) ?? null,
         hash: (installed?.hash as string | null) ?? null,
-        bundledHash: `hash-${spec.file}`,
+        offeredHash: `hash-${spec.file}`,
+        ...spec,
       };
     }),
   extension_install_bundled: (a) => {
@@ -537,6 +545,8 @@ const handlers: Record<string, (args: Json) => unknown> = {
       description: spec.description,
       allowed: false,
       active: false,
+      hash: spec.installs ?? spec.offeredHash ?? `hash-${file}`,
+      official: { author: spec.author, description: spec.description, uses: spec.uses, builtIn: spec.builtIn ?? true },
     });
     if (existingIdx >= 0) extensionList[existingIdx] = created;
     else extensionList.push(created);
@@ -642,6 +652,7 @@ declare global {
       setSettings(patch: Json): Promise<void>;
       /** An extension changed outside this window (its file, or another window). */
       setExtension(name: string, patch: Json): void;
+      offer(id: string, patch: Json): void;
       callsTo(cmd: string): unknown[];
     };
   }
@@ -667,6 +678,7 @@ window.__mock = {
     return push("settings://changed", settings);
   },
   setExtension,
+  offer,
   callsTo: (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args),
 };
 

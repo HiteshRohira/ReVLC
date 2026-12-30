@@ -78,7 +78,9 @@ fn generate_bundled_addons() {
     let mut out = String::from("pub const BUNDLED_ADDONS: &[(&str, &str)] = &[\n");
     for (name, path) in files {
         let source = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read bundled add-on {}: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("failed to read bundled add-on {}: {e}", path.display()))
+            // As on the site: the same file has the same hash everywhere.
+            .replace("\r\n", "\n");
         out.push_str(&format!("    ({name:?}, {source:?}),\n"));
     }
     out.push_str("];\n");

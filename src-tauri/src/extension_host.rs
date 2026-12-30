@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::extensions::{
     CatalogItem, Change, DialogEvent, DialogView, Event, HistoryEntry, Host, Info, Level, Listing,
     LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry,
-    PlaylistItem, Position, Queue, QueueItem, Status, Switched, TorrentManager, View, WidgetValue,
+    PlaylistItem, Position, Queue, QueueItem, Site, Status, Switched, TorrentManager, View, WidgetValue,
 };
 use crate::history::{MergeEntry, Place};
 use crate::links;
@@ -169,7 +169,7 @@ impl Extensions {
             shown: shown.clone(),
             torrents: torrents.clone(),
         });
-        let manager = Manager::new(folder(data_dir), data_dir.join("extensions.json"), host, move || ui.emit_json("extensions://changed", serde_json::Value::Null));
+        let manager = Manager::new(folder(data_dir), data_dir.join("extensions.json"), host, Site::new(data_dir.join("addons-catalog.json")), move || ui.emit_json("extensions://changed", serde_json::Value::Null));
         Self { manager, dialogs, shown, torrents }
     }
 

@@ -1,11 +1,11 @@
 import { onMount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
-import { extensions, type AddonUse, type CatalogItem, type ExtensionInfo, type Listing, type LogLine } from "./extensions.svelte";
+import { extensions, type CatalogItem, type ExtensionInfo, type Listing, type LogLine, type Official } from "./extensions.svelte";
 import { shown } from "./shown.svelte";
 
 /** A question to answer before something is done to an add-on (see AddonAsk.svelte). */
 export interface Ask {
-  /** Get and update install the file that comes with ReVLC first. */
+  /** Get and update install the official file first. */
   kind: "get" | "update" | "allow" | "uninstall";
   name: string;
   title: string;
@@ -14,8 +14,8 @@ export interface Ask {
   hash: string;
   trigger: boolean;
   changed: boolean;
-  /** What it does, for the file that comes with ReVLC. Null for any other, whatever it calls itself. */
-  uses: AddonUse[] | null;
+  /** What it does, for an official file. Null for any other, whatever it calls itself. */
+  official: Official | null;
   /** It saved something, which can go too. */
   hasData: boolean;
   work: (deleteData: boolean) => Promise<unknown>;
@@ -71,8 +71,6 @@ export class AddonControls {
   itemOf = (file: string) => this.catalog.find((c) => c.file === file);
   /** The catalog's icon for an add-on, or that of the page it added. */
   iconOf = (file: string) => this.itemOf(file)?.icon ?? (shown.pages.find((p) => p.extension === file)?.icon || "puzzle");
-  /** Whether it's the file that comes with ReVLC, not another by its name. */
-  isOurs = (x: ExtensionInfo) => this.itemOf(x.name)?.bundledHash === x.hash;
 
   /** Whether the switch shows as on: what was asked for, until the list says how it went. */
   isOn = (x: ExtensionInfo) => this.#busy.get(x.name) ?? x.active;
@@ -91,15 +89,15 @@ export class AddonControls {
     }
   }
 
-  #question(kind: Ask["kind"], x: Pick<ExtensionInfo, "name" | "title" | "hash" | "trigger" | "changed" | "hasData">, uses: Ask["uses"], work: Ask["work"]) {
+  #question(kind: Ask["kind"], x: Pick<ExtensionInfo, "name" | "title" | "hash" | "trigger" | "changed" | "hasData">, official: Ask["official"], work: Ask["work"]) {
     this.#error = null;
     const { name, title, hash, trigger, changed, hasData } = x;
-    this.ask = { kind, name, title, hash, trigger, changed, hasData, icon: this.iconOf(name), uses, work };
+    this.ask = { kind, name, title, hash, trigger, changed, hasData, icon: this.iconOf(name), official, work };
   }
 
   /** Whether to trust an add-on, before it runs for the first time or since its file changed. */
   askToAllow(x: ExtensionInfo) {
-    this.#question("allow", x, this.isOurs(x) ? this.itemOf(x.name)!.uses : null, async () => {
+    this.#question("allow", x, x.official, async () => {
       await extensions.allow(x.name, true, x.hash);
       await (x.trigger ? extensions.trigger(x.name) : extensions.setActive(x.name, true));
     });
@@ -109,14 +107,14 @@ export class AddonControls {
     this.#question("uninstall", x, null, (deleteData) => extensions.uninstall(x.name, deleteData));
   }
 
-  /** Installs one that comes with ReVLC, or its newer version, and turns it on. */
+  /** Installs an official one, or its newer version, and turns it on. */
   askToGet(item: CatalogItem) {
-    const { id, file: name, title, bundledHash: hash, url } = item;
-    // Not part of this version of ReVLC: like any other file from the web.
-    if (!hash) return void (url && this.install(name, () => extensions.installUrl(url)));
+    const { id, file: name, title, offeredHash: hash } = item;
     const start = !item.installed || item.active;
-    this.#question(item.installed ? "update" : "get", { name, title, hash, trigger: false, changed: false, hasData: false }, item.uses, async () => {
+    this.#question(item.installed ? "update" : "get", { name, title, hash, trigger: false, changed: false, hasData: false }, item, async () => {
       const x = await extensions.installBundled(id);
+      // The site couldn't be reached, so it's the one that comes with ReVLC, which may do other things: that's asked about.
+      if (x.hash !== hash) return this.askToAllow(x);
       await extensions.allow(name, true, hash);
       if (start && !x.trigger) await extensions.setActive(name, true);
     });

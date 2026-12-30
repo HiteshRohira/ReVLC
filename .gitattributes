@@ -1,0 +1,2 @@
+# The same bytes on every system: an add-on is known by the SHA-256 of its file.
+addons/* text eol=lf

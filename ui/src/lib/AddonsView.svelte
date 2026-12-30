@@ -23,10 +23,10 @@
   const q = $derived(query.trim().toLowerCase());
   const matches = (...texts: (string | null | undefined)[]) => !q || texts.some((s) => s?.toLowerCase().includes(q));
 
-  const yours = $derived((controls.listing?.extensions ?? []).filter((x) => matches(x.title, x.name, x.description, x.shortdesc, x.author, controls.itemOf(x.name)?.description)));
+  const yours = $derived((controls.listing?.extensions ?? []).filter((x) => matches(x.title, x.name, x.description, x.shortdesc, x.author, x.official?.description)));
   const more = $derived(controls.catalog.filter((c) => !c.installed && matches(c.title, c.description, c.category, c.author, c.file)));
 
-  /** Installs one that doesn't come with ReVLC. */
+  /** Installs one that isn't on the list. */
   async function install(what: string, work: () => Promise<ExtensionInfo>) {
     installing = true;
     installFailed = false;
@@ -95,7 +95,7 @@
                   {controls.isBusy(item.file) ? "Getting…" : "Get"}
                 </button>
               {:else}
-                <span class="state">Not in this version of ReVLC</span>
+                <span class="state">Update ReVLC to get it</span>
               {/if}
             </div>
           {/each}

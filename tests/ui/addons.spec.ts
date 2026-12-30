@@ -62,6 +62,42 @@ test.describe("Add-ons sidebar page", () => {
     await expect(page.getByText("One more step")).toHaveCount(0);
   });
 
+  test("the site's add-ons and updates come up while the page is open, and say where they're from", async ({ page }) => {
+    await page.evaluate(() => {
+      window.__mock.offer("extra", { title: "Extra", description: "Does more.", builtIn: false, offeredHash: "site-extra", uses: [{ icon: "no-such-icon", text: "Connects to example.org" }] });
+      window.__mock.offer("later", { title: "Later", builtIn: false, available: false });
+    });
+    await expect(more(page, "Later")).toContainText("Update ReVLC to get it");
+    await expect(more(page, "Later").getByRole("button")).toHaveCount(0);
+    await page.getByRole("button", { name: "Get Extra" }).click();
+    const ask = page.getByRole("alertdialog");
+    await expect(ask).toContainText("Made by ReVLC, from ReVLC's website");
+    await expect(ask.getByRole("listitem")).toHaveText(["Connects to example.org"]);
+    await ask.getByRole("button", { name: "Get and turn on" }).click();
+    await expect(page.getByRole("switch", { name: "Extra" })).toHaveAttribute("aria-checked", "true");
+
+    // An update asks again, about the new file.
+    await page.evaluate(() => window.__mock.offer("extra", { version: "1.1", updateAvailable: true, offeredHash: "site-extra-2", uses: [{ icon: "globe", text: "Connects to example.net" }] }));
+    await page.getByRole("button", { name: "Update Extra" }).click();
+    await expect(ask.getByRole("listitem")).toHaveText(["Connects to example.net"]);
+    await ask.getByRole("button", { name: "Update" }).click();
+    await expect(page.getByRole("switch", { name: "Extra" })).toHaveAttribute("aria-checked", "true");
+    expect(await calls(page, "extension_allow")).toEqual(["site-extra", "site-extra-2"].map((hash) => ({ name: "extra.lua", allowed: true, hash })));
+  });
+
+  test("offline, the version that comes with the app is asked about before it's turned on", async ({ page }) => {
+    await page.evaluate(() => window.__mock.offer("trakt-sync", { version: "1.2.0", offeredHash: "site-trakt", builtIn: false }));
+    await page.getByRole("button", { name: "Get Trakt Sync" }).click();
+    await page.evaluate(() => window.__mock.offer("trakt-sync", { installs: "own-trakt", builtIn: true }));
+    await page.getByRole("alertdialog", { name: "Get Trakt Sync?" }).getByRole("button", { name: "Get and turn on" }).click();
+    const ask = page.getByRole("alertdialog", { name: "Turn on Trakt Sync?" });
+    await expect(ask).toContainText("comes with the app");
+    expect(await calls(page, "extension_allow")).toEqual([]);
+    await ask.getByRole("button", { name: "Turn on" }).click();
+    await expect(page.getByRole("switch", { name: "Trakt Sync" })).toHaveAttribute("aria-checked", "true");
+    expect(await calls(page, "extension_allow")).toEqual([{ name: "trakt-sync.lua", allowed: true, hash: "own-trakt" }]);
+  });
+
   test("another file by a built-in add-on's name isn't said to be ReVLC's", async ({ page }) => {
     await page.getByRole("button", { name: "Install it…" }).click();
     await page.getByRole("textbox", { name: "Add-on URL" }).fill("https://example.org/trakt-sync.lua");
