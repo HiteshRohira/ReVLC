@@ -310,6 +310,8 @@ struct Session {
     /// another of an extension's links to be picked.
     failed_link: Mutex<Option<FailedLink>>,
     saved_place: Mutex<Option<(String, i64)>>,
+    /// When what's open was last played before that, in case it doesn't play.
+    played_before: Mutex<Option<(String, u64)>>,
     /// Bumped when another link is picked and when anything else is played or
     /// stopped: a link still being checked then no longer takes over.
     link_pick: AtomicU64,
@@ -1467,7 +1469,7 @@ impl Session {
 
     /// Plays the file at `path` in place of `from`, which didn't play as it
     /// isn't where it was: it has its place in the queue and the history,
-    /// its bookmarks and its settings.
+    /// its bookmarks and its settings. What that file has already isn't lost.
     fn locate(&self, from: &str, path: String) -> Res {
         let _transition = self.transition();
         let Some(at) = self.failed_link().as_ref().filter(|f| f.uri == from).map(|f| f.at) else { return Ok(()) };
@@ -1480,14 +1482,14 @@ impl Session {
             Some(index)
         });
         let Some(index) = replaced else { return Ok(()) };
-        self.history().moved(from, &path);
+        let played_since = self.history().moved(from, &path);
         self.save_history();
         let moved = self.bookmarks().moved(from, &path).and_then(|()| self.kept_store.moved(from, &path));
         if let Err(e) = moved {
             self.notice("error", e);
         }
         self.emit_playlist();
-        self.play_index_from(index, None, at)
+        self.play_index_from(index, None, at.filter(|_| !played_since))
     }
 
     fn failed_link(&self) -> MutexGuard<'_, Option<FailedLink>> {
@@ -1699,7 +1701,11 @@ impl Session {
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
-            self.history().touch(uri, title);
+            let mut history = self.history();
+            let before = history.entries().iter().find(|e| e.uri == *uri).map(|e| (uri.clone(), e.updated));
+            *self.played_before.lock().unwrap_or_else(|e| e.into_inner()) = before;
+            history.touch(uri, title);
+            drop(history);
             self.save_history();
         }
         self.emit_playlist_delta(delta);
@@ -3183,6 +3189,11 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     }
                     // One that never played at all doesn't belong there.
                     if !did_play && let Some(uri) = core.current_in_history() {
+                        let before = core.played_before.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some((_, at)) = before.filter(|b| b.0 == uri) {
+                            core.history().did_not_play(&uri, at);
+                            core.save_history();
+                        }
                         let forgotten = core.history().forget_unplayed(&uri);
                         if forgotten {
                             core.save_history();
@@ -5522,6 +5533,7 @@ impl Session {
             lined_up: Mutex::default(),
             failed_link: Mutex::default(),
             saved_place: Mutex::default(),
+            played_before: Mutex::default(),
             link_pick: AtomicU64::new(0),
             link_trying: AtomicU64::new(0),
             chosen_volume,
@@ -8714,6 +8726,26 @@ mod tests {
         assert_eq!(core.history().resume_point(&old), None);
         assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 120_000, .. })));
         assert_eq!(core.bookmarks().list(&new).len(), 1);
+
+        // One that was played on since goes on from there, however often the
+        // old one has been tried.
+        let [gone, kept] = ["gone.mp4", "kept.mp4"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        std::fs::write(&kept, b"x").unwrap();
+        for (uri, place, at) in [(&gone, 100_000, 1_000), (&kept, 500_000, 2_000)] {
+            core.history().touch(uri, uri);
+            core.history().update(uri, place, 600_000);
+            core.history().did_not_play(uri, at);
+        }
+        for _ in 0..2 {
+            core.add(vec![gone.clone()], true).unwrap();
+            *mock.state.lock().unwrap() = State::Error;
+            mock.send_event(EventKind::Error, 0.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| f.missing)));
+        }
+        core.locate(&gone, kept.clone()).unwrap();
+        assert_eq!(core.history().resume_point(&kept), Some(500_000));
+        assert_eq!(core.history().resume_point(&gone), None);
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 500_000, .. })));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
