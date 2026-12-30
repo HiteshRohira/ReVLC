@@ -921,7 +921,9 @@ impl Manager {
             return;
         }
         self.refresh();
-        if let [name] = &cut_short[..] {
+        // Those that were only just turned on stay off anyway.
+        let was_on = |name: &String| self.inner().saved.active.contains(name);
+        for name in cut_short.iter().filter(|name| cut_short.len() == 1 || !was_on(name)) {
             self.keep_off(name);
         }
         let (alone, together): (Vec<_>, Vec<_>) = self.inner().saved.active.iter().cloned().partition(|n| cut_short.contains(n));

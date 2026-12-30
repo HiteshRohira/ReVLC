@@ -35,6 +35,9 @@ const WAITING_THRESHOLD: Duration = Duration::from_millis(120);
 const GIVE_UP_AFTER: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 5_000 });
 /// How often it's said after that, until more comes or nobody waits.
 const SAY_AGAIN_AFTER: Duration = Duration::from_secs(1);
+/// How long a torrent stays that no add-on has, once nothing plays from it:
+/// a jump in the film closes one stream before it opens the next.
+const LET_GO_AFTER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
 /// How often it's noted which files are all there.
 const NOTE_EVERY: Duration = Duration::from_secs(5);
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -193,6 +196,9 @@ struct TorrentRuntime {
     prereaders: Mutex<HashMap<usize, Arc<ShutdownSignal>>>,
     prereader_slots: Arc<Semaphore>,
     owners: Arc<Mutex<Owners>>,
+    /// Held while a torrent is added, gone on with or taken out, and gets its
+    /// folder, and while its files are deleted.
+    changing: Arc<tokio::sync::Mutex<()>>,
     /// Where files are whose torrents aren't running, by what their streams
     /// go by: the torrent's info hash and the number of the file in it.
     files: Mutex<HashMap<(String, usize), PathBuf>>,
@@ -348,6 +354,30 @@ impl TorrentRuntime {
         }
     }
 
+    /// Lets go of a torrent no add-on has, once nothing has played from it for
+    /// a while: its files are the user's to move and delete.
+    async fn let_go(&self, torrent_id: usize) {
+        tokio::select! {
+            _ = tokio::time::sleep(LET_GO_AFTER) => {}
+            _ = self.shutdown.cancelled() => return,
+        }
+        let _changing = self.changing.lock().await;
+        if let Some(handle) = self.session.get(TorrentIdOrHash::Id(torrent_id)) {
+            self.forget_unowned(&handle).await;
+        }
+    }
+
+    /// Takes a torrent out that no add-on has and nothing plays from. Returns
+    /// whether it did. `changing` is held.
+    async fn forget_unowned(&self, handle: &ManagedTorrent) -> bool {
+        let owned = self.owners.lock().unwrap_or_else(|e| e.into_inner()).of.contains_key(&handle.info_hash().as_string());
+        let unused = !owned && !self.has_active_stream(handle.id());
+        if unused {
+            self.forget(handle).await;
+        }
+        unused
+    }
+
     fn cancel_all(&self) {
         self.shutdown.cancel();
         let prereaders: Vec<_> = self
@@ -396,6 +426,8 @@ impl Drop for ActiveStreamGuard {
         if let Some(count) = map.get_mut(&self.torrent_id) {
             if *count <= 1 {
                 map.remove(&self.torrent_id);
+                let (runtime, torrent_id) = (self.runtime.clone(), self.torrent_id);
+                tauri::async_runtime::spawn(async move { runtime.let_go(torrent_id).await });
             } else {
                 *count -= 1;
             }
@@ -422,8 +454,8 @@ pub struct TorrentManager {
     init: tokio::sync::Mutex<()>,
     owners: Arc<Mutex<Owners>>,
     folders: Arc<Folders>,
-    /// Held while a torrent gets its folder and its files are made or deleted.
-    changing: tokio::sync::Mutex<()>,
+    /// See [`TorrentRuntime::changing`].
+    changing: Arc<tokio::sync::Mutex<()>>,
     closed: AtomicBool,
     on_dry: Arc<OnceLock<OnDry>>,
 }
@@ -432,7 +464,7 @@ impl TorrentManager {
     pub fn new(default_dir: PathBuf) -> Self {
         Self {
             folders: Arc::new(Folders::new(default_dir.join("folders.json"))),
-            changing: tokio::sync::Mutex::new(()),
+            changing: Arc::default(),
             default_dir,
             active: Mutex::new(None),
             init: tokio::sync::Mutex::new(()),
@@ -513,6 +545,7 @@ impl TorrentManager {
             prereaders: Mutex::new(HashMap::new()),
             prereader_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PREREADERS)),
             owners: self.owners.clone(),
+            changing: self.changing.clone(),
             files: Mutex::default(),
             on_dry: self.on_dry.clone(),
         });
@@ -622,6 +655,7 @@ impl TorrentManager {
             rt.forget(&handle).await;
             return Err(OFF.into());
         }
+        self.folders.add_owner(handle.output_folder(), &hash, &owner.extension);
         rt.set_sequential(handle.clone(), sequential);
         Ok(snapshot(&rt, &handle))
     }
@@ -699,7 +733,8 @@ impl TorrentManager {
     pub fn get(&self, id: &str) -> Option<TorrentInfo> {
         let rt = self.current()?;
         let key = parse_id(id).ok()?;
-        let handle = rt.session.get(key)?;
+        // One that's left only for what plays is off, as the others are.
+        let handle = rt.session.get(key).filter(|handle| self.is_owned(&handle.info_hash().as_string()))?;
         Some(snapshot(&rt, &handle))
     }
 
@@ -717,11 +752,13 @@ impl TorrentManager {
 
     /// It's the owner's too from now on.
     pub async fn resume(&self, id: &str, owner: Owner) -> Result<(), Failed> {
+        let _changing = self.changing.lock().await;
         let (rt, handle) = self.managed(id)?;
         self.check_folder(&handle).map_err(|why| Failed::new(NOT_ITS_FOLDER, why))?;
         if !self.claim(&handle.info_hash().as_string(), &owner) {
             return Err(OFF.into());
         }
+        self.folders.add_owner(handle.output_folder(), &handle.info_hash().as_string(), &owner.extension);
         rt.session.unpause(&handle).await.map_err(|e| Failed::new("The download couldn't go on. Check that its folder is still there and the disk isn't full, then try again.", format!("{e:#}")))?;
         if rt.is_sequential(handle.id()) {
             rt.start_prereader(handle);
@@ -757,9 +794,14 @@ impl TorrentManager {
     /// Deletes the files of a torrent that isn't running any more.
     pub async fn delete_files(&self, hash: &str, folder: &str) -> Result<(), Failed> {
         let _changing = self.changing.lock().await;
-        let running = self.current().and_then(|rt| rt.session.get(TorrentIdOrHash::parse(hash).ok()?));
-        if running.is_some() {
+        if self.is_owned(hash) {
             return Err("This download is running, so its files weren't deleted. Remove it from the list first.".into());
+        }
+        if let Some(rt) = self.current()
+            && let Some(left) = rt.torrent(hash)
+            && !rt.forget_unowned(&left).await
+        {
+            return Err("One of its files is playing, so they weren't deleted. Close it, then try again.".into());
         }
         let folder = Path::new(folder);
         self.delete(hash, folder, &self.deletable(hash, folder)?)
@@ -2192,15 +2234,18 @@ mod tests {
     fn the_files_of_a_torrent_that_isnt_running_can_be_deleted() {
         let dir = Dir::new();
         let manager = TorrentManager::new(dir.0.join("data"));
-        let source = dir.torrent("Show", &[(&[b"one.mkv"], 20_000), (&[b"more", b"two.mkv"], 30_000)]);
+        let source = dir.torrent("Show", &[(&[b"one.mkv"], 20_000), (&[b"more", b"two.mkv"], 30_000), (&[b"more", b"one.mkv"], 40_000)]);
         let add = |manager: &TorrentManager, source: &str| tauri::async_runtime::block_on(manager.add(source.into(), dir.downloads(), false, manager.owner("t.lua"))).unwrap();
         let delete = |manager: &TorrentManager, info: &TorrentInfo, folder: &str| tauri::async_runtime::block_on(manager.delete_files(&info.info_hash, folder));
         let show = add(&manager, &source);
         let there = |manager: &TorrentManager| manager.files(&show.info_hash, &show.folder).map(|files| files.into_iter().map(|file| (file.name, file.size)).collect::<Vec<_>>());
-        let all = Some(vec![("one.mkv".to_string(), 20_000), (Path::new("more").join("two.mkv").to_string_lossy().into_owned(), 30_000)]);
+        let more = |name: &str| Path::new("more").join(name).to_string_lossy().into_owned();
+        let all = Some(vec![("one.mkv".to_string(), 20_000), (more("two.mkv"), 30_000), (more("one.mkv"), 40_000)]);
         assert!((0..500).any(|_| there(&manager) == all || { std::thread::sleep(Duration::from_millis(10)); false }));
         // Not while it's running.
         assert!(delete(&manager, &show, &show.folder).is_err());
+        let half = |name: &str| manager.folders.unfinished(&Path::new(&show.folder).join(name)).map(|(_, idx)| idx);
+        assert_eq!((half("one.mkv"), half("more/two.mkv"), half("more/one.mkv")), (Some(0), Some(1), Some(2)));
         manager.shutdown();
 
         let manager = TorrentManager::new(dir.0.join("data"));
@@ -2372,6 +2417,48 @@ mod tests {
         assert_eq!((running(), manager.list().len()), (0, 0));
         // On again, it isn't left paused.
         assert_ne!(add(manager.owner("t.lua")).unwrap().state, "paused");
+        manager.shutdown();
+    }
+
+    /// Turned off while its film plays, a torrent stays until that's closed,
+    /// and is gone then: its files are let go of, and can be deleted.
+    #[test]
+    fn a_torrent_nobody_has_is_let_go_of_once_its_film_is_closed() {
+        use std::io::Write;
+        let dir = Dir::new();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let source = dir.torrent("Show", &[(&[b"video.mkv"], 20_000)]);
+        let add = |by: &str| tauri::async_runtime::block_on(manager.add(source.clone(), dir.downloads(), false, manager.owner(by))).unwrap();
+        let show = add("t.lua");
+        let rt = manager.current().unwrap();
+        let delete = || tauri::async_runtime::block_on(manager.delete_files(&show.info_hash, &show.folder));
+        let play = || {
+            let (host, path) = show.files[0].stream_url.as_ref().unwrap().strip_prefix("http://").unwrap().split_once('/').unwrap();
+            let mut player = std::net::TcpStream::connect(host).unwrap();
+            write!(player, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            assert!((0..500).any(|_| rt.torrent(&show.info_hash).is_some_and(|t| rt.has_active_stream(t.id())) || { std::thread::sleep(Duration::from_millis(10)); false }));
+            player
+        };
+        let player = play();
+        manager.stopped("t.lua");
+        assert!(rt.torrent(&show.info_hash).is_some() && manager.get(&show.info_hash).is_none());
+        assert!(delete().unwrap_err().say.contains("is playing"));
+        drop(player);
+        assert!((0..500).any(|_| rt.torrent(&show.info_hash).is_none() || { std::thread::sleep(Duration::from_millis(10)); false }));
+
+        // Closed only just now.
+        add("t.lua");
+        let player = play();
+        manager.stopped("t.lua");
+        drop(player);
+        assert!((0..500).any(|_| delete().is_ok() || { std::thread::sleep(Duration::from_millis(10)); false }));
+        assert!(!Path::new(&show.folder).exists());
+
+        // Added by two, it's the other's still when one is uninstalled with what it saved.
+        let show = add("t.lua");
+        add("other.lua");
+        manager.forget_all_of("t.lua");
+        assert!(manager.files(&show.info_hash, &show.folder).is_some());
         manager.shutdown();
     }
 

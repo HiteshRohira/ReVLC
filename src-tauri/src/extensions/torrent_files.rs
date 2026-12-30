@@ -323,9 +323,12 @@ impl Folders {
     /// which of its files that is.
     fn with(&self, path: &Path) -> Option<(PathBuf, Made, usize)> {
         self.read().into_iter().find_map(|(at, made)| {
-            let index = made.files.iter().position(|file| path.ends_with(file))?;
-            let folder = path.ancestors().nth(made.files[index].components().count())?;
-            (key(folder).ok()? == at).then(|| (folder.to_path_buf(), made, index))
+            // Several can end alike: `01.mkv` and `Disc 2/01.mkv`.
+            let (index, folder) = made.files.iter().enumerate().filter(|(_, file)| path.ends_with(file)).find_map(|(index, file)| {
+                let folder = path.ancestors().nth(file.components().count())?;
+                (key(folder).ok()? == at).then_some((index, folder))
+            })?;
+            Some((folder.to_path_buf(), made, index))
         })
     }
 
@@ -348,6 +351,16 @@ impl Folders {
         let Some(made) = key(folder).ok().and_then(|key| folders.get_mut(&key)).filter(|made| made.torrent == hash && made.unfinished != unfinished) else { return };
         made.unfinished = unfinished;
         self.write(&folders);
+    }
+
+    /// Remembers that `extension` had what's in `folder` downloaded too.
+    pub fn add_owner(&self, folder: &Path, hash: &str, extension: &str) {
+        let _changing = self.changing();
+        let mut folders = self.read();
+        let made = key(folder).ok().and_then(|key| folders.get_mut(&key)).filter(|made| made.torrent == hash);
+        if made.is_some_and(|made| made.of.insert(extension.into())) {
+            self.write(&folders);
+        }
     }
 
     /// The add-ons that had torrent `hash` downloaded.
