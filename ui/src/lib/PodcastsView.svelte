@@ -105,6 +105,7 @@
     }
     return () => {
       gone = true;
+      clearTimeout(pause);
       podcasts.stop();
     };
   });
@@ -126,6 +127,7 @@
 
   /** Opens a show: what was fetched last time at once, then what's new. */
   function openShow(url: string) {
+    clearTimeout(pause);
     Object.assign(at, { show: url, filter: "", oldest: null, scroll: 0 });
     wholeText = false;
     void load(url);
@@ -182,15 +184,36 @@
     }
   }
 
-  function submitSearch(e: SubmitEvent) {
-    e.preventDefault();
+  // Searches once typing pauses, so Apple isn't asked for every letter.
+  let pause: ReturnType<typeof setTimeout> | undefined;
+  function type(text: string) {
+    typed = text;
+    clearTimeout(pause);
+    if (!text.trim()) clearResults();
+    // Not again for a space more.
+    else if (text.trim() !== at.query) pause = setTimeout(searchTyped, 400);
+  }
+
+  function searchTyped() {
+    clearTimeout(pause);
     at.query = typed.trim();
     void search();
   }
 
+  function submitSearch(e: SubmitEvent) {
+    e.preventDefault();
+    searchTyped();
+  }
+
   function clearSearch() {
+    typed = "";
+    clearResults();
+  }
+
+  function clearResults() {
+    clearTimeout(pause);
     searches++;
-    typed = at.query = "";
+    at.query = "";
     searching = false;
     searchError = null;
   }
@@ -315,7 +338,7 @@
     {#if at.show}
       <div class="search" role="search">{@render searchBox("Search episodes", at.filter, (text) => (at.filter = text), () => (at.filter = ""))}</div>
     {:else}
-      <form class="search" role="search" onsubmit={submitSearch}>{@render searchBox("Search podcasts", typed, (text) => (typed = text), clearSearch)}</form>
+      <form class="search" role="search" onsubmit={submitSearch}>{@render searchBox("Search podcasts", typed, type, clearSearch)}</form>
       <button class="btn add" onclick={askAddress}><Link size={16} />Add by URL</button>
     {/if}
   {/snippet}
