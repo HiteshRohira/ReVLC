@@ -27,7 +27,7 @@
     "id": "watch-party",
     "file": "watch-party.lua",
     "title": "Watch Party",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "author": "ReVLC",
     "category": "Social",
     "icon": "sync",
@@ -43,7 +43,11 @@
       },
       {
         "icon": "users",
-        "text": "Shows your name, chat and progress to everyone in the room"
+        "text": "Shows everyone in the room your name, your chat, and the file name, length and position of what you play"
+      },
+      {
+        "icon": "info",
+        "text": "Uses your name on this computer until you choose another"
       }
     ]
   },
