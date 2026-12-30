@@ -67,6 +67,8 @@
   .notice,
   .tip,
   .accent,
+  .early > span,
+  span.changed,
   .go,
   .seek .hint {
     border: 1px solid ButtonText !important;

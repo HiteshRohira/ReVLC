@@ -254,8 +254,8 @@ test.describe("Add-ons sidebar page", () => {
       expect(info.x + info.width).toBeLessThanOrEqual(controls.x);
       expect(controls.x + controls.width).toBeLessThanOrEqual(720);
     }
-    // The question fits, buttons and all.
-    await page.getByRole("button", { name: "Get Watch Party" }).click();
+    // The longest question scrolls, with its buttons in view.
+    await page.getByRole("button", { name: "Get Torrent Downloader" }).click();
     const buttons = (await page.getByRole("alertdialog").getByRole("button", { name: "Get and turn on" }).boundingBox())!;
     expect(buttons.y + buttons.height).toBeLessThanOrEqual(450);
   });

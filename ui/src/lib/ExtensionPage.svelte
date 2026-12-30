@@ -96,7 +96,9 @@
     position: relative;
     display: flex;
     align-items: center;
-    width: 280px;
+    /* Gives way before the buttons and the title do in a small window: a
+       title a hair too narrow already ends in "…". */
+    flex: 0 99999 280px;
     min-width: 120px;
     color: var(--muted);
   }

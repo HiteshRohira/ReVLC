@@ -74,6 +74,7 @@
     gap: 3px 8px;
     font-size: 13.5px;
     font-weight: 600;
+    overflow-wrap: anywhere;
   }
   .changed {
     padding: 1px 7px;
@@ -88,10 +89,10 @@
     font-size: 12.5px;
     line-height: 1.45;
     color: var(--muted);
+    overflow-wrap: anywhere;
   }
   .error {
     color: #ff7b72;
-    overflow-wrap: anywhere;
     -webkit-user-select: text;
     user-select: text;
   }
