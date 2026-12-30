@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::history::Place;
 
 use super::catalog::{self, CatalogItem, CatalogSpec, Official};
-use super::fault::{self, Fault, Kind};
+use super::fault::{self, Fault, Kind, stumbled};
 use super::revlc::saved_file;
 use super::site::{NoFile, Site};
 use super::{
@@ -751,8 +751,10 @@ impl Manager {
                 Ok(())
             }
             Err(e) => {
-                let why = e.to_string();
+                let detail = e.to_string();
+                let why = stumbled(&descriptor.title, &detail, false);
                 let mut inner = self.inner();
+                Self::write_down(&mut inner, name, Level::Error, &detail);
                 inner.errors.insert(name.to_string(), why.clone());
                 // Not started again until it has ended.
                 if let NotStarted::Stuck(extension) = e {
@@ -789,11 +791,15 @@ impl Manager {
             return Err(format!("{} is turned on and off rather than run once.", descriptor.title));
         }
         let result = super::trigger(&descriptor, self.relay());
-        match &result {
-            Ok(()) => self.inner().errors.remove(name),
-            Err(e) => self.inner().errors.insert(name.to_string(), e.clone()),
+        let mut inner = self.inner();
+        let Err(detail) = result else {
+            inner.errors.remove(name);
+            return Ok(());
         };
-        result
+        let why = stumbled(&descriptor.title, &detail, true);
+        Self::write_down(&mut inner, name, Level::Error, &detail);
+        inner.errors.insert(name.to_string(), why.clone());
+        Err(why)
     }
 
     /// The allowed extensions, with the menu entries of those that are on.

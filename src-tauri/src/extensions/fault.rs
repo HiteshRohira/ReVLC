@@ -62,6 +62,20 @@ impl std::fmt::Display for Fault {
     }
 }
 
+/// What to tell the user when an add-on didn't start, or `ran` but failed.
+/// `detail` is what Lua says about it, which is for Messages.
+pub fn stumbled(title: &str, detail: &str, ran: bool) -> String {
+    if detail.contains("took too long") {
+        let long = if ran { "took too long" } else { "took too long to start" };
+        format!("“{title}” {long}, so it was stopped.")
+    } else if detail.contains("not enough memory") {
+        format!("“{title}” used too much memory, so it was stopped.")
+    } else {
+        let end = if ran { "it stopped" } else { "it couldn't start" };
+        format!("“{title}” has a mistake in its code, so {end}. Look for a newer version, or tell its author. The details are under Messages.")
+    }
+}
+
 /// Whether `source` starts as a web page does.
 pub fn is_web_page(source: &[u8]) -> bool {
     source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source).trim_ascii_start().starts_with(b"<")
