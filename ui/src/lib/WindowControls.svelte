@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount } from "svelte";
+  import { setFullscreen } from "./fullscreen";
   import { ui } from "./ui.svelte";
 
   // Minimise, maximise and close, drawn by the UI on Windows (the window has no title bar).
@@ -23,7 +24,7 @@
   <button aria-label="Minimise" data-tip="Minimise" onclick={() => win.minimize()}>
     <i><svg viewBox="0 0 12 12"><path d="M1 6h10" /></svg></i>
   </button>
-  <button aria-label={middle} data-tip={middle} onclick={() => (ui.fullscreen ? win.setFullscreen(false) : win.toggleMaximize())}>
+  <button aria-label={middle} data-tip={middle} onclick={() => (ui.fullscreen ? setFullscreen(false) : win.toggleMaximize())}>
     <i>
       <svg viewBox="0 0 12 12">
         {#if maximized || ui.fullscreen}
