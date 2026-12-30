@@ -273,6 +273,13 @@ pub trait Host: Send + Sync + 'static {
     fn stopped(&self, extension: &str);
     fn playing(&self) -> Option<Playing>;
     fn status(&self) -> Status;
+    /// The host for one extension, which is about to start, if each has its own.
+    fn for_extension(&self, _extension: &str) -> Option<Arc<dyn Host>> {
+        None
+    }
+    /// Has the extension stay with the window it acts on now, whatever is in
+    /// front, or go with the others again.
+    fn stay(&self, _on: bool) {}
     fn play(&self);
     /// Pauses or resumes, as VLC's `playlist.pause()` does.
     fn toggle_pause(&self);

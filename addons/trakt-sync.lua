@@ -1261,7 +1261,7 @@ local function read_playback_metrics()
     if ok then item = it end
   end
 
-  local time_s, length_s, progress, input_state = 0, 0, 0, 4
+  local time_s, length_s, progress, input_state, rate = 0, 0, 0, 4, 1
   local input = nil
   if vlc and vlc.object and vlc.object.input then
     local ok, inp = pcall(vlc.object.input)
@@ -1277,6 +1277,8 @@ local function read_playback_metrics()
     if ok_t and tonumber(t_us) then time_s = tonumber(t_us) / 1000000.0 end
     if ok_l and tonumber(l_us) then length_s = tonumber(l_us) / 1000000.0 end
     if ok_s and tonumber(st) then input_state = tonumber(st) end
+    local ok_r, r = pcall(vlc.var.get, input, "rate")
+    if ok_r and tonumber(r) then rate = tonumber(r) end
 
     if length_s <= 0 and item then
       local ok_d, d = pcall(function() return item:duration() end)
@@ -1300,6 +1302,7 @@ local function read_playback_metrics()
     time_s = time_s,
     length_s = length_s,
     progress = progress,
+    rate = rate,
   }
 end
 
@@ -1623,6 +1626,7 @@ function start_or_update_session(force_recheck)
     length_s = metrics.length_s,
     progress = metrics.progress,
     play_state = metrics.status,
+    rate = metrics.rate,
     status_text = parsed and "Looking it up on Trakt…" or "The file's name doesn't say which film or episode it is, so it isn't marked.",
     status_bad = parsed == nil,
   }
@@ -1663,6 +1667,11 @@ function sync_playback_state(status_code)
   sess.time_s = metrics.time_s
   sess.length_s = metrics.length_s
   sess.progress = metrics.progress
+
+  -- Another speed is nothing to tell Trakt.
+  local faster = sess.rate ~= metrics.rate and sess.play_state == metrics.status
+  sess.rate = metrics.rate
+  if faster then return render_main() end
 
   if status_code == 2 or metrics.status == "playing" then
     sess.play_state = "playing"

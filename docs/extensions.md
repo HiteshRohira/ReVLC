@@ -49,8 +49,8 @@ to pick their entries. Add-ons that run each time you choose them have a
 front, and its dialogs open in that window. With two windows open and nothing
 open in the one in front, add-ons act on the other one if something is open
 there, until you use an add-on in the empty one. When add-ons move to another
-window, Watch Party shows that window's film to the room, and Trakt Sync marks
-the first film as stopped where it was.
+window, Trakt Sync marks the first film as stopped where it was. Watch Party
+stays with the window you joined the room in (`revlc.stay`).
 
 When a file can't be used, the page says why in a sentence. The technical
 reason is under **Messages** at the bottom of the page, with everything
@@ -213,6 +213,7 @@ known. The player stays open and says so meanwhile.
 | `revlc.later(seconds, done)` | Calls `done()` then |
 | `revlc.save(table)`, `revlc.load()` | One table kept for the add-on, in a file only you can read. Uninstalling can delete it |
 | `revlc.notify(text)`, `revlc.notify(text, "error")` | A short message in the window |
+| `revlc.stay(true)`, `revlc.stay(false)` | Stays with the window the add-on acts on now: everything it reads, does, shows and is told is about that one, whichever window is in front and whatever is opened there. When that window closes, it goes to the one in front and stays there; `input_changed()` and `playing_changed()` say so. `revlc.stay(false)` goes with the window in front again, which can have something else open: look at once. Turning the add-on off ends it as well. It gives nothing more than an add-on can do anyway, one window at a time. Added in version 3: `if revlc.stay then` |
 | `revlc.setup(text)` | What the user still has to do before the extension works, shown under it on the Add-ons page with a button that opens its page: `"sign in to Trakt to start syncing"` shows as “One more step: sign in to Trakt to start syncing.” 120 characters at most. `revlc.setup(nil)` once it's done. Added in version 3 |
 | `revlc.browse(url)` | Opens a web page in the browser |
 | `revlc.platform` | Operating system string: `"macos"`, `"windows"`, or `"linux"` |
@@ -245,7 +246,7 @@ call, reported under Messages.
 
 | Part | Supported | Notes |
 |---|---|---|
-| Hooks | `descriptor`, `activate`, `deactivate`, `close`, `menu`, `trigger_menu`, `trigger`, `input_changed`, `playing_changed`, `meta_changed` | Capabilities `menu`, `trigger`, `input-listener`, `playing-listener`, `meta-listener` |
+| Hooks | `descriptor`, `activate`, `deactivate`, `close`, `menu`, `trigger_menu`, `trigger`, `input_changed`, `playing_changed`, `meta_changed` | Capabilities `menu`, `trigger`, `input-listener`, `playing-listener`, `meta-listener`. ReVLC also calls `playing_changed` with the same status when the speed changes |
 | `vlc.msg` | `dbg`, `info`, `warn`, `err` | |
 | `vlc` | `deactivate`, `keep_alive` | |
 | `vlc.input` | `is_playing`, `item`, `add_subtitle` | `item()` has `uri`, `name`, `duration`, `metas`, `is_preparsed`; `info` and `stats` are empty, `set_meta` does nothing |
