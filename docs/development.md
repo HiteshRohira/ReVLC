@@ -19,14 +19,20 @@ every demuxer step (toggleable in **Settings → Input & Codecs**).
 
 ## Building on macOS and Windows
 
-Requirements: Rust stable, Node 20+. On Windows, run the scripts from Git Bash.
+Requirements: Rust stable, Node 20.19+ or 22.12+. On Windows, run the scripts from Git Bash.
 
 ```sh
 npm install
 npm run prepare:vlc   # macOS: copies libVLC from /Applications/VLC.app or downloads VLC 3; Windows: downloads VLC 3
 npm run tauri dev     # run in development
-npm run build:app     # macOS: ReVLC.app and a .dmg; Windows: an NSIS installer (in src-tauri/target/release/bundle)
+npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'   # macOS: ReVLC.app; Windows: an NSIS installer
 ```
+
+The build is written to `src-tauri/target/release/bundle`. On macOS,
+`scripts/make-dmg.sh` then packs it into a `.dmg`. The `--config` part leaves
+out the update files, which only the project's private key can sign: a plain
+`npm run tauri build` makes the app but ends with an error about that key, and
+`npm run build:app`, which releases use, doesn't start without it.
 
 `prepare:vlc` places libVLC (libraries, plugins and Lua scripts, ~90 MB) in
 `src-tauri/vlc`, which is bundled into the app. Without it, macOS development
@@ -41,7 +47,7 @@ prepare:vlc` again to replace them.
 
 ## Building on Linux (Mint 22.x / Ubuntu 24.04 x64)
 
-Requirements: Rust stable, Node 22+.
+Requirements: Rust stable, Node 22.12+.
 
 ```sh
 sudo apt install build-essential libwebkit2gtk-4.1-dev libssl-dev librsvg2-dev libx11-dev patchelf \
