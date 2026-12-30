@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
+use anyhow::Context;
 use librqbit::file_info::FileInfo;
 use librqbit::storage::filesystem::FilesystemStorageFactory;
 use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage};
@@ -79,34 +80,135 @@ fn name_on_disk(part: &str) -> Option<String> {
     is_safe_name(&name).then_some(name)
 }
 
-/// Where each of a torrent's files goes in its folder, always the same for
-/// the same torrent. Files whose names differ only in capitals would be one
-/// file on many disks, so the later ones get a number. If a name isn't safe
-/// at all, that one instead.
-pub(super) fn on_disk<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> Result<Vec<PathBuf>, String> {
+/// The longest name of a file or folder, as the system counts it.
+const LONGEST_NAME: usize = 255;
+/// The longest path, with some to spare where another way to write it is
+/// longer. Windows takes more only where that's been turned on.
+pub(super) const LONGEST_PATH: usize = if cfg!(windows) {
+    259
+} else if cfg!(target_os = "macos") {
+    1000
+} else {
+    4000
+};
+/// The longest ending of a name that's kept, with its dot.
+const LONGEST_ENDING: usize = 16;
+/// What of a path is kept for the file's own name when its folders' are shortened.
+const FOR_FILE: usize = 60;
+
+/// How long a name or path is, as the system counts it.
+pub(super) fn size(text: &str) -> usize {
+    if cfg!(windows) { text.encode_utf16().count() } else { text.len() }
+}
+
+/// As much of the start of `text` as fits in `most`.
+fn start_of(text: &str, most: usize) -> &str {
+    let mut left = most;
+    let end = text.char_indices().find(|(_, c)| {
+        let one = if cfg!(windows) { c.len_utf16() } else { c.len_utf8() };
+        left.checked_sub(one).map(|rest| left = rest).is_none()
+    });
+    &text[..end.map_or(text.len(), |(at, _)| at)]
+}
+
+/// A name without its ending, and the ending with its dot, if that's no
+/// longer than `most`.
+fn split_ending(name: &str, most: usize) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && size(&name[dot..]) <= most => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
+/// `name` in no more than `most`. One that's shortened keeps its ending, and
+/// has part of the hash of the rest, so two that start alike stay apart. A
+/// video and its subtitles still go by the same name. None if there's no room.
+fn shortened(name: &str, most: usize) -> Option<String> {
+    if size(name) <= most {
+        return Some(name.into());
+    }
+    let for_ending = (most / 3).min(LONGEST_ENDING);
+    let (stem, ending) = split_ending(name, for_ending);
+    let start = start_of(stem, most.checked_sub(9 + for_ending)?).trim_end_matches(['.', ' ']);
+    (!start.is_empty()).then(|| format!("{start}-{}{ending}", &crate::links::hashed(stem)[..8]))
+}
+
+/// Why a torrent's files can't be kept.
+#[derive(Debug)]
+pub(super) enum Unusable {
+    /// This name could lead somewhere else.
+    Unsafe(String),
+    /// This path is longer than the system takes, however short its names.
+    TooLong(String),
+}
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsafe(name) => write!(f, "the file name {name} isn't safe"),
+            Self::TooLong(path) => write!(f, "the path is too long: {path}"),
+        }
+    }
+}
+
+impl std::error::Error for Unusable {}
+
+/// Shortens the names that are too long for a file in `folder`. Returns how
+/// long each file's own name can be.
+fn fit(files: &mut [Vec<String>], folder: &Path) -> Result<Vec<usize>, Unusable> {
+    let too_long = |parts: &[String]| Unusable::TooLong(folder.join(parts.join("/")).display().to_string());
+    let room = LONGEST_PATH.saturating_sub(size(&folder.to_string_lossy()) + 1);
+    let length = |parts: &[String]| parts.iter().map(|part| size(part) + 1).sum::<usize>();
+    // One limit for all folders, as files share them.
+    let shorten_folders = |files: &mut [Vec<String>], most: usize| {
+        files.iter_mut().try_for_each(|parts| {
+            let count = parts.len() - 1;
+            let short: Option<Vec<_>> = parts[..count].iter().map(|part| shortened(part, most)).collect();
+            parts.splice(..count, short.ok_or_else(|| too_long(parts))?);
+            Ok(())
+        })
+    };
+    shorten_folders(files, LONGEST_NAME)?;
+    if files.iter().any(|parts| length(&parts[..parts.len() - 1]) + size(&parts[parts.len() - 1]).min(FOR_FILE) > room) {
+        let deepest = files.iter().map(|parts| parts.len() - 1).max().unwrap_or(0).max(1);
+        shorten_folders(files, (room.saturating_sub(FOR_FILE) / deepest).saturating_sub(1).min(LONGEST_NAME))?;
+    }
+    let own = |parts: &mut Vec<String>| {
+        let left = room.saturating_sub(length(&parts[..parts.len() - 1])).min(LONGEST_NAME);
+        let name = parts.last().and_then(|name| shortened(name, left)).ok_or_else(|| too_long(parts))?;
+        parts.pop();
+        parts.push(name);
+        Ok(left)
+    };
+    files.iter_mut().map(own).collect()
+}
+
+/// Where each of a torrent's files goes in its `folder`, always the same for
+/// the same torrent there. Files whose names differ only in capitals would be
+/// one file on many disks, so the later ones get a number.
+pub(super) fn on_disk<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>, folder: &Path) -> Result<Vec<PathBuf>, Unusable> {
     // Each part is looked at by itself, before they are put together.
     let named = |file: &librqbit::FileDetails<'_, B>| {
         let parts: Option<Vec<String>> = file.filename.iter_components().map(|part| name_on_disk(&part)).collect();
-        parts.filter(|parts| !parts.is_empty()).ok_or_else(|| format!("{:?}", file.filename.to_vec()))
+        parts.filter(|parts| !parts.is_empty()).ok_or_else(|| Unusable::Unsafe(format!("{:?}", file.filename.to_vec())))
     };
-    let files = info.iter_file_details().map(|file| named(&file)).collect::<Result<Vec<_>, _>>()?;
+    let mut files = info.iter_file_details().map(|file| named(&file)).collect::<Result<Vec<_>, _>>()?;
+    let room = fit(&mut files, folder)?;
     let key = |parts: &[String]| parts.join("/").to_lowercase();
     // How often each path was wanted. A folder's can't be a file's.
     let mut wanted: HashMap<String, usize> = files.iter().flat_map(|parts| (1..parts.len()).map(|n| (key(&parts[..n]), 1))).collect();
-    let place = |mut parts: Vec<String>| {
+    let place = |(mut parts, most): (Vec<String>, usize)| {
         let first = key(&parts);
         let name = parts.last().cloned().unwrap_or_default();
-        let (stem, extension) = match name.rfind('.') {
-            Some(dot) if dot > 0 => name.split_at(dot),
-            _ => (name.as_str(), ""),
-        };
+        let (stem, ending) = split_ending(&name, LONGEST_ENDING);
         let mut number = wanted.get(&first).copied().unwrap_or(0);
         let path = loop {
             number += 1;
             if number > 1
                 && let Some(last) = parts.last_mut()
             {
-                *last = format!("{stem} ({number}){extension}");
+                let extra = format!(" ({number}){ending}");
+                *last = format!("{}{extra}", start_of(stem, most.saturating_sub(size(&extra))));
             }
             let path = key(&parts);
             if number == 1 || !wanted.contains_key(&path) {
@@ -117,7 +219,7 @@ pub(super) fn on_disk<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> R
         wanted.insert(first, number);
         parts.iter().collect()
     };
-    Ok(files.into_iter().map(place).collect())
+    Ok(files.into_iter().zip(room).map(place).collect())
 }
 
 /// The first link (a junction too, on Windows) on the way to one of the
@@ -157,7 +259,7 @@ impl StorageFactory for CheckedFiles {
     type Storage = OnDisk;
 
     fn create(&self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> anyhow::Result<OnDisk> {
-        let names = on_disk(&metadata.info).map_err(|file| anyhow::anyhow!("a file name isn't safe: {file}"))?;
+        let names = on_disk(&metadata.info, self.folder.as_deref().unwrap_or(Path::new("")))?;
         if let Some(link) = self.folder.as_ref().and_then(|folder| if is_link(folder) { Some(folder.clone()) } else { link_inside(folder, &names) }) {
             anyhow::bail!("there's a link in its folder: {}", link.display());
         }
@@ -282,21 +384,23 @@ impl Folders {
         store::read_json(&self.file).ok().flatten().unwrap_or_default()
     }
 
-    /// The folder in `base` for torrent `hash` and its `files`, there for it
-    /// alone: the one it had before, or a new one. `extension` wants it.
-    pub fn take(&self, base: &Path, name: &str, hash: &str, files: &[PathBuf], extension: &str) -> Result<PathBuf, String> {
+    /// The folder in `base` for torrent `hash`, there for it alone: the one
+    /// it had before, or a new one. `files` says which go in it, and
+    /// `extension` wants it.
+    pub fn take(&self, base: &Path, name: &str, hash: &str, files: impl Fn(&Path) -> Result<Vec<PathBuf>, Unusable>, extension: &str) -> anyhow::Result<PathBuf> {
         let name = folder_name(name, hash);
         let short: String = hash.chars().take(8).collect();
         let others = (1..100).map(|n| if n == 1 { format!("{name}-{short}") } else { format!("{name}-{short}-{n}") });
         for folder in std::iter::once(name.clone()).chain(others).map(|name| base.join(name)) {
+            let files = files(&folder)?;
             match std::fs::create_dir(&folder) {
-                Ok(()) => return self.add(&folder, hash, files, extension).map(|()| folder.clone()).inspect_err(|_| drop(std::fs::remove_dir(&folder))),
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(format!("{}: {e}", folder.display())),
-                Err(_) if self.made(&folder, hash).is_some() => return self.add(&folder, hash, files, extension).map(|()| folder),
+                Ok(()) => return self.add(&folder, hash, &files, extension).map(|()| folder.clone()).inspect_err(|_| drop(std::fs::remove_dir(&folder))),
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(anyhow::Error::new(e).context(folder.display().to_string())),
+                Err(_) if self.made(&folder, hash).is_some() => return self.add(&folder, hash, &files, extension).map(|()| folder),
                 Err(_) => {}
             }
         }
-        Err(format!("every folder for {name} is taken"))
+        anyhow::bail!("every folder for {name} is taken")
     }
 
     /// What's known of `folder`, if it's still the one that was made for
@@ -392,20 +496,20 @@ impl Folders {
         Ok(())
     }
 
-    fn add(&self, folder: &Path, hash: &str, files: &[PathBuf], extension: &str) -> Result<(), String> {
+    fn add(&self, folder: &Path, hash: &str, files: &[PathBuf], extension: &str) -> anyhow::Result<()> {
         let _changing = self.changing();
         let (mut of, unfinished) = match self.made(folder, hash) {
             Some(made) => (made.of, made.unfinished),
             None => (BTreeSet::new(), (0..files.len()).collect()),
         };
         of.insert(extension.into());
-        let made = Made { files: files.to_vec(), of, unfinished, ..Made::now(folder, hash).ok_or("it went away again")? };
+        let made = Made { files: files.to_vec(), of, unfinished, ..Made::now(folder, hash).context("it went away again")? };
         let mut folders = self.read();
         if folders.len() >= MANY {
             folders.retain(|folder, _| Path::new(folder).exists());
         }
-        folders.insert(key(folder).map_err(|e| e.to_string())?, made);
-        store::write_json_private(&self.file, &folders, false)
+        folders.insert(key(folder)?, made);
+        store::write_json_private(&self.file, &folders, false).map_err(anyhow::Error::msg)
     }
 
     /// The folder's torrent is gone with its files. What may still be in it
@@ -456,6 +560,8 @@ fn folder_name(name: &str, hash: &str) -> String {
     let edge = |c: char| c == '.' || c.is_whitespace();
     let cleaned: String = readable(name).chars().map(|c| if is_unusual(c) || matches!(c, '/' | '\\') { '_' } else { c }).collect();
     let short: String = cleaned.trim_matches(edge).chars().take(80).collect();
+    // With room for what tells it apart from others.
+    let short = start_of(&short, LONGEST_NAME - 20);
     let short = short.trim_matches(edge);
     if is_safe_name(short) { short.into() } else { format!("torrent-{}", hash.chars().take(12).collect::<String>()) }
 }
