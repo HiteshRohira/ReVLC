@@ -1,0 +1,265 @@
+/* Windows' contrast themes (High contrast). They replace every colour and
+   drop shadows and gradients, which is what switches, sliders, the seek bar
+   and selected rows are drawn with, so those are drawn again here in the
+   theme's own colours. One sheet for the whole app: a component's styles come
+   later and are more specific, hence the !importants. */
+@media (forced-colors: active) {
+  /* Focus, also where a component shows it by a colour alone. */
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 1px !important;
+  }
+  .backdrop:focus-visible,
+  [role="dialog"]:focus-visible,
+  [role="alertdialog"]:focus-visible {
+    outline: none !important;
+  }
+  button:disabled {
+    color: GrayText !important;
+    opacity: 1;
+  }
+
+  /* What's chosen: tabs, segmented controls, chips, the sidebar, and the row
+     of a menu or list that Enter would pick. */
+  [role="tab"][aria-selected="true"],
+  [role="radio"][aria-checked="true"],
+  button[aria-pressed="true"],
+  button[aria-current]:not([aria-current="false"]),
+  button[aria-expanded="true"]:not([role="combobox"]),
+  header nav button.open,
+  [role="menuitem"].on:not(:disabled),
+  [role="menuitem"]:focus,
+  [role^="menuitem"]:hover:not(:disabled),
+  .opt.on,
+  .option.selected,
+  .list .row.on,
+  .key.rec,
+  .go,
+  .btn.pri:not(:disabled),
+  .btn.primary:not(:disabled) {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+  [role="tab"][aria-selected="true"] *,
+  [role="radio"][aria-checked="true"] *,
+  button[aria-pressed="true"] *,
+  button[aria-current]:not([aria-current="false"]) *,
+  button[aria-expanded="true"]:not([role="combobox"]) *,
+  [role="menuitem"].on:not(:disabled) *,
+  [role="menuitem"]:focus *,
+  [role^="menuitem"]:hover:not(:disabled) *,
+  .opt.on *,
+  .option.selected *,
+  .list .row.on * {
+    color: HighlightText !important;
+  }
+
+  /* Buttons, fields and popups that only a shade sets apart. */
+  .btn,
+  .chip,
+  .key,
+  .panel,
+  .tap,
+  .act,
+  .select,
+  .pill,
+  .notice,
+  .tip,
+  .accent,
+  .go,
+  .seek .hint {
+    border: 1px solid ButtonText !important;
+  }
+  .btn:disabled,
+  .select:disabled {
+    border-color: GrayText !important;
+  }
+  .seg[role="radiogroup"],
+  .tabs[role="tablist"] {
+    outline: 1px solid CanvasText;
+  }
+
+  /* Switches. */
+  .switch,
+  .tog {
+    forced-color-adjust: none;
+    box-sizing: border-box;
+    border: 1px solid ButtonText !important;
+    background: Canvas !important;
+  }
+  .switch::after,
+  .tog::after {
+    top: 1px !important;
+    left: 1px !important;
+    background: ButtonText !important;
+    box-shadow: none !important;
+  }
+  .switch.on,
+  .tog.on {
+    border-color: Highlight !important;
+    background: Highlight !important;
+  }
+  .switch.on::after,
+  .tog.on::after {
+    background: HighlightText !important;
+  }
+  .switch:disabled,
+  .switch[aria-disabled="true"] {
+    border-color: GrayText !important;
+  }
+  .dialog input[type="checkbox"] {
+    forced-color-adjust: none;
+    border-color: ButtonText !important;
+    background: Canvas !important;
+  }
+  .dialog input[type="checkbox"]:checked {
+    border-color: Highlight !important;
+    background: Highlight !important;
+  }
+  .dialog input[type="checkbox"]:checked::after {
+    border-color: HighlightText !important;
+  }
+
+  /* Sliders and the volume. */
+  input[type="range"] {
+    forced-color-adjust: none;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    box-sizing: border-box;
+    height: 6px;
+    border: 1px solid CanvasText;
+    border-radius: 3px;
+    background: linear-gradient(to right, Highlight var(--progress), Canvas var(--progress));
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    margin-top: -4px;
+    background: CanvasText;
+    box-shadow: 0 0 0 1px Canvas;
+  }
+
+  /* The seek bar. */
+  .seek {
+    forced-color-adjust: none;
+  }
+  .seek .segs {
+    height: 8px !important;
+  }
+  .seek .segs .seg {
+    box-sizing: border-box;
+    border: 1px solid CanvasText;
+    background: Canvas !important;
+  }
+  .seek .kept,
+  .seek .hover {
+    background: GrayText !important;
+  }
+  .seek .done {
+    background: Highlight !important;
+  }
+  .seek .knob {
+    box-sizing: border-box;
+    border: 2px solid Canvas;
+    background: CanvasText !important;
+    box-shadow: 0 0 0 1px CanvasText !important;
+  }
+  .seek .ab {
+    border-color: CanvasText !important;
+  }
+  .seek .bm {
+    background: CanvasText !important;
+    box-shadow: 0 0 0 1px Canvas !important;
+  }
+  .seek .hint,
+  .seek .when {
+    background: Canvas !important;
+    color: CanvasText;
+  }
+
+  /* Progress: conversions, how far a video was watched. */
+  .bar[role="progressbar"],
+  .pg {
+    forced-color-adjust: none;
+    box-sizing: border-box;
+    min-height: 6px;
+    border: 1px solid CanvasText;
+    background: Canvas !important;
+  }
+  .bar[role="progressbar"] > *,
+  .pg > * {
+    background: Highlight !important;
+  }
+  /* What's loading: a ring with one side to see turning. */
+  .ring:not(svg),
+  .making .ring {
+    border-color: GrayText !important;
+    border-top-color: Highlight !important;
+  }
+
+  /* Marks that are only a colour: recording, a changed option, subtitles on. */
+  .dot,
+  .badge > span:first-child:empty,
+  .cc.on::after,
+  .icon[aria-pressed="true"]::after {
+    forced-color-adjust: none;
+    background: Highlight !important;
+  }
+  .icon[aria-pressed="true"]::after {
+    background: HighlightText !important;
+  }
+
+  /* The controls lie over the video: on the theme's own background, as the
+     shade that sets them off is a gradient. */
+  .player > .top,
+  .player > .bottom {
+    height: auto !important;
+    background: Canvas !important;
+  }
+  .player > .bottom {
+    padding-top: 8px !important;
+    border-top: 1px solid CanvasText;
+  }
+  .player > .top {
+    border-bottom: 1px solid CanvasText;
+  }
+  .icon.active,
+  .panel.active {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+  .icon.active.on::after {
+    background: HighlightText !important;
+  }
+  .mini > .controls button {
+    background: Canvas !important;
+    border: 1px solid ButtonText;
+  }
+
+  /* Colours that are the choice itself. */
+  .accent span,
+  .swatch,
+  .opt .preview,
+  .opt .dot,
+  .ttx .key {
+    forced-color-adjust: none;
+  }
+  .opt .dot {
+    background: var(--c) !important;
+  }
+  .opt .play,
+  .opt .play * {
+    color: #fff !important;
+  }
+  .opt .pill {
+    color: var(--on) !important;
+  }
+  .opt[role="radio"]:has(.preview) {
+    outline: 1px solid ButtonText;
+  }
+  .accent.on,
+  .opt[role="radio"][aria-checked="true"]:has(.preview) {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
+}
