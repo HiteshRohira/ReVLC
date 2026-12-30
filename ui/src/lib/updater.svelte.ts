@@ -9,6 +9,8 @@ type Status = "idle" | "checking" | "available" | "downloading" | "ready" | "err
 interface UpdateState {
   status: Status;
   version: string;
+  /** Whether any of a download has come in; it's still connecting until then. */
+  receiving: boolean;
   progress: number | null;
   byUser: boolean;
 }
@@ -25,7 +27,7 @@ export interface UpdatePill {
 const ANSWER_MS = 6000;
 
 class Updater {
-  state = $state<UpdateState>({ status: "idle", version: "", progress: null, byUser: false });
+  state = $state<UpdateState>({ status: "idle", version: "", receiving: false, progress: null, byUser: false });
   /** Set for a while after a check or an update the user asked for: how it went. */
   answer = $state<"ok" | "failed" | null>(null);
   #answerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -45,7 +47,7 @@ class Updater {
         return failed ? { label: "Update failed", action: "Retry", tone: "warn" } : { label: "Update available", action: "Get", tone: "new" };
       case "downloading":
         // One in the background only shows its ring.
-        return this.state.byUser || this.answer ? { label: "Downloading", action: this.#percent, tone: "new" } : null;
+        return this.state.byUser || this.answer ? { label: this.state.receiving ? "Downloading" : "Connecting…", action: this.#percent, tone: "new" } : null;
       case "ready":
         return { label: "Update ready", action: "Restart", tone: "good" };
       default:
@@ -55,13 +57,14 @@ class Updater {
 
   /** What the sidebar button does on click, in full. */
   tip = $derived.by(() => {
-    const { status, version, progress } = this.state;
+    const { status, version, receiving, progress } = this.state;
     switch (status) {
       case "checking":
         return "Checking for updates…";
       case "available":
         return this.answer === "failed" ? "Couldn't install the update. Click to try again." : `Update to ReVLC ${version}`;
       case "downloading":
+        if (!receiving) return `Connecting to download ReVLC ${version}…`;
         return `Downloading ReVLC ${version}${progress === null ? "…" : ` (${this.#percent})`}`;
       case "ready":
         return `Restart to update to ReVLC ${version}`;

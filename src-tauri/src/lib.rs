@@ -1909,19 +1909,16 @@ impl Session {
         let open = self.has_open() || self.failed_link().is_some();
         // First, as closing the old one saves its place.
         let played = next.filter(|_| open).map(|i| self.play_index_locked(i, beside));
-        let (was_current, delta) = {
-            let mut playlist = self.playlist();
-            let was_current = playlist.remove(index);
-            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
-            (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
-        };
-        if was_current {
-            self.drop_link_check();
-            *self.failed_link() = None;
-            self.quality().close("stopped");
-            self.engine.stop();
-            self.kept_end();
+        let last = self.playlist().current == Some(index);
+        if last {
+            self.stop_locked(true);
         }
+        let delta = {
+            let mut playlist = self.playlist();
+            playlist.remove(index);
+            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current }
+        };
         self.emit_playlist_delta(delta);
         played.unwrap_or(Ok(()))
     }
@@ -3190,6 +3187,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // times its updates carry: a seek into data a truncated file lacks ends
     // it early, which isn't watching it to the end.
     let mut reached: Option<(u64, i64)> = None;
+    // How often libVLC couldn't reach a web server before the current media played.
+    let mut unreached = 0;
     // The media whose end or error has been dealt with, so one that sends
     // both, in the same batch of events or apart, is dealt with once.
     let mut over = None;
@@ -3252,6 +3251,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let generation = core.engine.generation();
         let current = |ty: EventKind| batch.iter().any(|e| e.kind == ty && e.generation == generation);
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
+            if played != Some(generation) {
+                unreached = refused::UNREACHED.load(Ordering::Acquire);
+            }
             played = Some(generation);
             core.timed.store(generation, Ordering::Release);
             // Once it's where it was sent, it goes on from there.
@@ -3327,15 +3329,20 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     Some(_) if (1..500).contains(&length) => true,
                     _ => played == Some(generation),
                 };
+                // libVLC also says it's over when a server stops sending.
+                let so_far = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
+                let broke_off = (length <= 0 || !history::reached_the_end(so_far, length))
+                    && core.current_uri().is_some_and(|uri| {
+                        webcache::lost(&uri) || web::is_http(&uri) && refused::UNREACHED.load(Ordering::Acquire) > unreached
+                    });
                 if start_over {
                     if let Some(uri) = core.current_in_history() {
                         core.history().update(&uri, 0, length);
                         core.save_history();
                     }
-                } else if did_play && !current(EventKind::Error) {
-                    let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
+                } else if did_play && !current(EventKind::Error) && !broke_off {
                     if let Some(uri) = core.current_in_history()
-                        && history::reached_the_end(reached, length)
+                        && history::reached_the_end(so_far, length)
                     {
                         core.history().finish(&uri, length);
                         core.save_history();
@@ -9013,6 +9020,35 @@ mod tests {
     }
 
     #[test]
+    fn a_web_film_whose_server_goes_away_says_so() {
+        let (core, mock, _, dir) = test_core("server-gone");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        mock.length.store(120_000, Ordering::Release);
+        mock.time.store(21_000, Ordering::Release);
+        let film = "http://127.0.0.1:9/film.mkv";
+        for gone in [false, true] {
+            core.add(vec![film.into()], true).unwrap();
+            mock.send_event(EventKind::TimeChanged, 100.0, 21_000);
+            let generation = core.engine.generation();
+            assert!(wait_until(Duration::from_secs(2), || core.timed.load(Ordering::Acquire) == generation));
+            if gone {
+                refused::UNREACHED.fetch_add(1, Ordering::AcqRel);
+            }
+            mock.send_event(EventKind::EndReached, 100.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || !core.active_playback.load(Ordering::Acquire)));
+            // A film that's shorter than it says just ends.
+            assert_eq!(core.state().failure.is_some_and(|f| f.uri == film && f.played), gone);
+        }
+        assert_eq!(core.failed_link().as_ref().and_then(|f| f.at), Some(21_000), "to go on from there");
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn core_skips_unplayable_items_without_looping_forever() {
         let (core, mock, ui, dir) = test_core("unplayable");
         let (tx, rx) = mpsc::channel();
@@ -9438,7 +9474,7 @@ mod tests {
 
     #[test]
     fn removing_what_plays_goes_on_to_the_next() {
-        let (shared, _, _, dir) = test_shared("remove-playing");
+        let (shared, _, ui, dir) = test_shared("remove-playing");
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
         let uri = |name: &str| dir.join(name).to_string_lossy().into_owned();
         session.add(["a.mp4", "b.mp4", "c.mp4"].map(uri).to_vec(), false).unwrap();
@@ -9466,6 +9502,7 @@ mod tests {
         session.play_index(1).unwrap();
         session.remove_item(1).unwrap();
         assert_eq!(now(), (None, 1, 2));
+        assert_eq!(session.history().resume_point(&uri("b.mp4")), Some(60_000), "the last one's place too");
         session.play_index(0).unwrap();
         session.add(vec![uri("c.mp4")], false).unwrap();
         let cleared = session.clear_queue();
@@ -9473,6 +9510,12 @@ mod tests {
         session.restore_queue(cleared.id);
         assert_eq!(now(), (None, 1, 3));
         assert_eq!(session.playlist().items[0].uri, uri("c.mp4"));
+        // One that failed has stopped already: its failure screen goes with it.
+        session.play_index(0).unwrap();
+        *session.failed_link() = Some(FailedLink { uri: uri("c.mp4"), at: None, why: None, link: false, played: false, missing: false });
+        ui.targets.lock().unwrap().clear();
+        session.remove_item(0).unwrap();
+        assert!(ui.targets.lock().unwrap().iter().any(|(_, event)| event == "player://state"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
