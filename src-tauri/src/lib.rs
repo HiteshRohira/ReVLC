@@ -1905,19 +1905,16 @@ impl Session {
         let open = self.has_open() || self.failed_link().is_some();
         // First, as closing the old one saves its place.
         let played = next.filter(|_| open).map(|i| self.play_index_locked(i, beside));
-        let (was_current, delta) = {
-            let mut playlist = self.playlist();
-            let was_current = playlist.remove(index);
-            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
-            (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
-        };
-        if was_current {
-            self.drop_link_check();
-            *self.failed_link() = None;
-            self.quality().close("stopped");
-            self.engine.stop();
-            self.kept_end();
+        let last = self.playlist().current == Some(index);
+        if last {
+            self.stop_locked(true);
         }
+        let delta = {
+            let mut playlist = self.playlist();
+            playlist.remove(index);
+            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current }
+        };
         self.emit_playlist_delta(delta);
         played.unwrap_or(Ok(()))
     }
@@ -9341,7 +9338,7 @@ mod tests {
 
     #[test]
     fn removing_what_plays_goes_on_to_the_next() {
-        let (shared, _, _, dir) = test_shared("remove-playing");
+        let (shared, _, ui, dir) = test_shared("remove-playing");
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
         let uri = |name: &str| dir.join(name).to_string_lossy().into_owned();
         session.add(["a.mp4", "b.mp4", "c.mp4"].map(uri).to_vec(), false).unwrap();
@@ -9369,6 +9366,7 @@ mod tests {
         session.play_index(1).unwrap();
         session.remove_item(1).unwrap();
         assert_eq!(now(), (None, 1, 2));
+        assert_eq!(session.history().resume_point(&uri("b.mp4")), Some(60_000), "the last one's place too");
         session.play_index(0).unwrap();
         session.add(vec![uri("c.mp4")], false).unwrap();
         let cleared = session.clear_queue();
@@ -9376,6 +9374,12 @@ mod tests {
         session.restore_queue(cleared.id);
         assert_eq!(now(), (None, 1, 3));
         assert_eq!(session.playlist().items[0].uri, uri("c.mp4"));
+        // One that failed has stopped already: its failure screen goes with it.
+        session.play_index(0).unwrap();
+        *session.failed_link() = Some(FailedLink { uri: uri("c.mp4"), at: None, why: None, link: false, played: false, missing: false });
+        ui.targets.lock().unwrap().clear();
+        session.remove_item(0).unwrap();
+        assert!(ui.targets.lock().unwrap().iter().any(|(_, event)| event == "player://state"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
