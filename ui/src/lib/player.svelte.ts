@@ -686,6 +686,7 @@ class Player {
       ),
       listen<ResumeOffer>("player://resume-prompt", (e) => this.offerResume(e.payload)),
       listen("history://changed", () => this.loadHistory()),
+      listen("playlists://changed", () => this.loadPlaylists()),
     ]);
     const snap = await invoke<Snapshot>("snapshot");
     perfMark("ui_snapshot_done", { perfNow: performance.now(), state: snap.state?.state ?? null });

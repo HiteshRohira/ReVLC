@@ -149,7 +149,10 @@ pub fn follow(uri: &str) -> Option<String> {
 }
 
 fn local_address(uri: &str, exts: &[&str], follow: bool) -> Option<String> {
-    if VLC_HTTP_ARGS.load(Ordering::Relaxed) || !crate::container::source::is_http(uri) {
+    if VLC_HTTP_ARGS.load(Ordering::Relaxed)
+        || !crate::container::source::is_http(uri)
+        || crate::extensions::torrent::is_torrent_url(uri)
+    {
         return None;
     }
     let path = uri.split(['?', '#']).next()?;
@@ -1058,9 +1061,9 @@ fn serve(stream: TcpStream) {
 #[derive(serde::Serialize, Debug, PartialEq)]
 pub struct Kept {
     /// The parts in memory, from and to in ms: a skip into them needs no download.
-    parts: Vec<(i64, i64)>,
+    pub(crate) parts: Vec<(i64, i64)>,
     /// Whether playback is held up by a download.
-    waiting: bool,
+    pub(crate) waiting: bool,
 }
 
 /// What's kept of the video at `uri`, `length` ms long; `None` if it isn't
@@ -1126,7 +1129,12 @@ fn shown(from: u64, to: u64, len: u64, length: i64, keyframes: &[(i64, u64)]) ->
 /// What's kept of the video playing, for the seek bar; `null` for others.
 #[tauri::command]
 pub(crate) async fn player_kept(player: super::Player) -> Result<Option<Kept>, String> {
-    super::off_main(player, |core| kept(&core.current_uri()?, core.engine.length())).await
+    super::off_main(player, |core| {
+        let uri = core.current_uri()?;
+        let length = core.engine.length();
+        kept(&uri, length).or_else(|| crate::extensions::torrent::kept(&uri, length))
+    })
+    .await
 }
 
 /// Whether libVLC closed its connection (a seek, or it stopped).

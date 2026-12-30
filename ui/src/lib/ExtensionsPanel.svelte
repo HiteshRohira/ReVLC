@@ -80,6 +80,9 @@
       </div>
     {/if}
     <div class="buttons">
+      {#if !player.active}
+        <button class="btn" onclick={() => { extensions.openAddons(); close(); }}><Puzzle size={14} />Add-ons…</button>
+      {/if}
       <button class="btn" onclick={() => { extensions.manage(); close(); }}><Settings2 size={14} />Manage extensions…</button>
       <button class="btn primary" onclick={close}>Done</button>
     </div>

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, Timer, X } from "@lucide/svelte";
   import { jobs } from "./jobs.svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
@@ -82,9 +82,11 @@
 {/snippet}
 
 {#snippet delay(label: string, ms: number, set: (v: number) => void)}
+  {@const limit = Math.max(5000, Math.ceil(Math.abs(ms) / 5000) * 5000)}
+  {@const pct = Math.max(0, Math.min(100, ((ms + limit) / (limit * 2)) * 100))}
   <div class="delay">
     <div class="row"><span>{label}</span><button class="val tnum" data-tip="Reset" aria-label="Reset {label}, now {fmtDelay(ms)}" onclick={() => set(0)}>{fmtDelay(ms)}</button></div>
-    <input type="range" min="-5000" max="5000" step="50" value={ms} style="--progress: {((ms + 5000) / 10000) * 100}%"
+    <input type="range" min={-limit} max={limit} step={ms % 50 === 0 ? 50 : 10} value={ms} style="--progress: {pct}%"
       aria-label={label} oninput={(e) => set(Number(e.currentTarget.value))} />
     <div class="ends"><span>Earlier</span><span>Later</span></div>
   </div>
@@ -204,6 +206,9 @@
       {/if}
     {/if}
     <hr />
+    <button class="it" onclick={() => { ui.subSyncOpen = true; onclose(); }}>
+      <Timer size={18} /><span class="lab">Tap to sync…</span><em>{key("subSync")}</em>
+    </button>
     {@render delay("Subtitle delay", s.subtitleDelay, (v) => player.setSubtitleDelay(v))}
   {:else if page === "chapters"}
     {@render header("Chapters")}

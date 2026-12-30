@@ -177,7 +177,7 @@
           <button class="panel" class:active={p === panel} data-tip={p.tip || undefined} aria-expanded={p === panel} onclick={() => shown.togglePanel(panelKey(p))}><ExtensionIcon name={p.icon} size={18} />{p.title}</button>
         {/each}
         <div class="menu-wrap" bind:this={menusEl}>
-          <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
+          <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles" || ui.subSyncOpen} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
             <Captions size={21} />
           </button>
@@ -200,6 +200,7 @@
   </div>
 </div>
 
+{#if ui.subSyncOpen}{#await import("./SubSyncBar.svelte") then { default: SubSyncBar }}<SubSyncBar />{/await}{/if}
 {#if ui.playlistOpen}{#await import("./QueuePanel.svelte") then { default: QueuePanel }}<QueuePanel {onadd} />{/await}{/if}
 {#if panel}{#await import("./ExtensionPanel.svelte") then { default: ExtensionPanel }}{#key panelKey(panel)}<ExtensionPanel {panel} />{/key}{/await}{/if}
 {#if ui.effectsOpen}{#await import("./EffectsPanel.svelte") then { default: EffectsPanel }}<EffectsPanel />{/await}{/if}

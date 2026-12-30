@@ -12,15 +12,28 @@ that adds them there are no such pages or buttons.
 
 ## Using an extension
 
-1. Open **Settings → Extensions** and click **Open extensions folder**.
+The easiest way to discover, install and manage add-ons is **Add-ons** in the
+sidebar:
+
+- **Explore** lists the built-in add-on catalog (filterable by category and
+  search), and **Install…** lets you install a `.lua` file from a web address
+  or from disk.
+- **Installed** shows every `.lua` add-on in your extensions folder, with
+  controls to allow, turn on or off, run, open its sidebar page, uninstall,
+  and inspect failed files or extension messages.
+
+You can also manage installed extensions from **Settings → Extensions**:
+
+1. Open **Add-ons** in the sidebar (or **Settings → Extensions**) and click
+   **Open folder**.
 2. Put the extension's `.lua` file in that folder, then click **Reload**.
    Compiled `.luac` files can't be used: ask the author for the source.
 3. Turn on **Allow** next to it and confirm. ReVLC never runs an extension
    you haven't allowed, and if its file changes afterwards it asks again.
-4. Open **Extensions…** (in the player's ⚙ menu, Window → Extensions… on
-   macOS, Tools → Extensions… on Windows). Turn the extension on, then pick
-   its entries there. Extensions marked "runs each time you choose it" have
-   a **Run** button instead.
+4. Turn the extension on, or open **Extensions…** (in the player's ⚙ menu,
+   Window → Extensions… on macOS, Tools → Extensions… on Windows) to pick its
+   entries. Extensions marked "runs each time you choose it" have a **Run**
+   button instead.
 
 Extensions that are on stay on the next time ReVLC starts. An extension
 acts on the player window that last had the focus, and its dialogs open in
@@ -66,7 +79,7 @@ or the window.
 ## ReVLC's own API
 
 The global table `revlc` has what VLC's API doesn't. VLC has no such table,
-so a script for both asks `if revlc then`. `revlc.version` is 1. This part is
+so a script for both asks `if revlc then`. `revlc.version` is 2. This part is
 **experimental**: it may change between releases.
 
 A script describes what it shows as tables, and ReVLC draws it. Text is
@@ -127,10 +140,11 @@ Each block has a `kind`, and an `id` to change it by:
 | `form` | `label`, `placeholder`, `button`, `secret`, `busy`, `error`, `submit(text)` |
 | `empty` | `icon`, `title`, `text`, `form`, `button` |
 
-Icons: `compass`, `down`, `film`, `globe`, `info`, `layers`, `link`, `movie`,
-`music`, `play`, `puzzle`, `queue`, `refresh`, `search`, `settings`, `star`,
-`trash`, `up`, `warning`. Pictures are web addresses; ReVLC fetches and keeps
-small copies of them.
+Icons: `activity`, `check`, `cloud`, `compass`, `down`, `download`, `external`,
+`film`, `folder`, `globe`, `info`, `layers`, `link`, `movie`, `music`, `pause`,
+`play`, `plus`, `puzzle`, `queue`, `radio`, `refresh`, `search`, `server`,
+`settings`, `shield`, `star`, `sync`, `trash`, `tv`, `up`, `warning`. Pictures
+are web addresses; ReVLC fetches and keeps small copies of them.
 
 ### Links
 
@@ -163,6 +177,19 @@ known. The player stays open and says so meanwhile.
 | `revlc.save(table)`, `revlc.load()` | One table kept for the extension, in a file only you can read |
 | `revlc.notify(text)`, `revlc.notify(text, "error")` | A short message in the window |
 | `revlc.browse(url)` | Opens a web page in the browser |
+| `revlc.platform` | Operating system string: `"macos"`, `"windows"`, or `"linux"` |
+| `revlc.pid()` | Current ReVLC process ID |
+| `revlc.json_encode(value)`, `revlc.json_decode(text)` | Encodes a Lua value to JSON or decodes JSON to Lua; returns `(result, nil)` or `(nil, err)` |
+| `revlc.ipc_connect(path)` | Connects to a Unix domain socket (Unix) or named pipe (Windows). Returns `(conn, nil)` or `(nil, err)` with `conn:write(bytes)`, `conn:read(max_bytes, timeout_ms?)`, `conn:read_exact(n, timeout_ms?)`, and `conn:close()` |
+| `revlc.history()`, `revlc.merge_history(entries)` | Reads live playback history (`{ uri, title, position, length, updated, finished }`, times in seconds) and merges remote entries (last-write-wins by `updated`, with unique basename matching for local files) |
+| `revlc.playlists()`, `revlc.merge_playlists(lists)` | Reads saved playlists (`{ id, name, updated, items = { { uri, title }, ... } }`) and merges remote playlists by `id` or case-insensitive `name` (last-write-wins by `updated`) |
+| `revlc.pick_folder(title, done)`, `revlc.pick_file(opts, done)` | Opens a native folder or file picker asynchronously and calls `done(path_or_nil)`. `opts` may be a title string or `{ title, extensions = { "torrent" } }` |
+| `revlc.open_path(path)` | Opens an existing local file or folder with the OS default handler |
+| `revlc.add_library_folder(path)` | Adds an existing directory to ReVLC's media library |
+| `revlc.list_dir(path)` | Lists entries in a directory (`{ name, path, is_dir, size, modified }`), or `nil` and why |
+| `revlc.torrent.add({ source, folder, sequential? }, done)` | Starts a BitTorrent download from a magnet URI, HTTP(S) `.torrent` URL, or local `.torrent` path into `folder`, calling `done(info, nil)` or `done(nil, err)`. `sequential` defaults to `true`, prioritizing media pieces in playback order (including container end metadata) so files can stream immediately |
+| `revlc.torrent.list()`, `revlc.torrent.get(id)` | Returns current torrent snapshots (`{ id, info_hash, name, folder, state, finished, sequential, progress, downloaded, total, download_speed, upload_speed, peers, error, files }`). Each file entry includes `{ index, name, path, size, downloaded, finished, stream_url, ready_to_play }`: pass `stream_url` to `revlc.play()` to stream while downloading with live downloaded-range seek bar highlights and buffering indicator |
+| `revlc.torrent.pause(id, done)`, `revlc.torrent.resume(id, done)`, `revlc.torrent.remove(id, delete_files, done)` | Controls an active torrent asynchronously, calling `done(true, nil)` or `done(nil, err)` |
 
 ## Tests
 

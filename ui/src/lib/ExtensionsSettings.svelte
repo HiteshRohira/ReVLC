@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { FolderOpen, RotateCw, TriangleAlert } from "@lucide/svelte";
+  import { FolderOpen, Puzzle, RotateCw, TriangleAlert } from "@lucide/svelte";
   import { extensions, type ExtensionInfo, type Listing, type LogLine } from "./extensions.svelte";
+  import { player } from "./player.svelte";
 
   let listing = $state<Listing | null>(null);
   let log = $state<LogLine[]>([]);
@@ -53,10 +54,13 @@
 
 <h3>Extensions</h3>
 <p class="intro">
-  These are Lua scripts, written for VLC or for ReVLC. Put <code>.lua</code> files in the extensions folder, allow the ones you trust here, then turn
-  them on. Some add pages to the sidebar or buttons to the player; others are used from <strong>Extensions…</strong> in the player's menu.
+  Add-ons are Lua scripts written for ReVLC or VLC. You can explore, install and manage them from <strong>Add-ons</strong> in the sidebar, or put
+  <code>.lua</code> files in the extensions folder and allow the ones you trust here.
 </p>
 <div class="bar">
+  {#if !player.active}
+    <button class="btn" onclick={() => extensions.openAddons()}><Puzzle size={14} /> Open Add-ons</button>
+  {/if}
   <button class="btn" onclick={() => extensions.openFolder().catch((e) => (error = String(e)))}><FolderOpen size={14} /> Open extensions folder</button>
   <button class="btn" disabled={busy} onclick={load}><RotateCw size={14} /> Reload</button>
 </div>

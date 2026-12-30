@@ -1,4 +1,4 @@
-export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | `extension:${string}`;
+export type HomeView = "home" | "videos" | "music" | "playlists" | "network" | "radio" | "podcasts" | "addons" | `extension:${string}`;
 
 /** UI-only state shared between components. */
 export const ui = $state({
@@ -15,6 +15,8 @@ export const ui = $state({
   /** The media information dialog's tab. */
   infoTab: "general" as "general" | "codec" | "stats",
   effectsOpen: false,
+  /** The floating tap-to-sync subtitle bar over the video. */
+  subSyncOpen: false,
   /** The log, VLC's Messages window. */
   messagesOpen: false,
   helpOpen: false,

@@ -214,9 +214,16 @@ const extension = (name: string, title: string, more: Json = {}): Json => ({
   trigger: false, allowed: true, changed: false, active: false, error: null, hash: `hash-${name}`, ...more,
 });
 const extensionList: Json[] = [
+  extension("discover.lua", "Discover", { version: "1.0.0", author: "ReVLC", description: "Browse and play curated streams and catalogues.", allowed: true, active: false }),
   extension("now_playing.lua", "Now Playing", { active: true }),
   extension("note_timestamp.lua", "Note Timestamp", { trigger: true }),
   extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
+];
+const catalogSpecs: Json[] = [
+  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.0.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Automatically scrobble movies and episodes you watch to Trakt and keep your watch history in sync.", url: null },
+  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.0.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch local movies together in real-time sync with friends using your own Watch Party server.", url: null },
+  { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Show what you are watching or listening to in ReVLC as your Discord status with playback progress.", url: null },
+  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.0.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Download magnets and .torrent files directly into your library with live progress and quick playback.", url: null },
 ];
 const extensionMenus: Record<string, [number, string][]> = { "now_playing.lua": [[1, "Show details"], [2, "Show on video"]] };
 function setExtension(name: unknown, patch: Json) {
@@ -479,6 +486,67 @@ const handlers: Record<string, (args: Json) => unknown> = {
   web_picture: () => null,
   extension_allow: (a) => setExtension(a.name, { allowed: a.allowed }),
   extension_set_active: (a) => setExtension(a.name, { active: a.active }),
+  extensions_catalog: () =>
+    catalogSpecs.map((spec) => {
+      const installed = extensionList.find((x) => x.name === spec.file);
+      return {
+        ...spec,
+        installed: Boolean(installed),
+        active: Boolean(installed?.active),
+        allowed: Boolean(installed?.allowed),
+        available: true,
+        updateAvailable: false,
+        installedVersion: (installed?.version as string | null) ?? null,
+        hash: (installed?.hash as string | null) ?? null,
+      };
+    }),
+  extension_install_bundled: (a) => {
+    const spec = catalogSpecs.find((s) => s.id === a.id || s.file === a.id);
+    if (!spec) throw `unknown add-on “${a.id}”`;
+    const file = spec.file as string;
+    const existingIdx = extensionList.findIndex((x) => x.name === file);
+    const created = extension(file, spec.title as string, {
+      version: spec.version,
+      author: spec.author,
+      description: spec.description,
+      allowed: false,
+      active: false,
+    });
+    if (existingIdx >= 0) extensionList[existingIdx] = created;
+    else extensionList.push(created);
+    void push("extensions://changed", null);
+    return { ...created };
+  },
+  extension_install_url: (a) => {
+    const url = String(a.url ?? "");
+    if (!/^https?:\/\//i.test(url)) throw "isn't a web address";
+    const file = url.split(/[?#]/)[0].split("/").pop() || "custom.lua";
+    const name = file.endsWith(".lua") ? file : `${file}.lua`;
+    const title = name.replace(/\.lua$/i, "").replace(/[-_]+/g, " ");
+    const created = extension(name, title, { version: "1.0.0", author: "Community", description: `Installed from ${url}`, allowed: false, active: false });
+    const idx = extensionList.findIndex((x) => x.name === name);
+    if (idx >= 0) extensionList[idx] = created;
+    else extensionList.push(created);
+    void push("extensions://changed", null);
+    return { ...created };
+  },
+  extension_install_file: (a) => {
+    const path = String(a.path ?? "");
+    const file = path.split(/[\\/]/).pop() || "local.lua";
+    if (!file.toLowerCase().endsWith(".lua")) throw "only .lua extension files can be installed";
+    const title = file.replace(/\.lua$/i, "").replace(/[-_]+/g, " ");
+    const created = extension(file, title, { version: "1.0.0", author: "Local", description: `Installed from ${path}`, allowed: false, active: false });
+    const idx = extensionList.findIndex((x) => x.name === file);
+    if (idx >= 0) extensionList[idx] = created;
+    else extensionList.push(created);
+    void push("extensions://changed", null);
+    return { ...created };
+  },
+  extension_uninstall: (a) => {
+    const idx = extensionList.findIndex((x) => x.name === a.name);
+    if (idx >= 0) extensionList.splice(idx, 1);
+    void push("extensions://changed", null);
+  },
 };
 
 /**
