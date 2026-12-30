@@ -98,6 +98,7 @@ local S = {
   last_reported_file = "",
   last_reported_duration = 0,
   had = {}, -- client id -> the names of the films they had open in this room
+  opening_gen = 0,
   opening = false, -- a film was just opened: where it starts isn't a jump
   told_apart = false,
 
@@ -573,6 +574,13 @@ local function record_local_observation(pb)
   S.last_obs_uri = pb.uri
 end
 
+-- Whether `pb` is a film that input_changed() hasn't seen yet. What ReVLC says
+-- arrives a little later than it happens, and in any order, so whoever looks
+-- first leaves the film to input_changed().
+local function just_opened(pb)
+  return pb.has_media and (not S.last_obs_has_media or pb.uri ~= S.last_obs_uri)
+end
+
 local function compute_room_position(st)
   if type(st) ~= "table" then return 0 end
   local base_time = tonumber(st.time) or 0
@@ -667,7 +675,7 @@ end
 
 local function apply_remote_playback(st, seek_threshold, apply_play_state)
   local pb = read_local_playback()
-  if not can_follow(st, pb, 0.5) then return false end
+  if just_opened(pb) or not can_follow(st, pb, 0.5) then return false end
 
   local inp = nil
   if vlc and vlc.object and vlc.object.input then
@@ -1169,7 +1177,7 @@ end
 -- where they are once someone else has it too, if the server doesn't know.
 local function lead_the_others()
   local pb = read_local_playback()
-  if not pb.has_media or S.opening or not S.opened[S.client_id] then return end
+  if not pb.has_media or S.opening or just_opened(pb) or not S.opened[S.client_id] then return end
   if can_follow(S.room_state, pb, C.ENDING_SECONDS) and not S.room_behind then return end
   local mine = S.opened[S.client_id].seq
   local found = false
@@ -1693,7 +1701,7 @@ local function tell_changes(pb)
   -- Another film is somewhere else without anyone having jumped, and one that
   -- was just opened goes to where you stopped, at the speed you had.
   if not pb.has_media or S.opening then return false end
-  if not S.last_obs_has_media or pb.uri ~= S.last_obs_uri then return false end
+  if just_opened(pb) then return false end
 
   local kind, what
   local dt = math.max(0, now_mono() - S.last_obs_mono)
@@ -1717,6 +1725,10 @@ local function heartbeat_tick(my_gen)
   if not S.active or not S.in_room or my_gen ~= S.heartbeat_gen then return end
 
   local pb = read_local_playback()
+  if just_opened(pb) then
+    input_changed()
+    return schedule_heartbeat()
+  end
   local now = now_mono()
   local file_updated = report_file_if_changed(pb)
   -- Only here: going on to the next film, you're apart for a moment.
@@ -2458,12 +2470,16 @@ local function catch_up(tries)
 end
 
 -- From here on, a jump or another speed is the user's.
-local function opened(uri)
+local function opened()
   if not (revlc and revlc.later) then return end
+  S.opening_gen = S.opening_gen + 1
+  local my_opening = S.opening_gen
   revlc.later(C.OPENING_SECONDS, function()
-    if not S.active or uri ~= S.last_obs_uri then return end
+    if not S.active or my_opening ~= S.opening_gen then return end
+    local pb = read_local_playback()
+    if just_opened(pb) then return input_changed() end
     S.opening = false
-    record_local_observation(read_local_playback())
+    record_local_observation(pb)
     if S.in_room then lead_the_others() end
   end)
 end
@@ -2471,9 +2487,10 @@ end
 function input_changed()
   if not S.active then return end
   local pb = read_local_playback()
-  local had_media = S.last_obs_has_media
-  local other = pb.uri ~= S.last_obs_uri
-  if other or not had_media then S.opening = pb.playing end
+  -- Where ReVLC keeps this to one window, it's always a film that was opened,
+  -- also the same one again, and not another window that's in front.
+  local opens = pb.has_media and (not S.last_obs_has_media or revlc.stay ~= nil)
+  if opens or pb.uri ~= S.last_obs_uri then S.opening = pb.has_media end
   record_local_observation(pb)
 
   if not S.in_room then
@@ -2485,11 +2502,9 @@ function input_changed()
 
   report_file_if_changed(pb)
   refresh_ui(true)
-  if S.opening then opened(pb.uri) end
+  if S.opening then opened() end
 
-  -- Where ReVLC keeps this to one window, another film was opened, too, and
-  -- it's not only another window that's in front.
-  if pb.has_media and (not had_media or (other and revlc.stay)) then
+  if opens then
     -- Nothing it does while it opens is the user's, so that 0:00 doesn't pull
     -- the room before this has caught up with it.
     S.suppress_until = now_mono() + C.OPENING_SECONDS
@@ -2506,7 +2521,7 @@ function meta_changed()
   end
 end
 
-function playing_changed()
+function playing_changed(status)
   if not S.active then return end
   local pb = read_local_playback()
   local now = now_mono()
@@ -2515,6 +2530,17 @@ function playing_changed()
     record_local_observation(pb)
     return
   end
+
+  -- It opens, stopped or failed: what was open is gone, though something may
+  -- be open again by now, such as the same film.
+  if status == 1 or status == 4 or status == 5 then S.last_obs_has_media = false end
+  if not pb.has_media then
+    record_local_observation(pb)
+    report_file_if_changed(pb)
+    refresh_ui(true)
+    return
+  end
+  if just_opened(pb) then return input_changed() end
 
   if now < S.suppress_until then
     -- Only suppress the echo matching the remote state we just applied; if the user
@@ -2528,18 +2554,6 @@ function playing_changed()
     end
     S.suppress_until = 0
     S.expected_remote_playing = nil
-  end
-
-  if not pb.has_media then
-    record_local_observation(pb)
-    report_file_if_changed(pb)
-    refresh_ui(true)
-    return
-  end
-
-  -- Another film was opened, and this got here before input_changed().
-  if S.last_obs_has_media and pb.uri ~= S.last_obs_uri then
-    return input_changed()
   end
 
   if pb.playing ~= S.last_obs_playing then
