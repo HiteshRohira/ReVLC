@@ -35,6 +35,8 @@ test("episodes keep the series, season, episode and episode title", () => {
     ["Mirzapur.S01E02.Gooda.1080p.AMZN.WEB-DL (1)", "Mirzapur S01E02 · Gooda"],
     ["The.Office.S02E01.The.Dundies.1080p.WEB-DL [GROUP]", "The Office S02E01 · The Dundies"],
     ["Show.Name.S01E02.Title 1080p", "Show Name S01E02 · Title"],
+    ["Night Watch S01E01.1080p.WEB", "Night Watch S01E01"],
+    ["Night Watch - S01E03.The.Bridge.1080p.WEB", "Night Watch S01E03 · The Bridge"],
   ];
   for (const [name, title] of cases) assert.equal(releaseTitle(name), title, name);
 });
