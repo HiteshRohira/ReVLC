@@ -1166,6 +1166,40 @@ fn vlc_it_records_until_a_seek_and_the_end() {
     assert!(player.record_start(&dir).is_err());
 }
 
+/// Not just from the first line that comes up while recording, whether
+/// subtitles are on already or turned on meanwhile.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_records_from_the_start_with_subtitles() {
+    let (player, _frames) = video_player();
+    let source = media("record-lines.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-t", "30", "-c:v", "mpeg4", "-g", "12", "-q:v", "3"]);
+    let lines = work().join("record-lines.srt");
+    std::fs::write(&lines, "1\n00:00:05,000 --> 00:00:06,000\nONE\n\n2\n00:00:15,000 --> 00:00:16,000\nTWO\n").unwrap();
+    let dir = odd_folder("record-lines");
+    player.open(&source.to_string_lossy(), &[], true, &[format!(":sub-file={}", lines.display())]).unwrap();
+    wait("the subtitles", 10, || (player.time() > 0 && player.subtitle_track() >= 0).then_some(()));
+    let track = player.subtitle_track();
+    for (n, from) in [1_000, 11_000].into_iter().enumerate() {
+        player.set_time(from);
+        wait("the seek", 5, || (player.time() >= from + 200).then_some(()));
+        if n == 1 {
+            player.set_subtitle_track(-1);
+        }
+        let recording = player.record_start(&dir).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        player.set_subtitle_track(track);
+        wait("the line", 10, || (player.time() >= from + 5_000).then_some(()));
+        player.record_stop();
+        assert!(recording.over(Duration::from_secs(5)));
+        let mut made: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        made.sort();
+        assert_eq!(made.len(), n + 1, "{made:?}");
+        let (length, tracks) = kinds(&player, &made[n]);
+        assert!((3_500..=6_000).contains(&length) && tracks.len() == 2, "{length} ms, {tracks:?}");
+        decodes(&made[n]);
+    }
+}
+
 /// What's changed under Advanced is for watching: a job makes the same file.
 #[test]
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]
@@ -1230,4 +1264,49 @@ fn vlc_it_raw_snapshots_have_the_pixels_of_a_png() {
     assert_eq!((png.width(), png.height()), (320, 180));
     assert!(raw.starts_with(b"P6\n320 180\n255\n"));
     assert!(raw.ends_with(png.as_raw()), "the colours differ");
+}
+
+/// The number of the picture shown, which the film below has in its pixels.
+fn picture_number(frames: &Frames) -> i64 {
+    let shown = frames.lock().unwrap();
+    shown.as_ref().map_or(0, |f| (0..10).filter(|bit| f.pixels[(8 * f.stride + (bit * 16 + 8) * 4) as usize] > 128).map(|bit| 1 << bit).sum())
+}
+
+/// Moving subtitles or sound earlier used to stop the picture for as long,
+/// and moving them back left the clock ahead of it and slowed each seek.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_delays_leave_the_picture_and_the_clock_alone() {
+    let film = media("numbered.mp4", &[
+        "-f", "lavfi", "-i", "color=black:size=160x120:rate=25", "-t", "40", "-vf",
+        "format=gray,geq=lum='if(mod(floor(N/pow(2,floor(X/16))),2),235,16)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", "-g", "25",
+    ]);
+    let (vlc, frames) = video_player();
+    play(&vlc, &film);
+    // The longest a picture stood still, in ms, and how far the clock is from it.
+    let watch = |secs: u64| {
+        let (end, mut still, mut last) = (Instant::now() + Duration::from_secs(secs), 0, (picture_number(&frames), Instant::now()));
+        let mut off = 0;
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            let now = picture_number(&frames);
+            still = still.max(last.1.elapsed().as_millis());
+            if now != last.0 {
+                last = (now, Instant::now());
+            }
+            off = vlc.time() - now * 40;
+        }
+        (still, off)
+    };
+    let fine = |what: &str, (still, off): (u128, i64)| assert!(still < 700 && off.abs() < 500, "{what}: the picture stood still for {still} ms, and the clock is {off} ms ahead");
+    watch(1);
+    vlc.set_subtitle_delay(-2500);
+    fine("subtitles earlier", watch(4));
+    vlc.set_subtitle_delay(0);
+    fine("subtitles back", watch(1));
+    vlc.set_time(25_000);
+    fine("a seek after that", watch(2));
+    vlc.set_audio_delay(-2000);
+    fine("sound earlier", watch(4));
+    assert!(vlc.subtitle_files().is_empty(), "what it does for that isn't listed");
 }

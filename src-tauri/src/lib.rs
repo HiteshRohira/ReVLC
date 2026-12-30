@@ -48,6 +48,7 @@ mod quality;
 mod quit;
 mod radio;
 mod record;
+mod refused;
 mod remote;
 mod roster;
 mod scrub;
@@ -1511,10 +1512,17 @@ impl Session {
 
     /// Finds out why `case` didn't play, then says so: in the player if it
     /// `stays` on it, else in passing, as the queue has gone on.
-    fn explain(self: &Arc<Self>, case: failure::Case, stays: bool) {
+    fn explain(self: &Arc<Self>, case: failure::Case, watch: Option<refused::Watch>, stays: bool) {
         let core = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut reason = failure::reason(&case).await;
+            let refused = match watch {
+                Some(watch) => watch.reason().await,
+                None => None,
+            };
+            let mut reason = match refused {
+                Some(reason) => reason,
+                None => failure::reason(&case).await,
+            };
             // A format ReVLC can't play is one however much of the file is there.
             if case.streams != Some(false) && let Some(why) = core.extensions.download_trouble(&case.item.uri) {
                 reason.text = why.into();
@@ -1837,6 +1845,14 @@ impl Session {
             point.map(|ms| PendingSeek { ms, announce: true, opened_there: false, asked: false });
     }
 
+    /// Whether the file that's open may not be the one its place is from.
+    fn replaced(&self) -> bool {
+        let before = self.played_before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        before.is_some_and(|(uri, at)| {
+            !uri.contains("://") && self.current_uri() == Some(uri.clone()) && meta::replaced_since(Path::new(&uri), at)
+        })
+    }
+
     /// Where what's open is to go once it plays, until it does.
     fn pending_seek(&self) -> Option<PendingSeek> {
         *self.resume.lock().unwrap_or_else(|e| e.into_inner())
@@ -1869,6 +1885,39 @@ impl Session {
         self.thumbs.wake.notify_all();
         self.emit_state();
         self.ui.set_window_memory_low(&self.label, true);
+    }
+
+    /// Takes the item at `index` out of the queue. If it's what's open, the
+    /// one "next" goes to plays, and with none it stops.
+    fn remove_item(&self, index: usize) -> Res {
+        let next = {
+            let playlist = self.playlist();
+            playlist.next_index(false).filter(|&next| playlist.current == Some(index) && next != index)
+        };
+        let beside = next.and_then(|i| self.look_beside_index(i));
+        let _transition = self.transition();
+        let next = next.filter(|&i| {
+            let playlist = self.playlist();
+            playlist.current == Some(index) && i < playlist.items.len()
+        });
+        let open = self.has_open() || self.failed_link().is_some();
+        // First, as closing the old one saves its place.
+        let played = next.filter(|_| open).map(|i| self.play_index_locked(i, beside));
+        let (was_current, delta) = {
+            let mut playlist = self.playlist();
+            let was_current = playlist.remove(index);
+            let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
+            (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
+        };
+        if was_current {
+            self.drop_link_check();
+            *self.failed_link() = None;
+            self.quality().close("stopped");
+            self.engine.stop();
+            self.kept_end();
+        }
+        self.emit_playlist_delta(delta);
+        played.unwrap_or(Ok(()))
     }
 
     /// Takes everything but what's open out of the queue.
@@ -3141,6 +3190,11 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     let mut prepared = None;
     // The media that started part-way, and where it was to start.
     let mut resumed = None;
+    // The replaced file that started part-way, and where, until its length is
+    // known.
+    let mut replaced: Option<(u64, i64)> = None;
+    // The link that's being opened.
+    let mut watch = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -3221,6 +3275,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         } else {
             let events: Vec<EngineEvent> = batch.iter().filter(|e| e.kind != EventKind::EndReached).copied().collect();
             core.quality().handle(&events, &*core.engine);
+        }
+        if current(EventKind::Opening) {
+            watch = refused::watch(&core, generation);
         }
         match expansion {
             SubitemExpansion::Followed => {
@@ -3334,7 +3391,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                         *core.failed_link() = Some(FailedLink { uri, at, why: None, link: false, played, missing: false });
                         core.emit_state();
                     }
-                    core.explain(case, stays);
+                    core.explain(case, watch.take().filter(|w| w.generation == generation), stays);
                 }
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
@@ -3388,7 +3445,27 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             drop(resume);
             if let Some(PendingSeek { ms, announce: true, .. }) = pending {
+                if core.replaced() {
+                    replaced = Some((generation, ms));
+                } else {
+                    core.notice("osd", format!("Resuming from {}", format_time(ms)));
+                }
+            }
+        }
+        // Where the file before it was left can be right at this one's end.
+        if let Some((_, ms)) = replaced.filter(|r| r.0 == generation && !moved_on)
+            && let length @ 1.. = core.engine.length()
+        {
+            replaced = None;
+            if history::worth_resuming(ms, length) {
                 core.notice("osd", format!("Resuming from {}", format_time(ms)));
+            } else if ms < length {
+                let mut sent = core.sent.lock().unwrap_or_else(|e| e.into_inner());
+                // Unless the user has sent it elsewhere.
+                if !sent.is_some_and(|sent| sent.asked) {
+                    *sent = Some(Sent { ms: 0, until: Instant::now() + SEEK_WITHIN, asked: false });
+                    core.engine.set_time(0);
+                }
             }
         }
         drop(transition);
@@ -5140,24 +5217,7 @@ fn hide_cursor(app: AppHandle) {
 
 #[tauri::command]
 async fn playlist_remove(player: Player, index: usize) -> Res {
-    off_main(player, move |core| {
-        let _transition = core.transition();
-        let (was_current, delta) = {
-            let mut playlist = core.playlist();
-            let was_current = playlist.remove(index);
-            let base = core.playlist_rev.fetch_add(1, Ordering::AcqRel);
-            (was_current, PlaylistDelta::Remove { base, rev: base + 1, index, current: playlist.current })
-        };
-        if was_current {
-            core.drop_link_check();
-            *core.failed_link() = None;
-            core.quality().close("stopped");
-            core.engine.stop();
-            core.kept_end();
-        }
-        core.emit_playlist_delta(delta);
-    })
-    .await
+    off_main(player, move |core| core.remove_item(index)).await?
 }
 
 #[tauri::command]
@@ -8816,6 +8876,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The place is before this file's end, but only just.
+    #[test]
+    fn a_replaced_file_nearly_over_at_the_old_place_starts_over() {
+        let (core, mock, ui, dir) = test_core("replaced");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let file = dir.join("export.mp4").to_string_lossy().into_owned();
+        std::fs::write(&file, b"x").unwrap();
+        let resumes = |length: i64, left_after: u64| {
+            core.stop();
+            ui.events.lock().unwrap().clear();
+            core.history().touch(&file, "export.mp4");
+            core.history().update(&file, 61_000, 120_000);
+            core.history().merge_entries(&[history::MergeEntry {
+                uri: file.clone(),
+                title: String::new(),
+                position: 61.0,
+                length: 120.0,
+                updated: history::now() + left_after,
+                finished: false,
+            }]);
+            mock.length.store(length, Ordering::Release);
+            mock.time.store(61_000, Ordering::Release);
+            core.add(vec![file.clone()], true).unwrap();
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            mock.send_event(EventKind::LengthChanged, 100.0, -1);
+            wait_until(Duration::from_millis(300), || mock.time.load(Ordering::Acquire) == 0);
+            let said = ui.events().iter().any(|(e, p)| e == "player://notice" && p["text"] == "Resuming from 1:01");
+            (mock.time.load(Ordering::Acquire), said)
+        };
+        assert_eq!(resumes(63_000, 0), (0, false));
+        assert_eq!(resumes(100_000, 0), (61_000, true), "with enough left");
+        // Some lengths are only guessed at first, so the same file keeps its place.
+        assert_eq!(resumes(63_000, 60), (61_000, true));
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_clip_that_ends_before_any_progress_update_keeps_its_length() {
         let (core, mock, _, dir) = test_core("short-clip");
@@ -9219,6 +9321,46 @@ mod tests {
             assert_eq!(told("You don't have permission to open the folder “Locked”."), refused);
         }
         assert_eq!(session.current_uri(), Some(film));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_what_plays_goes_on_to_the_next() {
+        let (shared, _, _, dir) = test_shared("remove-playing");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let uri = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        session.add(["a.mp4", "b.mp4", "c.mp4"].map(uri).to_vec(), false).unwrap();
+        let now = || (session.current_uri(), session.playlist().items.len(), mock.stops.load(Ordering::Acquire));
+        mock.time.store(60_000, Ordering::Release);
+        mock.length.store(600_000, Ordering::Release);
+        session.remove_item(0).unwrap();
+        assert_eq!(now(), (Some(uri("a.mp4")), 3, 0));
+        assert_eq!(session.history().resume_point(&film), Some(60_000), "its place is kept, as with next");
+        // Another one goes without a change to what plays.
+        session.remove_item(1).unwrap();
+        assert_eq!((now(), mock.opened_uris.lock().unwrap().len()), ((Some(uri("a.mp4")), 2, 0), 2));
+        // The last one stops, but goes round on repeat, also shuffled.
+        session.play_index(1).unwrap();
+        session.playlist().repeat = Repeat::All;
+        session.playlist().set_shuffle(true);
+        session.remove_item(1).unwrap();
+        assert_eq!(now(), (Some(uri("a.mp4")), 1, 0));
+        session.remove_item(0).unwrap();
+        assert_eq!(now(), (None, 0, 1));
+        // Without repeat, and with what was cleared to be put back.
+        session.playlist().repeat = Repeat::Off;
+        session.playlist().set_shuffle(false);
+        session.add(["a.mp4", "b.mp4"].map(uri).to_vec(), true).unwrap();
+        session.play_index(1).unwrap();
+        session.remove_item(1).unwrap();
+        assert_eq!(now(), (None, 1, 2));
+        session.play_index(0).unwrap();
+        session.add(vec![uri("c.mp4")], false).unwrap();
+        let cleared = session.clear_queue();
+        session.remove_item(0).unwrap();
+        session.restore_queue(cleared.id);
+        assert_eq!(now(), (None, 1, 3));
+        assert_eq!(session.playlist().items[0].uri, uri("c.mp4"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

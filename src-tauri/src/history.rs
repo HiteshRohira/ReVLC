@@ -14,6 +14,11 @@ const RESUME_MARGIN: i64 = 15_000;
 /// Subtitle files remembered for one entry.
 const MAX_SUBTITLE_FILES: usize = 8;
 
+/// Whether there's enough left to go on from `at`, in something this long.
+pub fn worth_resuming(at: i64, length: i64) -> bool {
+    at > RESUME_MARGIN && length > 0 && at < length - RESUME_MARGIN
+}
+
 /// Whether media that ended had played to `reached` ms (its last time update
 /// before the end) close enough to its `length` to count as watched: within a
 /// tenth of it, at least 3 s for time updates and at most what resuming
@@ -369,8 +374,7 @@ impl History {
     /// only how long it played, and there's nothing there to go back to.
     pub fn resume_point(&self, uri: &str) -> Option<i64> {
         let e = self.entries.iter().find(|e| e.uri == uri)?;
-        let before_end = e.length > 0 && e.position < e.length - RESUME_MARGIN;
-        (!e.finished && e.position > RESUME_MARGIN && before_end).then_some(e.position)
+        (!e.finished && worth_resuming(e.position, e.length)).then_some(e.position)
     }
 
     /// Whether `uri` was left part-way through, and not in the credits.

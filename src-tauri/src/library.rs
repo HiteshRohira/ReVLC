@@ -177,12 +177,15 @@ fn list(dir: &Path, keep: fn(&Path) -> bool, most: usize) -> Listing {
             Is::Folder => Kind::Folder { link: false },
             Is::Other if path.is_dir() => Kind::Folder { link: true },
             _ if !keep(&path) => return true,
-            Is::File { modified: Some(modified) } => Kind::File(modified),
+            Is::File { known: Some((_, size)) } if is_typescript(&path, size) => return true,
+            Is::File { known: Some((modified, _)) } => Kind::File(modified),
             _ => match std::fs::symlink_metadata(&path) {
-                // A link's own time isn't the file's.
-                Ok(meta) if meta.is_symlink() && meta.len() > 0 => Kind::File(crate::meta::modified(&path)),
-                Ok(meta) if meta.len() > 0 => Kind::File(crate::meta::modified_in(&meta)),
                 // Empty files (a failed download or copy) can't play.
+                Ok(meta) if meta.len() == 0 => return true,
+                // A link's own time and size aren't the file's.
+                Ok(meta) if is_typescript(&path, if meta.is_symlink() { 0 } else { meta.len() }) => return true,
+                Ok(meta) if meta.is_symlink() => Kind::File(crate::meta::modified(&path)),
+                Ok(meta) => Kind::File(crate::meta::modified_in(&meta)),
                 _ => return true,
             },
         };
@@ -194,6 +197,28 @@ fn list(dir: &Path, keep: fn(&Path) -> bool, most: usize) -> Listing {
     Listing { entries: looked, kept: kept.into_iter().map(|(_, path, kind)| (path, kind)).collect() }
 }
 
+/// Whether a file of `size` that's named like a video in a transport stream
+/// holds TypeScript code. Only a small one is opened to see: code isn't big,
+/// and recordings are, so a scan of those takes no longer. One that can't be
+/// read may be a video.
+fn is_typescript(path: &Path, size: u64) -> bool {
+    const BIGGEST: u64 = 8 * 1024 * 1024;
+    if size > BIGGEST || !has_ext(path, &["ts", "mts"]) {
+        return false;
+    }
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 1024), &mut start));
+    // Zeros aren't text either: a download may not have its start yet.
+    read.is_ok() && !start.is_empty() && !start.contains(&0) && !has_packets(&start)
+}
+
+/// Whether the packets of a transport stream are in `start`, which may begin
+/// in the middle of one: they're 188 bytes, or 192 with a time in front, and
+/// each starts with 0x47.
+fn has_packets(start: &[u8]) -> bool {
+    [188, 192].iter().any(|&size| (0..size).any(|first| start.len() > first + 2 * size && start[first..].iter().step_by(size).all(|&b| b == 0x47)))
+}
+
 struct Entry {
     name: std::ffi::OsString,
     is: Is,
@@ -201,8 +226,8 @@ struct Entry {
 
 enum Is {
     Folder,
-    /// With its modification time, if the listing told that and that it isn't empty.
-    File { modified: Option<u64> },
+    /// With its modification time and size, if the listing told those and it isn't empty.
+    File { known: Option<(u64, u64)> },
     /// A link, or something else that has to be looked at.
     Other,
 }
@@ -219,8 +244,8 @@ fn entries(dir: &Path, look: &mut dyn FnMut(Entry) -> bool) {
             Ok(ft) if ft.is_dir() => Is::Folder,
             Ok(ft) if ft.is_file() => Is::File {
                 // Windows has these from the listing itself.
-                modified: if cfg!(windows) {
-                    entry.metadata().ok().filter(|meta| meta.len() > 0).map(|meta| crate::meta::modified_in(&meta))
+                known: if cfg!(windows) {
+                    entry.metadata().ok().filter(|meta| meta.len() > 0).map(|meta| (crate::meta::modified_in(&meta), meta.len()))
                 } else {
                     None
                 },
@@ -305,9 +330,9 @@ mod bulk {
             VREG if has(libc::ATTR_CMN_MODTIME) && file & libc::ATTR_FILE_DATALENGTH != 0 => {
                 let long = |at: usize| Some(i64::from_ne_bytes(entry.get(at..at + 8)?.try_into().ok()?));
                 let (modified, size) = (long(at)?, long(at + size_of::<libc::timespec>())?);
-                Is::File { modified: (size > 0).then_some(modified.max(0) as u64) }
+                Is::File { known: (size > 0).then_some((modified.max(0) as u64, size as u64)) }
             }
-            VREG => Is::File { modified: None },
+            VREG => Is::File { known: None },
             _ => Is::Other,
         };
         Some((Some(Entry { name, is }), after))
@@ -675,6 +700,47 @@ mod tests {
         let found = scan(&dir, is_video);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn typescript_code_is_no_video() {
+        let dir = std::env::temp_dir().join(format!("revlc-library-typescript-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not a zero in them, so that the packets have to be found.
+        let packets = |size: usize, skip: usize| {
+            let mut packet = vec![b'x'; size];
+            packet[size - 188] = 0x47;
+            packet.repeat(8)[skip..].to_vec()
+        };
+        let code = b"export declare function play(uri: string): void;\n".repeat(40);
+        let files: [(&str, &[u8]); 9] = [
+            ("a.ts", &packets(188, 0)),
+            ("b.mts", &packets(192, 0)),
+            ("c.TS", &packets(188, 100)),
+            ("d.ts", &[0; 2000]),
+            ("e.mkv", &code),
+            ("f.d.ts", &code),
+            ("g.mts", b"G"),
+            ("h.ts", "// Größe\n".as_bytes()),
+            ("i.ts", &packets(188, 0)[..1500]),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let mut names = vec!["a.ts", "b.mts", "c.TS", "d.ts", "e.mkv", "i.ts"];
+        // One that can't be read stays, and links are looked through.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::write(dir.join("j.ts"), &code).unwrap();
+            std::fs::set_permissions(dir.join("j.ts"), std::fs::Permissions::from_mode(0o0)).unwrap();
+            symlink(dir.join("a.ts"), dir.join("k.ts")).unwrap();
+            symlink(dir.join("f.d.ts"), dir.join("l.ts")).unwrap();
+            names.extend(["j.ts", "k.ts"]);
+        }
+        let found: Vec<_> = scan(&dir, is_video).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, names);
     }
 
     #[test]
