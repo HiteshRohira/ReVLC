@@ -31,8 +31,8 @@
   }
 </script>
 
-<Dialog title="Conversions" tall closeLabel="Close" submitLabel="Convert more…" onsubmit={() => (ui.dialog = "convert")}>
-  {#if !jobs.list.length}<p class="none">Nothing is being converted.</p>{/if}
+<Dialog title="Conversions" tall closeLabel="Close" submitLabel={jobs.list.length ? "Convert more…" : "Convert a file…"} onsubmit={() => (ui.dialog = "convert")}>
+  {#if !jobs.list.length}<p class="none">No conversions yet. Files you convert show up here.</p>{/if}
   <ul>
     {#each jobs.list as job (job.id)}
       <li>

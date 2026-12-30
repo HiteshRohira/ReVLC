@@ -18,7 +18,7 @@ export const MENUS: MenuDef[] = [
       ["newWindow", "New Window"],
       SEP,
       ["open", "Open File…"],
-      ["openFolder", "Open Folder…"],
+      ["openFolder", "Add Folder…"],
       ["openDisc", "Open Disc…"],
       ["openUrl", "Open Network Stream…"],
       ["openCapture", "Open Capture Device…"],

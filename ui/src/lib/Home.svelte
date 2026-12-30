@@ -1,21 +1,11 @@
 <script module lang="ts">
   import type { LibraryItem } from "./player.svelte";
-
-  interface Group {
-    key: string;
-    root: string;
-    /** Show name or folder ("" for files directly in the library folder). */
-    title: string;
-    detail: string;
-    art: string | null;
-    sections: { label: string | null; items: LibraryItem[] }[];
-    /** Every item, in display order. */
-    items: LibraryItem[];
-  }
+  import { groupVideos, searchVideos, VIDEO_SORTS, type Group, type VideoSort } from "./videoGroups";
 
   let cachedRecentFor: LibraryItem[] | null = null;
   let cachedRecent: LibraryItem[] = [];
   let cachedGroupsFor: LibraryItem[] | null = null;
+  let cachedGroupsSort: VideoSort = "name";
   let cachedGroups: Group[] = [];
 
   /** O(N) top-k selection by `modified` descending, preserving relative order on ties. */
@@ -35,65 +25,36 @@
     return top;
   }
 
-  function computeGroups(items: LibraryItem[]): Group[] {
-    if (cachedGroupsFor === items) return cachedGroups;
-    const map = new Map<string, { root: string; show: string | null; folder: string; items: LibraryItem[] }>();
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      const key = item.show ? `${item.root}\u0000show\u0000${item.show.toLowerCase()}` : `${item.root}\u0000${item.folder}`;
-      let entry = map.get(key);
-      if (!entry) {
-        entry = { root: item.root, show: item.show, folder: item.folder, items: [] };
-        map.set(key, entry);
-      }
-      entry.items.push(item);
-    }
-    const result: Group[] = [];
-    for (const [key, g] of map) {
-      const art = g.items.find((i) => i.groupArt)?.groupArt ?? null;
-      if (!g.show) {
-        result.push({ key, root: g.root, title: g.folder, detail: "", art, sections: [{ label: null, items: g.items }], items: g.items });
-        continue;
-      }
-      const seasons = new Map<number | null, LibraryItem[]>();
-      const sorted = [...g.items].sort((a, b) => (a.season ?? 0) - (b.season ?? 0) || (a.episode ?? 0) - (b.episode ?? 0));
-      for (let i = 0; i < sorted.length; i++) {
-        const item = sorted[i];
-        let s = seasons.get(item.season);
-        if (!s) {
-          s = [];
-          seasons.set(item.season, s);
-        }
-        s.push(item);
-      }
-      const n = seasons.size;
-      result.push({
-        key,
-        root: g.root,
-        title: g.show,
-        detail: `${n > 1 ? `${n} seasons · ` : ""}${sorted.length} episode${sorted.length === 1 ? "" : "s"}`,
-        art,
-        sections: [...seasons.entries()].map(([season, list]) => ({ label: season === null ? "Episodes" : season === 0 ? "Specials" : `Season ${season}`, items: list })),
-        items: sorted,
-      });
-    }
+  /** The whole library's groups, which don't change as often as they're asked for. */
+  function computeGroups(items: LibraryItem[], sort: VideoSort): Group[] {
+    if (cachedGroupsFor !== items || cachedGroupsSort !== sort) cachedGroups = groupVideos(items, sort);
     cachedGroupsFor = items;
-    cachedGroups = result;
-    return result;
+    cachedGroupsSort = sort;
+    return cachedGroups;
   }
+
+  const SORT_KEY = "revlc.videoSort";
+  const savedSort = localStorage.getItem(SORT_KEY);
+
+  // Kept while the player has the window; the order between launches too.
+  const at = $state({ query: "", sort: (VIDEO_SORTS.find(([v]) => v === savedSort)?.[0] ?? "name") as VideoSort });
 </script>
 
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Puzzle, Radio, Settings, Webcam, X } from "@lucide/svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { Clapperboard, Disc3, Film, FolderOpen, FolderPlus, HardDrive, House, Link, ListMusic, Music2, Play, Podcast, Puzzle, Radio, Search, Settings, Webcam, X } from "@lucide/svelte";
   import { player, resumable, formatTime, thumbUrl, cleanTitle, type HistoryEntry } from "./player.svelte";
   import { comesFrom } from "./comesFrom.svelte";
+  import ContextMenu, { asksForMenu, type MenuSpot } from "./ContextMenu.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import { extensions } from "./extensions.svelte";
   import { pageKey, shown } from "./shown.svelte";
+  import { isMac, isWindows } from "./platform";
+  import Select from "./Select.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
   import { jobs } from "./jobs.svelte";
+  import { updater } from "./updater.svelte";
   import VirtualGrid from "./VirtualGrid.svelte";
   import VirtualGroups from "./VirtualGroups.svelte";
   import MusicView from "./MusicView.svelte";
@@ -124,17 +85,55 @@
   const recentlyAdded = $derived(topRecentlyAdded(player.library.items, 8));
   const isEmpty = $derived(player.history.length === 0 && player.library.items.length === 0);
 
-  // Library grouped into shows (by season) and folders, in scan order.
-  const groups = $derived(view === "videos" ? computeGroups(player.library.items) : []);
+  const query = $derived(at.query.trim());
+  const found = $derived(view === "videos" && query ? searchVideos(player.library.items, query) : null);
+  const groups = $derived(view !== "videos" ? [] : found ? groupVideos(found, at.sort) : computeGroups(player.library.items, at.sort));
+  $effect(() => localStorage.setItem(SORT_KEY, at.sort));
+  // Another search or order starts at the top.
+  $effect(() => {
+    void [query, at.sort];
+    untrack(() => scrollEl?.scrollTo(0, 0));
+  });
+
+  // A folder just added comes into view.
+  $effect(() => {
+    const folder = ui.folderToShow;
+    if (folder === null || view !== "videos") return;
+    untrack(() => {
+      ui.folderToShow = null;
+      at.query = "";
+      void tick().then(() => scrollEl?.querySelector(`[data-root="${CSS.escape(folder)}"]`)?.scrollIntoView());
+    });
+  });
+
+  /** The video a right-click menu is open for, and where. */
+  let menu = $state.raw<{ at: MenuSpot; uri: string; name: string; items: [string, () => unknown][] } | null>(null);
+
+  function openMenu(e: Event, at: MenuSpot, item: LibraryItem, name: string) {
+    e.preventDefault();
+    const items: [string, () => unknown][] = [
+      ["Play", () => playFromFolder(item)],
+      ["Add to queue", () => player.enqueue([item.uri])],
+      [isMac ? "Show in Finder" : isWindows ? "Show in Explorer" : "Show in folder", () => player.showInFolder(item.uri)],
+    ];
+    menu = { at, uri: item.uri, name, items };
+  }
+
+  function menuKey(e: KeyboardEvent, item: LibraryItem, name: string) {
+    if (!asksForMenu(e)) return;
+    e.stopPropagation();
+    const r = (e.target as Element).getBoundingClientRect();
+    openMenu(e, { x: r.left + 12, y: r.top + 12 }, item, name);
+  }
 
   const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
   const left = (e: HistoryEntry) => `${Math.max(1, Math.round((e.length - e.position) / 60000))} min left`;
 
   /** Plays a library file and the rest of its show or folder after it. */
   function playFromFolder(item: LibraryItem) {
-    const allGroups = view === "videos" ? groups : computeGroups(player.library.items);
-    const items = allGroups.find((g) => g.items.includes(item))?.items ?? [item];
-    player.playFrom(items.slice(items.indexOf(item)).map((i) => i.uri));
+    // All of it, also when a search shows only some.
+    const uris = computeGroups(player.library.items, view === "videos" ? at.sort : "name").map((g) => g.items.map((i) => i.uri)).find((g) => g.includes(item.uri)) ?? [item.uri];
+    player.playFrom(uris.slice(uris.indexOf(item.uri)));
   }
 
   /** One line of a folder's and a season's heading, which depends on the system's font. */
@@ -185,7 +184,7 @@
 {/snippet}
 
 {#snippet libraryTile(item: LibraryItem, name: string, sub: string)}
-  <div class="tile">
+  <div class="tile" class:picked={menu?.uri === item.uri} role="presentation" oncontextmenu={(e) => openMenu(e, { x: e.clientX, y: e.clientY }, item, name)} onkeydown={(e) => menuKey(e, item, name)}>
     {@render thumb(thumbUrl(item.thumb ?? item.art, player.thumbVersionFor(item.uri)), item.duration, null, () => playFromFolder(item), item.uri, name)}
     <div class="n" data-tip={name}>{name}</div>
     <div class="m">{sub}</div>
@@ -248,7 +247,8 @@
       {#await import("./ActivityPills.svelte") then { default: ActivityPills }}<div class="doing"><ActivityPills controlsHidden={false} /></div>{/await}
     {/if}
     <div class="appearance">
-      <button class="nv" onclick={() => (ui.settingsOpen = true)}><Settings size={17} />Settings</button>
+      <!-- Only its icon while the update button beside it has something to say. -->
+      <button class="nv" aria-label="Settings" data-tip={updater.pill ? "Settings" : undefined} onclick={() => (ui.settingsOpen = true)}><Settings size={17} />{#if !updater.pill}Settings{/if}</button>
       <UpdateButton />
     </div>
   </aside>
@@ -288,39 +288,64 @@
     {:else if player.library.folders.length === 0}
       {@render dropZone("Build your library", "Add a folder of videos. ReVLC finds every video inside it, including subfolders like seasons.")}
     {:else}
+      {#if player.library.items.length}
+        <div class="tools">
+          <div class="search" role="search">
+            <Search size={15} />
+            <input type="text" bind:value={at.query} placeholder="Search videos" spellcheck="false" autocomplete="off" aria-label="Search videos"
+              onkeydown={(e) => e.key === "Escape" && at.query && ((at.query = ""), e.stopPropagation())} />
+            {#if at.query}<button class="clear" aria-label="Clear search" onclick={() => (at.query = "")}><X size={13} /></button>{/if}
+          </div>
+          <span class="count" role="status">{found?.length ? `${found.length.toLocaleString()} video${found.length === 1 ? "" : "s"}` : ""}</span>
+          <span class="by">Sort by</span>
+          <Select bind:value={at.sort} options={VIDEO_SORTS} label="Sort videos by" />
+        </div>
+      {/if}
       <div class="scroll" bind:this={scrollEl}>
+        {#if found && !found.length}
+          <div class="nothing" role="status">
+            <Search size={36} strokeWidth={1.4} />
+            <h2>Nothing matches “{query}”</h2>
+            <p>Try another name, show, folder or year.</p>
+            <button class="btn" onclick={() => (at.query = "")}>Clear search</button>
+          </div>
+        {/if}
         {#each player.library.folders as root (root)}
           {@const rootGroups = groups.filter((g) => g.root === root)}
-          <div class="root">
-            <div>
-              <h2>{base(root)}</h2>
-              <p data-tip={root}>{root}</p>
-            </div>
-            <button class="btn small" data-tip="Remove from library (files are not deleted)" aria-label="Remove {root} from library" onclick={() => player.removeFolder(root)}><X size={14} />Remove</button>
-          </div>
-          {#if rootGroups.length}
-          <VirtualGroups items={rootGroups} keyOf={(g) => g.key} heightOf={groupHeight}>
-          {#snippet children(g)}
-            {#if g.art}
-              <div class="ghead">
-                <img class="poster" src={thumbUrl(g.art, player.thumbVersionFor(g.art))} alt="" loading="lazy" decoding="async" />
-                <div><h3>{g.title || base(g.root)}</h3>{#if g.detail}<p>{g.detail}</p>{/if}</div>
+          {#if rootGroups.length || !found}
+            {@const cut = Math.max(0, root.search(/[\\/][^\\/]*$/))}
+            <div class="root" data-root={root}>
+              <div data-tip={root}>
+                <h2>{base(root)}</h2>
+                <!-- Too long, it's cut in the middle: the folder itself stays readable. -->
+                <p><span>{root.slice(0, cut)}</span><span class="last">{root.slice(cut)}</span></p>
               </div>
-            {:else if g.title}
-              <h3>{g.title}{#if g.detail}<span class="detail">&nbsp;· {g.detail}</span>{/if}</h3>
+              <button class="btn small" data-tip="Remove from library (files are not deleted)" aria-label="Remove {root} from library" onclick={(e) => player.removeFolder(root, e.detail === 0)}><X size={14} />Remove</button>
+            </div>
+            {#if rootGroups.length}
+              <VirtualGroups items={rootGroups} keyOf={(g) => g.key} heightOf={groupHeight}>
+              {#snippet children(g)}
+                {#if g.art}
+                  <div class="ghead">
+                    <img class="poster" src={thumbUrl(g.art, player.thumbVersionFor(g.art))} alt="" loading="lazy" decoding="async" />
+                    <div><h3>{g.title || base(g.root)}</h3>{#if g.detail}<p>{g.detail}</p>{/if}</div>
+                  </div>
+                {:else if g.title}
+                  <h3>{g.title}{#if g.detail}<span class="detail">&nbsp;· {g.detail}</span>{/if}</h3>
+                {/if}
+                {#each g.sections as sec (sec.label)}
+                  {#if sec.label && g.sections.length > 1}<h4>{sec.label}</h4>{/if}
+                  <VirtualGrid items={sec.items} keyOf={(item) => item.uri}>
+                    {#snippet children(item)}
+                      {@render libraryTile(item, tileName(item, true), item.show ? "" : item.year ? String(item.year) : "")}
+                    {/snippet}
+                  </VirtualGrid>
+                {/each}
+              {/snippet}
+              </VirtualGroups>
+            {:else}
+              <p class="empty">No videos found in this folder.</p>
             {/if}
-            {#each g.sections as sec (sec.label)}
-              {#if sec.label && g.sections.length > 1}<h4>{sec.label}</h4>{/if}
-              <VirtualGrid items={sec.items} keyOf={(item) => item.uri}>
-                {#snippet children(item)}
-                  {@render libraryTile(item, tileName(item, true), item.show ? "" : item.year ? String(item.year) : "")}
-                {/snippet}
-              </VirtualGrid>
-            {/each}
-          {/snippet}
-          </VirtualGroups>
-          {:else}
-            <p class="empty">No videos found in this folder.</p>
           {/if}
         {/each}
       </div>
@@ -339,6 +364,10 @@
     {/if}
   </main>
 </div>
+
+{#if menu}
+  {#key menu}<ContextMenu at={menu.at} label={menu.name} items={menu.items} onclose={() => (menu = null)} />{/key}
+{/if}
 
 <style>
   .keep-pane {
@@ -380,6 +409,7 @@
     padding-top: 16px;
   }
   .appearance {
+    container: sidebar-foot / inline-size;
     flex: none;
     margin-top: 6px;
     display: flex;
@@ -439,6 +469,7 @@
     background: var(--hover);
   }
   .nv :global(svg) {
+    flex: none;
     color: var(--muted);
   }
   .nv.on {
@@ -558,16 +589,115 @@
   .scroll :global(.vgroups + .root) {
     margin-top: 0;
   }
+  .root > div {
+    min-width: 0;
+  }
+  .root .btn {
+    flex: none;
+  }
   .root h2 {
     margin: 0;
-  }
-  .root p {
-    margin: 2px 0 0;
-    font-size: 12px;
-    color: var(--faint);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .root p {
+    display: flex;
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--faint);
+    white-space: pre;
+  }
+  .root p span {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .root p .last {
+    flex: none;
+    max-width: 100%;
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 28px 12px;
+  }
+  .search {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 0 1 300px;
+    min-width: 120px;
+    color: var(--muted);
+  }
+  .search > :global(svg) {
+    position: absolute;
+    left: 10px;
+    pointer-events: none;
+  }
+  .search input {
+    box-sizing: border-box;
+    width: 100%;
+    height: 34px;
+    padding: 0 30px 0 32px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgb(0 0 0 / 0.3);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    outline: none;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .search input:focus {
+    border-color: var(--acc);
+  }
+  .clear {
+    position: absolute;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    color: var(--muted);
+  }
+  .clear:hover {
+    background: var(--hover-strong);
+    color: var(--text);
+  }
+  .count,
+  .by {
+    font-size: 12.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .by {
+    margin-left: auto;
+  }
+  .nothing {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 100%;
+    box-sizing: border-box;
+    padding-bottom: 40px;
+    color: var(--faint);
+    text-align: center;
+  }
+  .nothing h2 {
+    max-width: 100%;
+    margin: 8px 0 0;
+    overflow-wrap: anywhere;
+    color: var(--text);
+  }
+  .nothing p {
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: var(--muted);
   }
   h3 {
     margin: 0 0 12px;
@@ -655,7 +785,8 @@
     opacity: 0;
     transition: opacity 0.15s;
   }
-  .th:hover .hover {
+  .th:hover .hover,
+  .picked .hover {
     opacity: 1;
   }
   .dur {

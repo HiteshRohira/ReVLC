@@ -6,6 +6,8 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import Home from "./lib/Home.svelte";
+  import NoticeAction from "./lib/NoticeAction.svelte";
+  import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
@@ -120,7 +122,7 @@
     }
     return map;
   });
-  const host: Host = { openFiles: () => openFiles(), openFolder: () => openFolder(), toggleFullscreen: () => toggleFullscreen() };
+  const host: Host = { openFiles: () => openFiles(), openFolder: addFolder, toggleFullscreen: () => toggleFullscreen() };
 
   // Defer menu bar sync and non-critical window setup until after first paint.
   let readyForChrome = $state(false);
@@ -194,14 +196,6 @@
     const list = Array.isArray(files) ? files : [files];
     // Together, so subtitles go with the video opened along with them.
     await player.open(list);
-  }
-
-  /** Plays a folder and adds it to the library. */
-  async function openFolder() {
-    const dir = await openDialog({ directory: true, title: "Add a folder" });
-    if (typeof dir !== "string") return;
-    // The backend says when the folder has joined the library, which refreshes it.
-    await player.open([dir]);
   }
 
   async function toggleFullscreen() {
@@ -406,7 +400,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:beside={showPlayer && ui.side !== null && ui.side !== "messages"} class:prompting={updater.prompt && !controlsHidden}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:beside={showPlayer && ui.side !== null && ui.side !== "messages"}>
   <div class="stage" inert={ui.settingsOpen || ui.helpOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -427,24 +421,16 @@
     {/await}
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
-    <Home onopen={openFiles} onopenfolder={openFolder} />
+    <Home onopen={openFiles} onopenfolder={addFolder} />
   {/if}
 
   {#if ui.side === "messages" && theme.onboarded}
     {#await import("./lib/MessagesPanel.svelte") then { default: MessagesPanel }}<MessagesPanel raised={showPlayer} />{/await}
   {/if}
 
-  {#if updater.prompt && !controlsHidden && !ui.mini}
-    <div class="update" role="alertdialog" aria-label="Update ready">
-      <span><b>ReVLC {updater.state.version}</b> is ready. Restart to finish updating.</span>
-      <button class="btn pri" onclick={updater.restart}>Restart now</button>
-      <button class="btn" onclick={updater.later}>Later</button>
-    </div>
-  {/if}
-
   <div class="notices" aria-live="polite">
     {#each player.notices as notice (notice.id)}
-      <div class="notice {notice.kind}">{notice.text}</div>
+      <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}
   </div>
 
@@ -542,28 +528,9 @@
     position: absolute;
     inset: 0;
   }
-  .update .btn {
-    height: 30px;
-  }
-  .update {
-    position: absolute;
-    top: 64px;
-    right: 16px;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 46px;
-    padding: 8px 8px 8px 16px;
-    border-radius: 12px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
-    font-size: 13.5px;
-    z-index: 45;
-  }
   .notices {
     position: absolute;
-    top: 52px;
+    top: max(52px, var(--top));
     right: 20px;
     display: flex;
     flex-direction: column;
@@ -572,21 +539,18 @@
     pointer-events: none;
     z-index: 40;
   }
-  /* Below the update prompt, which uses the same strip. */
-  .app.prompting .notices {
-    top: 124px;
-  }
   /* Left of the panel beside the video. */
   .app.beside .notices {
     right: calc(var(--side) + 28px);
     max-width: calc(100% - var(--side) - 44px);
   }
-  /* On the home screen the top right has the library's own buttons. */
+  /* On the home screen the top right has the library's own buttons, and the
+     sidebar has some at the bottom. */
   .app.home .notices {
     top: auto;
     bottom: 24px;
-    right: 50%;
-    transform: translateX(50%);
+    left: 220px;
+    right: 0;
     align-items: center;
   }
   /* The mini player has room for one short line. */
@@ -610,6 +574,15 @@
     border-radius: 9px;
     background: rgb(20 20 22 / 0.88);
     font-size: 13px;
+  }
+  .notice.acting {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 6px 6px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
   }
   .notice.osd {
     font-size: 14px;

@@ -52,6 +52,8 @@ const playlist: Json = {
   repeat: "off",
   shuffle: false,
 };
+let clearedQueue: Json = {};
+let queueRev = 1000;
 const effects: Json = {
   equalizer: { enabled: false, preset: 0, preamp: 12, bands: Array(10).fill(0) },
   stereo: "stereo",
@@ -290,8 +292,24 @@ const handlers: Record<string, (args: Json) => unknown> = {
   library_last: () => (lateScan ? library : null),
   library_list: () => library,
   library_rescan: () => library,
-  library_add: () => library,
+  library_add: (a) => {
+    if (!(library.folders as string[]).includes(String(a.path))) (library.folders as string[]).push(String(a.path));
+    return { ...library, folders: [...library.folders] };
+  },
   library_remove: (a) => ({ ...library, folders: (library.folders as string[]).filter((f) => f !== a.path) }),
+  library_restore: () => library,
+  /** Leaves what's playing, as the app does. */
+  playlist_clear: () => {
+    const items = playlist.items as Json[];
+    clearedQueue = { items, current: playlist.current };
+    Object.assign(playlist, { items: playlist.current === null ? [] : [items[playlist.current as number]], current: playlist.current === null ? null : 0 });
+    void push("player://playlist", { rev: ++queueRev, ...playlist });
+    return items.length - (playlist.items as Json[]).length;
+  },
+  playlist_restore: () => {
+    Object.assign(playlist, clearedQueue);
+    void push("player://playlist", { rev: ++queueRev, ...playlist });
+  },
   playlists_list: () => playlists,
   playlists_create: (a) => {
     const name = String(a.name).trim();
@@ -390,6 +408,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   messages_clear: () => void (log.length = 0),
   messages_close: () => {},
   messages_save: () => {},
+  "plugin:dialog|open": () => window.__mock.picked,
   "plugin:dialog|save": (a) => `/media/${(a.options as Json).defaultPath}`,
   open_with_options: (a) => {
     if (String(a.options).includes(":sout")) throw "“:sout” can't be used in ReVLC";
@@ -561,12 +580,12 @@ const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
   "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
-  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
+  "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
-  "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
+  "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom", "show_in_folder",
   "stream_play", "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
@@ -608,6 +627,8 @@ declare global {
       loudness: number | null;
       /** What's in memory of the web video playing. */
       kept: { parts: [number, number][]; waiting: boolean } | null;
+      /** What's picked when the app asks for a file or folder; null when that's cancelled. */
+      picked: string | null;
       scrubPrepare: null | (() => Promise<Json | null> | Json | null);
       emit: typeof push;
       setState: typeof setState;
@@ -630,6 +651,7 @@ window.__mock = {
   windowTitle: () => windowTitle,
   loudness: 0,
   kept: null,
+  picked: null,
   scrubPrepare: null,
   emit: push,
   setState,

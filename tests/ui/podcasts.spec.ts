@@ -56,6 +56,17 @@ test("podcasts are searched, played, queued, subscribed to and added by URL", as
   await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
 });
 
+test("podcasts are searched while typing, once it pauses", async ({ page }) => {
+  await open(page, "home");
+  await page.locator("aside").getByRole("button", { name: "Podcasts" }).click();
+  const search = page.getByRole("textbox", { name: "Search podcasts" });
+  await search.pressSequentially("space", { delay: 30 });
+  await expect(page.getByRole("button", { name: "Space Hour", exact: true })).toBeVisible();
+  expect(await calls(page, "podcasts_search")).toEqual([{ query: "space" }]);
+  await search.fill("");
+  await expect(page.getByRole("heading", { name: "Follow the podcasts you like" })).toBeVisible();
+});
+
 test("a search passed over by a newer one doesn't keep the page searching", async ({ page }) => {
   await open(page, "home");
   await page.locator("aside").getByRole("button", { name: "Podcasts" }).click();

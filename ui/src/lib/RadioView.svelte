@@ -103,7 +103,7 @@
       {/each}
     </div>
 
-    {#if at.tab === "directory" && loading}
+    {#if at.tab === "directory" && (loading || at.found?.key !== key)}
       <p class="note" role="status">Asking the radio directory…</p>
     {:else if at.tab === "directory" && error}
       <p class="note error" role="alert">{error}</p>
@@ -128,7 +128,12 @@
     {:else if at.tab === "favorites"}
       <p class="note">No favourites yet. Star a station to keep it here.</p>
     {:else if at.tab === "directory"}
-      <p class="note">No stations match that search.</p>
+      {#if at.query || at.tag}
+        <p class="note">No stations match that search.</p>
+      {:else}
+        <p class="note">The radio directory has no stations to show right now.</p>
+        <button class="btn small" onclick={search}><RefreshCw size={13} />Try again</button>
+      {/if}
     {/if}
 
     {#if at.tab === "directory"}

@@ -26,6 +26,8 @@ export const ui = $state({
   mini: false,
   /** The sidebar section on show. Kept here so it's still there after playback. */
   homeView: "home" as HomeView,
+  /** A library folder just added, for Videos to scroll to. */
+  folderToShow: null as string | null,
   /** Goes up when Podcasts is picked in the sidebar while it's on show: back to its list. */
   podcastsPicked: 0,
   /** The same for an extension's page: back to its first view. */
