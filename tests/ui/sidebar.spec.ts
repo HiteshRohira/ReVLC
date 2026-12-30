@@ -121,6 +121,23 @@ test("a saved server asks for its password, and a wrong one can be tried again",
   await expect(page.getByRole("list", { name: "Saved servers" })).toHaveCount(0);
 });
 
+test("the network search ends, says so and can be started again", async ({ page }, info) => {
+  await page.clock.install();
+  await open(page, "home");
+  await section(page, "Network shares").click();
+  const firewall = page.getByText("Windows may ask whether ReVLC can use your network");
+  await expect(page.getByText("Looking for more…")).toBeVisible();
+  await expect(firewall).toHaveCount(info.project.name === "windows" ? 1 : 0);
+  await page.clock.runFor(13_000);
+  await expect(page.getByText("That's everything found so far.")).toBeVisible();
+  await expect(firewall).toHaveCount(0);
+
+  await page.evaluate(() => (window.__mock.failing.network_places = "it broke"));
+  await page.getByRole("button", { name: "Search again" }).click();
+  expect((await calls(page, "network_places")).at(-1)).toEqual({ again: true });
+  await expect(page.getByText("ReVLC couldn't search your network: it broke")).toBeVisible();
+});
+
 test("a stream found on the network plays, and leaving stops the search for servers", async ({ page }) => {
   await open(page, "home");
   await section(page, "Network shares").click();

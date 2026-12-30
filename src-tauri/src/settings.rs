@@ -8,16 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::visualisation::Visualisation;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Resume {
-    /// VLC's macOS default.
-    #[default]
-    Ask,
-    Always,
-    Never,
-}
-
 /// What the mouse wheel does over the video (VLC's "Mouse wheel vertical axis
 /// control", and the horizontal one).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +36,6 @@ pub enum GestureButton {
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     // General
-    pub resume: Resume,
     /// VLC "play-and-stop": stop after each item instead of playing the next.
     pub stop_after_each: bool,
     pub pause_when_minimized: bool,
@@ -72,9 +61,6 @@ pub struct Settings {
     // Video
     pub video: bool,
     pub start_fullscreen: bool,
-    /// Windows and Linux: the menus (Media, Playback, …) in the player's top
-    /// row, between the back button and the title.
-    pub player_menus: bool,
     pub always_on_top: bool,
     /// -1 automatic, 0 off, 1 on.
     pub deinterlace: i64,
@@ -137,7 +123,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            resume: Resume::Ask,
             stop_after_each: false,
             pause_when_minimized: false,
             open_in_new_window: false,
@@ -152,7 +137,6 @@ impl Default for Settings {
 
             video: true,
             start_fullscreen: false,
-            player_menus: true,
             always_on_top: false,
             deinterlace: -1,
             deinterlace_mode: "auto".into(),
@@ -271,7 +255,6 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"fontSize": 12}"#).unwrap();
         assert_eq!(s.font_size, 12);
         assert_eq!(s.network_caching, 1000);
-        assert_eq!(s.resume, Resume::Ask);
         assert_eq!(s.wheel, Wheel::Volume);
         let s: Settings = serde_json::from_str(r#"{"wheel": "seek"}"#).unwrap();
         assert_eq!(s.wheel, Wheel::Seek);

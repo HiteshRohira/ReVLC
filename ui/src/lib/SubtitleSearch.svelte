@@ -28,7 +28,7 @@
   import Select from "./Select.svelte";
   import SubtitleForm from "./SubtitleForm.svelte";
   import { player } from "./player.svelte";
-  import { focusTrap } from "./focusTrap";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { covered, ui } from "./ui.svelte";
   import { hasKey, openSite, problem, type Account, type Added, type Problem, type Results } from "./opensubtitles";
 
@@ -49,19 +49,21 @@
 
   const close = () => (ui.dialog = null);
 
-  let closeButton: HTMLButtonElement;
+  let dialog: HTMLElement;
   let titleInput = $state<HTMLInputElement>();
 
-  // Focus moves into the dialog while it's open, and back where it was after.
   onMount(() => {
-    const before = document.activeElement as HTMLElement | null;
-    closeButton.focus();
     void open();
     return () => {
       closed = true;
       request++;
-      before?.focus();
     };
+  });
+
+  // The fields come once the backend has answered: the dialog itself has the
+  // focus until then.
+  $effect(() => {
+    if (titleInput && document.activeElement === dialog) titleInput.focus();
   });
 
   const onKey = (e: KeyboardEvent) => e.key === "Escape" && !covered(e) && close();
@@ -171,7 +173,8 @@
   async function closeForm() {
     form = null;
     await tick();
-    if (!document.activeElement || document.activeElement === document.body) titleInput?.focus();
+    const now = document.activeElement;
+    if (!now || now === document.body || now === dialog) titleInput?.focus();
   }
 
   const count = new Intl.NumberFormat();
@@ -182,10 +185,10 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="dialog" role="dialog" aria-modal="true" aria-label="Find subtitles online" {@attach focusTrap}>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="Find subtitles online" bind:this={dialog} {@attach focusFirst} {@attach focusTrap}>
     <header>
       <h2>Find subtitles online</h2>
-      <button class="icon" data-tip="Close" aria-label="Close" onclick={close} bind:this={closeButton}><X size={18} /></button>
+      <button class="icon" data-tip="Close" aria-label="Close" data-not-first onclick={close}><X size={18} /></button>
     </header>
 
     {#if at.start && !ready}
@@ -283,7 +286,7 @@
     display: flex;
     flex-direction: column;
     width: min(680px, calc(100vw - 48px));
-    max-height: min(640px, calc(100vh - 80px));
+    max-height: min(640px, 100%);
     overflow-y: auto;
     border-radius: 14px;
     background: var(--panel);

@@ -6,15 +6,16 @@
 //! VLC has no such table, so a script for both asks `if revlc then`.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use mlua::{Function, Lua, Table, Value};
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 use super::api::Context;
 use super::ui::{Text, plain, to_lua};
@@ -23,9 +24,13 @@ use crate::history::Place;
 use crate::{store, web};
 
 /// Goes up when something is added a script may want to ask for.
-const VERSION: i32 = 2;
+pub(super) const VERSION: i32 = 3;
 /// The most a web request brings in.
 const MAX_ANSWER: usize = 32 << 20;
+/// The most files and folders `revlc.list_dir()` gives.
+const MAX_LISTED: usize = 10_000;
+/// The longest line about what is left to set up.
+const MAX_SETUP: usize = 120;
 /// The keys in page, view and panel tables that hold their ids.
 const ID: &str = "__revlc_id";
 
@@ -102,6 +107,19 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
         h.notify(&text, kind.as_deref() == Some("error"));
         Ok(())
     })?)?;
+    let (h, name) = (cx.host.clone(), cx.name.clone());
+    revlc.set("setup", lua.create_function(move |lua, step: Value| {
+        let step = match step {
+            Value::Nil => None,
+            other => lua.coerce_string(other)?.map(|s| s.to_string_lossy()),
+        };
+        // One short line in the list of extensions.
+        let step = step
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_SETUP).collect::<String>())
+            .filter(|s| !s.is_empty());
+        h.setup(&name, step);
+        Ok(())
+    })?)?;
     let h = cx.host.clone();
     revlc.set("browse", lua.create_function(move |lua, url: String| {
         let result = if web::is_http(&url) { h.browse(&url); Ok(()) } else { Err("only web addresses open in the browser".to_string()) };
@@ -171,7 +189,7 @@ fn panels(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
 
 /// Keeps `callback` for when an answer comes, and gives what sends it.
 fn wait_for(lua: &Lua, waiting: &Rc<RefCell<Waiting>>, commands: &Option<Sender<Command>>, callback: Function) -> mlua::Result<impl FnOnce(Answer) + Send + 'static> {
-    let commands = commands.clone().ok_or_else(|| err("this extension runs once, so there is nothing to wait with"))?;
+    let commands = commands.clone().ok_or_else(|| err("this add-on runs once, so there is nothing to wait with"))?;
     let id = waiting.borrow_mut().add(lua, callback)?;
     Ok(move |answer| {
         let _ = commands.send(Command::Answer(id, answer));
@@ -239,11 +257,15 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)
 }
 
+/// Where the extension in file `name` keeps its table.
+pub(super) fn saved_file(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join(format!("{}.json", name.rsplit_once('.').map_or(name, |(stem, _)| stem)))
+}
+
 /// `revlc.save()` and `revlc.load()`: one table each extension keeps, in a
 /// file only the user can read, since it may hold keys.
 fn saved(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
-    let name = cx.name.rsplit_once('.').map_or(cx.name.as_str(), |(stem, _)| stem);
-    let file = cx.host.data_dir().join(format!("{name}.json"));
+    let file = saved_file(&cx.host.data_dir(), &cx.name);
     let to = file.clone();
     revlc.set("save", lua.create_function(move |lua, table: Table| {
         let value = plain(lua, Value::Table(table))?;
@@ -448,6 +470,43 @@ fn sync_primitives(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)
 }
 
+/// A table's `extensions`: file name endings, with or without their dot.
+fn endings(t: &Table) -> mlua::Result<Vec<String>> {
+    let mut endings = Vec::new();
+    for ending in t.get::<Option<Table>>("extensions")?.iter().flat_map(|list| list.sequence_values::<String>()) {
+        let ending = ending?.trim().trim_start_matches('.').to_string();
+        if !ending.is_empty() {
+            endings.push(ending);
+        }
+    }
+    Ok(endings)
+}
+
+/// What's directly in `dir`, in name order; only files with one of the
+/// `endings`, if there are any. What goes away meanwhile is left out.
+fn list_dir(dir: &Path, endings: &[String]) -> Result<Vec<Json>, String> {
+    let mut listed = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !endings.is_empty() && !path.extension().is_some_and(|e| endings.iter().any(|x| e.eq_ignore_ascii_case(x))) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !endings.is_empty() && !meta.is_file() {
+            continue;
+        }
+        if listed.len() == MAX_LISTED {
+            return Err(format!("there's more than {MAX_LISTED} files in it"));
+        }
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let size = if meta.is_dir() { 0 } else { meta.len() };
+        listed.push((name.to_lowercase(), json!({ "name": name, "path": path.to_string_lossy(), "is_dir": meta.is_dir(), "size": size, "modified": modified })));
+    }
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(listed.into_iter().map(|(_, entry)| entry).collect())
+}
+
 fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
     revlc.set("pick_folder", lua.create_function(move |lua, (title, callback): (Option<String>, Function)| {
@@ -471,17 +530,7 @@ fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()>
             Value::String(s) => (s.to_string_lossy(), Vec::new()),
             Value::Table(t) => {
                 let title = t.get::<Option<String>>("title")?.unwrap_or_default();
-                let mut exts = Vec::new();
-                if let Some(list) = t.get::<Option<Table>>("extensions")? {
-                    for ext in list.sequence_values::<String>() {
-                        let e = ext?;
-                        let clean = e.trim().trim_start_matches('.').to_string();
-                        if !clean.is_empty() {
-                            exts.push(clean);
-                        }
-                    }
-                }
-                (title, exts)
+                (title, endings(&t)?)
             }
             _ => return Err(err("revlc.pick_file: expected a title or options table")),
         };
@@ -501,45 +550,30 @@ fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()>
         Ok(())
     })?)?;
 
+    let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
+    revlc.set("list_dir", lua.create_function(move |lua, (what, callback): (Value, Function)| {
+        let (path, endings) = match what {
+            Value::Table(t) => (t.get::<String>("path")?, endings(&t)?),
+            Value::String(s) => (s.to_string_lossy(), Vec::new()),
+            _ => return Err(err("revlc.list_dir: a folder was expected")),
+        };
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        // A thread of its own: a folder on a drive that doesn't answer, or
+        // that macOS asks the user about, can take as long as it likes.
+        std::thread::spawn(move || {
+            answer(match list_dir(Path::new(&path), &endings) {
+                Ok(entries) => Answer::Json(entries.into()),
+                Err(why) => Answer::Failed(why.as_str().into()),
+            });
+        });
+        Ok(())
+    })?)?;
+
     let h = cx.host.clone();
     revlc.set("open_path", lua.create_function(move |lua, path: String| outcome(lua, h.open_path(&path)))?)?;
 
     let h = cx.host.clone();
-    revlc.set("add_library_folder", lua.create_function(move |lua, path: String| outcome(lua, h.add_library_folder(&path)))?)?;
-
-    revlc.set("list_dir", lua.create_function(move |lua, path: String| {
-        let dir = std::path::Path::new(&path);
-        let read = match std::fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(e) => return Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
-        };
-        let mut entries: Vec<(String, String, bool, u64, u64)> = Vec::new();
-        for entry in read.flatten() {
-            let entry_path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let meta = entry.metadata().ok();
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-            let size = meta.as_ref().map_or(0, |m| if is_dir { 0 } else { m.len() });
-            let modified = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            entries.push((name, entry_path.to_string_lossy().into_owned(), is_dir, size, modified));
-        }
-        entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
-        let out = lua.create_table_with_capacity(entries.len(), 0)?;
-        for (i, (name, full_path, is_dir, size, modified)) in entries.into_iter().enumerate() {
-            let row = lua.create_table_with_capacity(0, 5)?;
-            row.set("name", name)?;
-            row.set("path", full_path)?;
-            row.set("is_dir", is_dir)?;
-            row.set("size", size as f64)?;
-            row.set("modified", modified as f64)?;
-            out.raw_set(i + 1, row)?;
-        }
-        Ok((Value::Table(out), Value::Nil))
-    })?)
+    revlc.set("add_library_folder", lua.create_function(move |lua, path: String| outcome(lua, h.add_library_folder(&path)))?)
 }
 
 fn torrent_id_arg(lua: &Lua, val: Value) -> mlua::Result<String> {

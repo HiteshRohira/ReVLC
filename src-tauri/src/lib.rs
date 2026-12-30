@@ -19,8 +19,10 @@ mod convert;
 mod disc;
 mod effects;
 mod engine;
+mod engine_error;
 mod extension_host;
 mod extensions;
+mod failure;
 mod history;
 mod kept;
 mod keyframes;
@@ -112,7 +114,7 @@ use playlist_file::file_uri;
 use playlists::{Playlists, Saved};
 use radio::{Favorites, Station};
 use roster::Roster;
-use settings::{Resume, Settings};
+use settings::Settings;
 use vlc::VlcEngine;
 
 /// UI event sink abstracted from Tauri's `AppHandle` so a [`Session`] can be
@@ -127,6 +129,9 @@ trait UiEvents: Send + Sync {
     fn set_window_memory_low(&self, _label: &str, _low: bool) {}
     /// Another visualisation was chosen, for the menu bar's check mark.
     fn visualisation_changed(&self, _chosen: visualisation::Visualisation) {}
+    /// A window started or stopped playing, or its queue filled or emptied,
+    /// for what the menu bar greys out.
+    fn menu_changed(&self) {}
 }
 
 impl UiEvents for AppHandle {
@@ -150,6 +155,18 @@ impl UiEvents for AppHandle {
     #[cfg(target_os = "macos")]
     fn visualisation_changed(&self, chosen: visualisation::Visualisation) {
         visualisation::menu_bar::sync(self, chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn menu_changed(&self) {
+        let app = self.clone();
+        // Queued rather than waited for: the caller can hold locks.
+        let _ = self.run_on_main_thread(move || {
+            let Some(shared) = shared_of(&app) else { return };
+            // Commands go to this window's player, whichever changed.
+            let has = shared.target_session().map(|s| s.menu_has()).unwrap_or_default();
+            menu::sync(&app, has);
+        });
     }
 }
 
@@ -202,6 +219,8 @@ struct Shared {
     radio: Mutex<Favorites>,
     /// The last library scan, reused for a little while.
     library_scan: Mutex<Option<LibraryScan>>,
+    /// Folders just taken out of the library, which can still be put back.
+    removed_folders: Mutex<Vec<RemovedFolder>>,
     /// Wakes the thread that writes the history (see [`Shared::save_history`]).
     history_saves: mpsc::Sender<()>,
     /// Held while writing the history, so writes land in order.
@@ -287,8 +306,8 @@ struct Session {
     engine: Arc<dyn Engine>,
     /// What an extension had follow the last in the queue.
     lined_up: Mutex<Option<String>>,
-    /// An extension's link that didn't play, while the player stays on it
-    /// for another to be picked.
+    /// What didn't play, while the player stays on it: to say why, or for
+    /// another of an extension's links to be picked.
     failed_link: Mutex<Option<FailedLink>>,
     saved_place: Mutex<Option<(String, i64)>>,
     /// Bumped when another link is picked and when anything else is played or
@@ -306,6 +325,8 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
+    /// The queue as it was before it was cleared, to put back.
+    cleared: Mutex<Option<Playlist>>,
     /// Monotonic revision bumped under `playlist` on every full or delta emit.
     playlist_rev: AtomicU64,
     /// Playback is being stopped, which can take libVLC seconds with a
@@ -324,8 +345,15 @@ struct Session {
     /// playing, or paused) so window focus/resize handlers never lock mutexes
     /// or call into libVLC on the OS UI thread.
     active_playback: AtomicBool,
+    /// What the menu bar was last told: whether something is playing or
+    /// paused, and whether anything is queued.
+    menu_playing: AtomicBool,
+    menu_queued: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
+    /// Where it was sent as it started playing, and until when it may still
+    /// be on its way there.
+    going_back: Mutex<Option<(i64, Instant)>>,
     /// The address last looked for in the podcast feeds, and its title there.
     episode: Mutex<Option<(String, Option<String>)>>,
     /// Serializes `scrub_prepare` and `scrub_cancel` so two concurrent calls can
@@ -388,10 +416,16 @@ struct Session {
 /// See [`Session::failed_link`].
 struct FailedLink {
     uri: String,
-    /// Where it was, or was to start (ms), for the link that takes its place.
+    /// Where it was, or was to start (ms), for what takes its place.
     at: Option<i64>,
-    /// Empty until it's known, or when it isn't its server's fault.
-    why: String,
+    /// Nothing until it's known, or when it isn't a link's server's fault.
+    why: Option<String>,
+    /// An extension's link, which may have others to the same thing.
+    link: bool,
+    /// Some of it played.
+    played: bool,
+    /// The file isn't where it was.
+    missing: bool,
 }
 
 impl std::ops::Deref for Session {
@@ -410,6 +444,19 @@ struct LibraryScan {
     /// mean going through the others again.
     files: library::FolderFiles,
 }
+
+struct RemovedFolder {
+    folder: String,
+    /// Its place in the list.
+    at: usize,
+    /// What was in it, if that was known.
+    files: Option<Vec<(PathBuf, u64)>>,
+    when: Instant,
+}
+
+/// How long what's known of a removed folder's files is kept. The UI offers
+/// to put it back for a few seconds, longer while the pointer is on that.
+const REMOVED_FOLDER_KEPT: Duration = Duration::from_secs(60);
 
 /// How long a library scan is reused. Refreshes come every couple of
 /// seconds while thumbnails are made; new files show up after this.
@@ -534,13 +581,13 @@ fn from_the_start(option: &str) -> bool {
     [":stop-time=", ":run-time=", ":input-repeat="].iter().any(|o| option.starts_with(o))
 }
 
+/// Where to go once it plays, optionally with a "Resuming from…" message,
+/// unless it was opened there.
 #[derive(Clone, Copy)]
-enum PendingSeek {
-    /// Jump there, optionally with a "Resuming from…" message, unless it was
-    /// opened there.
-    Seek { ms: i64, announce: bool, opened_there: bool },
-    /// Offer to resume (the "Ask" setting).
-    Ask(i64),
+struct PendingSeek {
+    ms: i64,
+    announce: bool,
+    opened_there: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -755,6 +802,8 @@ struct PlayerState {
     /// What's open is an extension's link that didn't play: why, or nothing
     /// while that isn't known. Another can be picked.
     link_failed: Option<String>,
+    /// Anything else that didn't play, with nothing to go on to.
+    failure: Option<failure::View>,
     /// Another link is being checked, to take over.
     link_trying: bool,
 }
@@ -763,21 +812,15 @@ struct PlayerState {
 struct Notice {
     kind: &'static str,
     text: String,
+    /// What was "skipped", which `text` says why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
-/// An offer to continue `uri` from `ms` (the "Ask" setting).
-#[derive(Clone, Serialize)]
-struct ResumeOffer {
-    uri: String,
-    ms: i64,
-}
-
-/// Notices and a resume offer from before the UI was listening (a
-/// damaged history, or a file opened on a cold launch).
+/// Notices from before the UI was listening (a damaged history, say).
 #[derive(Clone, Default, Serialize)]
 struct Early {
     notices: Vec<Notice>,
-    resume: Option<ResumeOffer>,
 }
 
 /// Which of the items added to the queue plays now.
@@ -925,7 +968,7 @@ impl Session {
                 return;
             }
             *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PendingSeek::Seek { ms: self.engine.time(), announce: false, opened_there: false });
+                Some(PendingSeek { ms: self.engine.time(), announce: false, opened_there: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
             advanced::opened(&self.label);
@@ -1091,7 +1134,7 @@ impl Session {
         }
         // libVLC goes there itself before it plays anything, rather than
         // starting from 0 and seeking once that has loaded.
-        if let Some(PendingSeek::Seek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(PendingSeek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
             *opened_there = is_one_file(&item.uri) && !item.options.iter().chain(&user_options).any(|o| from_the_start(o));
             if *opened_there {
                 // Paused from the start, libVLC says it's at 0 until it's sought.
@@ -1156,6 +1199,7 @@ impl Session {
 
     /// Tells the quality measurements about a seek the user asked for.
     fn seeking(&self, target: i64, kind: &'static str) {
+        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.quality().seek_requested(&*self.engine, self.engine.time(), target, kind);
     }
 
@@ -1186,6 +1230,14 @@ impl Session {
         self.current_item().filter(Item::in_history).map(|it| it.uri)
     }
 
+    /// The names of the formats of what's open.
+    fn formats(&self) -> Vec<String> {
+        let tracks = self.engine.media_info().map(|i| i.tracks).unwrap_or_default();
+        let mut names: Vec<String> = tracks.into_iter().filter(|t| t.kind == "video" || t.kind == "audio").filter_map(|t| t.codec_name).collect();
+        names.dedup();
+        names
+    }
+
     /// The current item's title, for messages.
     fn current_title(&self) -> String {
         self.current_item().map_or_else(|| "this media".into(), |it| it.title)
@@ -1195,6 +1247,10 @@ impl Session {
     fn save_progress(&self, thumbnail: bool) {
         self.kept_save();
         let Some(uri) = self.current_in_history() else { return };
+        // Left before it got back to where it was: that's still its place.
+        if self.pending_seek().is_some() || self.still_going_back() {
+            return;
+        }
         let started = match self.engine.state() {
             State::Playing | State::Paused => true,
             // Still loading, or buffering after a seek: only once it has a position.
@@ -1213,6 +1269,17 @@ impl Session {
             return;
         }
         self.save_place();
+    }
+
+    /// Whether libVLC hasn't got to the resume point it was sent to yet. A
+    /// slow server can take a while, and one that can't go there never does.
+    fn still_going_back(&self) -> bool {
+        let mut back = self.going_back.lock().unwrap_or_else(|e| e.into_inner());
+        let still = back.is_some_and(|(ms, until)| self.engine.time() + 3_000 < ms && Instant::now() < until);
+        if !still {
+            *back = None;
+        }
+        still
     }
 
     /// The address and time last written to the history.
@@ -1310,7 +1377,8 @@ impl Session {
             let sleep = self.sleep();
             (sleep.at, sleep.after_item)
         };
-        let link_failed = self.failed_link().as_ref().map(|f| f.why.clone());
+        let link_failed = self.failed_link().as_ref().filter(|f| f.link).map(|f| f.why.clone().unwrap_or_default());
+        let failure = self.failure();
         let link_trying = self.link_trying.load(Ordering::Acquire) != 0;
         // Asking libVLC now would wait for it to close what was open.
         let held = e.hold();
@@ -1318,7 +1386,7 @@ impl Session {
             && let Some(last) = self.last_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
         {
             let volume = self.chosen_volume.load(Ordering::Relaxed);
-            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, link_failed, link_trying, ..last };
+            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, link_failed, failure, link_trying, ..last };
         }
         PlayerState {
             state: if self.stopping.load(Ordering::Acquire) { State::Stopped } else { e.state() },
@@ -1340,8 +1408,71 @@ impl Session {
             sleep_at,
             sleep_after_item,
             link_failed,
+            failure,
             link_trying,
         }
+    }
+
+    /// What the player shows of a failure that isn't an extension's link's.
+    fn failure(&self) -> Option<failure::View> {
+        let mut view = {
+            let failed = self.failed_link();
+            let f = failed.as_ref().filter(|f| !f.link)?;
+            failure::View {
+                uri: f.uri.clone(),
+                title: String::new(),
+                kind: failure::kind(&f.uri),
+                why: f.why.clone(),
+                played: f.played,
+                missing: f.missing,
+                in_history: false,
+            }
+        };
+        view.title = self.current_title();
+        view.in_history = self.history().entries().iter().any(|e| e.uri == view.uri);
+        Some(view)
+    }
+
+    /// Finds out why `case` didn't play, then says so: in the player if it
+    /// `stays` on it, else in passing, as the queue has gone on.
+    fn explain(self: &Arc<Self>, case: failure::Case, stays: bool) {
+        let core = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let reason = failure::reason(&case).await;
+            messages::own(messages::Level::Error, &format!("{}: {}", case.item.title, reason.text));
+            if !stays {
+                return core.send_notice(Notice { kind: "skipped", text: reason.text, title: Some(case.item.title) });
+            }
+            if let Some(failed) = core.failed_link().as_mut().filter(|f| !f.link && f.uri == case.item.uri) {
+                (failed.why, failed.missing) = (Some(reason.text), reason.missing);
+            }
+            core.emit_state();
+        });
+    }
+
+    /// Plays the file at `path` in place of `from`, which didn't play as it
+    /// isn't where it was: it has its place in the queue and the history,
+    /// its bookmarks and its settings.
+    fn locate(&self, from: &str, path: String) -> Res {
+        let _transition = self.transition();
+        let Some(at) = self.failed_link().as_ref().filter(|f| f.uri == from).map(|f| f.at) else { return Ok(()) };
+        let replaced = self.change_playlist(|p| {
+            // The queue may have been changed meanwhile.
+            let is_it = |i: &usize| p.items.get(*i).is_some_and(|item| item.uri == from);
+            let index = p.current.filter(is_it).or_else(|| p.items.iter().position(|item| item.uri == from))?;
+            let item = Item { user_options: p.items[index].user_options.clone(), ..Item::new(path.clone()) };
+            p.replace(index, vec![item]);
+            Some(index)
+        });
+        let Some(index) = replaced else { return Ok(()) };
+        self.history().moved(from, &path);
+        self.save_history();
+        let moved = self.bookmarks().moved(from, &path).and_then(|()| self.kept_store.moved(from, &path));
+        if let Err(e) = moved {
+            self.notice("error", e);
+        }
+        self.emit_playlist();
+        self.play_index_from(index, None, at)
     }
 
     fn failed_link(&self) -> MutexGuard<'_, Option<FailedLink>> {
@@ -1398,7 +1529,23 @@ impl Session {
         let state = self.state();
         *self.last_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
         now_playing::changed(self, &state);
+        // This runs many times a second; the menu bar only hears of a change.
+        let playing = matches!(state.state, State::Opening | State::Buffering | State::Playing | State::Paused);
+        if self.menu_playing.swap(playing, Ordering::AcqRel) != playing {
+            self.ui.menu_changed();
+        }
         self.emit("player://state", state);
+    }
+
+    fn menu_queue(&self, queued: bool) {
+        if self.menu_queued.swap(queued, Ordering::AcqRel) != queued {
+            self.ui.menu_changed();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn menu_has(&self) -> menu::Has {
+        menu::Has { playing: self.menu_playing.load(Ordering::Acquire), queued: self.menu_queued.load(Ordering::Acquire) }
     }
 
     fn emit_tracks(&self) {
@@ -1437,6 +1584,7 @@ impl Session {
             let rev = self.playlist_rev.fetch_add(1, Ordering::AcqRel) + 1;
             (rev, playlist.clone())
         };
+        self.menu_queue(!playlist.items.is_empty());
         self.emit("player://playlist", PlaylistSnapshot { rev, playlist });
         // Whether there's a next item, which no event tells while it's paused.
         if self.engine.state() == State::Paused {
@@ -1445,6 +1593,8 @@ impl Session {
     }
 
     fn emit_playlist_delta(&self, delta: PlaylistDelta) {
+        let queued = !self.playlist().items.is_empty();
+        self.menu_queue(queued);
         self.emit("player://playlist-delta", delta);
         if self.engine.state() == State::Paused {
             now_playing::changed(self, &self.state());
@@ -1452,24 +1602,19 @@ impl Session {
     }
 
     fn notice(&self, kind: &'static str, text: impl Into<String>) {
-        let notice = Notice { kind, text: text.into() };
+        let notice = Notice { kind, text: text.into(), title: None };
         match kind {
             "error" => messages::own(messages::Level::Error, &notice.text),
             "info" => messages::own(messages::Level::Info, &notice.text),
             _ => {}
         }
+        self.send_notice(notice);
+    }
+
+    fn send_notice(&self, notice: Notice) {
         match self.early().as_mut() {
             Some(early) => early.notices.push(notice),
             None => self.emit("player://notice", notice),
-        }
-    }
-
-    fn offer_resume(&self, ms: i64) {
-        let Some(uri) = self.current_uri() else { return };
-        let offer = ResumeOffer { uri, ms };
-        match self.early().as_mut() {
-            Some(early) => early.resume = Some(offer),
-            None => self.emit("player://resume-prompt", offer),
         }
     }
 
@@ -1514,8 +1659,9 @@ impl Session {
         // Tried again: from where it was.
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
+        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-            from.filter(|ms| *ms > 0).map(|ms| PendingSeek::Seek { ms, announce: false, opened_there: false });
+            from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.picture_gone();
         let user_options = self.kept_open(&item);
@@ -1559,10 +1705,7 @@ impl Session {
             self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
         }
-        let resume_ms = match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
-            _ => None,
-        };
+        let resume_ms = self.pending_seek().map(|seek| seek.ms);
         let open = {
             let settings = self.settings();
             quality::Open {
@@ -1586,12 +1729,13 @@ impl Session {
         if !played {
             point = self.links.place(uri).and_then(|place| place.resume_point());
         }
-        let pending = match (self.settings().resume, point) {
-            (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true, opened_there: false }),
-            (Resume::Ask, Some(ms)) => Some(PendingSeek::Ask(ms)),
-            _ => None,
-        };
-        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = pending;
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
+            point.map(|ms| PendingSeek { ms, announce: true, opened_there: false });
+    }
+
+    /// Where what's open is to go once it plays, until it does.
+    fn pending_seek(&self) -> Option<PendingSeek> {
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Stops playback, remembering where we were.
@@ -1621,6 +1765,34 @@ impl Session {
         self.thumbs.wake.notify_all();
         self.emit_state();
         self.ui.set_window_memory_low(&self.label, true);
+    }
+
+    /// Takes everything but what's open out of the queue, and returns how
+    /// much that was.
+    fn clear_queue(&self) -> usize {
+        let _transition = self.transition();
+        let open = self.has_open() || self.failed_link().is_some();
+        let (was, removed) = self.change_playlist(|p| {
+            if !open {
+                p.current = None;
+            }
+            let was = p.clear_others();
+            let removed = was.items.len() - p.items.len();
+            (was, removed)
+        });
+        if removed > 0 {
+            *self.cleared.lock().unwrap_or_else(|e| e.into_inner()) = Some(was);
+        }
+        self.emit_playlist();
+        removed
+    }
+
+    /// Puts back what [`Session::clear_queue`] took out.
+    fn restore_queue(&self) {
+        let _transition = self.transition();
+        let Some(was) = self.cleared.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        self.change_playlist(|p| p.restore(was));
+        self.emit_playlist();
     }
 
     /// Adds paths or URLs to the playlist, optionally starting the first
@@ -1694,7 +1866,7 @@ impl Session {
         let opened_now = !items.is_empty() && play != Play::No;
         if !items.is_empty() {
             let count = items.len();
-            let first = self.change_playlist(|p| p.add(items));
+            let first = self.change_playlist(|p| if play == Play::No { p.enqueue(items) } else { p.open(items) });
             self.emit_playlist();
             if play != Play::No {
                 let any = play == Play::Any && self.playlist().shuffle;
@@ -1878,10 +2050,7 @@ impl Session {
         if self.engine.length() > 0 && time > 0 {
             return Some(time);
         }
-        match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
-            _ => None,
-        }
+        self.pending_seek().map(|seek| seek.ms)
     }
 
     /// Plays `item`, another link to what the extension's link `from` plays (or
@@ -2132,7 +2301,7 @@ impl Shared {
                     let sp_walk = perf::Span::start("library_scan_folders");
                     // With other folders than last time, only the new ones are
                     // gone through, and the listing is as old as its oldest part.
-                    let last = cache.take().filter(|c| c.folders != folders && c.folders.iter().any(|f| folders.contains(f)));
+                    let last = cache.take().filter(|c| c.folders != folders && c.files.keys().any(|f| folders.contains(f)));
                     let (last_at, images, mut files) = last.map(|c| (Some(c.at), c.images, c.files)).unwrap_or_default();
                     let found = library::scan_folders(&folders, &mut files);
                     sp_walk.end_with(serde_json::json!({ "videos": found.videos.len(), "music": found.music.len(), "folders": folders.len() }));
@@ -2198,8 +2367,9 @@ impl Shared {
         if !retry_meta.is_empty() {
             self.meta_scanner.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !retry_meta.contains(key));
         }
-        // Only when every folder is there: files on an unplugged drive keep their thumbnails.
-        if scanned && folders.iter().all(|f| Path::new(f).is_dir()) {
+        // Only when every folder is there: files on an unplugged drive keep
+        // their thumbnails, and so do those of a folder that may be put back.
+        if scanned && !self.keeps_removed_folder() && folders.iter().all(|f| Path::new(f).is_dir()) {
             self.prune_library_cache(&items, &music, &jobs);
         }
         let n_meta_jobs = meta_jobs.len();
@@ -2370,6 +2540,54 @@ impl Shared {
         }
         self.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !forget_thumbs.contains(key));
         self.meta_scanner.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|uri| !forget_meta.contains(uri));
+    }
+
+    fn removed_folders(&self) -> MutexGuard<'_, Vec<RemovedFolder>> {
+        self.removed_folders.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a folder was removed so lately that it can still be put back.
+    fn keeps_removed_folder(&self) -> bool {
+        let mut removed = self.removed_folders();
+        removed.retain(|r| r.when.elapsed() < REMOVED_FOLDER_KEPT);
+        !removed.is_empty()
+    }
+
+    /// Takes a folder out of the library, keeping what's known of its files
+    /// for a while in case it's put back.
+    fn remove_folder(&self, folder: &str) -> Res {
+        let folder = library::normalize(folder);
+        let Some(at) = self.library().folders.iter().position(|f| *f == folder) else { return Ok(()) };
+        // Before it goes: a listing after that would clear all that away.
+        {
+            let mut removed = self.removed_folders();
+            removed.retain(|r| r.folder != folder);
+            removed.push(RemovedFolder { folder: folder.clone(), at, files: None, when: Instant::now() });
+        }
+        if let Err(e) = self.library().remove(&folder) {
+            self.removed_folders().retain(|r| r.folder != folder);
+            return Err(e);
+        }
+        let files = self.library_scan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.files.get(&folder)).cloned();
+        if let Some(r) = self.removed_folders().iter_mut().find(|r| r.folder == folder) {
+            r.files = files;
+        }
+        Ok(())
+    }
+
+    /// Puts a folder back in the library, without going through it again if
+    /// it was removed just now.
+    fn restore_folder(&self, folder: &str) -> Res {
+        let folder = library::normalize(folder);
+        let removed = {
+            let mut removed = self.removed_folders();
+            removed.iter().position(|r| r.folder == folder).map(|i| removed.remove(i))
+        };
+        let (at, files) = removed.map_or((usize::MAX, None), |r| (r.at, r.files));
+        if let (Some(files), Some(scan)) = (files, self.library_scan.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
+            scan.files.entry(folder.clone()).or_insert(files);
+        }
+        self.library().restore(&folder, at)
     }
 
     /// Forgets the last library scan, so the next list sees new files.
@@ -2901,6 +3119,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             SubitemExpansion::None if (current(EventKind::EndReached) || current(EventKind::Error)) && over != Some(generation) => {
                 over = Some(generation);
                 advanced::closed(&core.label);
+                let mut trouble = None;
                 let did_play = match streams.filter(|s| s.0 == generation) {
                     Some((_, false)) => false,
                     // Over before a time update, as short as it is.
@@ -2918,18 +3137,21 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     }
                 } else {
                     // An error part-way keeps its place in the history, to resume from.
-                    let text = format!("Could not play {}", core.current_title());
+                    let at = if did_play { reached.filter(|r| r.0 == generation).map(|r| r.1) } else { core.place() };
                     // Its extension may have other links to the same thing, so the
                     // player stays for one to be picked, and says so itself.
                     let link = core.current_uri().filter(|uri| !core.play_and_exit && extension_host::minds(&core, uri));
                     match link {
                         Some(uri) => {
-                            messages::own(messages::Level::Error, &text);
-                            let at = if did_play { reached.filter(|r| r.0 == generation).map(|r| r.1) } else { core.place() };
-                            *core.failed_link() = Some(FailedLink { uri, at, why: String::new() });
+                            messages::own(messages::Level::Error, &format!("Could not play {}", core.current_title()));
+                            *core.failed_link() = Some(FailedLink { uri, at, why: None, link: true, played: did_play, missing: false });
                             extension_host::link_failed(&core);
                         }
-                        None => core.notice("error", text),
+                        None => {
+                            let streams = streams.filter(|s| s.0 == generation).map(|s| s.1);
+                            let formats = if streams == Some(false) { core.formats() } else { Vec::new() };
+                            trouble = core.current_item().map(|item| (at, failure::Case { item, played: did_play, streams, formats }));
+                        }
                     }
                     // One that never played at all doesn't belong there.
                     if !did_play && let Some(uri) = core.current_in_history() {
@@ -2956,6 +3178,16 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 }
                 if sleep_now || stop_after_each || next.is_none() {
                     core.kept_end();
+                }
+                if let Some((at, case)) = trouble {
+                    // With nothing to go on to, the player stays on it to say why.
+                    let stays = sleep_now || stop_after_each || next.is_none();
+                    if stays {
+                        let (uri, played) = (case.item.uri.clone(), case.played);
+                        *core.failed_link() = Some(FailedLink { uri, at, why: None, link: false, played, missing: false });
+                        core.emit_state();
+                    }
+                    core.explain(case, stays);
                 }
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
@@ -2997,17 +3229,17 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // The resume point belongs to what's open now: only its own start
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
-            match core.resume.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some(PendingSeek::Seek { ms, announce, opened_there }) => {
-                    if !opened_there {
-                        core.engine.set_time(ms);
-                    }
-                    if announce {
-                        core.notice("osd", format!("Resuming from {}", format_time(ms)));
-                    }
+            let pending = core.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(PendingSeek { ms, announce, opened_there }) = pending {
+                if !opened_there {
+                    *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = Some((ms, Instant::now() + Duration::from_secs(10)));
+                    core.engine.set_time(ms);
+                    // It's at the start until that's done: not a place to save.
+                    last_progress = Instant::now();
                 }
-                Some(PendingSeek::Ask(ms)) => core.offer_resume(ms),
-                None => {}
+                if announce {
+                    core.notice("osd", format!("Resuming from {}", format_time(ms)));
+                }
             }
         }
         drop(transition);
@@ -3841,6 +4073,12 @@ async fn stop(player: Player) -> Res {
     off_main(player, Session::stop).await
 }
 
+/// Plays `path`, where the file that didn't play has gone.
+#[tauri::command]
+async fn locate_file(player: Player, uri: String, path: String) -> Res {
+    off_main(player, move |core| core.locate(&uri, playlist_file::native_path(path))).await?
+}
+
 /// Runs `work` on a background thread: Tauri runs synchronous commands on
 /// the main thread, where disk access would freeze the window.
 async fn off_main<T: Send + 'static>(player: Player, work: impl FnOnce(&Session) -> T + Send + 'static) -> Result<T, String> {
@@ -3982,16 +4220,6 @@ async fn settings_set(player: Player, settings: Settings) -> Res {
     off_shared(player, move |core| core.set_settings(settings)).await?
 }
 
-/// Seeks to a resume point the user accepted.
-#[tauri::command]
-fn resume_at(player: Player, ms: i64) -> Res {
-    player.core()?.once_open_here(move |core| {
-        core.seeking(ms, "resume");
-        core.engine.set_time(ms);
-    });
-    Ok(())
-}
-
 /// Async: on Windows, creating a window from a synchronous command (which
 /// runs on the main thread) deadlocks WebView2.
 #[tauri::command]
@@ -4084,23 +4312,7 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
             tauri::async_runtime::spawn(async move { updater::check(&app, true).await });
         }
         "github" => open_externally("https://github.com/HiteshRohira/ReVLC"),
-        // macOS has its own About panel in the app menu; these are for the
-        // menus the UI draws elsewhere.
-        "about" => {
-            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-            let text = format!(
-                "ReVLC {}\n\nA media player built on libVLC.\nThe licences of ReVLC and the software it includes are under Help → Third-Party Licences.",
-                app.package_info().version
-            );
-            let mut dialog = app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info);
-            // Owned by the window in front, so it stays above it instead of
-            // getting lost behind it.
-            let windows = app.webview_windows();
-            if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN)) {
-                dialog = dialog.parent(window);
-            }
-            dialog.show(|_| {});
-        }
+        // For the About box and Help menu the UI draws where there is no menu bar.
         "licenses" => {
             if let Ok(dir) = app.path().resource_dir() {
                 // The Linux package keeps "../licenses/" under "_up_".
@@ -4193,6 +4405,11 @@ fn app_menu_item(app: AppHandle, id: String) {
 }
 
 fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    show_in_player(app, "ui://open-settings")
+}
+
+/// Brings the player window that last had the focus to the front, and sends it `event`.
+fn show_in_player(app: &AppHandle, event: &str) -> tauri::Result<()> {
     let label = target_label(app).unwrap_or_else(|| roster::MAIN.to_string());
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
@@ -4201,7 +4418,7 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
-    app.emit_to(label.as_str(), "ui://open-settings", ())
+    app.emit_to(label.as_str(), event, ())
 }
 
 /// Turns off what WebView2 does as a browser: its shortcuts (F5 and Ctrl+R
@@ -4297,10 +4514,31 @@ async fn library_add(player: Player, path: String) -> Result<LibraryList, String
 #[tauri::command]
 async fn library_remove(player: Player, path: String) -> Result<LibraryList, String> {
     off_shared(player, move |core| {
-        core.library().remove(&path)?;
+        core.remove_folder(&path)?;
         Ok(core.library_list())
     })
     .await?
+}
+
+/// Undoes [`library_remove`].
+#[tauri::command]
+async fn library_restore(player: Player, path: String) -> Result<LibraryList, String> {
+    off_shared(player, move |core| {
+        core.restore_folder(&path)?;
+        Ok(core.library_list())
+    })
+    .await?
+}
+
+/// Shows a file in Finder or Explorer.
+#[tauri::command]
+async fn show_in_folder(path: String) -> Res {
+    let path = Path::new(&path);
+    if !path.exists() {
+        return Err(format!("{} isn't there any more", path.display()));
+    }
+    convert::files::reveal(path);
+    Ok(())
 }
 
 #[tauri::command]
@@ -4350,6 +4588,7 @@ async fn previous(player: Player) -> Res {
 fn previous_now(core: &Session) -> Res {
     // Like most players: restart the current item unless we're near its start.
     if core.engine.time() > 3000 {
+        *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         core.engine.set_time(0);
         return Ok(());
     }
@@ -4776,11 +5015,19 @@ fn playlist_move(player: Player, from: usize, to: usize) -> Res {
     Ok(())
 }
 
+/// Empties the queue but for what's playing, and returns how many went.
 #[tauri::command]
-async fn playlist_clear(player: Player) -> Res {
-    off_main(player, playlist_clear_now).await
+async fn playlist_clear(player: Player) -> Result<usize, String> {
+    off_main(player, Session::clear_queue).await
 }
 
+/// Undoes [`playlist_clear`].
+#[tauri::command]
+async fn playlist_restore(player: Player) -> Res {
+    off_main(player, Session::restore_queue).await
+}
+
+/// Stops, and empties the queue: what `vlc.playlist.clear` does.
 fn playlist_clear_now(core: &Session) {
     let _transition = core.transition();
     core.stop_locked(true);
@@ -5050,18 +5297,28 @@ struct Places {
     servers: Vec<Server>,
     /// Servers found on the local network so far.
     found: Vec<Found>,
+    /// Why nothing is being looked for, if that couldn't start.
+    problem: Option<&'static str>,
 }
 
 /// Lists network places, and starts looking for servers on the local
 /// network if that isn't running. The UI asks again every few seconds
-/// while it shows them.
+/// while it shows them. `again`: starts over.
 #[tauri::command]
-async fn network_places(player: Player) -> Result<Places, String> {
-    off_main(player, |core| {
+async fn network_places(player: Player, again: Option<bool>) -> Result<Places, String> {
+    off_main(player, move |core| {
         // Discovery is shared by every window: it runs while any shows the network view.
         core.network_users.lock().unwrap_or_else(|e| e.into_inner()).insert(core.label.clone());
-        core.shared.engine.discovery_start();
-        Places { mounted: network::mounted(), servers: core.servers().list.clone(), found: core.shared.engine.discovered() }
+        if again == Some(true) {
+            core.shared.engine.discovery_stop();
+        }
+        let looking = core.shared.engine.discovery_start();
+        let problem = if stream::lan_address().is_none() {
+            Some("This computer isn't connected to a network.")
+        } else {
+            (!looking).then_some("ReVLC couldn't start looking for servers and shared folders.")
+        };
+        Places { mounted: network::mounted(), servers: core.servers().list.clone(), found: core.shared.engine.discovered(), problem }
     })
     .await
 }
@@ -5233,6 +5490,7 @@ impl Session {
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
+            cleared: Mutex::default(),
             playlist_rev: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -5240,7 +5498,10 @@ impl Session {
             closing: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
             active_playback: AtomicBool::new(false),
+            menu_playing: AtomicBool::new(false),
+            menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
+            going_back: Mutex::default(),
             episode: Mutex::default(),
             scrub_lock: Mutex::default(),
             scrub_cache: Arc::new(preview::cache::ScrubCache::default()),
@@ -5537,6 +5798,10 @@ fn forget_player(shared: &Shared, label: &str) -> (Option<Arc<Session>>, bool) {
     };
     if let Some(session) = &session {
         session.begin_close(if last { "quit" } else { "closed" });
+    }
+    // The menu bar is about another window's player now.
+    if !last {
+        shared.ui.menu_changed();
     }
     (session, last)
 }
@@ -6053,6 +6318,7 @@ fn start_macos_direct_playback(
         servers: Mutex::new(p.servers),
         radio: Mutex::new(p.radio),
         library_scan: Mutex::default(),
+        removed_folders: Mutex::default(),
         history_saves,
         history_write: Mutex::default(),
         settings_change: Mutex::default(),
@@ -6112,7 +6378,7 @@ fn start_macos_direct_playback(
         session.notice("error", format!("Ignored command-line options: {}", p.cli.ignored.join(" ")));
     }
     if !shared.engine.rejected_args().is_empty() {
-        session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        session.notice("error", format!("These start-up options don't work, so ReVLC started without them: {}", shared.engine.rejected_args().join(" ")));
     }
     if let Some(text) = advanced::take_notice() {
         session.notice("error", text);
@@ -6373,6 +6639,7 @@ fn setup(
             servers: Mutex::new(servers),
             radio: Mutex::new(radio),
             library_scan: Mutex::default(),
+            removed_folders: Mutex::default(),
             history_saves,
             history_write: Mutex::default(),
             settings_change: Mutex::default(),
@@ -6450,7 +6717,7 @@ fn setup(
             session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
         }
         if !shared.engine.rejected_args().is_empty() {
-            session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+            session.notice("error", format!("These start-up options don't work, so ReVLC started without them: {}", shared.engine.rejected_args().join(" ")));
         }
         if let Some(text) = advanced::take_notice() {
             session.notice("error", text);
@@ -6630,6 +6897,7 @@ fn setup(
         servers: Mutex::new(servers),
         radio: Mutex::new(radio),
         library_scan: Mutex::default(),
+        removed_folders: Mutex::default(),
         history_saves,
         history_write: Mutex::default(),
         settings_change: Mutex::default(),
@@ -6685,7 +6953,7 @@ fn setup(
         session.notice("error", format!("Ignored command-line options: {}", cli.ignored.join(" ")));
     }
     if !shared.engine.rejected_args().is_empty() {
-        session.notice("error", format!("libVLC didn't accept {}, so ReVLC started without them", shared.engine.rejected_args().join(" ")));
+        session.notice("error", format!("These start-up options don't work, so ReVLC started without them: {}", shared.engine.rejected_args().join(" ")));
     }
     if let Some(text) = advanced::take_notice() {
         session.notice("error", text);
@@ -6925,8 +7193,9 @@ pub fn run() {
                     registry.windows.focus(window.label());
                     let moved = registry.windows.target() != before.as_deref();
                     drop(registry);
-                    // Extensions follow the window menu actions go to.
+                    // Extensions and the menu bar follow the window menu actions go to.
                     if moved {
+                        shared.ui.menu_changed();
                         shared.extensions.input_changed();
                     }
                     #[cfg(windows)]
@@ -6992,11 +7261,13 @@ pub fn run() {
             play_index,
             toggle_pause,
             stop,
+            locate_file,
+            engine_error::engine_details,
+            engine_error::engine_retry,
             history_list,
             history_remove,
             settings_get,
             settings_set,
-            resume_at,
             open_settings,
             set_menu_shortcuts,
             shortcut_recording::shortcut_recording,
@@ -7006,6 +7277,8 @@ pub fn run() {
             library_rescan,
             library_add,
             library_remove,
+            library_restore,
+            show_in_folder,
             seek,
             seek_by,
             next,
@@ -7056,6 +7329,7 @@ pub fn run() {
             stream::stream_play,
             stream::stream_list,
             stream::stream_stop,
+            stream::stream_retry,
             convert::convert_options,
             convert::convert_profile_save,
             convert::convert_profile_delete,
@@ -7069,6 +7343,7 @@ pub fn run() {
             playlist_remove,
             playlist_move,
             playlist_clear,
+            playlist_restore,
             set_repeat,
             set_shuffle,
             playlist_sort,
@@ -7147,6 +7422,7 @@ pub fn run() {
             extension_host::extension_install_url,
             extension_host::extension_install_file,
             extension_host::extension_uninstall,
+            extension_host::open_addons,
         ])
         .build(context)
     {
@@ -7429,6 +7705,7 @@ mod tests {
             servers: Mutex::new(Servers::load(&dir)),
             radio: Mutex::new(Favorites::load(&dir)),
             library_scan: Mutex::default(),
+            removed_folders: Mutex::default(),
             history_saves,
             history_write: Mutex::default(),
             settings_change: Mutex::default(),
@@ -7487,7 +7764,6 @@ mod tests {
     #[test]
     fn a_restart_goes_back_to_what_was_playing() {
         let (shared, _, _, dir) = test_shared("reopen");
-        shared.settings().resume = Resume::Never;
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
         session.add(vec![dir.join("next.mp4").to_string_lossy().into_owned()], false).unwrap();
         session.playlist().items[0].options = vec![":from-a-playlist".into()];
@@ -7514,14 +7790,13 @@ mod tests {
         after.reopen(was).unwrap();
         assert_eq!((after.current_uri(), after.playlist().items.clone()), (Some(film), queue));
         assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused", ":sub-language=,", ":start-time=52.000"], "with its subtitles, where it was");
-        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, opened_there: false, .. })));
+        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek { ms: 52_000, opened_there: false, .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_video_left_part_way_opens_there() {
         let (shared, _, _, dir) = test_shared("open-there");
-        shared.settings().resume = Resume::Always;
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
         let opened_at = |uri: &str, own: &str| {
             session.stop();
@@ -7529,7 +7804,7 @@ mod tests {
             shared.history().update(uri, 65_250, 600_000);
             let item = Item { user_options: Some(own.to_string()).filter(|o| !o.is_empty()).into_iter().collect(), ..Item::new(uri) };
             session.play_instead(vec![item], None).unwrap();
-            let there = matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 65_250, opened_there: true, .. }));
+            let there = matches!(*session.resume.lock().unwrap(), Some(PendingSeek { ms: 65_250, opened_there: true, .. }));
             assert_eq!(there, mock.user_options.lock().unwrap().iter().any(|o| o == ":start-time=65.250"));
             there
         };
@@ -7590,12 +7865,11 @@ mod tests {
     fn a_podcast_episode_keeps_its_place_and_its_own_speed() {
         let (shared, _, _, dir) = test_shared("kept-episode");
         let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
-        shared.settings().resume = Resume::Always;
         let episode = |n: u32| Item { title: format!("Episode {n}"), ..Item::new(format!("https://example.com/show/ep{n}.mp3?from=feed")) };
         session.add_items(vec![episode(1), episode(2)], true).unwrap();
         let rate = || *mock.rate.lock().unwrap();
         let resume = || match *session.resume.lock().unwrap() {
-            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
+            Some(PendingSeek { ms, .. }) => Some(ms),
             _ => None,
         };
         let uri = session.current_uri().unwrap();
@@ -7774,10 +8048,9 @@ mod tests {
         let starts = |play: Play, files: &[String]| -> Vec<usize> {
             (0..8)
                 .map(|_| {
-                    let before = session.playlist().items.len();
                     session.add_with_options(files.to_vec(), play, &[]).unwrap();
-                    let current = session.playlist().current;
-                    current.unwrap() - before
+                    let current = session.current_uri().unwrap();
+                    files.iter().position(|f| *f == current).unwrap()
                 })
                 .collect()
         };
@@ -7830,7 +8103,7 @@ mod tests {
         session.reopen(was).unwrap();
         let playlist = session.playlist().clone();
         assert_eq!((playlist.repeat, playlist.shuffle), (Repeat::One, false));
-        assert!(matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 1_000, opened_there: true, .. })), "and where it was");
+        assert!(matches!(*session.resume.lock().unwrap(), Some(PendingSeek { ms: 1_000, opened_there: true, .. })), "and where it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8133,11 +8406,10 @@ mod tests {
         let pump_core = core.clone();
         let pump = thread::spawn(move || pump_events(pump_core, rx));
 
-        // Seed resume position for track 1 and set Resume::Always. Use platform-native
+        // Seed a resume position for track 1. Use platform-native
         // paths under `dir` so Windows path normalization (`\` vs `/`) matches identically.
         let path_a = dir.join("a.mp4").to_string_lossy().into_owned();
         let path_b = dir.join("b.mp4").to_string_lossy().into_owned();
-        core.settings().resume = Resume::Always;
         core.history().touch(&path_a, "a.mp4");
         core.history().update(&path_a, 42_000, 120_000);
 
@@ -8235,7 +8507,7 @@ mod tests {
         mock.time.store(40, Ordering::Release);
         mock.send_event(EventKind::TimeChanged, 100.0, 40);
         mock.send_event(EventKind::EndReached, 100.0, -1);
-        assert!(wait_until(Duration::from_secs(2), || notices() == 1));
+        assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| !f.played)));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
@@ -8260,11 +8532,17 @@ mod tests {
             mock.opened_uris.lock().unwrap().as_slice() == [bad_1.as_str(), bad_2.as_str()]
         }));
 
-        // Item 1 also errors -> wait until its error notice is emitted, then verify
+        // What was skipped says why, once the next is on.
+        assert!(wait_until(Duration::from_secs(2), || {
+            ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "1.mp4" && p["text"].as_str().is_some_and(|t| t.contains("isn't there")))
+        }));
+        assert!(core.state().failure.is_none());
+
+        // Item 1 also errors -> wait until the player says so, then verify
         // every item in the Repeat::All queue failed and it did NOT loop back to item 0.
         mock.send_event(EventKind::Error, 0.0, -1);
         assert!(wait_until(Duration::from_secs(2), || {
-            ui.events().iter().any(|(e, p)| e == "player://notice" && p["text"].as_str().is_some_and(|t| t.contains("2.mp4")))
+            core.state().failure.is_some_and(|f| f.uri == bad_2 && f.missing && f.why.is_some())
         }));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
         // Neither played, so neither stays in the history.
@@ -8272,6 +8550,42 @@ mod tests {
             core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)
         }));
         assert!(ui.events().iter().any(|(e, _)| e == "history://changed"));
+
+        // Stopping leaves it.
+        core.stop();
+        assert!(core.state().failure.is_none());
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_found_elsewhere_goes_on_from_where_it_was() {
+        let (core, mock, _ui, dir) = test_core("located");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let [old, new, other] = ["old.mp4", "new.mp4", "other.mp4"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        std::fs::write(&new, b"x").unwrap();
+        core.history().touch(&old, "Old");
+        core.history().update(&old, 120_000, 600_000);
+        core.bookmarks().add(&old, 5_000, None).unwrap();
+        core.add(vec![other.clone(), old.clone()], true).unwrap();
+        core.play_index(1).unwrap();
+
+        *mock.state.lock().unwrap() = State::Error;
+        mock.send_event(EventKind::Error, 0.0, -1);
+        assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| f.missing && f.in_history)));
+        core.locate(&old, new.clone()).unwrap();
+        assert!(core.state().failure.is_none());
+        assert_eq!(core.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>(), [other, new.clone()]);
+        assert_eq!((core.current_uri(), mock.opened_uris.lock().unwrap().last().cloned()), (Some(new.clone()), Some(new.clone())));
+        assert_eq!(core.history().resume_point(&new), Some(120_000));
+        assert_eq!(core.history().resume_point(&old), None);
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 120_000, .. })));
+        assert_eq!(core.bookmarks().list(&new).len(), 1);
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
@@ -8396,6 +8710,72 @@ mod tests {
         assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &a)]);
         shared.rescan_library();
         assert_eq!(listed(), [item("a/1.mkv", &a), item("a/2.mkv", &a), item("a/inner/1.mkv", &a)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removed_folder_comes_back_as_it_was() {
+        let (shared, _mock, _ui, dir) = test_shared("library-undo");
+        let folder = |name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("1.mkv"), b"x").unwrap();
+            dir.join(name).to_string_lossy().into_owned()
+        };
+        let (a, b) = (folder("a"), folder("b"));
+        let uris = || shared.library_list().items.into_iter().map(|i| i.uri).collect::<Vec<_>>();
+        std::fs::create_dir_all(&shared.thumbs_dir).unwrap();
+        for f in [&a, &b] {
+            shared.library().add(f).unwrap();
+            let video = Path::new(f).join("1.mkv").to_string_lossy().into_owned();
+            std::fs::write(shared.library_thumb_path(&video), b"x").unwrap();
+        }
+        let before = uris();
+        let thumbs = || std::fs::read_dir(&shared.thumbs_dir).unwrap().count();
+        shared.remove_folder(&a).unwrap();
+        assert_eq!(uris().len(), 1);
+        // The last one too: nothing is left of the scan then.
+        shared.remove_folder(&b).unwrap();
+        assert!(uris().is_empty());
+        assert_eq!(thumbs(), 2);
+        // Not gone through again, which would find this.
+        std::fs::write(dir.join("a/2.mkv"), b"x").unwrap();
+        shared.restore_folder(&b).unwrap();
+        shared.restore_folder(&a).unwrap();
+        assert_eq!(shared.library().folders, [a.clone(), b.clone()]);
+        assert_eq!(uris(), before);
+        // Not put back in time: the next scan clears up after it.
+        shared.remove_folder(&a).unwrap();
+        for r in shared.removed_folders().iter_mut() {
+            r.when = Instant::now().checked_sub(REMOVED_FOLDER_KEPT).unwrap();
+        }
+        assert_eq!((uris().len(), thumbs()), (1, 1));
+        // It can still be added back, from a new scan.
+        shared.restore_folder(&a).unwrap();
+        assert_eq!(uris().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_the_queue_goes_on_playing_and_can_be_undone() {
+        let (shared, _, _, dir) = test_shared("clear-queue");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let uri = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        session.add(vec![uri("a.mp4"), uri("b.mp4")], false).unwrap();
+        session.play_index(1).unwrap();
+        let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
+        assert_eq!(session.clear_queue(), 2);
+        assert_eq!((queue(), session.playlist().current), (vec![uri("a.mp4")], Some(0)));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 2, "still the same playback");
+        assert!(session.has_open());
+        // Nothing more to take out: the undo is still for the first time.
+        assert_eq!(session.clear_queue(), 0);
+        session.restore_queue();
+        assert_eq!((queue(), session.playlist().current), (vec![film.clone(), uri("a.mp4"), uri("b.mp4")], Some(1)));
+        session.restore_queue();
+        assert_eq!(queue().len(), 3);
+        // Opening one that's there plays it where it is.
+        session.add(vec![film.clone()], true).unwrap();
+        assert_eq!((queue().len(), session.playlist().current), (3, Some(0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

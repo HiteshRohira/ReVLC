@@ -58,6 +58,13 @@ impl Bookmarks {
         self.save()
     }
 
+    /// The file of `from` is at `to` now.
+    pub fn moved(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let Some(list) = self.map.remove(from) else { return Ok(()) };
+        self.map.entry(to.to_string()).or_insert(list);
+        self.save()
+    }
+
     pub fn rename(&mut self, uri: &str, time: i64, name: &str) -> Result<(), String> {
         let Some(b) = self.map.get_mut(uri).and_then(|l| l.iter_mut().find(|b| b.time == time)) else { return Ok(()) };
         b.name = name.trim().to_string();

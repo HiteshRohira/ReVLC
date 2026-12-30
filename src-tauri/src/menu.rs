@@ -2,8 +2,9 @@
 //! menu item runs the same action as its keyboard shortcut.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Runtime};
 
 use crate::visualisation::{Visualisation, menu_bar};
@@ -67,10 +68,67 @@ const SUBTITLES: &[(&str, &str)] = &[
     ("toggleSubtitles", "Subtitles On / Off"),
     ("addSubtitle", "Add Subtitle File…"),
     ("findSubtitles", "Find Subtitles Online…"),
+    ("subSync", "Tap to Sync"),
     ("-", ""),
     ("subtitleDelayUp", "Increase Subtitle Delay"),
     ("subtitleDelayDown", "Decrease Subtitle Delay"),
 ];
+
+/// What only does something while something is playing or paused, and what
+/// needs something in the queue. Greyed out without it, as the menus the UI
+/// draws are: keep these in step with ui/src/lib/menus.ts.
+const NEEDS_PLAYING: &[&str] = &[
+    "stop", "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "jumpToTime", "abLoop", "record",
+    "nextChapter", "previousChapter", "nextTitle", "previousTitle", "discMenu", "addBookmark", "sleepTimer", "faster", "slower", "normalSpeed",
+    "cycleAudio", "cycleStereo", "audioDelayUp", "audioDelayDown",
+    "miniPlayer", "snapshot", "cycleAspect", "cycleCrop", "deinterlace", "cycleVideo", "cycleZoom", "zoomIn", "zoomOut", "resetZoom",
+    "toggleSubtitles", "addSubtitle", "findSubtitles", "subSync", "subtitleDelayUp", "subtitleDelayDown",
+    "queue", "effects", "mediaInfo", "codecInfo",
+];
+const NEEDS_QUEUE: &[&str] = &["playPause", "next", "previous", "savePlaylist"];
+
+/// What the window that menu commands go to has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Has {
+    pub playing: bool,
+    pub queued: bool,
+}
+
+impl Has {
+    fn enables(self, id: &str) -> bool {
+        if NEEDS_PLAYING.contains(&id) {
+            self.playing
+        } else {
+            self.playing || self.queued || !NEEDS_QUEUE.contains(&id)
+        }
+    }
+}
+
+/// What the menu bar shows now, for when it's built again.
+static HAS: Mutex<Has> = Mutex::new(Has { playing: false, queued: false });
+
+fn enabled(id: &str) -> bool {
+    HAS.lock().unwrap_or_else(|e| e.into_inner()).enables(id)
+}
+
+/// Greys out what `has` leaves nothing to do for. Main thread only.
+pub fn sync<R: Runtime>(app: &AppHandle<R>, has: Has) {
+    let before = std::mem::replace(&mut *HAS.lock().unwrap_or_else(|e| e.into_inner()), has);
+    if before == has {
+        return;
+    }
+    let Some(menu) = app.menu() else { return };
+    for submenu in menu.items().unwrap_or_default() {
+        let MenuItemKind::Submenu(submenu) = submenu else { continue };
+        for item in submenu.items().unwrap_or_default() {
+            if let MenuItemKind::MenuItem(item) = item
+                && has.enables(&item.id().0) != before.enables(&item.id().0)
+            {
+                let _ = item.set_enabled(has.enables(&item.id().0));
+            }
+        }
+    }
+}
 
 /// Converts a binding like "Shift+Cmd+O" to a menu accelerator. Only
 /// bindings with ⌘ become accelerators, so plain keys (Space, arrows)
@@ -112,7 +170,7 @@ fn items<R: Runtime>(
             menu.append(&PredefinedMenuItem::separator(app)?)?;
         } else {
             let accel = keys.get(*id).and_then(|b| accelerator(b));
-            menu.append(&MenuItem::with_id(app, *id, *label, true, accel.as_deref())?)?;
+            menu.append(&MenuItem::with_id(app, *id, *label, enabled(id), accel.as_deref())?)?;
         }
     }
     Ok(menu)
@@ -124,7 +182,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
     let sep = || PredefinedMenuItem::separator(app);
     let item = |id: &str, label: &str| {
         let accel = keys.get(id).and_then(|b| accelerator(b));
-        MenuItem::with_id(app, id, label, true, accel.as_deref())
+        MenuItem::with_id(app, id, label, enabled(id), accel.as_deref())
     };
 
     let app_menu = Submenu::with_items(
@@ -196,7 +254,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
             &item("mediaInfo", "Media Information…")?,
             &item("codecInfo", "Codec Information…")?,
             &item("messages", "Messages")?,
-            &item("extensions", "Extensions…")?,
+            &item("extensions", "Add-ons…")?,
         ],
     )?;
     let help = Submenu::with_items(
@@ -231,7 +289,27 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
 
 #[cfg(test)]
 mod tests {
-    use super::accelerator;
+    use super::{Has, NEEDS_PLAYING, NEEDS_QUEUE, accelerator};
+
+    #[test]
+    fn menu_items_follow_what_is_playing() {
+        let (nothing, stopped, playing) =
+            (Has::default(), Has { playing: false, queued: true }, Has { playing: true, queued: true });
+        assert_eq!(["open", "playPause", "stop"].map(|id| nothing.enables(id)), [true, false, false]);
+        assert_eq!(["open", "playPause", "stop"].map(|id| stopped.enables(id)), [true, true, false]);
+        assert_eq!(["open", "playPause", "stop"].map(|id| playing.enables(id)), [true, true, true]);
+    }
+
+    /// The menus the UI draws on Windows and Linux grey out the same ones.
+    #[test]
+    fn the_uis_menus_need_the_same() {
+        let menus = include_str!("../../ui/src/lib/menus.ts");
+        for (name, ids) in [("NEEDS_PLAYING", NEEDS_PLAYING), ("NEEDS_QUEUE", NEEDS_QUEUE)] {
+            let list = menus.split_once(&format!("const {name} = new Set([")).and_then(|(_, rest)| rest.split_once("])")).expect(name).0;
+            let theirs: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+            assert_eq!(theirs, ids, "{name}");
+        }
+    }
 
     #[test]
     fn only_command_bindings_become_accelerators() {

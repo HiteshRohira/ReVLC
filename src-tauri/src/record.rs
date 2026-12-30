@@ -238,6 +238,8 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
     // before it's known where that is.
     let waiting = !begun && begins_at.or_else(|| told.recv_timeout(Duration::from_millis(500)).ok().flatten()).is_some();
     let result = save(work, &name);
+    let stopped = session.recorder.now().as_ref().is_some_and(|n| n.stopping.is_some());
+    let plays_on = session.engine.generation() == work.generation && !matches!(session.engine.state(), State::Ended | State::Stopped | State::Error);
     if let Some(now) = session.recorder.now().as_mut() {
         now.on = false;
     }
@@ -253,7 +255,8 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
         Some(Ok(path)) => session.notice("info", format!("Recording saved: {} in {}", name_of(&path), name_of(path.parent().unwrap_or(folder)))),
         Some(Err(e)) => session.notice("error", format!("The recording is in {}: {e}", dir.display())),
         None if problem.is_some() => {}
-        None if started.elapsed() < Duration::from_secs(5) => session.notice("error", "Nothing was recorded: it was too short"),
+        None if stopped && started.elapsed() < Duration::from_secs(5) => session.notice("error", "Nothing was recorded: it was stopped too soon"),
+        None if !stopped && !plays_on => session.notice("error", "Nothing was recorded: what was playing ended before the recording could begin"),
         None => session.notice("error", "This can't be recorded"),
     }
 }

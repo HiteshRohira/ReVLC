@@ -1,13 +1,14 @@
 <script lang="ts">
   import { Check } from "@lucide/svelte";
   import Transport from "./Transport.svelte";
+  import { settings } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
 </script>
 
 <div class="onboarding" data-tauri-drag-region>
   <div class="card">
     <h1>Welcome to ReVLC</h1>
-    <p class="lede">A modern player built on the VLC engine. Pick an accent to get started.</p>
+    <p class="lede">A modern player for your videos and music. Pick an accent to get started.</p>
 
     <div class="options" role="radiogroup" aria-label="Accent colour">
       {#each Object.entries(ACCENTS) as [id, a]}
@@ -27,7 +28,7 @@
 
     <button class="go" onclick={() => theme.finishOnboarding()}>Get started</button>
     <p class="note">You can change this any time in Settings.</p>
-    <p class="note">ReVLC sends usage statistics, like how quickly videos start, to help make playback better. No personal information, never what you watch. You can turn this off in Settings.</p>
+    {#if settings.value?.analytics}<p class="note">ReVLC sends usage statistics, like how quickly videos start, to help make playback better. No personal information, never what you watch. You can turn this off in Settings.</p>{/if}
   </div>
 </div>
 

@@ -43,7 +43,7 @@
   });
 
   function onKey(e: KeyboardEvent) {
-    if (e.key !== "Escape" || covered(e) || ui.dialog || ui.fullscreen || ui.menu || ui.playlistOpen || ui.messagesOpen || ui.effectsOpen || page.views.length < 2) return;
+    if (e.key !== "Escape" || covered(e) || ui.dialog || ui.fullscreen || ui.menu || ui.side === "messages" || page.views.length < 2) return;
     if ((e.target as HTMLElement | null)?.closest("input, [role=listbox], [role=combobox]")) return;
     e.preventDefault();
     e.stopPropagation();
@@ -148,6 +148,14 @@
     pointer-events: none;
     -webkit-mask-image: linear-gradient(to bottom, #000 25%, transparent);
     mask-image: linear-gradient(to bottom, #000 25%, transparent);
+  }
+  /* In line with the groups and fields around them, which have no rows' inset. */
+  .scroll :global(.note.note),
+  .scroll :global(.label.label) {
+    margin-inline: 0;
+  }
+  .scroll :global(.after.after) {
+    margin-inline: 0;
   }
   .crumbs {
     position: relative;

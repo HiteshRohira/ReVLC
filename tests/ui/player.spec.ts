@@ -140,22 +140,6 @@ test("a stalled stream is announced as Buffering", async ({ page }) => {
   })).toEqual({ connected: true, text: "" });
 });
 
-test("the title-bar menus are reachable while playing", async ({ page }, info) => {
-  test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
-  await expect(page.getByRole("button", { name: "Playback", exact: true })).toBeVisible({ timeout: 2000 });
-  // They don't cover the back button or the title, and they work.
-  const box = async (l: import("@playwright/test").Locator) => (await l.boundingBox())!;
-  const back = await box(page.getByRole("button", { name: "Back to home" }));
-  const first = await box(page.getByRole("button", { name: "Media", exact: true }));
-  const last = await box(page.getByRole("button", { name: "Help", exact: true }));
-  const title = await box(page.locator(".top .title"));
-  expect(first.x).toBeGreaterThanOrEqual(back.x + back.width);
-  expect(title.x).toBeGreaterThanOrEqual(last.x + last.width);
-  await page.getByRole("button", { name: "Playback", exact: true }).click();
-  await page.getByRole("menuitem", { name: /^Play \/ Pause/ }).click();
-  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
-});
-
 test("Space and Return press the button the keyboard is on, not play or pause", async ({ page }, info) => {
   // Tab from Next reaches Mute: Space is that button's. (On a Mac, WebKit's
   // plain Tab skips buttons.)
@@ -177,12 +161,31 @@ test("Space after clicking a button still pauses", async ({ page }) => {
 test("arrow keys in a dialog stay in it, not the player", async ({ page }) => {
   await page.keyboard.press("?");
   const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
-  await expect(help).toBeFocused();
+  await expect(help.getByLabel("Search shortcuts")).toBeFocused();
+  // They scroll the list, from its search box too.
+  const list = help.getByRole("region", { name: "Shortcuts" });
+  await page.keyboard.press("PageDown");
+  await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("ArrowUp");
   expect(await calls(page, "set_volume"), "the arrow keys went to the player").toEqual([]);
   await page.keyboard.press("Escape");
   await expect(help).toHaveCount(0);
+});
+
+test("the shortcut list can be searched, and gives the focus back", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setSettings({ shortcuts: { mute: "Y" } }));
+  const mute = page.getByRole("button", { name: "Mute" });
+  await mute.focus();
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+  await expect(help.getByRole("heading", { level: 3 })).toHaveText(["Playback", "Audio", "Video", "Subtitles", "App", "Fixed"]);
+  await page.keyboard.type("mute");
+  await expect(help.locator("dl > div")).toHaveText(["MuteY"]);
+  await help.getByRole("button", { name: "Close" }).click();
+  await expect(help).toHaveCount(0);
+  await expect(mute).toBeFocused();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
 });
 
 test("a click on the video pauses; a double click goes fullscreen without pausing", async ({ page }) => {
@@ -206,27 +209,47 @@ test("a click on the video that closes a menu doesn't pause", async ({ page }) =
   expect(await calls(page, "toggle_pause")).toHaveLength(0);
 });
 
-test("the title-bar menus can be hidden while playing", async ({ page }, info) => {
+test("the menus are only on the home screen", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
-  await page.getByRole("button", { name: "Video", exact: true }).click();
-  await page.getByRole("menuitem", { name: /^Hide Menus While Playing/ }).click();
-  await expect(page.getByRole("button", { name: "Media", exact: true })).toHaveCount(0);
-  expect((await calls(page, "settings_set")).at(-1)).toMatchObject({ settings: { playerMenus: false } });
-  // The title moves up next to the back button.
-  const back = (await page.getByRole("button", { name: "Back to home" }).boundingBox())!;
-  const title = (await page.locator(".top .title").boundingBox())!;
-  expect(title.x - (back.x + back.width)).toBeLessThan(20);
-  // Settings brings them back.
-  await page.evaluate(() => window.__mock.setSettings({ playerMenus: true }));
-  await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
+  const media = page.getByRole("button", { name: "Media", exact: true });
+  await expect(media).toHaveCount(0);
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(media).toBeVisible();
 });
 
-test("a resume offer continues from where it says", async ({ page }) => {
-  await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
-  await expect(page.getByText("Continue from 2:00?")).toBeVisible();
-  await page.getByRole("button", { name: "Continue" }).click();
-  await expect.poll(() => calls(page, "resume_at")).toEqual([{ ms: 120_000 }]);
-  await expect(page.getByText("Continue from")).toHaveCount(0);
+test("one panel is open beside the video, clear of the control bar", async ({ page }) => {
+  const action = (id: string) => page.evaluate((id) => window.__mock.emit("menu://action", id), id);
+  await action("effects");
+  await expect(page.getByRole("complementary", { name: "Effects and filters" })).toBeVisible();
+  await page.getByRole("button", { name: "Up next" }).click();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Effects and filters" })).toHaveCount(0);
+  await action("messages");
+  await expect(page.getByRole("region", { name: "Messages" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Up next" }).click();
+  // Its own button closes it again.
+  await page.getByRole("button", { name: "Up next" }).click();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
+});
+
+test("the settings menu works from the keyboard", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  const menu = page.getByRole("menu", { name: "Settings" });
+  await expect(menu).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(menu.getByRole("menuitemradio", { name: "Normal" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "set_rate")).toHaveLength(1);
+  // Esc goes back a step, then closes.
+  await page.keyboard.press("Escape");
+  await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  expect(await calls(page, "set_volume"), "the arrow keys went to the player").toEqual([]);
 });
 
 test("errors from the backend show as notices", async ({ page }) => {
@@ -251,6 +274,17 @@ test("Up next lists the queue and removes an item", async ({ page }) => {
   await expect(queue).toContainText("Sintel");
   await queue.getByRole("button", { name: "Remove Sintel.mkv" }).click();
   await expect.poll(() => calls(page, "playlist_remove")).toEqual([{ index: 1 }]);
+});
+
+test("clearing the queue keeps what's playing, and can be undone", async ({ page }) => {
+  await page.getByRole("button", { name: "Up next" }).click();
+  const queue = page.getByRole("complementary", { name: "Up next" });
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(queue).not.toContainText("Sintel");
+  await expect(queue).toContainText("Big Buck Bunny");
+  await expect(queue.getByRole("button", { name: "Clear queue" })).toBeDisabled();
+  await page.getByRole("button", { name: "Undo" }).click();
+  await expect(queue).toContainText("Sintel");
 });
 
 test("every control has an accessible name", async ({ page }) => {
@@ -607,13 +641,13 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   await expect(menu.locator("dl")).toHaveText(/Speed\s*1.5×\s*Audio delay\s*-0.25 s/);
   // Leaving the options field by clicking something saves both, in order.
   await page.evaluate(() => (window.__mock.delays.keep_video_settings = [300, 0, 300, 0]));
-  await menu.getByLabel("libVLC options").fill(":start-time=30");
+  await menu.getByLabel("Advanced options").fill(":start-time=30");
   await menu.getByRole("menuitemcheckbox", { name: "The volume too" }).click();
   await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(1)).toEqual([
     { on: true, volume: false, options: ":start-time=30" },
     { on: true, volume: true, options: ":start-time=30" },
   ]);
-  await menu.getByLabel("libVLC options").fill(":start-time=60");
+  await menu.getByLabel("Advanced options").fill(":start-time=60");
   await menu.getByRole("button", { name: "Forget" }).click();
   await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(3)).toEqual([
     { on: true, volume: true, options: ":start-time=60" },
@@ -650,4 +684,51 @@ test("the Messages panel shows, filters, pauses and saves the log", async ({ pag
   await page.keyboard.press("Escape");
   await expect(panel).toBeHidden();
   expect(await calls(page, "messages_close")).toHaveLength(1);
+});
+
+test("what didn't play says why, and offers what helps", async ({ page }) => {
+  await open(page, "playing");
+  const failure = { uri: "/media/Big Buck Bunny.mp4", title: "Big Buck Bunny", kind: "file" as const, why: null as string | null, played: false, missing: false, inHistory: true };
+  const fail = (more: object) => page.evaluate((f) => window.__mock.setState({ state: "error", time: 0, length: 0, hasVideo: false, failure: f }), { ...failure, ...more });
+  await fail({});
+  await expect(page.getByRole("heading", { name: "This file didn't play" })).toBeVisible();
+  await expect(page.getByText("Finding out why…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Locate…" })).toHaveCount(0);
+  await fail({ why: "The file isn't there.", missing: true });
+  await expect(page.getByRole("alert")).toContainText("The file isn't there.");
+
+  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = "/media/Moved.mp4"));
+  await page.getByRole("button", { name: "Locate…" }).click();
+  await expect.poll(() => calls(page, "locate_file")).toEqual([{ uri: failure.uri, path: "/media/Moved.mp4" }]);
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect.poll(async () => (await calls(page, "toggle_pause")).length).toBe(1);
+
+  await fail({ why: "The file isn't there.", missing: true });
+  await page.getByRole("button", { name: "Remove from history" }).click();
+  await expect.poll(() => calls(page, "history_remove")).toEqual([{ uri: failure.uri }]);
+  await expect(page.locator("aside")).toBeVisible();
+});
+
+test("what the queue skipped stays readable until it's dismissed", async ({ page }) => {
+  await open(page, "playing");
+  await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
+  const skip = (title: string) => page.evaluate((title) => window.__mock.emit("player://notice", { kind: "skipped", title, text: "The file is empty." }), title);
+  await skip("One");
+  await skip("Two");
+  await skip("One");
+  await expect(page.getByText("Skipped 2 items that didn't play")).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.getByText("Skipped 2 items")).toHaveCount(0);
+});
+
+test("an address that hasn't answered is connecting, not live", async ({ page }) => {
+  await open(page, "playing");
+  await page.evaluate(async () => {
+    await window.__mock.emit("player://playlist", { rev: 30, items: [{ uri: "https://films.example/a.mp4", title: "Trailer" }], current: 0, repeat: "off", shuffle: false });
+    window.__mock.setState({ state: "opening", time: 0, length: 0, hasVideo: false });
+  });
+  const time = page.locator(".time");
+  await expect(time).toHaveText("Connecting…");
+  await page.evaluate(() => window.__mock.setState({ state: "playing", time: 2000 }));
+  await expect(time).toContainText("Live");
 });

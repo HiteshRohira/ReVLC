@@ -15,7 +15,7 @@
   <header>
     <h2>{panel.title}</h2>
     {#each panel.view.buttons as button, i (i)}<ExtensionButton extension={panel.extension} {button} icon={!!button.icon} class="icon" />{/each}
-    <button class="icon" data-tip="Close" aria-label="Close" onclick={() => (ui.panelOpen = null)}><X size={18} /></button>
+    <button class="icon" data-tip="Close" aria-label="Close" onclick={() => (ui.side = null)}><X size={18} /></button>
   </header>
   {#if panel.view.subtitle}<p class="of">{panel.view.subtitle}</p>{/if}
   <!-- A region of its own: the keyboard scrolls it. -->
@@ -27,21 +27,25 @@
 <style>
   .panel {
     position: absolute;
-    inset: 0 0 0 auto;
+    top: calc(var(--top) + 8px);
+    right: 12px;
+    bottom: calc(var(--bar) + 4px);
     z-index: 20;
     box-sizing: border-box;
-    width: min(400px, 100%);
+    width: var(--side);
     display: flex;
     flex-direction: column;
     background: var(--panel);
-    border-left: 1px solid var(--border);
-    box-shadow: -12px 0 40px rgb(0 0 0 / 0.35);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 12px 40px rgb(0 0 0 / 0.45);
+    overflow: hidden;
   }
   header {
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 44px 12px 0 18px;
+    padding: 10px 12px 0 18px;
   }
   h2 {
     flex: 1;
@@ -85,6 +89,11 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--muted);
+  }
+  .scroll :global(.btn.small) {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .scroll :global(.label:first-child) {
     margin-top: 0;

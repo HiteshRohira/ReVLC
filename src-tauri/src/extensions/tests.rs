@@ -275,9 +275,9 @@ fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
     assert_eq!(scan.found.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(), ["A", "Hello"]);
     let failed: Vec<&str> = scan.failed.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(failed, ["broken.lua", "compiled.lua", "none.lua", "wrong.lua"]);
-    assert!(scan.failed[1].1.contains("compiled Lua"), "{}", scan.failed[1].1);
-    assert!(scan.failed[2].1.contains("descriptor() not found"), "{}", scan.failed[2].1);
-    assert!(scan.failed[3].1.contains("did not return a table"), "{}", scan.failed[3].1);
+    assert!(scan.failed[1].1.detail.contains("compiled Lua"), "{}", scan.failed[1].1);
+    assert!(scan.failed[2].1.detail.contains("descriptor() not found"), "{}", scan.failed[2].1);
+    assert!(scan.failed[3].1.detail.contains("did not return a table"), "{}", scan.failed[3].1);
 
     assert!(super::scan(&dir.join("missing")).found.is_empty());
     let _ = std::fs::remove_dir_all(dir);
@@ -287,7 +287,7 @@ fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
 fn a_descriptor_that_never_returns_is_stopped() {
     let dir = folder("endless-descriptor");
     let path = script(&dir, "loop.lua", "function descriptor() while true do end end");
-    let e = describe_within(&path, quick()).unwrap_err();
+    let e = describe_within(&path, quick()).unwrap_err().detail;
     assert!(e.contains("took too long"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -416,7 +416,7 @@ fn a_stuck_script_is_stopped_without_its_deactivate() {
     }
     assert!(!extension.is_alive());
     assert!(extension.menu().is_err());
-    assert_eq!(host.calls(), ["log Error The extension took too long and was stopped.", "stopped s.lua"]);
+    assert_eq!(host.calls(), ["log Error The add-on took too long and was stopped.", "stopped s.lua"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -426,7 +426,7 @@ fn pcall_and_coroutines_cannot_catch_the_stop() {
     // Not even while listing the folder.
     let path = script(&dir, "list.lua", "function descriptor() while true do pcall(function() while true do end end) end end");
     let started = Instant::now();
-    let e = describe_within(&path, quick()).unwrap_err();
+    let e = describe_within(&path, quick()).unwrap_err().detail;
     assert!(e.contains("took too long") && started.elapsed() < Duration::from_secs(5), "{e}");
     // Nor with error() replaced, which the wrappers use to raise it again.
     let path = script(&dir, "list.lua", "error = function() end\n\
@@ -434,7 +434,7 @@ fn pcall_and_coroutines_cannot_catch_the_stop() {
         local function b() while true do pcall(a) end end\n\
         while true do pcall(b) end");
     let started = Instant::now();
-    let e = describe_within(&path, quick()).unwrap_err();
+    let e = describe_within(&path, quick()).unwrap_err().detail;
     assert!(e.contains("took too long") && started.elapsed() < Duration::from_secs(5), "{e}");
 
     let source = "function descriptor() return { title = 'P' } end\n\
@@ -457,7 +457,7 @@ fn pcall_and_coroutines_cannot_catch_the_stop() {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!extension.is_alive(), "{how}");
-        assert_eq!(host.calls(), ["log Info false", "log Info still works", "log Error The extension took too long and was stopped.", "stopped p.lua"], "{how}");
+        assert_eq!(host.calls(), ["log Info false", "log Info still works", "log Error The add-on took too long and was stopped.", "stopped p.lua"], "{how}");
     }
 
     // Turned off while caught in such a loop, with plenty of time left.
@@ -964,7 +964,7 @@ fn allowing_names_the_version_the_user_was_shown() {
     let shown = manager.list().extensions[0].hash.clone();
     std::fs::write(&path, format!("{ON}\n-- swapped")).unwrap();
     let e = manager.allow("on.lua", true, Some(&shown)).unwrap_err();
-    assert!(e.contains("changed since it was listed"), "{e}");
+    assert!(e.contains("changed while"), "{e}");
     assert!(!manager.list().extensions[0].allowed);
     let shown = manager.list().extensions[0].hash.clone();
     manager.allow("on.lua", true, Some(&shown)).unwrap();
@@ -1405,6 +1405,7 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
     std::fs::create_dir_all(&lib_dir).unwrap();
     let sample_file = lib_dir.join("clip.mp4");
     std::fs::write(&sample_file, b"demo").unwrap();
+    std::fs::create_dir_all(lib_dir.join("Sub.mp4")).unwrap();
 
     let host = Arc::new(Recorder::default());
     *host.data.lock().unwrap() = Some(dir.join("data"));
@@ -1428,7 +1429,7 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
         r#"
         function descriptor() return {{ title = "V2 Test" }} end
         function activate()
-          assert(revlc.version == 2, "expected version 2")
+          assert(revlc.version == 3, "expected version 3")
           assert(revlc.platform == "macos" or revlc.platform == "windows" or revlc.platform == "linux")
           assert(type(revlc.pid()) == "number" and revlc.pid() > 0)
 
@@ -1469,10 +1470,18 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
           local ok4, err4 = revlc.add_library_folder({file_lit:?})
           assert(ok4 == nil and err4 ~= nil)
 
-          local entries, lerr = revlc.list_dir({dir_lit:?})
-          assert(lerr == nil and type(entries) == "table" and #entries == 1 and entries[1].is_dir == false and type(entries[1].path) == "string")
-          local bad_entries, berr = revlc.list_dir("/definitely/does/not/exist-revlc-dir")
-          assert(bad_entries == nil and berr ~= nil)
+          revlc.list_dir({dir_lit:?}, function(all, why)
+            assert(why == nil and #all == 2)
+            assert(all[1].name == "clip.mp4" and all[1].size == 4 and all[1].modified > 0 and not all[1].is_dir)
+            assert(all[2].name == "Sub.mp4" and all[2].is_dir)
+            revlc.list_dir({{ path = {dir_lit:?}, extensions = {{ ".MP4" }} }}, function(files)
+              assert(#files == 1 and files[1].path == {file_lit:?})
+              revlc.list_dir("/definitely/does/not/exist-revlc-test", function(none, reason)
+                assert(none == nil and reason ~= nil)
+                vlc.msg.info("listed")
+              end)
+            end)
+          end)
 
           -- Lazy torrent manager: list/get work without starting a session.
           assert(#revlc.torrent.list() == 0)
@@ -1488,10 +1497,12 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
     let path = script(&dir, "v2.lua", &lua_src);
     let desc = describe(&path).unwrap();
     let ext = Extension::activate(&desc, host.clone()).unwrap();
+    wait_for(|| host.calls().iter().any(|c| c == "log Info listed" || c.starts_with("log Warning")));
     ext.deactivate();
 
     let calls = host.calls();
     assert!(calls.iter().any(|c| c == "log Info v2-ok"), "calls: {calls:?}");
+    assert!(calls.iter().any(|c| c == "log Info listed"), "calls: {calls:?}");
     assert!(calls.iter().any(|c| c.starts_with("open_path ")));
     assert!(calls.iter().any(|c| c.starts_with("add_library_folder ")));
     assert_eq!(host.history.lock().unwrap().len(), 2);
@@ -1573,9 +1584,6 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
         assert!(catalog.iter().any(|item| item.id == id), "missing {id}");
     }
 
-    // Rejects bytecode and broken Lua.
-    assert!(manager.install_bytes("bad.lua", b"\x1bLuaQ").is_err());
-    assert!(manager.install_bytes("broken.lua", b"function descriptor( end").is_err());
     assert!(manager.install_bytes("../escape.lua", b"function descriptor() return { title = 'x' } end").is_err());
 
     // Install from local file.
@@ -1595,24 +1603,107 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
 
     // Install via URL bytes (deriving filename from URL path).
     let info_url = manager
-        .install_url_bytes("https://example.org/addons/trakt-sync.lua?v=1", valid_lua.as_bytes())
+        .install_url_bytes("https://example.org/addons/trakt-sync.lua?v=1", valid_lua.replace("Custom", "Another").as_bytes())
         .unwrap();
     assert_eq!(info_url.name, "trakt-sync.lua");
     let catalog_after = manager.catalog();
     let trakt = catalog_after.iter().find(|c| c.id == "trakt-sync").unwrap();
     assert!(trakt.installed);
     assert!(!trakt.allowed);
+    // Another file under its name is told apart from the one that comes with ReVLC.
+    assert!(trakt.bundled_hash.is_some() && trakt.bundled_hash != trakt.hash);
+    assert!(catalog_after.iter().all(|c| !c.uses.is_empty()));
 
     // Allow, activate, then uninstall cleanly removes permissions and file.
     manager.allow("custom_addon.lua", true, Some(&info.hash)).unwrap();
     manager.set_active("custom_addon.lua", true).unwrap();
     assert!(manager.list().extensions.iter().any(|e| e.name == "custom_addon.lua" && e.active));
 
-    manager.uninstall("custom_addon.lua").unwrap();
+    manager.uninstall("custom_addon.lua", false).unwrap();
     assert!(!ext_dir.join("custom_addon.lua").exists());
     assert!(!manager.list().extensions.iter().any(|e| e.name == "custom_addon.lua"));
     assert!(changes.load(std::sync::atomic::Ordering::SeqCst) >= 4);
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_cannot_be_installed_is_said_plainly_with_the_details_in_messages() {
+    let (manager, _, dir, _) = manager("install-errors");
+    let ok = "function descriptor() return { title = 'Finds' } end";
+    let mut large = ok.as_bytes().to_vec();
+    large.resize(MAX_INSTALL_BYTES + 1, b' ');
+    let cases: [(&str, &[u8], &str, &str); 7] = [
+        ("broken.lua", b"local x = 1\nfunction descriptor( end", "has a mistake in its code", "broken.lua:2:"),
+        ("page.lua", b"\n<!DOCTYPE html><html>", "is a web page", "web page"),
+        ("zip.lua", b"PK\x03\x04\0\0", "isn't a Lua file", "syntax error"),
+        ("made.lua", b"\x1bLuaQ", "is compiled Lua", "compiled"),
+        ("other.lua", b"return 1", "not an add-on for ReVLC", "descriptor() not found"),
+        ("later.lua", b"function descriptor() return { title = 'L', revlc = 99 } end", "newer version of ReVLC", "revlc.version 99"),
+        ("large.lua", &large, "larger than 2 MB", "bytes"),
+    ];
+    for (name, bytes, say, detail) in cases {
+        let e = manager.install_url_bytes(&format!("https://example.org/{name}?key=secret"), bytes).unwrap_err();
+        assert!(e.contains(say) && e.contains(name), "{name}: {e}");
+        assert!(!["syntax error", ".tmp", "secret", ".lua:"].iter().any(|code| e.contains(code)), "{name}: {e}");
+        let line = manager.log().pop().unwrap();
+        assert!(line.extension == name && line.text.contains(detail) && !line.text.contains(".tmp"), "{line:?}");
+    }
+    assert!(manager.install_file(&dir.join("notes.txt")).unwrap_err().contains("“notes.txt” isn't a Lua file"));
+    assert!(manager.install_file(&dir.join("gone.lua")).unwrap_err().contains("“gone.lua” couldn't be read"));
+    assert!(manager.install_url_bytes("https://example.org/get?id=1", b"<html>").unwrap_err().contains("a web page on example.org"));
+    let failed = |status, why: &str| manager.not_fetched("https://example.org/finds.lua?key=secret", &crate::web::Failure { why: why.into(), status });
+    assert!(failed(Some(404), "answered with an error (404)").contains("“finds.lua” wasn't found on example.org"));
+    assert!(failed(None, "couldn't be reached").contains("example.org couldn't be reached"));
+    assert!(manager.log().iter().all(|l| !l.text.contains("secret")));
+
+    // The same file twice, whatever it's called.
+    manager.install_url_bytes("https://example.org/finds.lua", ok.as_bytes()).unwrap();
+    assert!(manager.install_url_bytes("https://example.org/copy.lua", ok.as_bytes()).unwrap_err().contains("“Finds” is already installed"));
+
+    // One that can't be read is listed the same way, and written down once.
+    script(&dir.join("extensions"), "broken.lua", "function descriptor( end");
+    let before = manager.log().len();
+    manager.list();
+    let failed = manager.list().failed;
+    assert!(failed.len() == 1 && failed[0].error.contains("has a mistake in its code"), "{failed:?}");
+    assert_eq!(manager.log().len(), before + 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn uninstalling_deletes_what_an_extension_saved_only_when_asked() {
+    let (manager, host, dir, _) = manager("saved-data");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    *host.data.lock().unwrap() = Some(data.clone());
+    // Saves again as it's turned off.
+    let source = |title: &str| format!("function descriptor() return {{ title = '{title}' }} end\nfunction activate() revlc.save({{ key = 1 }}) end\nfunction deactivate() revlc.save({{ key = 2 }}) end");
+    let on = |name: &str| {
+        manager.install_bytes(name, source(name).as_bytes()).unwrap();
+        manager.allow(name, true, None).unwrap();
+        manager.set_active(name, true).unwrap();
+    };
+    let has_data = |name: &str| manager.list().extensions.iter().find(|e| e.name == name).unwrap().has_data;
+    manager.install_bytes("a.lua", source("a.lua").as_bytes()).unwrap();
+    assert!(!has_data("a.lua"));
+    on("a.lua");
+    on("a-damaged-1.lua");
+    for other in ["a-damaged-2.json", "a-b.json", "ab.json", "a.txt"] {
+        std::fs::write(data.join(other), "{}").unwrap();
+    }
+    std::fs::write(dir.join("outside.json"), "{}").unwrap();
+    assert!(has_data("a.lua"));
+
+    manager.uninstall("a.lua", false).unwrap();
+    assert!(data.join("a.json").exists());
+    on("a.lua");
+    assert!(manager.uninstall("../outside.lua", true).is_err());
+    manager.uninstall("a.lua", true).unwrap();
+    let mut left: Vec<String> = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["a-b.json", "a-damaged-1.json", "a.txt", "ab.json"]);
+    assert!(dir.join("outside.json").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1667,7 +1758,11 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
         }
         assert!(pushed, "{id} did not push a view when its sidebar page opened");
 
+        // Nothing is signed in or filled in yet, and each says so while it's on.
+        let setup = || manager.list().extensions.into_iter().find(|e| e.name == info.name).unwrap().setup;
+        assert!(setup().is_some(), "{id} doesn't say what's left to set up");
         manager.set_active(&info.name, false).unwrap();
+        assert_eq!(setup(), None);
 
         let errors: Vec<_> = manager
             .log()
@@ -1676,6 +1771,36 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
             .collect();
         assert!(errors.is_empty(), "{id} logged runtime errors: {errors:?}");
     }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_says_what_is_left_to_set_up_until_it_is_done() {
+    let dir = folder("setup-step");
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = changes.clone();
+    let manager = Manager::new(dir.join("extensions"), dir.join("extensions.json"), Arc::new(Recorder::default()), move || {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let script = r#"
+      function descriptor() return { title = "Needs a key", capabilities = { "menu" } } end
+      function activate() revlc.setup("  add\n your key ") end
+      function menu() return { "Done", "Long" } end
+      function trigger_menu(id) if id == 1 then revlc.setup(nil) else revlc.setup(string.rep("x", 500)) end end
+    "#;
+    let info = manager.install_bytes("key.lua", script.as_bytes()).unwrap();
+    manager.allow("key.lua", true, Some(&info.hash)).unwrap();
+    manager.set_active("key.lua", true).unwrap();
+    let setup = || manager.list().extensions[0].setup.clone();
+    assert_eq!(setup().as_deref(), Some("add your key"));
+
+    manager.trigger_menu("key.lua", 2).unwrap();
+    wait_for(|| setup().is_some_and(|s| s.len() == 120));
+    let before = changes.load(std::sync::atomic::Ordering::SeqCst);
+    manager.trigger_menu("key.lua", 1).unwrap();
+    wait_for(|| setup().is_none());
+    wait_for(|| changes.load(std::sync::atomic::Ordering::SeqCst) > before);
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1733,5 +1858,75 @@ fn torrent_downloader_addon_activates_and_opens_page_cleanly() {
         .collect();
     assert!(errors.is_empty(), "torrent-downloader logged errors: {errors:?}");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The real add-on with downloads that are only noted (what's in a .torrent
+/// file is its name) and a clock a hundred times as fast.
+#[test]
+fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
+    let dir = folder("torrent-watch");
+    // One folder can be both.
+    let inbox = dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/t.json"), serde_json::json!({ "download_folder": inbox, "watch_folder": inbox }).to_string()).unwrap();
+    let source = r#"
+      if revlc then
+        local later, live = revlc.later, {}
+        revlc.later = function(seconds, done) later(seconds / 100, done) end
+        revlc.torrent = {
+          list = function() return live end,
+          add = function(opts, done)
+            later(0, function()
+              local file = io.open(opts.source)
+              local name = file and file:read("*a") or "bad"
+              if file then file:close() end
+              if name == "bad" then return done(nil, "bencode error") end
+              for _, t in ipairs(live) do if t.name == name then return done(t) end end
+              live[#live + 1] = { id = #live, name = name, info_hash = name, state = "paused", files = {} }
+              done(live[#live])
+            end)
+          end,
+        }
+      end
+    "#
+    .to_string()
+        + include_str!("../../../addons/torrent-downloader.lua");
+    let descriptor = describe(&script(&dir, "t.lua", &source)).unwrap();
+    let host = Arc::new(Recorder::default());
+    *host.data.lock().unwrap() = Some(dir.join("data"));
+    let put = |name: &str, what: &str| std::fs::write(inbox.join(name), what).unwrap();
+    let said = || host.calls().into_iter().filter(|c| c.starts_with("notify")).collect::<Vec<_>>();
+    let says = |what: &str| soon(what, || said().last().is_some_and(|c| c.contains(what)));
+
+    put("old.torrent", "Old");
+    let extension = Extension::activate(&descriptor, host.clone()).unwrap();
+    soon("what was there is noted", || std::fs::read_to_string(dir.join("data/t.json")).unwrap().contains("old.torrent"));
+    // A browser may make the file before it has what's in it.
+    put("a.torrent", "");
+    thread::sleep(Duration::from_millis(200));
+    put("a.torrent", "One");
+    says("Downloading 'One'.");
+    put("a (1).torrent", "One");
+    says("'One' is already in your downloads.");
+    put("bad.torrent", "bad");
+    says("'bad.torrent' couldn't be downloaded. It may be damaged.");
+
+    // The folder goes away, and comes back with another file in it.
+    std::fs::rename(&inbox, dir.join("away")).unwrap();
+    soon("it's missed", || host.calls().iter().any(|c| c.contains("Can't open the watch folder")));
+    std::fs::write(dir.join("away/b.torrent"), "Two").unwrap();
+    std::fs::rename(dir.join("away"), &inbox).unwrap();
+    says("Downloading 'Two'.");
+
+    // One put there while ReVLC is closed is found; the rest isn't said again.
+    extension.deactivate();
+    put("c.torrent", "Three");
+    let extension = Extension::activate(&descriptor, host.clone()).unwrap();
+    says("Downloading 'Three'.");
+    thread::sleep(Duration::from_millis(300));
+    extension.deactivate();
+    assert_eq!(said().len(), 5, "{:?}", said());
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -16,7 +16,7 @@ use crate::convert::sout::{self, Module};
 use crate::convert::{Source, Subtitle, current_item, direct, job_options, job_settings, stem};
 use crate::engine::{Engine, State};
 use crate::playlist::{Item, percent_decode, title_for};
-use crate::{Player, Res, Shared, unix_ms};
+use crate::{Player, Res, Shared, failure, unix_ms};
 
 /// How long starting may take before the dialog stops waiting for it.
 const START: Duration = Duration::from_secs(20);
@@ -149,7 +149,7 @@ impl Plan {
 
 /// This computer's address on the network, or `None` without one. Nothing
 /// is sent: connecting a UDP socket only picks the way out.
-fn lan_address() -> Option<IpAddr> {
+pub fn lan_address() -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     // An address kept for documentation, so no one's.
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
@@ -210,9 +210,26 @@ struct Stream {
     /// Where this computer opens it.
     local: String,
     stop: bool,
+    /// What it takes to start it, and to try that again.
+    work: Arc<Work>,
 }
 
-/// The running streams. Shared by all windows.
+/// What a stream sends, and how.
+struct Work {
+    item: Item,
+    plan: Plan,
+    options: Vec<String>,
+}
+
+impl Stream {
+    /// One that failed stays listed, to say why, until it's removed or
+    /// tried again.
+    fn live(&self) -> bool {
+        self.view.state != StreamState::Failed
+    }
+}
+
+/// The streams running, and those that failed. Shared by all windows.
 #[derive(Clone, Default)]
 pub struct Streams {
     inner: Arc<(Mutex<Vec<Stream>>, Condvar)>,
@@ -231,7 +248,7 @@ impl Streams {
 
     /// How many are running.
     pub fn active(&self) -> usize {
-        self.list().len()
+        self.list().iter().filter(|s| s.live()).count()
     }
 
     fn update(&self, shared: &Shared, id: u64, change: impl FnOnce(&mut StreamView)) {
@@ -258,23 +275,28 @@ impl Streams {
     pub fn end(&self) {
         self.quitting.store(true, Ordering::Release);
         self.stop(|_| true);
-        let _ = self.inner.1.wait_timeout_while(self.list(), Duration::from_secs(3), |list| !list.is_empty());
+        let _ = self.inner.1.wait_timeout_while(self.list(), Duration::from_secs(3), |list| list.iter().any(Stream::live));
     }
 
     /// Runs a stream until its source ends or it's stopped.
-    fn run(&self, shared: &Shared, id: u64, item: &Item, plan: &Plan, options: &[String]) {
+    fn run(&self, shared: &Shared, id: u64, work: &Work) {
+        let Work { item, plan, options } = work;
         let result = shared.engine.new_player(&job_settings(shared)).map_err(|e| e.message).and_then(|engine| {
             let result = self.follow(shared, &*engine, id, item, plan, options);
             engine.shutdown();
             result
         });
+        let failed = result.is_err();
         self.update(shared, id, |view| match result {
             Ok(()) => view.state = StreamState::Ended,
             Err(e) => (view.state, view.error) = (StreamState::Failed, Some(e)),
         });
         // Time for `start` to see how it ended, if it's still waiting.
         let stopped = self.stopping(id, Duration::from_millis(500));
-        self.list().retain(|s| s.view.id != id);
+        // Not one that failed, which may be starting again already.
+        if stopped || !failed {
+            self.list().retain(|s| s.view.id != id);
+        }
         self.inner.1.notify_all();
         shared.ui.emit_json("stream://changed", serde_json::json!(self.views()));
 
@@ -297,7 +319,7 @@ impl Streams {
         let mut running = false;
         while !self.stopping(id, Duration::from_millis(200)) {
             match engine.state() {
-                State::Error => return Err("It can't be opened, or can't be streamed this way".into()),
+                State::Error => return Err(why_failed(item, running)),
                 State::Ended | State::Stopped => return Ok(()),
                 State::Playing if !running && engine.time() > 0 => {
                     running = true;
@@ -314,6 +336,29 @@ impl Streams {
         }
         Ok(())
     }
+}
+
+/// Why the stream of `item` failed: what's wrong with where it comes from,
+/// or else with sending it, which libVLC doesn't say more about.
+fn why_failed(item: &Item, running: bool) -> String {
+    match tauri::async_runtime::block_on(failure::source(item)) {
+        Some(reason) => reason.text,
+        None if running => "It stopped part-way, and ReVLC couldn't find out why.".into(),
+        None => "ReVLC couldn't stream it this way. Another profile may work.".into(),
+    }
+}
+
+/// Checks that others can connect to `plan`'s port: libVLC only says the
+/// output failed, not why.
+fn check_port(plan: &Plan) -> Res {
+    if !plan.method.serves() {
+        return Ok(());
+    }
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, plan.port)).map(drop).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AddrInUse => format!("Port {} is already used by something else. Choose another one.", plan.port),
+        std::io::ErrorKind::PermissionDenied => format!("Port {} can't be used. Choose one above 1023.", plan.port),
+        _ => format!("Port {} can't be used: {e}", plan.port),
+    })
 }
 
 /// What the dialog shows before starting.
@@ -355,20 +400,18 @@ pub async fn stream_start(player: Player, streams: Managed<'_, Streams>, request
     tauri::async_runtime::spawn_blocking(move || start(&shared, &streams, request, current, &begun)).await.map_err(|e| e.to_string())?
 }
 
-fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
+fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
     let mut plan = request.target.check()?;
     plan.named = matches!(request.source, Source::Current);
     let items = request.source.items(current)?;
     let item = items.into_iter().next().ok_or("Choose something to stream first")?;
-    // libVLC only says the output failed, not why.
-    if plan.method.serves() {
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, plan.port)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AddrInUse => format!("Port {} is already used by something else. Choose another one.", plan.port),
-            std::io::ErrorKind::PermissionDenied => format!("Port {} can't be used. Choose one above 1023.", plan.port),
-            _ => format!("Port {} can't be used: {e}", plan.port),
-        })?;
-    } else if request.also_play {
+    check_port(&plan)?;
+    if !plan.method.serves() && request.also_play {
         let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|s| s.local_addr()).map_err(|e| e.to_string())?;
         plan.copy = Some(free.port());
     }
@@ -388,7 +431,7 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     // Until its own title is known, unless that's from its file name too.
     let title = if plan.named && item.title != title_for(&item.uri) { item.title.clone() } else { stem(&item) };
     let view = StreamView {
-        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        id: next_id(),
         title,
         method: plan.method,
         state: StreamState::Starting,
@@ -399,12 +442,13 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     };
     let id = view.id;
     let mut last = view.clone();
-    streams.list().push(Stream { view, local: plan.local_url(), stop: false });
+    let work = Arc::new(Work { item, plan, options });
+    streams.list().push(Stream { view, local: work.plan.local_url(), stop: false, work: work.clone() });
     let _ = begun.send(id);
     shared.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
     {
         let (streams, shared) = (streams.clone(), shared.clone());
-        std::thread::spawn(move || streams.run(&shared, id, &item, &plan, &options));
+        std::thread::spawn(move || streams.run(&shared, id, &work));
     }
     let end = Instant::now() + START;
     let mut list = streams.list();
@@ -417,7 +461,13 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
         }
         match last.state {
             StreamState::Running => return Ok(last),
-            StreamState::Failed => return Err(last.error.unwrap_or_default()),
+            // The dialog says why, so it isn't listed.
+            StreamState::Failed => {
+                list.retain(|s| s.view.id != id);
+                drop(list);
+                shared.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
+                return Err(last.error.unwrap_or_default());
+            }
             StreamState::Ended => return Err("There was nothing to stream".into()),
             StreamState::Starting => {}
         }
@@ -454,9 +504,34 @@ pub async fn stream_list(streams: Managed<'_, Streams>) -> Result<serde_json::Va
     Ok(serde_json::json!(streams.views()))
 }
 
+/// Stops the stream `id`, or takes one that failed off the list.
 #[tauri::command]
-pub async fn stream_stop(streams: Managed<'_, Streams>, id: u64) -> Res {
+pub async fn stream_stop(player: Player, streams: Managed<'_, Streams>, id: u64) -> Res {
     streams.stop(|s| s == id);
+    streams.list().retain(|s| s.view.id != id || s.live());
+    player.shared()?.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
+    Ok(())
+}
+
+/// Starts the stream `id` again, which failed, from its beginning.
+#[tauri::command]
+pub async fn stream_retry(player: Player, streams: Managed<'_, Streams>, id: u64) -> Res {
+    let shared = player.shared()?.clone();
+    let streams = streams.inner().clone();
+    let Some(work) = streams.list().iter().find(|s| s.view.id == id && !s.live()).map(|s| s.work.clone()) else { return Ok(()) };
+    check_port(&work.plan)?;
+    // Once, however often it's pressed.
+    let mut again = false;
+    // As a new one: the thread of the one that failed may not be done with it.
+    let new = next_id();
+    if let Some(stream) = streams.list().iter_mut().find(|s| s.view.id == id && !s.live()) {
+        stream.stop = false;
+        (stream.view.id, stream.view.state, stream.view.error, stream.view.since, again) = (new, StreamState::Starting, None, unix_ms(), true);
+    }
+    if again {
+        streams.update(&shared, new, |_| {});
+        std::thread::spawn(move || streams.run(&shared, new, &work));
+    }
     Ok(())
 }
 

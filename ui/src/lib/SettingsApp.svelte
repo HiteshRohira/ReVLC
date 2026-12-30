@@ -5,14 +5,13 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { Captions, Cpu, Keyboard, ListTree, MonitorPlay, Puzzle, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
   import { ACTIONS, FIXED_SHORTCUTS, MENU_BAR_KEYS, effectiveBindings, eventBinding, formatBinding } from "./actions";
-  import { focusTrap } from "./focusTrap";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { settings, type Settings, type Wheel } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
   import Row from "./Row.svelte";
   import Select from "./Select.svelte";
   import WindowControls from "./WindowControls.svelte";
   import { isMac, isWindows } from "./platform";
-  import { ui } from "./ui.svelte";
   import { updater } from "./updater.svelte";
 
   let { modal = false, onclose }: { modal?: boolean; onclose?: () => void } = $props();
@@ -29,14 +28,10 @@
     { id: "input", label: "Input & Codecs", icon: Cpu },
     { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
     { id: "advanced", label: "Advanced", icon: ListTree },
-    { id: "extensions", label: "Extensions", icon: Puzzle },
+    { id: "extensions", label: "Add-ons", icon: Puzzle },
   ] as const;
   type Tab = (typeof TABS)[number]["id"];
-  const isTab = (t: string | null): t is Tab => TABS.some((x) => x.id === t);
-  // The tab asked for when Settings opened, if any.
-  const asked = ui.settingsTab;
-  ui.settingsTab = null;
-  let tab = $state<Tab>(isTab(asked) ? asked : "general");
+  let tab = $state<Tab>("general");
   let version = $state("");
   getVersion().then((v) => (version = v));
   // The main window shows the result too, but it may be behind this one.
@@ -57,8 +52,8 @@
 
   // Keys reset by each tab's "Restore defaults".
   const TAB_KEYS: Record<Exclude<Tab, "shortcuts" | "advanced" | "extensions">, (keyof Settings)[]> = {
-    general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
-    video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
+    general: ["stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
+    video: ["video", "startFullscreen", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
     subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
     input: ["hardwareDecoding", "fileCaching", "networkCaching", "webCache", "skipLoopFilter"],
@@ -97,7 +92,8 @@
 
   // Shortcut recording.
   let recording = $state<string | null>(null);
-  let conflict = $state<string | null>(null);
+  /** What came of the keys last pressed, said under the shortcut they were for. */
+  let outcome = $state<{ id: string; text: string; undo?: Record<string, string> } | null>(null);
   const bindings = $derived(effectiveBindings(v?.shortcuts ?? {}));
 
   // ⌘ keys are the menu bar's before they're the page's: ⌘O would open the
@@ -110,13 +106,14 @@
   });
 
   function setBinding(id: string, binding: string) {
-    const overrides = { ...(v?.shortcuts ?? {}) };
-    conflict = null;
+    const before = { ...(v?.shortcuts ?? {}) };
+    const overrides = { ...before };
+    outcome = null;
     // A binding can only do one thing: take it from any other action.
     for (const a of ACTIONS) {
       if (a.id !== id && binding && bindings[a.id] === binding) {
         overrides[a.id] = "";
-        conflict = `${formatBinding(binding)} was used by “${a.label}”, which now has no shortcut.`;
+        outcome = { id, text: `${formatBinding(binding)} was used by “${a.label}”, which now has no shortcut.`, undo: before };
       }
     }
     const action = ACTIONS.find((a) => a.id === id)!;
@@ -127,8 +124,15 @@
   }
 
   function restoreShortcuts() {
-    recording = conflict = null;
+    recording = outcome = null;
     settings.set({ shortcuts: {} });
+  }
+
+  function undoShortcut() {
+    if (!outcome?.undo) return;
+    settings.set({ shortcuts: outcome.undo });
+    document.getElementById(`key-${outcome.id}`)?.focus();
+    outcome = null;
   }
 
   function onKey(e: KeyboardEvent) {
@@ -142,7 +146,7 @@
     }
     const b = eventBinding(e);
     if (!b) return;
-    if (MENU_BAR_KEYS[b]) conflict = `${formatBinding(b)} is always “${MENU_BAR_KEYS[b]}” on a Mac. Pick another shortcut.`;
+    if (MENU_BAR_KEYS[b]) outcome = { id: recording, text: `${formatBinding(b)} is always “${MENU_BAR_KEYS[b]}” on a Mac. Pick another shortcut.` };
     else setBinding(recording, b);
     recording = null;
   }
@@ -197,12 +201,12 @@
     onchange={(e) => settings.set({ [key]: e.currentTarget.value.trim() } as Partial<Settings>)} />
 {/snippet}
 
-<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined} {@attach modal && focusTrap}>
+<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined} {@attach modal && focusFirst} {@attach modal && focusTrap}>
   {#if !isMac && !modal}<WindowControls />{/if}
   <header data-tauri-drag-region={modal ? undefined : ""}>
     <nav data-tauri-drag-region={modal ? undefined : ""}>
       {#each TABS as t}
-        <button class="tab" class:on={tab === t.id} onclick={() => { tab = t.id; recording = null; conflict = null; }}>
+        <button class="tab" class:on={tab === t.id} aria-current={tab === t.id} onclick={() => { tab = t.id; recording = outcome = null; }}>
           <t.icon size={22} strokeWidth={1.6} /><span>{t.label}</span>
         </button>
       {/each}
@@ -235,9 +239,6 @@
       </div>
       <h3>Playback</h3>
       <div class="group">
-        <Row label="Continue where you left off" help="When reopening a video you stopped part-way through.">
-          {@render choice("resume", [["ask", "Ask"], ["always", "Always"], ["never", "Never"]])}
-        </Row>
         <Row label="When a video ends">
           <Select value={v.stopAfterEach ? "stop" : "next"} options={[["next", "Play the next item"], ["stop", "Stop"]]}
             onchange={(val) => settings.set({ stopAfterEach: val === "stop" })} />
@@ -289,9 +290,6 @@
       <div class="group">
         <Row label="Enable video" help="Turn off to play only the audio of videos.">{@render toggle("video")}</Row>
         <Row label="Start in fullscreen">{@render toggle("startFullscreen")}</Row>
-        {#if !isMac}
-          <Row label="Show menus while playing" help="Media, Playback and the other menus, next to the title. They're always on the home screen.">{@render toggle("playerMenus")}</Row>
-        {/if}
         <Row label="Keep window on top">{@render toggle("alwaysOnTop")}</Row>
       </div>
       <h3>Deinterlacing</h3>
@@ -348,7 +346,7 @@
       </div>
       <h3>Language</h3>
       <div class="group">
-        <Row label="Preferred language" help="Subtitles in these languages turn on automatically. VLC's default is none.">
+        <Row label="Preferred language" help="Subtitles in these languages turn on automatically.">
           <Select value={v.subtitleLanguage === null ? "system" : "custom"}
             options={[["system", `System languages (${info.systemLanguages.join(", ") || "none"})`], ["custom", "Custom…"]]}
             onchange={(val) => settings.set({ subtitleLanguage: val === "system" ? null : info.systemLanguages.join(",") })} />
@@ -403,20 +401,25 @@
         <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB for each of the last three played.">{@render toggle("webCache")}</Row>
       </div>
     {:else if tab === "extensions"}
-      {#await import("./ExtensionsSettings.svelte") then { default: ExtensionsSettings }}<ExtensionsSettings />{/await}
+      {#await import("./ExtensionsSettings.svelte") then { default: ExtensionsSettings }}<ExtensionsSettings {modal} />{/await}
     {:else if tab === "shortcuts"}
       <p class="intro">Click a shortcut and press new keys. <kbd>Delete</kbd> removes it, <kbd>Esc</kbd> cancels.</p>
-      {#if conflict}<p class="conflict">{conflict}</p>{/if}
       {#each ["Playback", "Audio", "Video", "Subtitles", "App"] as group}
         <h3>{group}</h3>
         <div class="group">
           {#each ACTIONS.filter((a) => a.group === group) as a (a.id)}
             <Row label={a.label}>
-              <button class="key" class:rec={recording === a.id} class:changed={bindings[a.id] !== a.keys}
-                onclick={() => { recording = recording === a.id ? null : a.id; conflict = null; }}>
+              <button class="key" id="key-{a.id}" class:rec={recording === a.id} class:changed={bindings[a.id] !== a.keys}
+                onclick={() => { recording = recording === a.id ? null : a.id; outcome = null; }}>
                 {recording === a.id ? "Press keys…" : formatBinding(bindings[a.id]) || "None"}
               </button>
             </Row>
+            {#if outcome?.id === a.id}
+              <div class="outcome" role="alert" {@attach (el) => el.scrollIntoView({ block: "nearest" })}>
+                <span>{outcome.text}</span>
+                {#if outcome.undo}<button class="btn" onclick={undoShortcut}>Undo</button>{/if}
+              </div>
+            {/if}
           {/each}
         </div>
       {/each}
@@ -451,28 +454,29 @@
   .settings.modal {
     position: relative;
     inset: auto;
-    width: min(760px, calc(100vw - 48px));
-    height: min(640px, calc(100vh - 48px));
+    box-sizing: border-box;
+    width: min(762px, calc(100vw - 48px));
+    height: min(642px, 100%);
     border-radius: 16px;
     border: 1px solid var(--border);
     box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
     overflow: hidden;
   }
   header {
-    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
     flex-shrink: 0;
     padding: 30px 16px 8px;
     border-bottom: 1px solid var(--border);
     background: var(--sidebar);
   }
   .settings.modal header {
-    padding: 12px 44px 8px;
+    padding: 12px 12px 8px 16px;
   }
   .close-btn {
-    position: absolute;
-    top: 12px;
-    right: 12px;
     display: grid;
+    flex: none;
     place-items: center;
     width: 30px;
     height: 30px;
@@ -483,17 +487,31 @@
     background: var(--hover);
     color: var(--text);
   }
+  /* The tabs get narrower in a small window, and scroll in one too small for that. */
   nav {
     display: flex;
-    justify-content: center;
+    flex: 1;
     gap: 4px;
+    min-width: 0;
+    /* Room for the focus rings, which scrolling cuts off. */
+    margin: -4px;
+    padding: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .tab:first-child {
+    margin-left: auto;
+  }
+  .tab:last-child {
+    margin-right: auto;
   }
   .tab {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    min-width: 82px;
-    padding: 7px 10px;
+    flex: 0 1 100px;
+    min-width: max-content;
+    padding: 7px 6px;
     border-radius: 9px;
     color: var(--muted);
     font-size: 11.5px;
@@ -679,10 +697,18 @@
     font-size: 12.5px;
     color: #ff7b72;
   }
-  .conflict {
-    margin: 10px 4px 0;
+  .outcome {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: -4px;
+    padding: 0 14px 10px;
     font-size: 12.5px;
     color: #ffb36b;
+  }
+  .outcome + :global(.row) {
+    border-top: 1px solid var(--border);
   }
   .key {
     min-width: 92px;

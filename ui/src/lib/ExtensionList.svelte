@@ -10,6 +10,7 @@
   let { extension, list, narrow = false }: { extension: string; list: List; narrow?: boolean } = $props();
 
   const open = (i: number) => void shown.call(extension, list.open, i + 1);
+  const labelled = $derived(list.items.some((x) => x.label));
   /** The item and button that ask to be sure. */
   let asking = $state<{ item: number; button: number } | null>(null);
   $effect(() => {
@@ -17,6 +18,22 @@
     asking = null;
   });
 </script>
+
+{#snippet card(x: Item)}
+  {#if list.open !== null || x.busy || x.icon}
+    <span class="go">{#if x.busy}<span class="spin"></span>{:else if list.open !== null}<Play size={15} fill="currentColor" />{:else}<ExtensionIcon name={x.icon} size={16} />{/if}</span>
+  {/if}
+  {#if labelled}<span class="n">{x.label}</span>{/if}
+  <span class="text">
+    {#if x.text}<span class="d">{x.text}</span>{:else}
+      {#if x.title}<span class="name">{x.title}</span>{/if}
+      {#if x.sub}<span class="d">{x.sub}</span>{/if}
+    {/if}
+    {#if x.small}<span class="f">{x.small}</span>{/if}
+    {#if x.status}<span class="s" class:bad={x.bad} role={x.bad ? "alert" : x.busy ? "status" : undefined}>{x.status}</span>{/if}
+  </span>
+  {#if x.end}<span class="size tnum">{x.end}</span>{/if}
+{/snippet}
 
 {#snippet buttons(x: Item, i: number, cls: string)}
   {#each x.buttons as b, j (j)}
@@ -42,16 +59,9 @@
   <ul class="cards" class:panel={narrow} aria-label={list.label || undefined}>
     {#each list.items as x, i (i)}
       <li class="card" class:opening={x.busy || x.current}>
-        <button class="main" onclick={() => open(i)} aria-label={x.title || undefined} aria-current={x.current || undefined}>
-          <span class="go">{#if x.busy}<span class="spin"></span>{:else}<Play size={15} fill="currentColor" />{/if}</span>
-          <span class="n">{x.label}</span>
-          <span class="text">
-            {#if x.text}<span class="d">{x.text}</span>{/if}
-            {#if x.small}<span class="f">{x.small}</span>{/if}
-            {#if x.status}<span class="s" class:bad={x.bad} role={x.bad ? "alert" : x.busy ? "status" : undefined}>{x.status}</span>{/if}
-          </span>
-          {#if x.end}<span class="size tnum">{x.end}</span>{/if}
-        </button>
+        {#if list.open !== null}
+          <button class="main" onclick={() => open(i)} aria-label={x.title || undefined} aria-current={x.current || undefined}>{@render card(x)}</button>
+        {:else}<div class="main">{@render card(x)}</div>{/if}
         {@render buttons(x, i, "ic")}
         {@render sure(x, i)}
       </li>
@@ -65,10 +75,12 @@
         <div class="info">
           {#if list.open !== null}<button class="name" onclick={() => open(i)}>{x.title}</button>{:else}<div class="name">{x.title}</div>{/if}
           {#if x.sub}<small>{x.sub}</small>{/if}
+          {#if x.text}<p class="said">{x.text}</p>{/if}
           {#if x.status}<small class:bad={x.bad}>{x.status}</small>{/if}
           {@render sure(x, i)}
         </div>
-        {#if x.end}<span class="size">{x.end}</span>{/if}
+        {#if x.busy}<span class="spin"></span>{/if}
+        {#if x.end}<span class="size tnum">{x.end}</span>{/if}
         {@render buttons(x, i, "ic")}
       </li>
     {/each}
@@ -92,6 +104,7 @@
 
 <style>
   .spin {
+    flex: none;
     width: 13px;
     height: 13px;
     border-radius: 50%;
@@ -324,6 +337,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .said {
+    margin: 2px 0 0;
+    font-size: 13px;
+    line-height: 1.45;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    -webkit-user-select: text;
+    user-select: text;
   }
   small.bad {
     color: #ff8f96;

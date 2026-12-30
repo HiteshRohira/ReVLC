@@ -35,6 +35,10 @@ point to libVLC somewhere else (a directory with `lib/`, `plugins/` and
 `share/`, or on Windows VLC's own layout with the DLLs next to `plugins/` and
 `lua/`).
 
+The build stops if `src-tauri/vlc` holds files from another VLC version or an
+older plugin set than `scripts/prepare-libvlc.sh` prepares. Run `npm run
+prepare:vlc` again to replace them.
+
 ## Building on Linux (Mint 22.x / Ubuntu 24.04 x64)
 
 Requirements: Rust stable, Node 22+.

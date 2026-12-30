@@ -144,7 +144,7 @@
 <aside class="queue" aria-label="Up next">
   <header>
     <h2>Up next <span>{player.playlist.items.length}</span></h2>
-    <button class="icon" data-tip={withKey("Close", "queue")} aria-label="Close" onclick={() => (ui.playlistOpen = false)}><X size={18} /></button>
+    <button class="icon" data-tip={withKey("Close", "queue")} aria-label="Close" onclick={() => (ui.side = null)}><X size={18} /></button>
   </header>
   <div class="tools">
     <button class="tool" onclick={onadd}><Plus size={15} /> Add</button>
@@ -167,7 +167,8 @@
       onclick={() => player.setRepeat(NEXT[player.playlist.repeat])}>
       {#if player.playlist.repeat === "one"}<Repeat1 size={16} />{:else}<Repeat size={16} />{/if}
     </button>
-    <button class="icon sm" data-tip="Clear" aria-label="Clear queue" disabled={!player.playlist.items.length} onclick={player.clear}><Trash2 size={16} /></button>
+    <button class="icon sm" data-tip="Clear" aria-label="Clear queue" disabled={player.playlist.items.length <= (player.playlist.current === null ? 0 : 1)}
+      onclick={(e) => player.clear(e.detail === 0)}><Trash2 size={16} /></button>
   </div>
   {#if player.playlist.items.length > 1}
     <div class="search">
@@ -205,22 +206,24 @@
 <style>
   .queue {
     position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: 340px;
+    top: calc(var(--top) + 8px);
+    right: 12px;
+    bottom: calc(var(--bar) + 4px);
+    width: min(340px, var(--side));
     display: flex;
     flex-direction: column;
     background: var(--panel);
-    border-left: 1px solid var(--border);
-    box-shadow: -12px 0 40px rgb(0 0 0 / 0.35);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 12px 40px rgb(0 0 0 / 0.45);
+    overflow: hidden;
     z-index: 20;
   }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 44px 12px 6px 18px;
+    padding: 10px 12px 4px 18px;
   }
   h2 {
     margin: 0;

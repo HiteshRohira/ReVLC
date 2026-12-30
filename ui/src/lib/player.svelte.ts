@@ -33,8 +33,24 @@ export interface PlayerState {
   /** What's open is an extension's link that didn't play: why, or "" while
    *  that isn't known. Another can be picked. */
   linkFailed: string | null;
+  /** Anything else that's open and didn't play, with nothing to go on to. */
+  failure: Failure | null;
   /** Another link is being checked, to take over. */
   linkTrying: boolean;
+}
+
+/** What didn't play, and why; mirrors src-tauri/src/failure.rs. */
+export interface Failure {
+  uri: string;
+  title: string;
+  kind: "file" | "link" | "disc" | "device";
+  /** Null while that's being looked into. */
+  why: string | null;
+  /** It stopped part-way. */
+  played: boolean;
+  /** The file isn't where it was. */
+  missing: boolean;
+  inHistory: boolean;
 }
 
 export interface Track {
@@ -310,6 +326,8 @@ export interface Places {
   servers: Server[];
   /** Servers and streams found on the local network so far. */
   found: { uri: string; name: string; dir: boolean; source: string }[];
+  /** Why nothing is being looked for, if that couldn't start. */
+  problem: string | null;
 }
 
 /** A radio station from the directory. */
@@ -380,21 +398,27 @@ interface Snapshot {
   startFullscreen: boolean;
   engine: { Ok: string } | { Err: string };
   /** What was sent before the UI was listening. */
-  early: { notices: { kind: Notice["kind"]; text: string }[]; resume: ResumeOffer | null };
+  early: { notices: Told[] };
   /** Canonical post-startup settings (reconciles boot hydration after audio-device migration). */
   settings?: Settings | null;
 }
 
-/** An offer to continue `uri` from `ms` (the "Ask" resume setting). */
-export interface ResumeOffer {
-  uri: string;
-  ms: number;
-}
+/** A notice from the backend. "skipped": the queue went on without `title`, and `text` says why. */
+type Told = { kind: Notice["kind"]; text: string } | { kind: "skipped"; title: string; text: string };
 
 export interface Notice {
   id: number;
   kind: "info" | "error" | "osd";
   text: string;
+  action?: NoticeAction;
+}
+
+/** A button on a notice, which then stays for a while. */
+export interface NoticeAction {
+  label: string;
+  run: () => unknown;
+  /** The keyboard led here, so the button takes the focus. */
+  focus?: boolean;
 }
 
 export const SUBTITLE_EXTENSIONS = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "ttml", "mks"];
@@ -456,6 +480,7 @@ class Player {
     sleepAt: null,
     sleepAfterItem: false,
     linkFailed: null,
+    failure: null,
     linkTrying: false,
   });
   tracks = $state<Tracks>({ audio: [], audioCurrent: -1, video: [], videoCurrent: -1, subtitles: [], subtitleCurrent: -1, teletext: false, teletextOn: false });
@@ -516,6 +541,8 @@ class Player {
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
+  /** What the queue went on without, and why, until that's dismissed. */
+  skipped = $state<{ title: string; text: string }[]>([]);
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
   /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
@@ -531,7 +558,11 @@ class Player {
   deinterlaceChoice = $state<boolean | null>(null);
   deinterlace = $derived(this.deinterlaceChoice ?? settings.value?.deinterlace === 1);
 
+  /** What's open didn't play, and the player stays on it to say so. */
+  failed = $derived(this.state.linkFailed !== null || this.state.failure !== null);
   active = $derived(ACTIVE.includes(this.state.state));
+  /** The player is on show: something is open, or didn't play. */
+  showing = $derived(this.active || this.failed);
   playing = $derived(this.state.state === "playing" || this.state.state === "buffering" || this.state.state === "opening");
   /** Waiting for data: opening, or refilling the cache after a seek. */
   loading = $derived(
@@ -548,8 +579,6 @@ class Player {
 
   #noticeId = 0;
   /** A resume point waiting for the user's answer; it lapses after a while. */
-  resumeOffer = $state<ResumeOffer | null>(null);
-  #resumeTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Shows the whole queue as it was at `rev`, unless a newer one is shown: they can arrive out of order. */
   #setPlaylist(playlist: Playlist, rev: number) {
@@ -617,8 +646,8 @@ class Player {
 
   async init() {
     // Register event listeners before requesting `snapshot`, which drains
-    // `early` notices and resume offers on the backend so no event can be
-    // lost between draining `early` and subscribing.
+    // `early` notices on the backend, so none can be lost between draining
+    // them and subscribing.
     await Promise.all([
       listen<PlayerState>("player://state", (e) => {
         const next = e.payload;
@@ -681,10 +710,7 @@ class Player {
           this.history = next;
         }
       }),
-      listen<{ kind: "info" | "error"; text: string }>("player://notice", (e) =>
-        this.notify(e.payload.kind, e.payload.text),
-      ),
-      listen<ResumeOffer>("player://resume-prompt", (e) => this.offerResume(e.payload)),
+      listen<Told>("player://notice", (e) => this.#told(e.payload)),
       listen("history://changed", () => this.loadHistory()),
       listen("playlists://changed", () => this.loadPlaylists()),
     ]);
@@ -707,8 +733,7 @@ class Player {
     if (snap.kept) this.#setKept(snap.kept);
     if (snap.picture) this.picture = snap.picture;
     this.startFullscreen = snap.startFullscreen;
-    for (const n of snap.early.notices) this.notify(n.kind, n.text);
-    if (snap.early.resume) this.offerResume(snap.early.resume);
+    for (const n of snap.early.notices) this.#told(n);
     this.initialized = true;
     // Skip library & history scans on direct video launches; returning Home loads them.
     if (!this.active) {
@@ -911,24 +936,30 @@ class Player {
     }, 1500);
   }
 
-  async addFolder(path: string) {
+  /** Runs a command that changes the library's folders and answers with it. Returns whether it worked. */
+  async #folders(cmd: string, args: { path: string }): Promise<boolean> {
     try {
-      this.library = await invoke<Library>("library_add", { path });
+      this.library = await invoke<Library>(cmd, args);
       this.#folderChanges++;
       this.#listed = true;
+      return true;
     } catch (e) {
       this.notify("error", String(e));
+      return false;
     }
   }
 
-  async removeFolder(path: string) {
-    try {
-      this.library = await invoke<Library>("library_remove", { path });
-      this.#folderChanges++;
-      this.#listed = true;
-    } catch (e) {
-      this.notify("error", String(e));
-    }
+  /** Adds a folder to the library. Returns it as it's listed there, or null if that failed. */
+  async addFolder(path: string): Promise<string | null> {
+    const before = new Set(this.library.folders);
+    if (!(await this.#folders("library_add", { path }))) return null;
+    return this.library.folders.find((f) => !before.has(f)) ?? path;
+  }
+
+  async removeFolder(path: string, byKeyboard = false) {
+    if (!(await this.#folders("library_remove", { path }))) return;
+    const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+    this.notify("info", `Removed ${name} from your library`, { label: "Undo", run: () => this.#folders("library_restore", { path }), focus: byKeyboard });
   }
 
   async loadHistory() {
@@ -944,18 +975,23 @@ class Player {
     await this.loadHistory();
   }
 
-  offerResume(offer: ResumeOffer | null) {
-    this.resumeOffer = offer;
-    clearTimeout(this.#resumeTimer);
-    if (offer) this.#resumeTimer = setTimeout(() => (this.resumeOffer = null), 12000);
+  notify(kind: Notice["kind"], text: string, action?: NoticeAction) {
+    const id = ++this.#noticeId;
+    // Only one OSD message at a time; it replaces the previous one. So does an offer made again.
+    this.notices = [...this.notices.filter((n) => (action ? n.text !== text : kind !== "osd" || n.kind !== "osd")), { id, kind, text, action }];
+    // One with a button goes by itself (see NoticeAction). A long one, such as
+    // where a recording was saved, stays long enough to be read.
+    if (!action) setTimeout(() => this.dismiss(id), kind === "error" ? 6000 : Math.min(6000, Math.max(1500, text.length * 60)));
   }
 
-  notify(kind: Notice["kind"], text: string) {
-    const id = ++this.#noticeId;
-    // Only one OSD message at a time; it replaces the previous one.
-    this.notices = [...this.notices.filter((n) => kind !== "osd" || n.kind !== "osd"), { id, kind, text }];
-    setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), kind === "error" ? 6000 : 1500);
+  #told(notice: Told) {
+    if (notice.kind !== "skipped") return this.notify(notice.kind, notice.text);
+    const { title, text } = notice;
+    // Once, though a queue on repeat comes past it again and again.
+    this.skipped = [...this.skipped.filter((s) => s.title !== title || s.text !== text), { title, text }];
   }
+
+  dismiss = (id: number) => (this.notices = this.notices.filter((n) => n.id !== id));
 
   /** Runs a command, showing any error. Returns whether it worked. */
   async #call(cmd: string, args?: Record<string, unknown>): Promise<boolean> {
@@ -969,6 +1005,15 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
+  /** Adds files to the end of the queue. With nothing playing, offers to start it. */
+  async enqueue(uris: string[]) {
+    if (!(await this.open(uris, false))) return;
+    // The first of them, wherever the queue has it by then.
+    const start = { label: "Play", run: () => this.playIndex(Math.max(0, this.playlist.items.map((i) => i.uri).lastIndexOf(uris[0]))) };
+    this.notify("info", "Added to Up next", this.showing ? undefined : start);
+  }
+  /** Shows a file in Finder or Explorer. */
+  showInFolder = (path: string) => this.#call("show_in_folder", { path });
   /** Plays the first, which was picked, then the rest: shuffle only mixes those. */
   playFrom = (uris: string[]) => this.#call("open", { uris, play: true, chosen: true });
   /** Opens with libVLC options for just this time, written ":name=value", and perhaps another file to play along. */
@@ -976,6 +1021,8 @@ class Player {
   /** Remembers this video's settings as they are and change, or forgets them. */
   keepSettings = (on: boolean, volume = false, options = "") => this.#call("keep_video_settings", { on, volume, options });
   playIndex = (index: number) => this.#call("play_index", { index });
+  /** Plays the file at `path` in place of `uri`, which isn't there any more. */
+  locate = (uri: string, path: string) => this.#call("locate_file", { uri, path });
   togglePause = () => this.#call("toggle_pause");
   stop = async () => {
     await this.#call("stop");
@@ -1015,8 +1062,9 @@ class Player {
     this.notify("osd", `Audio delay ${ms} ms`);
     return this.#call("set_audio_delay", { ms });
   }
-  setSubtitleDelay(ms: number) {
-    this.notify("osd", `Subtitle delay ${ms} ms`);
+  /** `quiet` where what sets it shows the delay itself. */
+  setSubtitleDelay(ms: number, quiet = false) {
+    if (!quiet) this.notify("osd", `Subtitle delay ${ms} ms`);
     return this.#call("set_subtitle_delay", { ms });
   }
 
@@ -1094,7 +1142,15 @@ class Player {
 
   remove = (index: number) => this.#call("playlist_remove", { index });
   move = (from: number, to: number) => this.#call("playlist_move", { from, to });
-  clear = () => this.#call("playlist_clear");
+  /** Empties the queue but for what's playing. */
+  async clear(byKeyboard = false) {
+    try {
+      const removed = await invoke<number>("playlist_clear");
+      if (removed) this.notify("info", `Removed ${removed} item${removed === 1 ? "" : "s"} from Up next`, { label: "Undo", run: () => this.#call("playlist_restore"), focus: byKeyboard });
+    } catch (e) {
+      this.notify("error", String(e));
+    }
+  }
   setRepeat = (repeat: Repeat) => this.#call("set_repeat", { repeat });
   setShuffle = (shuffle: boolean) => this.#call("set_shuffle", { shuffle });
   sort = (by: SortKey) => this.#call("playlist_sort", { by });

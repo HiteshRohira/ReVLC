@@ -110,7 +110,7 @@ so it plays what VLC plays.
 - [x] Per-file settings
 - [x] Media information and codec details
 - [x] Statistics and log viewer
-- [x] Lua extensions: VLC 3's extension API, run only once allowed *(see [extensions.md](extensions.md))*
+- [x] Lua extensions, called add-ons here: VLC 3's extension API, run only once allowed *(see [extensions.md](extensions.md))*
 
 ## Platforms
 - [x] macOS (Apple Silicon), libVLC bundled in the app

@@ -18,10 +18,10 @@ const VIDEO = "/media/Big Buck Bunny.mp4";
 const SECOND = "/media/Sintel.mkv";
 
 const settingsDefaults: Json = {
-  resume: "ask", stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
+  stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
   wheelHorizontal: "seek", gestures: false, gestureButton: "left",
-  autoUpdate: false, analytics: false,
-  video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
+  autoUpdate: false, analytics: params.get("analytics") === "on",
+  video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
@@ -34,7 +34,7 @@ const playing = scenario === "playing";
 const state: Json = {
   state: playing ? "playing" : "idle", time: playing ? 12_000 : 0, length: playing ? 596_000 : 0, seekable: playing,
   hasVideo: playing, visualising: false, rate: 1, volume: 100, muted: false, buffering: 100, audioDelay: 0, subtitleDelay: 0,
-  title: -1, chapter: playing ? 0 : -1, loopA: null, loopB: null, sleepAt: null, sleepAfterItem: false, linkFailed: null, linkTrying: false,
+  title: -1, chapter: playing ? 0 : -1, loopA: null, loopB: null, sleepAt: null, sleepAfterItem: false, linkFailed: null, failure: null, linkTrying: false,
 };
 const tracks: Json = {
   audio: [{ id: -1, name: "Disable" }, { id: 1, name: "Track 1 - [English]" }, { id: 2, name: "Track 2 - [French]" }],
@@ -52,6 +52,8 @@ const playlist: Json = {
   repeat: "off",
   shuffle: false,
 };
+let clearedQueue: Json = {};
+let queueRev = 1000;
 const effects: Json = {
   equalizer: { enabled: false, preset: 0, preamp: 12, bands: Array(10).fill(0) },
   stereo: "stereo",
@@ -211,20 +213,22 @@ const containers = [
 /** The extensions folder: one with a menu, one run each time, one not allowed. */
 const extension = (name: string, title: string, more: Json = {}): Json => ({
   name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
-  trigger: false, allowed: true, changed: false, active: false, error: null, hash: `hash-${name}`, ...more,
+  trigger: false, allowed: true, changed: false, active: false, error: null, setup: null, hash: `hash-${name}`, hasData: false, ...more,
 });
 const extensionList: Json[] = [
-  extension("discover.lua", "Discover", { version: "1.0.0", author: "ReVLC", description: "Browse and play curated streams and catalogues.", allowed: true, active: false }),
+  extension("discover.lua", "Discover", { version: "1.0.0", author: "ReVLC", description: "Browse and play curated streams and catalogues.", allowed: true, active: false, hasData: true }),
   extension("now_playing.lua", "Now Playing", { active: true }),
   extension("note_timestamp.lua", "Note Timestamp", { trigger: true }),
   extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
 ];
 const catalogSpecs: Json[] = [
-  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.0.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Automatically scrobble movies and episodes you watch to Trakt and keep your watch history in sync.", url: null },
-  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.0.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch local movies together in real-time sync with friends using your own Watch Party server.", url: null },
-  { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Show what you are watching or listening to in ReVLC as your Discord status with playback progress.", url: null },
-  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.0.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Download magnets and .torrent files directly into your library with live progress and quick playback.", url: null },
+  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.1.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Marks what you watch on Trakt and keeps your history in sync.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "globe", text: "Connects to trakt.tv" }, { icon: "history", text: "Reads and updates your watch history" }] },
+  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.1.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch the same film in time with friends, on your own server.", url: null, uses: [{ icon: "play", text: "Sees and controls what you play" }, { icon: "server", text: "Connects to the Watch Party server you choose" }, { icon: "users", text: "Shows your name, chat and progress to everyone in the room" }] },
+  { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Shows what you're watching as your Discord status.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "activity", text: "Talks to the Discord app on this computer" }, { icon: "users", text: "Shows what's playing to people who can see your Discord status" }] },
+  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.2.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into the folder you choose.", url: null, uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "search", text: "Can look for new .torrent files in a folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
 ];
+/** What's left to do once they're on. */
+const setups: Record<string, string> = { "trakt-sync.lua": "sign in to Trakt to start syncing" };
 const extensionMenus: Record<string, [number, string][]> = { "now_playing.lua": [[1, "Show details"], [2, "Show on video"]] };
 function setExtension(name: unknown, patch: Json) {
   const x = extensionList.find((e) => e.name === name);
@@ -241,6 +245,8 @@ const calls: { cmd: string; args: unknown }[] = [];
 const unknown: string[] = [];
 /** Commands made to fail, by name, with the error text. */
 const failing: Record<string, unknown> = {};
+/** Other answers for commands, by name: the file picked in a dialog, say. */
+const answers: Record<string, unknown> = {};
 /** Delays for a command's next replies, in ms, used up in call order: for
  *  answers that arrive late or out of order. */
 const delays: Record<string, number[]> = {};
@@ -264,10 +270,10 @@ const handlers: Record<string, (args: Json) => unknown> = {
   snapshot: () =>
     scenario === "engine-error"
       ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, kept, startFullscreen: false,
-          engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [], resume: null } }
+          engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [] } }
       : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null, playlistRev: 10,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
-          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
+          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [] } },
   settings_get: () => {
     if (scenario === "engine-error" || scenario === "settings-error") throw "the playback engine couldn't start";
     return { settings, defaults: settingsDefaults, systemLanguages: ["en"], audioDevices: [["", "System default"]], fonts: ["Arial", "Helvetica Neue"] };
@@ -275,6 +281,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   settings_set: (a) => {
     settings = a.settings as Json;
   },
+  engine_details: () => "ReVLC 0.2.18\nWindows 11 (26100.4061), x86_64\nThe playback engine couldn't start: Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed",
   history_list: () => [...history],
   link_extensions: (a) => (a.uris as string[]).map((uri) => (uri.startsWith("https://links.example/") ? "Finds" : null)),
   // Menu commands chosen before the page was ready: a test sets them with
@@ -288,8 +295,24 @@ const handlers: Record<string, (args: Json) => unknown> = {
   library_last: () => (lateScan ? library : null),
   library_list: () => library,
   library_rescan: () => library,
-  library_add: () => library,
+  library_add: (a) => {
+    if (!(library.folders as string[]).includes(String(a.path))) (library.folders as string[]).push(String(a.path));
+    return { ...library, folders: [...library.folders] };
+  },
   library_remove: (a) => ({ ...library, folders: (library.folders as string[]).filter((f) => f !== a.path) }),
+  library_restore: () => library,
+  /** Leaves what's playing, as the app does. */
+  playlist_clear: () => {
+    const items = playlist.items as Json[];
+    clearedQueue = { items, current: playlist.current };
+    Object.assign(playlist, { items: playlist.current === null ? [] : [items[playlist.current as number]], current: playlist.current === null ? null : 0 });
+    void push("player://playlist", { rev: ++queueRev, ...playlist });
+    return items.length - (playlist.items as Json[]).length;
+  },
+  playlist_restore: () => {
+    Object.assign(playlist, clearedQueue);
+    void push("player://playlist", { rev: ++queueRev, ...playlist });
+  },
   playlists_list: () => playlists,
   playlists_create: (a) => {
     const name = String(a.name).trim();
@@ -326,6 +349,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
       { uri: "smb://attic.local", name: "Attic", dir: true, source: "Bonjour Network Discovery" },
       { uri: "rtp://239.0.0.1:5004", name: "Lobby camera", dir: false, source: "Network streams (SAP)" },
     ],
+    problem: null,
   }),
   network_browse: (a) => {
     const location = String(a.location);
@@ -384,10 +408,11 @@ const handlers: Record<string, (args: Json) => unknown> = {
     kept = { ...kept, on: a.on, volume: a.volume, options: a.options };
     void push("player://kept", kept);
   },
-  messages_read: (a) => ({ messages: log.filter((m) => Number(m.id) > Number(a.since) && (a.verbosity === 2 || m.level !== "debug")), last: log.at(-1)?.id ?? 0, note: null }),
+  messages_read: (a) => ({ messages: log.filter((m) => Number(m.id) > Number(a.since) && (a.verbosity === 2 || !["debug", "info"].includes(String(m.level)))), last: log.at(-1)?.id ?? 0, note: null }),
   messages_clear: () => void (log.length = 0),
   messages_close: () => {},
   messages_save: () => {},
+  "plugin:dialog|open": () => window.__mock.picked,
   "plugin:dialog|save": (a) => `/media/${(a.options as Json).defaultPath}`,
   open_with_options: (a) => {
     if (String(a.options).includes(":sout")) throw "“:sout” can't be used in ReVLC";
@@ -473,19 +498,19 @@ const handlers: Record<string, (args: Json) => unknown> = {
     return { ...picture };
   },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
-  stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null }),
-  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "broken.lua:3: unexpected symbol" }] }),
+  stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null, failure: null }),
+  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "“broken.lua” has a mistake in its code, so ReVLC can't use it. Download it again, or ask its author for a working version. The details are under Messages." }] }),
   extensions_menus: () =>
     extensionList
       .filter((x) => x.allowed)
       .map((x) => ({ name: x.name, title: x.title, trigger: x.trigger, active: x.active, entries: x.active ? (extensionMenus[x.name as string] ?? []) : [], error: null })),
-  extensions_log: () => [{ extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
+  extensions_log: () => [{ extension: "broken.lua", level: "error", text: "syntax error: broken.lua:3: unexpected symbol near 'end'" }, { extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
   extensions_dialogs: () => [],
   // None unless a test shows some: extensions://shown.
   extensions_shown: () => ({ rev: 0, pages: [], panels: [] }),
   web_picture: () => null,
   extension_allow: (a) => setExtension(a.name, { allowed: a.allowed }),
-  extension_set_active: (a) => setExtension(a.name, { active: a.active }),
+  extension_set_active: (a) => setExtension(a.name, { active: a.active, setup: (a.active && setups[a.name as string]) || null }),
   extensions_catalog: () =>
     catalogSpecs.map((spec) => {
       const installed = extensionList.find((x) => x.name === spec.file);
@@ -498,6 +523,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
         updateAvailable: false,
         installedVersion: (installed?.version as string | null) ?? null,
         hash: (installed?.hash as string | null) ?? null,
+        bundledHash: `hash-${spec.file}`,
       };
     }),
   extension_install_bundled: (a) => {
@@ -519,7 +545,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   extension_install_url: (a) => {
     const url = String(a.url ?? "");
-    if (!/^https?:\/\//i.test(url)) throw "isn't a web address";
+    if (!/^https?:\/\//i.test(url)) throw "That isn't a web address. It should start with https:// and end in .lua.";
     const file = url.split(/[?#]/)[0].split("/").pop() || "custom.lua";
     const name = file.endsWith(".lua") ? file : `${file}.lua`;
     const title = name.replace(/\.lua$/i, "").replace(/[-_]+/g, " ");
@@ -533,7 +559,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   extension_install_file: (a) => {
     const path = String(a.path ?? "");
     const file = path.split(/[\\/]/).pop() || "local.lua";
-    if (!file.toLowerCase().endsWith(".lua")) throw "only .lua extension files can be installed";
+    if (!file.toLowerCase().endsWith(".lua")) throw `“${file}” isn't a Lua file. An add-on is one text file that ends in .lua.`;
     const title = file.replace(/\.lua$/i, "").replace(/[-_]+/g, " ");
     const created = extension(file, title, { version: "1.0.0", author: "Local", description: `Installed from ${path}`, allowed: false, active: false });
     const idx = extensionList.findIndex((x) => x.name === file);
@@ -556,15 +582,15 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
-  "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
-  "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
-  "previous", "radio_play", "record_toggle", "resume_at",
+  "convert_start", "convert_stop", "engine_retry", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "locate_file", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "network_leave", "next", "next_frame", "open", "open_addons", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
+  "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
+  "previous", "radio_play", "record_toggle",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
-  "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
-  "stream_play", "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
+  "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom", "show_in_folder",
+  "stream_play", "stream_retry", "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");
@@ -580,6 +606,7 @@ mockIPC(
     inFlight[cmd]--;
     if (cmd === "plugin:window|set_title") windowTitle = (args as Json).value as string;
     if (cmd in failing) throw failing[cmd];
+    if (cmd in answers) return answers[cmd];
     if (cmd in handlers) return await handlers[cmd]((args ?? {}) as Json);
     // Window, webview and dialog plugin calls: nothing to do here.
     if (cmd.startsWith("plugin:")) return null;
@@ -598,6 +625,7 @@ declare global {
       calls: typeof calls;
       unknown: string[];
       failing: Record<string, unknown>;
+      answers: Record<string, unknown>;
       delays: Record<string, number[]>;
       maxInFlight: Record<string, number>;
       windowTitle(): string;
@@ -605,6 +633,8 @@ declare global {
       loudness: number | null;
       /** What's in memory of the web video playing. */
       kept: { parts: [number, number][]; waiting: boolean } | null;
+      /** What's picked when the app asks for a file or folder; null when that's cancelled. */
+      picked: string | null;
       scrubPrepare: null | (() => Promise<Json | null> | Json | null);
       emit: typeof push;
       setState: typeof setState;
@@ -622,11 +652,13 @@ window.__mock = {
   history,
   unknown,
   failing,
+  answers,
   delays,
   maxInFlight,
   windowTitle: () => windowTitle,
   loudness: 0,
   kept: null,
+  picked: null,
   scrubPrepare: null,
   emit: push,
   setState,

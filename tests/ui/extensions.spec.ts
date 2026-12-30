@@ -16,16 +16,16 @@ const show = async (page: Page, d: object) => {
   await page.evaluate((d) => window.__mock.emit("extensions://dialog", d), d);
 };
 
-test.describe("the Extensions panel", () => {
+test.describe("the player's Add-ons panel", () => {
   test.beforeEach(async ({ page }) => {
     await open(page, "playing");
     await page.getByRole("button", { name: "Settings" }).click();
-    await page.getByRole("button", { name: /^Extensions…/ }).click();
-    await expect(page.getByRole("dialog", { name: "Extensions" })).toBeVisible();
+    await page.getByRole("button", { name: /^Add-ons…/ }).click();
+    await expect(page.getByRole("dialog", { name: "Add-ons" })).toBeVisible();
   });
 
   test("lists allowed extensions with their entries", async ({ page }) => {
-    const panel = page.getByRole("dialog", { name: "Extensions" });
+    const panel = page.getByRole("dialog", { name: "Add-ons" });
     await expect(panel.getByText("Now Playing")).toBeVisible();
     await expect(panel.getByRole("button", { name: "Show details" })).toBeVisible();
     await expect(panel.getByText("Note Timestamp")).toBeVisible();
@@ -36,7 +36,7 @@ test.describe("the Extensions panel", () => {
   test("an entry runs and closes the panel", async ({ page }) => {
     await page.getByRole("button", { name: "Show details" }).click();
     expect(await calls(page, "extension_menu_item")).toEqual([{ name: "now_playing.lua", id: 1 }]);
-    await expect(page.getByRole("dialog", { name: "Extensions" })).toHaveCount(0);
+    await expect(page.getByRole("dialog", { name: "Add-ons" })).toHaveCount(0);
   });
 
   test("a switch turns an extension off, and its entries go", async ({ page }) => {
@@ -51,68 +51,33 @@ test.describe("the Extensions panel", () => {
     expect(await calls(page, "extension_trigger")).toEqual([{ name: "note_timestamp.lua" }]);
   });
 
-  test("Manage opens Settings on the Extensions tab", async ({ page }) => {
-    await page.getByRole("button", { name: "Manage extensions…" }).click();
-    await expect(page.getByRole("heading", { name: "Extensions", exact: true })).toBeVisible();
+  test("it leads to the Add-ons page, which stops what plays", async ({ page }) => {
+    await page.getByRole("button", { name: "Stop and open the Add-ons page" }).click();
+    expect(await calls(page, "stop")).toHaveLength(1);
+    await expect(page.getByRole("heading", { level: 1, name: "Add-ons" })).toBeVisible();
   });
 
   test("Escape closes it", async ({ page }) => {
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("dialog", { name: "Extensions" })).toHaveCount(0);
+    await expect(page.getByRole("dialog", { name: "Add-ons" })).toHaveCount(0);
   });
 });
 
-test.describe("Settings, Extensions tab", () => {
-  test.beforeEach(async ({ page }) => {
+test.describe("Settings, Add-ons tab", () => {
+  test("leads to the Add-ons page and closes Settings", async ({ page }) => {
+    await open(page, "home");
+    await page.evaluate(() => window.__mock.emit("ui://open-settings", null));
+    await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Add-ons", exact: true }).click();
+    await page.getByRole("button", { name: "Open Add-ons" }).click();
+    await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1, name: "Add-ons" })).toBeVisible();
+  });
+
+  test("in a window of its own, asks the player window to", async ({ page }) => {
     await open(page, "home", { settings: true });
-    await page.getByRole("button", { name: "Extensions", exact: true }).click();
-  });
-
-  test("lists every extension, the ones that failed, and messages", async ({ page }) => {
-    for (const title of ["Now Playing", "Note Timestamp", "Wikipedia Lookup"]) await expect(page.getByRole("switch", { name: `Allow ${title}` })).toBeVisible();
-    await expect(page.getByText("broken.lua:3: unexpected symbol")).toBeVisible();
-    await expect(page.getByText("Now Playing is on")).toBeVisible();
-  });
-
-  test("allowing asks first, and Cancel allows nothing", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
-    const ask = page.getByRole("alertdialog", { name: "Allow Wikipedia Lookup?" });
-    await expect(ask).toContainText("runs with your permissions");
-    await ask.getByRole("button", { name: "Cancel" }).click();
-    await expect(ask).toHaveCount(0);
-    expect(await calls(page, "extension_allow")).toEqual([]);
-  });
-
-  test("confirming allows it, and it can then be turned on", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
-    await page.getByRole("button", { name: "Allow Wikipedia Lookup" }).click();
-    expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
-    await expect(page.getByRole("switch", { name: "Allow Wikipedia Lookup" })).toHaveAttribute("aria-checked", "true");
-    const row = page.locator(".ext", { hasText: "Wikipedia Lookup" });
-    await row.getByRole("button", { name: "Turn on" }).click();
-    expect(await calls(page, "extension_set_active")).toEqual([{ name: "wikipedia_lookup.lua", active: true }]);
-    await expect(row.getByText("On", { exact: true })).toBeVisible();
-  });
-
-  test("allowing sends the version the user was shown, though the list reloads meanwhile", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
-    await page.evaluate(() => window.__mock.setExtension("wikipedia_lookup.lua", { hash: "hash-changed" }));
-    await expect.poll(() => calls(page, "extensions_list").then((c) => c.length)).toBeGreaterThan(1);
-    await page.getByRole("button", { name: "Allow Wikipedia Lookup" }).click();
-    expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
-  });
-
-  test("one that is on can be turned off after its file changed", async ({ page }) => {
-    await page.evaluate(() => window.__mock.setExtension("now_playing.lua", { allowed: false, changed: true }));
-    const row = page.locator(".ext", { hasText: "Now Playing" });
-    await expect(row.getByText("Changed since you allowed it")).toBeVisible();
-    await row.getByRole("button", { name: "Turn off" }).click();
-    expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
-  });
-
-  test("disallowing needs no confirmation", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Now Playing" }).click();
-    expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false, hash: null }]);
+    await page.getByRole("button", { name: "Add-ons", exact: true }).click();
+    await page.getByRole("button", { name: "Open Add-ons" }).click();
+    await expect.poll(() => calls(page, "open_addons")).toHaveLength(1);
   });
 });
 
@@ -256,7 +221,7 @@ test.describe("what extensions add to the window", () => {
 
     // It goes on to a view, which Escape leaves.
     await change(page, { do: "push", page: 1, id: 3, view: view([{ id: "n", kind: "note", text: "Loading Sintel…", busy: true, error: false, button: null }], { back: "Films" }) });
-    await expect(page.getByRole("status")).toHaveText("Loading Sintel…");
+    await expect(page.getByRole("main").getByRole("status")).toHaveText("Loading Sintel…");
     await change(page, { do: "block", page: 1, id: 3, block: { id: "n", kind: "note", text: "Couldn't load it", busy: false, error: true, button: null } });
     await expect(page.getByRole("alert")).toHaveText("Couldn't load it");
     await page.keyboard.press("Escape");
@@ -277,10 +242,18 @@ test.describe("what extensions add to the window", () => {
     await change(page, { do: "view", page: 1, id: 2, view: view([
       { id: "add", kind: "form", label: "Address", placeholder: "https://", button: "Add", secret: false, busy: false, error: "", submit: 6 },
       { id: "l", kind: "list", label: "Services", look: "rows", open: null, items: rows },
+      { id: "said", kind: "list", label: "Said", look: "rows", open: null, items: [item("Sam", { text: "Popcorn is ready" })] },
+      { id: "c", kind: "list", label: "Now", look: "cards", open: null, items: [item("Nothing yet", { text: "", sub: "Play a film" })] },
+      { id: "s", kind: "heading", text: "Log", small: true, choice: null, button: { ...button, title: "Clear", pressed: 8 } },
     ]) });
+    // Whatever a list looks like, what its items say shows, and only what can be opened is a button.
+    for (const text of ["Popcorn is ready", "Nothing yet", "Play a film"]) await expect(page.getByText(text, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Nothing yet" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Clear" })).toBeVisible();
     await page.getByRole("switch", { name: "Use Example" }).click();
     await page.getByRole("button", { name: "Remove Example" }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await expect(page.getByText("Address", { exact: true })).toBeVisible();
     await page.getByRole("textbox", { name: "Address" }).fill("https://example.com");
     await page.getByRole("button", { name: "Add", exact: true }).click();
     expect((await used(page)).slice(1)).toEqual([{ kind: "call", function: 4, args: [false] }, { kind: "call", function: 5, args: [] }, { kind: "call", function: 6, args: ["https://example.com"] }]);

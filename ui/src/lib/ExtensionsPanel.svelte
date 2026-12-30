@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Play, Puzzle, Settings2 } from "@lucide/svelte";
+  import { Play, Puzzle } from "@lucide/svelte";
   import { extensions, type MenuGroup } from "./extensions.svelte";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { player } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
@@ -10,6 +11,13 @@
   let busy = $state<string | null>(null);
 
   const close = () => (ui.dialog = null);
+
+  /** Where they're got, set up and uninstalled. The player would cover it. */
+  async function openPage() {
+    close();
+    if (player.showing) await player.stop();
+    ui.homeView = "addons";
+  }
 
   async function load() {
     try {
@@ -47,12 +55,12 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="panel" role="dialog" aria-modal="true" aria-label="Extensions">
-    <h2><Puzzle size={18} />Extensions</h2>
+  <div class="panel" role="dialog" aria-modal="true" aria-label="Add-ons" {@attach focusFirst} {@attach focusTrap}>
+    <h2><Puzzle size={18} />Add-ons</h2>
     {#if groups === null}
       <p class="note">Loading…</p>
     {:else if !groups.length}
-      <p class="note">No extensions are allowed yet. Add VLC extensions (.lua files) to the extensions folder, then allow the ones you trust in Settings.</p>
+      <p class="note">No add-ons to use yet. Get some on the Add-ons page, then turn on the ones you trust.</p>
     {:else}
       <div class="groups">
         {#each groups as g (g.name)}
@@ -60,7 +68,7 @@
             <div class="head">
               <span class="title">{g.title}</span>
               {#if g.trigger}
-                <button class="btn" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={14} />Run</button>
+                <button class="btn run" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={13} />Run</button>
               {:else}
                 <button class="switch" class:on={g.active} role="switch" aria-checked={g.active} aria-label="{g.title} on" disabled={busy !== null}
                   onclick={() => act(g.name, () => extensions.setActive(g.name, !g.active))}></button>
@@ -80,11 +88,8 @@
       </div>
     {/if}
     <div class="buttons">
-      {#if !player.active}
-        <button class="btn" onclick={() => { extensions.openAddons(); close(); }}><Puzzle size={14} />Add-ons…</button>
-      {/if}
-      <button class="btn" onclick={() => { extensions.manage(); close(); }}><Settings2 size={14} />Manage extensions…</button>
-      <button class="btn primary" onclick={close}>Done</button>
+      <button class="btn" onclick={openPage}>{player.showing ? "Stop and open the Add-ons page" : "Open the Add-ons page"}</button>
+      <button class="btn primary" data-not-first onclick={close}>Done</button>
     </div>
   </div>
 </div>
@@ -99,8 +104,9 @@
     z-index: 50;
   }
   .panel {
-    width: min(460px, calc(100vw - 48px));
-    max-height: calc(100vh - 96px);
+    width: min(502px, calc(100vw - 48px));
+    box-sizing: border-box;
+    max-height: 100%;
     display: flex;
     flex-direction: column;
     padding: 20px;
@@ -150,6 +156,12 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+  }
+  .btn.run {
+    height: 26px;
+    margin: -3px 0;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .entries {
     display: flex;

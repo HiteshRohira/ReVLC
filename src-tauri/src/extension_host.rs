@@ -651,7 +651,7 @@ pub fn link_failed(core: &Arc<Session>) {
         {
             let mut failed = core.failed_link();
             let Some(failed) = failed.as_mut().filter(|f| f.uri == item.uri) else { return };
-            failed.why.clone_from(&why);
+            failed.why = Some(why.clone());
         }
         core.emit_state();
         tell(&core, &extension, Some(why));
@@ -800,8 +800,12 @@ pub async fn extension_install_bundled(player: Player, id: String) -> Result<Inf
 
 #[tauri::command]
 pub async fn extension_install_url(player: Player, url: String) -> Result<Info, String> {
-    let bytes = crate::web::fetch(&url, 2 << 20).await?;
-    off_shared(player, move |shared| shared.extensions.install_url_bytes(&url, &bytes)).await?
+    let fetched = crate::web::ask(crate::web::Request { url: url.clone(), ..Default::default() }, crate::extensions::MAX_INSTALL_BYTES).await;
+    off_shared(player, move |shared| match fetched {
+        Ok(bytes) => shared.extensions.install_url_bytes(&url, &bytes),
+        Err(failure) => Err(shared.extensions.not_fetched(&url, &failure)),
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -810,8 +814,15 @@ pub async fn extension_install_file(player: Player, path: String) -> Result<Info
 }
 
 #[tauri::command]
-pub async fn extension_uninstall(player: Player, name: String) -> Res {
-    off_shared(player, move |shared| shared.extensions.uninstall(&name)).await?
+pub async fn extension_uninstall(player: Player, name: String, data: bool) -> Res {
+    off_shared(player, move |shared| shared.extensions.uninstall(&name, data)).await?
+}
+
+/// Opens the Add-ons page in the player window that last had the focus: for
+/// Settings in a window of its own.
+#[tauri::command]
+pub async fn open_addons(app: tauri::AppHandle) -> Res {
+    crate::show_in_player(&app, "ui://open-addons").map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

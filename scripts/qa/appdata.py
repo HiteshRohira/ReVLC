@@ -131,7 +131,6 @@ def seed_data(run, quiet=False):
         "autoUpdate": False,
         "audio": False,
         "snapshotPath": str(run / "screenshots"),
-        "resume": "ask",
     }
     (support / "settings.json").write_text(json.dumps(settings, indent=2))
     if not quiet:

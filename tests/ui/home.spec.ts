@@ -50,6 +50,8 @@ test("removing a history entry asks the backend", async ({ page }) => {
 test("the welcome screen shows on first launch, and Get started leads Home", async ({ page }) => {
   await open(page, "home", { onboarded: false });
   await expect(page.getByRole("heading", { name: "Welcome to ReVLC" })).toBeVisible();
+  // Not said when they're off.
+  await expect(page.getByText("ReVLC sends usage statistics")).toHaveCount(0);
   await page.getByRole("button", { name: "Get started" }).click();
   await expect(page.getByRole("heading", { name: "Home", exact: true })).toBeVisible();
 });
@@ -58,7 +60,7 @@ test("the welcome screen fits a minimum-size window", async ({ page }, info) => 
   const host = layoutHost(info.project.name);
   test.skip(!host, "this machine's fonts don't match the project's OS");
   await page.setViewportSize({ width: 720, height: 450 });
-  await open(page, "home", { onboarded: false });
+  await open(page, "home", { onboarded: false, analytics: true });
   const note = page.getByText("ReVLC sends usage statistics");
   await expect(note).toBeVisible();
   const box = await note.boundingBox();
@@ -68,7 +70,12 @@ test("the welcome screen fits a minimum-size window", async ({ page }, info) => 
 test("an engine failure is explained on Home", async ({ page }) => {
   await open(page, "engine-error");
   await expect(page.getByRole("heading", { name: "The playback engine couldn't start" })).toBeVisible();
+  await expect(page.getByText("LoadLibraryExW failed")).toBeHidden();
+  await page.getByText("Technical details").click();
   await expect(page.getByText("LoadLibraryExW failed")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy details" })).toBeEnabled();
+  await page.getByRole("button", { name: "Try again" }).click();
+  expect(await calls(page, "engine_retry")).toHaveLength(1);
 });
 
 test("Settings says why it can't load instead of Loading… forever", async ({ page }) => {
@@ -88,10 +95,50 @@ test("Windows and Linux show the title-bar menus on Home", async ({ page }, info
 test("the Help menu on Windows and Linux has About and the licences", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "macOS has them in the app menu");
   await open(page, "home");
-  for (const [name, id] of [["About ReVLC", "about"], ["Third-Party Licences", "licenses"]]) {
+  const choose = async (name: string) => {
     await page.getByRole("button", { name: "Help", exact: true }).first().click();
     await page.getByRole("menuitem", { name }).click();
-    expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id });
+  };
+  await choose("Third-Party Licences");
+  expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id: "licenses" });
+  await choose("About ReVLC");
+  const about = page.getByRole("dialog", { name: "About ReVLC" });
+  await about.getByRole("button", { name: "ReVLC on GitHub" }).click();
+  expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id: "github" });
+  await about.getByRole("button", { name: "Close" }).click();
+  await expect(about).toHaveCount(0);
+});
+
+test("menu items with nothing to do are greyed out", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS uses the menu bar (src-tauri/src/menu.rs)");
+  await open(page, "home");
+  await page.getByRole("button", { name: "Playback", exact: true }).first().click();
+  const item = (name: RegExp) => page.getByRole("menuitem", { name });
+  await expect(item(/^Play \/ Pause/)).toBeDisabled();
+  await expect(item(/^Faster/)).toBeDisabled();
+  // Something queued can be played again.
+  await page.evaluate(() => window.__mock.emit("player://playlist", { items: [{ uri: "/media/Sintel.mkv", title: "Sintel.mkv" }], current: 0, repeat: "off", shuffle: false }));
+  await expect(item(/^Play \/ Pause/)).toBeEnabled();
+  await expect(item(/^Faster/)).toBeDisabled();
+});
+
+test("dialogs stay below the title strip in the smallest window", async ({ page }) => {
+  await page.setViewportSize({ width: 720, height: 450 });
+  await open(page, "home");
+  await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
+  for (const id of ["openUrl", "stream", "convert", "help"]) {
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), id);
+    const dialog = page.getByRole("dialog");
+    if (id === "openUrl") await dialog.getByRole("button", { name: "More options" }).click();
+    if (id === "stream") await expect(dialog.getByLabel("Address to open")).toBeAttached();
+    const box = (await dialog.boundingBox())!;
+    expect(box.y, id).toBeGreaterThan(36);
+    expect(box.y + box.height, id).toBeLessThan(450);
+    await expect(dialog.getByRole("button", { name: id === "help" ? "Close" : "Cancel" })).toBeInViewport({ ratio: 1 });
+    // The focus is in it, and not on what closes it.
+    expect(await dialog.evaluate((el) => el.contains(document.activeElement) && !document.activeElement!.matches("[data-not-first]")), id).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
   }
 });
 
@@ -234,11 +281,11 @@ test("a stream opens with options, which are checked first", async ({ page }) =>
   await expect(dialog.getByRole("alert")).toContainText("after the start time");
   await dialog.getByLabel("Stop at").fill("1:02:00");
   await dialog.getByLabel("Caching (ms)").fill("3000");
-  await dialog.getByLabel("libVLC options").fill(":sout=#x");
+  await dialog.getByLabel("Advanced options").fill(":sout=#x");
   await play.click();
   // Refused by the app: still there to correct.
   await expect(page.locator(".notice.error")).toContainText("can't be used");
-  await dialog.getByLabel("libVLC options").fill(":no-audio");
+  await dialog.getByLabel("Advanced options").fill(":no-audio");
   await dialog.getByLabel("Address or file").fill('"C:\\Videos\\a b.mkv"');
   await dialog.getByLabel(/^Play another file along/).fill("/Music/a --b :c.mp3");
   await play.click();
@@ -255,16 +302,93 @@ test("a link's hint says where it's from, never its address, which can hold a ke
   await page.evaluate(() => {
     const entry = { position: 60_000, length: 600_000, updated: 1_790_000_001, finished: false, thumb: null };
     window.__mock.history.push(
-      { ...entry, uri: "https://links.example/secret-key/1.mkv", title: "From an extension" },
+      { ...entry, uri: "https://links.example/secret-key/1.mkv", title: "From an add-on" },
       { ...entry, uri: "https://me:pass@www.films.example/1.mkv?key=secret", title: "Pasted" },
       { ...entry, uri: "http://[::1]:8080/1.mkv", title: "By number" },
       { ...entry, uri: "ftp://me:pass@nas.example/1.mkv", title: "Shared", finished: true },
     );
     window.__mock.emit("history://changed", null);
   });
-  await expect(page.getByRole("button", { name: /^Play From an extension/ })).toHaveAttribute("data-tip", "From the Finds extension");
+  await expect(page.getByRole("button", { name: /^Play From an add-on/ })).toHaveAttribute("data-tip", "From the Finds add-on");
   await expect(page.getByRole("button", { name: /^Play Pasted/ })).toHaveAttribute("data-tip", "External link · films.example");
   await expect(page.getByRole("button", { name: /^Play By number/ })).toHaveAttribute("data-tip", "External link · [::1]");
   await expect(page.getByRole("button", { name: /^Play Shared/ })).toHaveAttribute("data-tip", "ftp://nas.example/1.mkv");
   await expect(page.getByRole("button", { name: /^Play Big Buck Bunny/ })).toHaveAttribute("data-tip", /Big Buck Bunny/);
+});
+
+test("Videos are searched and sorted, and the order is kept", async ({ page }) => {
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  const search = page.getByRole("textbox", { name: "Search videos" });
+  await search.fill("clip 2023");
+  await expect(page.getByText("4 videos")).toBeVisible();
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toHaveCount(0);
+  // What's played goes on with the folder.
+  await search.fill("archive clip 3");
+  await page.getByRole("button", { name: /Archive Clip 3/ }).first().click();
+  expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Archive/Archive 3.mp4", "/Archive/Archive 4.mp4"] });
+
+  await search.fill("nosferatu");
+  await expect(page.getByText("Nothing matches “nosferatu”")).toBeVisible();
+  await search.press("Escape");
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible();
+
+  await page.getByLabel("Sort videos by").click();
+  await page.getByRole("option", { name: "Longest" }).click();
+  await page.reload();
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  await expect(page.getByLabel("Sort videos by")).toContainText("Longest");
+});
+
+test("a video's menu opens with the mouse or the keyboard", async ({ page }) => {
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  const tile = page.locator(".tile").first();
+  const menu = page.getByRole("menu", { name: "Movie Clip 1" });
+  await tile.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: /^Show in/ }).click();
+  expect(await calls(page, "show_in_folder")).toEqual([{ path: "/Movies/Clip 1.mp4" }]);
+  await expect(menu).toHaveCount(0);
+
+  const button = tile.getByRole("button").first();
+  await button.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(menu.getByRole("menuitem", { name: "Play" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(button).toBeFocused();
+  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Movies/Clip 1.mp4"], play: false });
+  await expect(page.getByText("Added to Up next")).toBeVisible();
+});
+
+test("Add folder shows the folder and plays nothing, and removing one can be undone", async ({ page }) => {
+  await open(page, "large-library");
+  await page.evaluate(() => (window.__mock.picked = "/Users/me/Holidays"));
+  await page.getByRole("button", { name: "Add folder" }).click();
+  await expect(page.getByRole("heading", { name: "Holidays" })).toBeInViewport();
+  expect(await calls(page, "library_add")).toEqual([{ path: "/Users/me/Holidays" }]);
+  expect(await calls(page, "open")).toEqual([]);
+
+  // From the keyboard, Undo is where the focus goes.
+  await page.getByRole("button", { name: "Remove /Movies from library" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Movies" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Undo" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(await calls(page, "library_restore")).toEqual([{ path: "/Movies" }]);
+  await expect(page.getByRole("heading", { name: "Movies" })).toHaveCount(1);
+});
+
+test("the sidebar's button says an update is ready and restarts", async ({ page }) => {
+  await open(page, "home");
+  await expect.poll(() => calls(page, "update_state")).not.toEqual([]);
+  const state = (status: string) => page.evaluate((status) => window.__mock.emit("update://state", { status, version: "9.9.9", progress: null, byUser: false }), status);
+  // A check that was asked for is answered.
+  await page.evaluate(() => window.__mock.emit("update://answer", { error: false, text: "ReVLC is up to date" }));
+  await expect(page.getByRole("button", { name: /^Up to date/ })).toBeVisible();
+  await state("ready");
+  await page.getByRole("button", { name: "Update ready. Restart to update to ReVLC 9.9.9" }).click();
+  expect(await calls(page, "update_restart")).toHaveLength(1);
 });

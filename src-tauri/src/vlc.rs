@@ -43,6 +43,9 @@ type LockCb = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void
 type UnlockCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *const *mut c_void);
 type DisplayCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FormatCb = unsafe extern "C" fn(*mut *mut c_void, *mut c_char, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_uint;
+/// Copies made with an older set of VLC's files lack what records.
+const NO_RECORDER: &str = "Recording isn't available: a part of ReVLC is missing. Install ReVLC again to get it.";
+
 type LogCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *const c_char, *mut c_void);
 type CleanupCb = unsafe extern "C" fn(*mut c_void);
 
@@ -892,7 +895,7 @@ impl Instance {
             return Err(LoadError::new(
                 "not_found",
                 format!(
-                    "libVLC 3 was not found. Install VLC 3 from videolan.org or set REVLC_VLC_DIR. Looked in: {}",
+                    "libVLC 3 was not found. Looked in: {}",
                     dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
                 ),
             ));
@@ -1988,18 +1991,19 @@ impl Vlc {
 
     /// Starts looking for servers on the local network: Bonjour, UPnP, SAP
     /// and whatever else this libVLC has. Does nothing if already looking.
-    pub fn discovery_start(&self) {
+    /// Returns whether it is now.
+    pub fn discovery_start(&self) -> bool {
         // libvlc_media_discoverer_lan.
         const LAN: c_int = 1;
         let mut running = self.discoverers.lock().unwrap_or_else(|e| e.into_inner());
         if !running.is_empty() {
-            return;
+            return true;
         }
         unsafe {
             let mut services: *mut *mut DiscovererDescription = std::ptr::null_mut();
             let count = (self.api.libvlc_media_discoverer_list_get)(self.inst, LAN, &mut services);
             if services.is_null() {
-                return;
+                return false;
             }
             for i in 0..count {
                 let service = *services.add(i);
@@ -2020,6 +2024,7 @@ impl Vlc {
             }
             (self.api.libvlc_media_discoverer_list_release)(services, count);
         }
+        !running.is_empty()
     }
 
     pub fn discovery_stop(&self) {
@@ -2542,6 +2547,14 @@ impl Vlc {
         self.each_child_of(self.mp, kind, f);
     }
 
+    /// Whether this libVLC comes with the plugins that record. Yes, if it
+    /// can't be asked. They're named after their files or without the prefix.
+    fn has_recorder(&self) -> bool {
+        self.core.options.as_ref().is_none_or(|api| {
+            api.has_plugin(&[c"record", c"stream_out_record"], c"sout stream") && api.has_plugin(&[c"file", c"access_output_file"], c"sout access")
+        })
+    }
+
     /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
     pub fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
         // INPUT_EVENT_DEAD and INPUT_EVENT_RECORD, sent as "intf-event".
@@ -2562,6 +2575,9 @@ impl Vlc {
                 }
             }
             0
+        }
+        if !self.has_recorder() {
+            return Err(NO_RECORDER.into());
         }
         let slot = *self.record_slot.get_or_init(|| {
             Box::into_raw(Box::new(RecordSlot { var_get: self.core.var_get, recording: Mutex::default() })) as usize
@@ -3715,7 +3731,7 @@ impl Engine for VlcEngine {
         VlcEngine::browse(self, url, timeout_ms)
     }
 
-    fn discovery_start(&self) {
+    fn discovery_start(&self) -> bool {
         VlcEngine::discovery_start(self)
     }
 

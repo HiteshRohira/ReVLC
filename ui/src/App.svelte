@@ -1,17 +1,17 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listenHere as listen } from "./lib/events";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import Home from "./lib/Home.svelte";
+  import NoticeAction from "./lib/NoticeAction.svelte";
+  import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
-  import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, formatBinding, syncMenu, type Action, type Host } from "./lib/actions";
-  import { formatTime } from "./lib/player.svelte";
-  import { Moon } from "@lucide/svelte";
+  import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
   import { leaveMini } from "./lib/mini.svelte";
   import { settings } from "./lib/settings.svelte";
@@ -21,8 +21,7 @@
   import { extensions } from "./lib/extensions.svelte";
   import { shown } from "./lib/shown.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
-  import { gestureList, videoInput } from "./lib/videoInput";
-  import { focusTrap } from "./lib/focusTrap";
+  import { videoInput } from "./lib/videoInput";
 
   const appWindow = getCurrentWindow();
   const IDLE_HIDE_MS = 2500;
@@ -46,19 +45,15 @@
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let idleDeadline = 0;
 
-  const showPlayer = $derived(theme.onboarded && (player.active || player.state.linkFailed !== null));
+  const showPlayer = $derived(theme.onboarded && (player.showing));
   // On direct file launches (CLI/Finder), avoid flashing Home for a frame before
   // `snapshot` confirms active playback, and start loading PlayerView immediately.
   const expectingPlayer = $derived(!player.initialized && Boolean(getBootData()?.hasLaunchFiles));
   const playerViewPromise = getBootData()?.hasLaunchFiles ? import("./lib/PlayerView.svelte") : null;
-  // Windows and Linux keep their menus while playing (not in fullscreen),
-  // in the player's top row, unless turned off; the title starts after them.
-  const playerMenus = $derived(!isMac && !ui.fullscreen && settings.value?.playerMenus !== false);
-  let menusWidth = $state(0);
   // Hide the controls and cursor while a picture plays and the mouse is still.
   // In a disc's menu also with the mouse on them: its buttons can be underneath.
   const controlsHidden = $derived(
-    idle && player.playing && player.showsVideo && (!ui.overControls || player.inMenu) && ui.openMenus === 0 && !ui.playlistOpen && ui.panelOpen === null && !ui.effectsOpen && !ui.messagesOpen && !ui.settingsOpen,
+    idle && player.playing && player.showsVideo && (!ui.overControls || player.inMenu) && ui.openMenus === 0 && ui.side === null && !ui.settingsOpen,
   );
 
   $effect(() => {
@@ -90,7 +85,7 @@
   // Media opened before onboarding finishes (e.g. a first launch from
   // Finder) should play straight away; the accent can be picked later.
   $effect(() => {
-    if (player.active && !theme.onboarded) theme.finishOnboarding();
+    if ((player.showing) && !theme.onboarded) theme.finishOnboarding();
   });
 
   // Back on the home screen: refresh "continue watching" and close player panels.
@@ -102,8 +97,8 @@
     }
     if (!player.initialized) return;
     ui.menu = null;
-    ui.panelOpen = null;
-    ui.subSyncOpen = false;
+    // An add-on's is about the video that was playing.
+    if (untrack(() => ui.side)?.includes(":")) ui.side = null;
     if (wasShowingPlayer) {
       wasShowingPlayer = false;
       player.loadHistory();
@@ -114,7 +109,7 @@
 
   // The mini player has no room for the panel an extension offers others in.
   $effect(() => {
-    if (player.state.linkFailed !== null && ui.mini) player.notify("error", "This link didn't play. See the full window for more");
+    if (player.failed && ui.mini) player.notify("error", untrack(() => `This ${player.state.failure?.kind ?? "link"} didn't play. See the full window for more`));
   });
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
@@ -126,7 +121,7 @@
     }
     return map;
   });
-  const host: Host = { openFiles: () => openFiles(), openFolder: () => openFolder(), toggleFullscreen: () => toggleFullscreen() };
+  const host: Host = { openFiles: () => openFiles(), openFolder: addFolder, toggleFullscreen: () => toggleFullscreen() };
 
   // Defer menu bar sync and non-critical window setup until after first paint.
   let readyForChrome = $state(false);
@@ -177,8 +172,6 @@
 
   // Keyed on the URI: the item object is rebuilt when, e.g., its title is updated.
   const currentUri = $derived(player.current?.uri ?? null);
-  // Only for what's playing: an offer for an item since replaced is stale.
-  const resumePrompt = $derived(player.resumeOffer && player.resumeOffer.uri === currentUri ? player.resumeOffer.ms : null);
 
   function scheduleIdle() {
     const remaining = idleDeadline - performance.now();
@@ -204,14 +197,6 @@
     await player.open(list);
   }
 
-  /** Plays a folder and adds it to the library. */
-  async function openFolder() {
-    const dir = await openDialog({ directory: true, title: "Add a folder" });
-    if (typeof dir !== "string") return;
-    // The backend says when the folder has joined the library, which refreshes it.
-    await player.open([dir]);
-  }
-
   async function toggleFullscreen() {
     if (ui.mini) return leaveMini(true);
     await appWindow.setFullscreen(!(await appWindow.isFullscreen()));
@@ -224,6 +209,7 @@
 
   async function openSettings() {
     await leaveMini();
+    ui.helpOpen = false;
     ui.settingsOpen = true;
   }
 
@@ -285,11 +271,7 @@
     } else if (e.key === "Escape") {
       if (ui.mini) leaveMini();
       else if (ui.menu) ui.menu = null;
-      else if (ui.subSyncOpen) ui.subSyncOpen = false;
-      else if (ui.effectsOpen) ui.effectsOpen = false;
-      else if (ui.playlistOpen) ui.playlistOpen = false;
-      else if (ui.panelOpen !== null) ui.panelOpen = null;
-      else if (ui.messagesOpen) ui.messagesOpen = false;
+      else if (ui.side !== null) ui.side = null;
       else if (ui.helpOpen) ui.helpOpen = false;
       else exitFullscreen();
     } else if (!action && /^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
@@ -310,34 +292,18 @@
 
   const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
 
-  // The shortcut list takes focus while it's open, so it scrolls from the
-  // keyboard, and gives it back after.
-  function focusHelp(el: HTMLElement) {
+  // Settings and the shortcut list take the focus, here until they've
+  // loaded, and give it back after.
+  function holdFocus(el: HTMLElement) {
     const before = document.activeElement as HTMLElement | null;
     el.focus();
-    return () => before?.focus();
+    // Once what's behind isn't inert any more, unless something else has it by then.
+    return () => void tick().then(() => document.activeElement === document.body && before?.focus());
   }
 
   const MENU_KEYS: Record<string, "up" | "down" | "left" | "right" | "activate"> = {
     ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Enter: "activate",
   };
-
-  // Minutes left on the sleep timer, refreshed every few seconds.
-  let now = $state(Date.now());
-  $effect(() => {
-    if (player.state.sleepAt === null) return;
-    now = Date.now();
-    const timer = setInterval(() => (now = Date.now()), 5000);
-    return () => clearInterval(timer);
-  });
-  const sleepLeft = $derived(
-    player.state.sleepAt !== null ? `${Math.max(1, Math.ceil((player.state.sleepAt - now) / 60000))} min` : player.state.sleepAfterItem ? "End of item" : null,
-  );
-
-  function answerResume(resume: boolean) {
-    if (resume && resumePrompt !== null) invoke("resume_at", { ms: resumePrompt });
-    player.offerResume(null);
-  }
 
   function onVisibility() {
     // "Pause when minimised": hidden can also mean covered, so check.
@@ -379,6 +345,10 @@
     const unlisteners: Promise<() => void>[] = [
       listen("ui://open-settings", () => {
         openSettings();
+        wake();
+      }),
+      listen("ui://open-addons", () => {
+        void leaveMini().then(extensions.openAddons);
         wake();
       }),
     ];
@@ -435,7 +405,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:beside={showPlayer && !ui.mini && ui.side !== null && ui.side !== "messages"}>
   <div class="stage" inert={ui.settingsOpen || ui.helpOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -452,37 +422,21 @@
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
     ></div>
     {#await playerViewPromise ?? import("./lib/PlayerView.svelte") then { default: PlayerView }}
-      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} menusWidth={playerMenus ? menusWidth : 0} />
+      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} />
     {/await}
-    {#if playerMenus}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} overlay hidden={controlsHidden} bind:width={menusWidth} />{/await}{/if}
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
-    <Home onopen={openFiles} onopenfolder={openFolder} />
+    <Home onopen={openFiles} onopenfolder={addFolder} />
   {/if}
 
-  {#if ui.messagesOpen && theme.onboarded}
+  {#if ui.side === "messages" && theme.onboarded}
     {#await import("./lib/MessagesPanel.svelte") then { default: MessagesPanel }}<MessagesPanel raised={showPlayer} />{/await}
   {/if}
 
-  {#if resumePrompt !== null && showPlayer}
-    <div class="resume" role="alertdialog" aria-label="Continue where you left off">
-      <span>Continue from <b class="tnum">{formatTime(resumePrompt)}</b>?</span>
-      <button class="btn pri" onclick={() => answerResume(true)}>Continue</button>
-      <button class="btn" onclick={() => answerResume(false)}>Start over</button>
-    </div>
-  {/if}
-
-  {#if updater.prompt && !controlsHidden && !ui.mini}
-    <div class="update" role="alertdialog" aria-label="Update ready">
-      <span><b>ReVLC {updater.state.version}</b> is ready. Restart to finish updating.</span>
-      <button class="btn pri" onclick={updater.restart}>Restart now</button>
-      <button class="btn" onclick={updater.later}>Later</button>
-    </div>
-  {/if}
-
   <div class="notices" aria-live="polite">
+    {#if player.skipped.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
     {#each player.notices as notice (notice.id)}
-      <div class="notice {notice.kind}">{notice.text}</div>
+      <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}
   </div>
 
@@ -490,18 +444,8 @@
     <div class="drop"><div>{#if ui.dialog === "convert"}Drop to convert{:else if ui.dialog === "stream"}Drop to stream{:else}Drop to play{#if player.active} · subtitle files are added to this video{/if}{/if}</div></div>
   {/if}
 
-  {#if sleepLeft && showPlayer && !controlsHidden && !ui.mini}
-    <button class="sleep tnum" class:captions={!isMac && !ui.fullscreen} data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
-  {/if}
-
-  {#if !ui.mini && (jobs.streams.length || (jobs.list.length && !controlsHidden))}
-    {#await import("./lib/ActivityPills.svelte") then { default: ActivityPills }}
-      <div class="pills" class:captions={!isMac && !ui.fullscreen} class:second={sleepLeft && showPlayer}><ActivityPills {controlsHidden} /></div>
-    {/await}
-  {/if}
-
-  {#if jobs.recording.on && showPlayer && !ui.mini}
-    {#await import("./lib/RecordingBadge.svelte") then { default: RecordingBadge }}<RecordingBadge since={jobs.recording.since} />{/await}
+  {#if !ui.mini && showPlayer && (jobs.streams.length || jobs.list.length || jobs.recording.on || player.state.sleepAt !== null || player.state.sleepAfterItem)}
+    {#await import("./lib/StatusLabels.svelte") then { default: StatusLabels }}<StatusLabels {controlsHidden} />{/await}
   {/if}
 
   {#if ui.mini && (jobs.streams.length || jobs.recording.on)}
@@ -518,7 +462,8 @@
   {:else if ui.dialog === "stream"}{#await import("./lib/StreamDialog.svelte") then { default: StreamDialog }}<StreamDialog />{/await}
   {:else if ui.dialog === "streams"}{#await import("./lib/StreamsDialog.svelte") then { default: StreamsDialog }}<StreamsDialog />{/await}
   {:else if ui.dialog === "jobs"}{#await import("./lib/JobsDialog.svelte") then { default: JobsDialog }}<JobsDialog />{/await}
-  {:else if ui.dialog === "extensions"}{#await import("./lib/ExtensionsPanel.svelte") then { default: ExtensionsPanel }}<ExtensionsPanel />{/await}{/if}
+  {:else if ui.dialog === "extensions"}{#await import("./lib/ExtensionsPanel.svelte") then { default: ExtensionsPanel }}<ExtensionsPanel />{/await}
+  {:else if ui.dialog === "about"}{#await import("./lib/AboutDialog.svelte") then { default: AboutDialog }}<AboutDialog />{/await}{/if}
 
   {#if Object.keys(extensions.dialogs).length}
     {#await import("./lib/ExtensionDialogs.svelte") then { default: ExtensionDialogs }}<ExtensionDialogs />{/await}
@@ -528,7 +473,7 @@
   {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if ui.settingsOpen}
-    <div class="backdrop" role="presentation" tabindex="-1" {@attach focusHelp} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
+    <div class="backdrop" role="presentation" tabindex="-1" {@attach holdFocus} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
       {#await import("./lib/SettingsApp.svelte") then { default: SettingsApp }}
         <SettingsApp modal onclose={() => (ui.settingsOpen = false)} />
       {/await}
@@ -536,15 +481,8 @@
   {/if}
 
   {#if ui.helpOpen}
-    <div class="backdrop" role="presentation" onpointerdown={() => (ui.helpOpen = false)}>
-      <div class="help" role="dialog" aria-label="Keyboard shortcuts" tabindex="0" {@attach focusHelp} {@attach focusTrap}>
-        <h2>Keyboard shortcuts</h2>
-        <dl>
-          {#each ACTIONS.filter((a) => bindings[a.id]) as a (a.id)}<dt>{formatBinding(bindings[a.id])}</dt><dd>{a.label}</dd>{/each}
-          {#each FIXED_SHORTCUTS as [k, label]}<dt>{formatBinding(k)}</dt><dd>{label}</dd>{/each}
-          {#if settings.value?.gestures}{#each gestureList() as [k, label]}<dt>{k}</dt><dd>{label}</dd>{/each}{/if}
-        </dl>
-      </div>
+    <div class="backdrop" role="presentation" tabindex="-1" {@attach holdFocus} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.helpOpen = false; }}>
+      {#await import("./lib/HelpDialog.svelte") then { default: HelpDialog }}<HelpDialog {bindings} />{/await}
     </div>
   {/if}
 </div>
@@ -553,7 +491,24 @@
   .app {
     position: fixed;
     inset: 0;
+    /* One pixel of the player's controls: 1px in a window of the usual size,
+       and up to 1.6px on a large screen, seen from further away. It grows
+       more slowly than the window, so the picture gains the most. */
+    --u: clamp(1px, calc(0.6px + 0.4 * min(100vw / 1280, 100vh / 720)), 1.6px);
+    /* The player's top row. Its middle is the window buttons': on macOS
+       they're moved there (trafficLightPosition), and Windows' own are 36px high. */
+    --top: 48px;
+    /* From the bottom of the window to clear of the control bar. */
+    --bar: calc(78 * var(--u));
+    /* The width of a panel beside the video. */
+    --side: min(380px, calc(100% - 24px));
     background: var(--bg);
+  }
+  .app.fullscreen {
+    --top: calc(48 * var(--u));
+  }
+  :global([data-platform="windows"]) .app:not(.fullscreen) {
+    --top: calc(36 * var(--u));
   }
   .app.video {
     background: transparent;
@@ -573,90 +528,9 @@
     position: absolute;
     inset: 0;
   }
-  .resume {
-    position: absolute;
-    top: 52px;
-    left: 50%;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 8px 8px 16px;
-    border-radius: 12px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
-    font-size: 13.5px;
-    z-index: 45;
-  }
-  .resume .btn,
-  .update .btn {
-    height: 30px;
-  }
-  .update {
-    position: absolute;
-    top: 64px;
-    right: 16px;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 46px;
-    padding: 8px 8px 8px 16px;
-    border-radius: 12px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
-    font-size: 13.5px;
-    z-index: 45;
-  }
-  .sleep {
-    position: absolute;
-    top: 6px;
-    right: 14px;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 22px;
-    padding: 0 9px;
-    border-radius: 11px;
-    background: rgb(20 20 22 / 0.8);
-    color: var(--muted);
-    font-size: 12px;
-    z-index: 3;
-  }
-  .sleep:hover {
-    color: var(--text);
-  }
-  /* Left of the window buttons (120 px wide) in Windows and Linux title bars. */
-  .sleep.captions {
-    top: 7px;
-    right: 134px;
-  }
-  /* The corner the sleep timer uses, or below it when that's on. */
-  .pills {
-    position: absolute;
-    top: 6px;
-    right: 14px;
-    display: flex;
-    gap: 6px;
-    z-index: 3;
-  }
-  .pills.captions {
-    top: 7px;
-    right: 134px;
-  }
-  .pills.second {
-    top: 34px;
-  }
-  /* The library's own buttons are at the top. */
-  .app.home .pills {
-    top: auto;
-    bottom: 16px;
-    right: 20px;
-  }
   .notices {
     position: absolute;
-    top: 52px;
+    top: max(52px, var(--top));
     right: 20px;
     display: flex;
     flex-direction: column;
@@ -665,16 +539,18 @@
     pointer-events: none;
     z-index: 40;
   }
-  /* Below the resume or update prompt, which use the same strip. */
-  .app.prompting .notices {
-    top: 124px;
+  /* Left of the panel beside the video. */
+  .app.beside .notices {
+    right: calc(var(--side) + 28px);
+    max-width: calc(100% - var(--side) - 44px);
   }
-  /* On the home screen the top right has the library's own buttons. */
+  /* On the home screen the top right has the library's own buttons, and the
+     sidebar has some at the bottom. */
   .app.home .notices {
     top: auto;
     bottom: 24px;
-    right: 50%;
-    transform: translateX(50%);
+    left: 220px;
+    right: 0;
     align-items: center;
   }
   /* The mini player has room for one short line. */
@@ -692,35 +568,21 @@
     padding: 5px 10px;
     font-size: 12px;
   }
-  .app.mini .resume {
-    top: auto;
-    bottom: 8px;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
-    width: calc(100% - 16px);
-    max-width: 340px;
-    box-sizing: border-box;
-    padding: 6px;
-    font-size: 12px;
-  }
-  .app.mini .resume .btn {
-    height: 26px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-  /* Clear of the seek line, where there's room. */
-  @media (min-height: 160px) {
-    .app.mini .resume {
-      bottom: 34px;
-    }
-  }
   .notice {
     max-width: 420px;
     padding: 8px 13px;
     border-radius: 9px;
     background: rgb(20 20 22 / 0.88);
     font-size: 13px;
+  }
+  .notice.acting {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 6px 6px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
   }
   .notice.osd {
     font-size: 14px;
@@ -749,32 +611,5 @@
     place-items: center;
     background: rgb(0 0 0 / 0.55);
     z-index: 50;
-  }
-  .help {
-    padding: 22px 26px;
-    border-radius: 16px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    max-height: 80vh;
-    overflow-y: auto;
-    outline: none;
-  }
-  .help h2 {
-    margin: 0 0 14px;
-    font-size: 17px;
-  }
-  dl {
-    display: grid;
-    grid-template-columns: auto auto;
-    gap: 7px 28px;
-    margin: 0;
-    font-size: 13px;
-  }
-  dt {
-    font-weight: 600;
-  }
-  dd {
-    margin: 0;
-    color: var(--muted);
   }
 </style>

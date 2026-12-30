@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
+  import PlaybackFailure from "./PlaybackFailure.svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
@@ -8,23 +9,18 @@
   import { followKept, kept } from "./kept.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import { panelKey, shown } from "./shown.svelte";
-  import { ui } from "./ui.svelte";
+  import { toggleSide, ui } from "./ui.svelte";
   import { enterMini } from "./mini.svelte";
   import { withKey } from "./actions";
+  import { hasNoEnd, isRemote } from "./location";
   import { videoClick, videoDoubleClick } from "./videoClick";
 
-  // `menusWidth`: room to leave after the back button for the Windows and Linux menus.
-  let { hidden, onfullscreen, onadd, menusWidth = 0 }: { hidden: boolean; onfullscreen: () => void; onadd: () => void; menusWidth?: number } = $props();
+  let { hidden, onfullscreen, onadd }: { hidden: boolean; onfullscreen: () => void; onadd: () => void } = $props();
 
   const s = $derived(player.state);
-  // An extension's link that didn't play stays open for another to be picked.
-  const failed = $derived(s.linkFailed !== null);
+  const failed = $derived(player.failed);
   const trying = $derived(failed && s.linkTrying);
-  // One panel at a time on that side.
-  $effect(() => {
-    if (ui.playlistOpen) ui.panelOpen = null;
-  });
-  const panel = $derived(shown.panels.find((p) => panelKey(p) === ui.panelOpen));
+  const panel = $derived(shown.panels.find((p) => panelKey(p) === ui.side));
   // Leaving the player with the pointer on the bar mustn't keep the next
   // video's controls up.
   $effect(() => () => (ui.overControls = false));
@@ -55,6 +51,11 @@
     const timer = setTimeout(() => (stalled = true), 700);
     return () => clearTimeout(timer);
   });
+
+  // An address that hasn't sent anything yet, or never will.
+  const connecting = $derived(isRemote(player.current?.uri) && player.playing && s.time <= 0 && s.length <= 0 && !s.hasVideo);
+  // A camera or a stream goes on for ever. A file or disc has a length, just not known yet.
+  const total = $derived(s.length > 0 ? formatTime(s.length) : hasNoEnd(player.current?.uri) ? "Live" : null);
 
   // A video on the web: what's kept of it, and whether it waits for a download.
   const webUri = $derived(/^https?:/i.test(player.current?.uri ?? "") ? player.current!.uri : null);
@@ -98,14 +99,17 @@
     if (ui.menu && menusEl && !menusEl.contains(e.target as Node)) ui.menu = null;
   }
 
-  const toggleMenu = (menu: "settings" | "subtitles") => (ui.menu = ui.menu === menu ? null : menu);
+  function toggleMenu(menu: "settings" | "subtitles") {
+    ui.syncAsked = false;
+    ui.menu = ui.menu === menu ? null : menu;
+  }
 </script>
 
 <svelte:window onpointerdown={onWindowPointer} />
 
 <!-- Text, not a label on the spinner: WebView2 leaves an empty element out
      of UI Automation. Always there, so screen readers hear it change. -->
-<div class="status" role="status">{#if trying}Trying another link{:else if spinner}Buffering{/if}</div>
+<div class="status" role="status">{#if trying}Trying another link{:else if spinner}{connecting ? "Connecting" : "Buffering"}{/if}</div>
 {#if spinner || trying}
   <div class="loading" aria-hidden="true"><div class="ring"></div></div>
 {/if}
@@ -132,22 +136,13 @@
   {/if}
 
   {#if failed && !trying}
-    <div class="failed" class:beside={panel} data-backdrop>
-      <div role="alert">
-        <h2>This link didn't play</h2>
-        <p>{s.linkFailed ? `${s.linkFailed}.` : "It may have expired, or its server may be down."}</p>
-      </div>
-      <div class="acts">
-        {#if !panel}{#each shown.panels as p (panelKey(p))}<button class="btn pri" onclick={() => shown.openPanel(panelKey(p))}>{p.tip || p.title}</button>{/each}{/if}
-        <button class="btn" onclick={player.togglePause}>Try again</button>
-      </div>
-    </div>
+    <PlaybackFailure beside={!!panel} />
   {/if}
 
   <div class="top" data-tauri-drag-region>
     <div class="bar" data-tauri-drag-region>
       <button class="back" data-tip="Back to home" aria-label="Back to home" onclick={player.stop}><ChevronLeft size={22} /></button>
-      <div class="title" data-tauri-drag-region style:margin-left={menusWidth ? `${menusWidth + 8}px` : null}>
+      <div class="title" data-tauri-drag-region style:margin-right={ui.labelsWidth ? `${ui.labelsWidth + 12}px` : null}>
         {cleanTitle(player.current?.title ?? "")}{#if chapterName}<span>&nbsp;·&nbsp;{chapterName}</span>{/if}
       </div>
     </div>
@@ -165,11 +160,11 @@
         <button class="icon" data-tip={withKey("Next", "next")} aria-label="Next" onclick={player.next}><SkipForward size={19} /></button>
         <div class="volume">
           <button class="icon" data-tip={withKey("Mute", "mute")} aria-label={s.muted ? "Unmute" : "Mute"} onclick={() => player.setMuted(!s.muted)}><VolumeIcon size={20} /></button>
-          <input type="range" min="0" max="150" value={s.muted ? 0 : s.volume} style="--progress: {((s.muted ? 0 : s.volume) / 150) * 100}%"
+          <input type="range" min="0" max="200" value={s.muted ? 0 : s.volume} style="--progress: {(s.muted ? 0 : s.volume) / 2}%"
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
         <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
-          {formatTime(s.time)}{#if !failed}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>{/if}
+          {#if connecting}Connecting…{:else}{formatTime(s.time)}{#if !failed && total}&nbsp;<span>/ {total}</span>{/if}{/if}
         </button>
       </div>
       <div class="grp">
@@ -177,7 +172,7 @@
           <button class="panel" class:active={p === panel} data-tip={p.tip || undefined} aria-expanded={p === panel} onclick={() => shown.togglePanel(panelKey(p))}><ExtensionIcon name={p.icon} size={18} />{p.title}</button>
         {/each}
         <div class="menu-wrap" bind:this={menusEl}>
-          <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles" || ui.subSyncOpen} data-tip="Subtitles" aria-label="Subtitles"
+          <button class="icon cc" class:on={subtitlesOn} class:active={ui.menu === "subtitles"} data-tip="Subtitles" aria-label="Subtitles"
             aria-expanded={ui.menu === "subtitles"} onclick={() => toggleMenu("subtitles")}>
             <Captions size={21} />
           </button>
@@ -188,7 +183,7 @@
             {#key ui.menu}{#await import("./SettingsMenu.svelte") then { default: SettingsMenu }}<div class="pop"><SettingsMenu kind={ui.menu} onclose={() => (ui.menu = null)} /></div>{/await}{/key}
           {/if}
         </div>
-        <button class="icon" class:active={ui.playlistOpen} data-tip={withKey("Up next", "queue")} aria-label="Up next" onclick={() => (ui.playlistOpen = !ui.playlistOpen)}>
+        <button class="icon" class:active={ui.side === "queue"} data-tip={withKey("Up next", "queue")} aria-label="Up next" aria-expanded={ui.side === "queue"} onclick={() => toggleSide("queue")}>
           <ListVideo size={21} />
         </button>
         <button class="icon" data-tip={withKey("Mini player", "miniPlayer")} aria-label="Mini player" onclick={enterMini}><PictureInPicture2 size={19} /></button>
@@ -200,13 +195,15 @@
   </div>
 </div>
 
-{#if ui.subSyncOpen}{#await import("./SubSyncBar.svelte") then { default: SubSyncBar }}<SubSyncBar />{/await}{/if}
-{#if ui.playlistOpen}{#await import("./QueuePanel.svelte") then { default: QueuePanel }}<QueuePanel {onadd} />{/await}{/if}
+{#if ui.side === "queue"}{#await import("./QueuePanel.svelte") then { default: QueuePanel }}<QueuePanel {onadd} />{/await}{/if}
 {#if panel}{#await import("./ExtensionPanel.svelte") then { default: ExtensionPanel }}{#key panelKey(panel)}<ExtensionPanel {panel} />{/key}{/await}{/if}
-{#if ui.effectsOpen}{#await import("./EffectsPanel.svelte") then { default: EffectsPanel }}<EffectsPanel />{/await}{/if}
+{#if ui.side === "effects"}{#await import("./EffectsPanel.svelte") then { default: EffectsPanel }}<EffectsPanel />{/await}{/if}
 
 <style>
   .player {
+    /* From the window's sides to the first and last buttons: more on a
+       large screen, away from its corners. */
+    --edge: calc(36 * var(--u) - 20px);
     position: absolute;
     inset: 0;
     transition: opacity 0.25s;
@@ -225,44 +222,51 @@
     position: absolute;
     inset: 0 0 auto;
     z-index: 2;
-    height: 84px;
+    height: calc(var(--top) + 36px);
     padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
+  /* With no window buttons before it, the back button is above the first
+     button of the row below. */
   :global(.fullscreen) .top {
-    padding-left: 12px;
+    padding-left: var(--edge);
   }
-  /* As far from the left as the back button is from the top. */
   :global([data-platform="windows"]) .top {
-    padding: 0 132px 0 4px;
+    padding: 0 132px 0 var(--edge);
   }
-  /* The window controls are in the middle of it: on macOS they're moved
-     there (trafficLightPosition), and Windows' own are 36px high. */
+  :global([data-platform="windows"] .fullscreen) .top {
+    padding: 0 var(--edge);
+  }
   .bar {
     display: flex;
     align-items: center;
     gap: 6px;
-    height: 48px;
+    height: var(--top);
   }
-  :global([data-platform="windows"]) .bar {
-    height: 36px;
-  }
-  /* As large as the buttons below the video. */
+  /* As large as the buttons below the video, if the row has the room. */
   .back {
+    --i: 22;
     flex: none;
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
+    width: min(calc(36 * var(--u)), calc(var(--top) - 4px));
+    height: min(calc(36 * var(--u)), calc(var(--top) - 4px));
+    border-radius: calc(8 * var(--u));
     color: #fff;
   }
+  .back :global(svg),
+  .icon :global(svg) {
+    width: calc(var(--i, 20) * var(--u));
+    height: calc(var(--i, 20) * var(--u));
+  }
   :global([data-platform="windows"]) .back {
-    height: 28px;
+    width: calc(36 * var(--u));
+    height: calc(28 * var(--u));
   }
   .back:hover {
     background: rgb(255 255 255 / 0.12);
   }
   .title {
-    font-size: 15px;
+    min-width: 0;
+    font-size: calc(15 * var(--u));
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -276,24 +280,24 @@
     position: absolute;
     z-index: 2;
     inset: auto 0 0;
-    padding: 40px 16px 8px;
+    padding: 40px var(--edge) calc(8 * var(--u));
     background: linear-gradient(transparent, rgb(0 0 0 / 0.5) 40%, rgb(0 0 0 / 0.78));
   }
   .row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 42px;
+    height: calc(42 * var(--u));
   }
   .grp {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: calc(8 * var(--u) - 4px);
   }
   .icon {
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
+    width: calc(36 * var(--u));
+    height: calc(36 * var(--u));
+    border-radius: calc(8 * var(--u));
     color: #fff;
   }
   .icon:hover {
@@ -306,13 +310,13 @@
   .panel {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    height: 32px;
+    gap: calc(7 * var(--u));
+    height: calc(32 * var(--u));
     margin-right: 4px;
-    padding: 0 12px;
-    border-radius: 8px;
+    padding: 0 calc(12 * var(--u));
+    border-radius: calc(8 * var(--u));
     background: rgb(255 255 255 / 0.1);
-    font-size: 13px;
+    font-size: calc(13 * var(--u));
     font-weight: 600;
     color: #fff;
   }
@@ -320,7 +324,8 @@
     background: rgb(255 255 255 / 0.18);
   }
   .play {
-    width: 40px;
+    --i: 26;
+    width: calc(40 * var(--u));
   }
   .cc {
     position: relative;
@@ -328,10 +333,10 @@
   .cc.on::after {
     content: "";
     position: absolute;
-    left: 9px;
-    right: 9px;
-    bottom: 3px;
-    height: 2px;
+    left: 25%;
+    right: 25%;
+    bottom: calc(3 * var(--u));
+    height: calc(2 * var(--u));
     border-radius: 1px;
     background: var(--acc);
   }
@@ -347,16 +352,16 @@
   }
   .volume:hover input,
   .volume:focus-within input {
-    width: 72px;
+    width: calc(84 * var(--u));
     opacity: 1;
     margin: 0 8px 0 2px;
   }
   .time {
     display: inline-flex;
     margin-left: 4px;
-    padding: 4px 6px;
-    border-radius: 6px;
-    font-size: 13px;
+    padding: calc(4 * var(--u)) calc(6 * var(--u));
+    border-radius: calc(6 * var(--u));
+    font-size: calc(13 * var(--u));
   }
   .time:disabled {
     opacity: 1;
@@ -370,12 +375,14 @@
   .menu-wrap {
     position: relative;
     display: flex;
-    gap: 4px;
+    gap: calc(8 * var(--u) - 4px);
   }
+  /* Up to the right end of the row, three buttons on. */
   .pop {
+    z-index: 4;
     position: absolute;
-    right: -88px;
-    bottom: 48px;
+    right: calc(-3 * (44 * var(--u) - 4px));
+    bottom: calc(48 * var(--u));
   }
   /* The scrubbed-to frame over the video, scaled up from a small preview. */
   .scrubbed {
@@ -386,37 +393,6 @@
     object-fit: contain;
     background: #000;
     pointer-events: none;
-  }
-  .failed {
-    position: absolute;
-    inset: 84px 24px 110px;
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 18px;
-    text-align: center;
-  }
-  /* In what the panel leaves of the window. */
-  .failed.beside {
-    right: calc(min(400px, 100%) + 24px);
-  }
-  .failed h2 {
-    margin: 0 0 8px;
-    font-size: 20px;
-  }
-  .failed p {
-    max-width: 440px;
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--muted);
-    overflow-wrap: anywhere;
-  }
-  .acts {
-    display: flex;
-    gap: 10px;
   }
   .status {
     position: absolute;

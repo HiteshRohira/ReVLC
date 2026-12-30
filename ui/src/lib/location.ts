@@ -20,3 +20,11 @@ export function shownLocation(location: string, windows: boolean): string {
   // "/C:/Videos" is "C:\Videos".
   return path.replace(/^\/([a-z]:)/i, "$1").replace(/\//g, "\\");
 }
+
+const DISC = /^(dvd|dvdsimple|bluray|cdda):\/\//i;
+const DEVICE = /^(avcapture|avaudiocapture|screen|dshow|v4l2|pulse|alsa):\/\//i;
+
+/** Whether `uri` is somewhere on a network, rather than a file, disc or device here. */
+export const isRemote = (uri = "") => uri.includes("://") && !/^file:/i.test(uri) && !DISC.test(uri) && !DEVICE.test(uri);
+/** Whether it can go on for ever: a stream or a camera. */
+export const hasNoEnd = (uri = "") => isRemote(uri) || DEVICE.test(uri);

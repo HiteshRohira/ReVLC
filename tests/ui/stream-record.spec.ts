@@ -78,3 +78,20 @@ test("closing the dialog cancels a stream that's starting", async ({ page }) => 
   await expect(dialog).toHaveCount(0);
   expect(await calls(page, "stream_stop")).toEqual([{ id: 1 }]);
 });
+
+test("a stream that failed says why, and is tried again or removed", async ({ page }) => {
+  await open(page, "playing");
+  await expect.poll(async () => (await calls(page, "stream_list")).length).toBe(1);
+  await page.evaluate(() => window.__mock.emit("stream://changed", [{
+    id: 4, title: "Sintel", method: "http", state: "failed", url: "http://192.168.1.20:8080/", address: null, since: 0, error: "The drive “Films” isn't connected.",
+  }]));
+  await page.getByRole("button", { name: "Stream failed" }).click();
+  const list = page.getByRole("dialog", { name: "Streams" });
+  await expect(list.getByText("The drive “Films” isn't connected.")).toBeVisible();
+  // Nobody can open it now.
+  await expect(list.getByRole("textbox")).toHaveCount(0);
+  await list.getByRole("button", { name: "Try streaming Sintel again" }).click();
+  expect(await calls(page, "stream_retry")).toEqual([{ id: 4 }]);
+  await list.getByRole("button", { name: "Remove Sintel" }).click();
+  expect(await calls(page, "stream_stop")).toEqual([{ id: 4 }]);
+});

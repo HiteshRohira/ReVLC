@@ -234,7 +234,7 @@ pub fn line_up(session: &Session, extension: &str, after: &str, link: NewLink) -
 /// something else was picked or played meanwhile.
 pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switched) {
     let open = session.current_uri().and_then(|uri| Some((session.links.of(&uri)?, uri))).filter(|(l, _)| l.extension == extension);
-    let Some((was, from)) = open else { return done(Err("Nothing of this extension's is open".into())) };
+    let Some((was, from)) = open else { return done(Err("Nothing of this add-on's is open".into())) };
     if let Err(why) = plays(&link.url) {
         return done(Err(why));
     }
@@ -281,18 +281,24 @@ async fn check(url: &str, headers: &[(String, String)]) -> Res {
         }
     }
     // Asked directly when it isn't cached, and to hear why when it doesn't answer.
-    answers(url, headers).await
+    answers(url, headers).await.map_err(|t| t.to_string())
 }
 
 /// Why the link that's open doesn't play, when its server is why.
 pub async fn failure(item: &Item) -> Option<String> {
+    trouble(item).await.map(|t| t.to_string())
+}
+
+/// What's wrong with the web address `item`, asked as libVLC asks for it.
+/// `None` if its server has something to send.
+pub async fn trouble(item: &Item) -> Option<Trouble> {
     let sent = |option: &str| item.options.iter().find_map(|o| o.strip_prefix(option)).map(String::from);
     let headers = [("User-Agent", sent(":http-user-agent=")), ("Referer", sent(":http-referrer="))];
     let headers: Vec<_> = headers.into_iter().filter_map(|(name, value)| Some((name.to_string(), value?))).collect();
     answers(&item.uri, &headers).await.err()
 }
 
-fn host(url: &str) -> String {
+pub fn host(url: &str) -> String {
     Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
 }
 
@@ -310,19 +316,45 @@ fn options(headers: &[(String, String)]) -> Vec<String> {
     headers.iter().filter_map(option).collect()
 }
 
-/// Asks for the start of the link `url`, to know whether there's something
-/// to play. The error names the server that failed, where redirects led, but
-/// never the address, which can hold keys.
-async fn answers(url: &str, headers: &[(String, String)]) -> Res {
+/// Why a link doesn't play. It names the server that failed, where redirects
+/// led, but never the address, which can hold keys.
+#[derive(Debug, PartialEq)]
+pub enum Trouble {
+    NotAnAddress,
+    Late(String),
+    /// No connection to this server, at this port.
+    Unreachable(String, u16),
+    Status(String, u16),
+    Nowhere(String),
+    Page(String),
+    Loops,
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAnAddress => write!(f, "That link can't be played"),
+            Self::Late(server) => write!(f, "{}", late(server)),
+            Self::Unreachable(server, _) => write!(f, "Couldn't connect to {server}"),
+            Self::Status(server, status) => write!(f, "{server} answered with an error ({status})"),
+            Self::Nowhere(server) => write!(f, "{server} sent the link nowhere"),
+            Self::Page(server) => write!(f, "{server} sent a page, not a video"),
+            Self::Loops => write!(f, "The link goes round in circles"),
+        }
+    }
+}
+
+/// Asks for the start of the link `url`, to know whether there's something to play.
+async fn answers(url: &str, headers: &[(String, String)]) -> Result<(), Trouble> {
     if !web::is_http(url) {
         return Ok(());
     }
-    let mut at = Url::parse(url).map_err(|_| "That link can't be played")?;
+    let mut at = Url::parse(url).map_err(|_| Trouble::NotAnAddress)?;
     let asked = async {
         for _ in 0..REDIRECTS {
             let server = at.host_str().unwrap_or_default().to_string();
             // As a player asks, with the headers libVLC sends.
-            let mut request = asker().ok_or("Couldn't connect")?.get(at.clone()).header(reqwest::header::RANGE, "bytes=0-1");
+            let mut request = asker().ok_or_else(|| Trouble::Unreachable(server.clone(), 0))?.get(at.clone()).header(reqwest::header::RANGE, "bytes=0-1");
             for (name, value) in headers {
                 match name.to_ascii_lowercase().as_str() {
                     "user-agent" => request = request.header(reqwest::header::USER_AGENT, value),
@@ -330,23 +362,23 @@ async fn answers(url: &str, headers: &[(String, String)]) -> Res {
                     _ => {}
                 }
             }
-            let response = request.send().await.map_err(|e| if e.is_timeout() { late(&server) } else { format!("Couldn't connect to {server}") })?;
+            let response = request.send().await.map_err(|e| if e.is_timeout() { Trouble::Late(server.clone()) } else { Trouble::Unreachable(server.clone(), at.port_or_known_default().unwrap_or(0)) })?;
             let header = |name| response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
             let status = response.status();
             if status.is_redirection() {
-                at = at.join(header(reqwest::header::LOCATION)).ok().filter(|u| web::is_http(u.as_str())).ok_or_else(|| format!("{server} sent the link nowhere"))?;
+                at = at.join(header(reqwest::header::LOCATION)).ok().filter(|u| web::is_http(u.as_str())).ok_or(Trouble::Nowhere(server))?;
                 continue;
             }
             let kind = header(reqwest::header::CONTENT_TYPE);
             return match () {
-                () if !status.is_success() => Err(format!("{server} answered with an error ({})", status.as_u16())),
-                () if kind.starts_with("text/html") || kind.starts_with("application/json") => Err(format!("{server} sent a page, not a video")),
+                () if !status.is_success() => Err(Trouble::Status(server, status.as_u16())),
+                () if kind.starts_with("text/html") || kind.starts_with("application/json") => Err(Trouble::Page(server)),
                 () => Ok(()),
             };
         }
-        Err("The link goes round in circles".to_string())
+        Err(Trouble::Loops)
     };
-    tokio::time::timeout(ANSWER_IN, asked).await.unwrap_or_else(|_| Err(late(&host(url))))
+    tokio::time::timeout(ANSWER_IN, asked).await.unwrap_or_else(|_| Err(Trouble::Late(host(url))))
 }
 
 /// Leaves redirects to [`answers`], which then knows which server failed.
@@ -431,7 +463,7 @@ mod tests {
         let (third, item) = pick(4);
         assert_eq!(core.switch_link(third, &link(3), item, || remember(4, "one")), Ok(true));
         assert_eq!((queue(), core.playlist().current), (vec![link(4), link(9)], Some(0)));
-        assert!(matches!(*core.resume.lock().unwrap(), Some(crate::PendingSeek::Seek { ms: 61_000, .. })));
+        assert!(matches!(*core.resume.lock().unwrap(), Some(crate::PendingSeek { ms: 61_000, .. })));
         assert_eq!(core.history().uris(), [link(4)], "one entry for one episode");
 
         // Stopped while a link is still being checked: it doesn't start by itself.
@@ -534,7 +566,7 @@ mod tests {
                 let _ = write!(stream, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
         });
-        let ask = |path: &str| tauri::async_runtime::block_on(answers(&format!("http://127.0.0.1:{port}/{path}"), &[]));
+        let ask = |path: &str| tauri::async_runtime::block_on(answers(&format!("http://127.0.0.1:{port}/{path}"), &[])).map_err(|t| t.to_string());
         assert_eq!(ask("video"), Ok(()));
         assert_eq!(ask("dead"), Err("Couldn't connect to localhost".into()));
         assert_eq!(ask("page"), Err("127.0.0.1 sent a page, not a video".into()));

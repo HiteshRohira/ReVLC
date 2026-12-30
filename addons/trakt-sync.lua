@@ -9,7 +9,7 @@ Strict Lua 5.1 compatible.
 ]]
 
 local API_BASE = "https://api.trakt.tv"
-local APP_VERSION = "1.0.0"
+local APP_VERSION = "1.1.0"
 local USER_AGENT = "ReVLC-TraktSync/" .. APP_VERSION
 local OOB_REDIRECT = "urn:ietf:wg:oauth:2.0:oob"
 local CREATE_APP_URL = "https://trakt.tv/oauth/applications/new"
@@ -28,8 +28,8 @@ function descriptor()
     title = "Trakt Sync",
     version = APP_VERSION,
     author = "ReVLC",
-    shortdesc = "Automatic Trakt scrobbling and playback progress sync",
-    description = "Connect your Trakt account using Device Code OAuth to automatically scrobble movies and TV episodes, sync in-progress playback resume points with ReVLC history, and view recent Trakt watches.",
+    shortdesc = "Marks what you watch on Trakt",
+    description = "Marks the films and episodes you watch on Trakt, and brings where you stopped on your other devices into ReVLC.",
     capabilities = { "input-listener", "playing-listener", "meta-listener" },
   }
 end
@@ -198,7 +198,7 @@ local function format_time_short(ts)
   ts = tonumber(ts) or 0
   if ts <= 0 then return "" end
   local diff = os.time() - ts
-  if diff >= 0 and diff < 60 then return "Just now" end
+  if diff >= 0 and diff < 60 then return "just now" end
   if diff >= 0 and diff < 3600 then
     return tostring(math.floor(diff / 60)) .. "m ago"
   end
@@ -290,7 +290,15 @@ local function load_state()
   end
 end
 
+-- Says in the list of add-ons that signing in is still to be done.
+local function update_setup()
+  if revlc.setup then
+    revlc.setup(not is_signed_in() and "sign in to Trakt to start syncing" or nil)
+  end
+end
+
 function save_state()
+  update_setup()
   local ok, why = revlc.save({
     cfg = {
       client_id = state.cfg.client_id,
@@ -760,7 +768,7 @@ end
 
 local function ensure_token(force_refresh, done)
   if not has_credentials() then
-    return done(nil, "Trakt Client ID and Client Secret are required")
+    return done(nil, "Add your Trakt app's Client ID and Client Secret first.")
   end
   local now = os.time()
   local needs_refresh = force_refresh
@@ -772,7 +780,7 @@ local function ensure_token(force_refresh, done)
   end
 
   if state.auth.refresh_token == "" then
-    return done(nil, "Session expired. Please sign in with Trakt again.")
+    return done(nil, "Trakt signed you out. Sign in again.")
   end
 
   state.refresh_waiters[#state.refresh_waiters + 1] = done
@@ -806,10 +814,10 @@ local function ensure_token(force_refresh, done)
       return
     end
 
-    local err_msg = "Could not refresh Trakt token"
+    local err_msg = "Trakt couldn't be reached"
     if status == 400 or status == 401 then
       clear_auth_tokens()
-      err_msg = "Trakt session expired or revoked. Please sign in again."
+      err_msg = "Trakt signed you out. Sign in again."
       state.auth_error = err_msg
       render_main()
       render_settings()
@@ -839,7 +847,7 @@ local function trakt_authed_request(opts, done, retried)
       if status == 401 and not retried and state.auth.refresh_token ~= "" then
         return ensure_token(true, function(new_token, refresh_err)
           if not new_token then
-            return done(nil, refresh_err or "Trakt authorization expired", 401)
+            return done(nil, refresh_err or "Trakt signed you out. Sign in again.", 401)
           end
           trakt_authed_request(opts, done, true)
         end)
@@ -880,7 +888,7 @@ end
 
 function start_device_auth()
   if not has_credentials() then
-    state.auth_error = "Enter and save both your Trakt Client ID and Client Secret first."
+    state.auth_error = "Add your Trakt app's Client ID and Client Secret first."
     render_main()
     return
   end
@@ -916,9 +924,9 @@ function start_device_auth()
   }, function(answer, why, status)
     if not state.auth_flow or state.auth_flow.id ~= aid then return end
     if type(answer) ~= "table" or text(answer.device_code) == "" or text(answer.user_code) == "" then
-      local detail = status == 403 and "Invalid Trakt Client ID (HTTP 403)."
-        or ("Could not start Trakt sign-in: " .. tostring(why or "unexpected response"))
-      return fail_flow(detail)
+      log_warn("Could not start signing in: " .. tostring(why) .. " " .. tostring(status or ""))
+      return fail_flow(status == 403 and "Trakt doesn't know that Client ID. Choose Start over and paste it again."
+        or "Trakt didn't answer. Check that you're online and try again.")
     end
 
     local flow = state.auth_flow
@@ -933,7 +941,7 @@ function start_device_auth()
     local function poll()
       if not state.alive or not state.auth_flow or state.auth_flow.id ~= aid then return end
       if os.time() >= flow.expires_at then
-        return fail_flow("Activation code expired. Click Sign in with Trakt for a new code.")
+        return fail_flow("The code ran out before it was typed on Trakt. Try again for a new one.")
       end
 
       trakt_request({
@@ -954,7 +962,7 @@ function start_device_auth()
           state.auth_error = nil
           state.last_error = nil
           revlc.notify("Signed in to Trakt")
-          log_activity("check", "Signed in to Trakt", "OAuth Device Code approved", false)
+          log_activity("check", "Signed in to Trakt", "", false)
           render_main()
           fetch_user_profile(function()
             start_or_update_session(true)
@@ -976,22 +984,22 @@ function start_device_auth()
           revlc.later(flow.interval, poll)
           return
         elseif tok_status == 404 then
-          return fail_flow("Invalid activation code (HTTP 404). Try signing in again.")
+          return fail_flow("Trakt doesn't know that code. Try again for a new one.")
         elseif tok_status == 409 then
-          return fail_flow("That activation code was already used (HTTP 409). Start a new sign-in.")
+          return fail_flow("That code was used already. Try again for a new one.")
         elseif tok_status == 410 then
-          return fail_flow("Activation code expired (HTTP 410). Click Sign in with Trakt for a new code.")
+          return fail_flow("The code ran out before it was typed on Trakt. Try again for a new one.")
         elseif tok_status == 418 then
-          return fail_flow("Sign-in was denied on Trakt (HTTP 418).")
+          return fail_flow("You said no on Trakt, so you weren't signed in.")
         elseif tok_status == 401 or tok_status == 403 then
-          return fail_flow("Trakt rejected Client ID or Client Secret (HTTP " .. tostring(tok_status) .. ").")
+          return fail_flow("Trakt didn't accept the Client ID or Client Secret. Choose Start over and paste them again.")
         else
           flow.net_errors = flow.net_errors + 1
           if flow.net_errors <= 3 then
             revlc.later(flow.interval, poll)
             return
           end
-          return fail_flow("Lost connection while waiting for Trakt: " .. tostring(tok_why or "network error"))
+          return fail_flow("The connection to Trakt was lost. Check that you're online and try again.")
         end
       end)
     end
@@ -1094,7 +1102,7 @@ end
 
 local function resolve_media(parsed, force_fresh, done)
   if not parsed then
-    return done(nil, "Could not parse media title")
+    return done(nil, "The file's name doesn't say which film or episode it is, so it isn't marked.")
   end
 
   local cache_key = parsed.key
@@ -1104,7 +1112,7 @@ local function resolve_media(parsed, force_fresh, done)
       if cached.resolved then
         return done(cached.resolved, nil)
       elseif (os.time() - (cached.at or 0)) < NEGATIVE_CACHE_TTL then
-        return done(nil, cached.why or "Not found on Trakt")
+        return done(nil, cached.why or "This isn't on Trakt, so it isn't marked.")
       end
     end
   end
@@ -1117,7 +1125,7 @@ local function resolve_media(parsed, force_fresh, done)
       end
       trakt_request({ path = q, method = "GET", auth = false, json = true }, function(answer, why)
         if type(answer) ~= "table" then
-          return done(nil, "Trakt search failed: " .. tostring(why or "network error"))
+          return done(nil, "Trakt didn't answer. Try again in a moment.")
         end
         local match = pick_best_search_match(answer, "movie", parsed.title, parsed.year)
         if not match and use_year and parsed.year then
@@ -1125,8 +1133,8 @@ local function resolve_media(parsed, force_fresh, done)
           return search_movie(false)
         end
         if not match then
-          cache_put(cache_key, { resolved = nil, why = "Movie not found on Trakt", at = os.time() })
-          return done(nil, "Movie not found on Trakt")
+          cache_put(cache_key, { resolved = nil, why = "This film isn't on Trakt, so it isn't marked.", at = os.time() })
+          return done(nil, "This film isn't on Trakt, so it isn't marked.")
         end
         local resolved = {
           kind = "movie",
@@ -1151,15 +1159,15 @@ local function resolve_media(parsed, force_fresh, done)
     end
     trakt_request({ path = q, method = "GET", auth = false, json = true }, function(answer, why)
       if type(answer) ~= "table" then
-        return done(nil, "Trakt search failed: " .. tostring(why or "network error"))
+        return done(nil, "Trakt didn't answer. Try again in a moment.")
       end
       local show = pick_best_search_match(answer, "show", parsed.show, parsed.year)
       if not show and use_year and parsed.year then
         return search_show(false)
       end
       if not show then
-        cache_put(cache_key, { resolved = nil, why = "Show not found on Trakt", at = os.time() })
-        return done(nil, "Show not found on Trakt")
+        cache_put(cache_key, { resolved = nil, why = "This series isn't on Trakt, so it isn't marked.", at = os.time() })
+        return done(nil, "This series isn't on Trakt, so it isn't marked.")
       end
 
       local show_id = tonumber(show.ids.trakt)
@@ -1360,23 +1368,23 @@ local function send_scrobble(sess, action, raw_progress, allow_after_deactivate)
     if type(answer) == "table" then
       local resp_action = text(answer.action)
       if action == "start" then
-        sess.status_text = string.format("Scrobbling active (%.0f%%)", raw_progress or send_progress)
+        sess.status_text = "Shown on Trakt as watching now"
         sess.status_bad = false
-        log_activity("play", label, string.format("Started scrobbling at %.0f%%", raw_progress or send_progress), false)
+        log_activity("play", label, string.format("Started at %.0f%%", raw_progress or send_progress), false)
       elseif action == "pause" then
-        sess.status_text = string.format("Paused on Trakt (%.0f%%)", raw_progress or send_progress)
+        sess.status_text = "Paused on Trakt"
         sess.status_bad = false
         log_activity("pause", label, string.format("Paused at %.0f%%", raw_progress or send_progress), false)
       elseif action == "stop" then
         if resp_action == "scrobble" or will_mark_watched then
           sess.scrobbled = true
-          sess.status_text = string.format("Scrobbled as watched (%.0f%%)", raw_progress or send_progress)
+          sess.status_text = "Marked as watched on Trakt"
           sess.status_bad = false
-          log_activity("check", label, string.format("Scrobbled as watched at %.0f%%", raw_progress or send_progress), false)
+          log_activity("check", label, "Marked as watched", false)
         else
-          sess.status_text = string.format("Stopped · progress saved (%.0f%%)", raw_progress or send_progress)
+          sess.status_text = "Stopped. Trakt knows where."
           sess.status_bad = false
-          log_activity("pause", label, string.format("Stopped at %.0f%% (below %d%% threshold)", raw_progress or send_progress, state.cfg.threshold), false)
+          log_activity("pause", label, string.format("Stopped at %.0f%%", raw_progress or send_progress), false)
         end
       end
       if state.session == sess then render_main() end
@@ -1386,21 +1394,19 @@ local function send_scrobble(sess, action, raw_progress, allow_after_deactivate)
     if status == 409 and action == "stop" then
       -- Trakt returns 409 when this item was already scrobbled within the cooldown window
       sess.scrobbled = true
-      sess.status_text = "Already scrobbled recently"
+      sess.status_text = "Marked as watched on Trakt already"
       sess.status_bad = false
-      log_activity("check", label, "Already scrobbled on Trakt", false)
+      log_activity("check", label, "Marked as watched already", false)
       if state.session == sess then render_main() end
       return
     end
 
-    local err_detail = "Scrobble " .. action .. " failed"
-      .. (status and (" (HTTP " .. tostring(status) .. ")") or "")
-      .. (why and (": " .. tostring(why)) or "")
+    local err_detail = "Trakt couldn't be told. It's tried again when you pause or stop."
     sess.status_text = err_detail
     sess.status_bad = true
     -- Allow retry on next state change
     sess.last_sent = nil
-    log_warn(err_detail)
+    log_warn("Could not send " .. action .. ": " .. tostring(why) .. " " .. tostring(status or ""))
     log_activity("warning", label, err_detail, true)
     if state.session == sess then render_main() end
   end)
@@ -1466,13 +1472,13 @@ function resolve_session_media(sess, force_fresh)
   if not sess or not sess.parsed then return end
   local sid = sess.id
   sess.resolving = true
-  sess.status_text = "Matching on Trakt..."
+  sess.status_text = "Looking it up on Trakt…"
   sess.status_bad = false
   render_main()
 
   if not has_credentials() then
     sess.resolving = false
-    sess.status_text = "Configure Trakt Client ID to match media"
+    sess.status_text = "Set up Trakt first"
     sess.status_bad = false
     render_main()
     return
@@ -1483,7 +1489,7 @@ function resolve_session_media(sess, force_fresh)
     sess.resolving = false
     if not resolved then
       sess.resolved = nil
-      sess.status_text = why or "Not found on Trakt"
+      sess.status_text = why or "This isn't on Trakt, so it isn't marked."
       sess.status_bad = true
       render_main()
       return
@@ -1491,7 +1497,7 @@ function resolve_session_media(sess, force_fresh)
 
     sess.resolved = resolved
     sess.status_bad = false
-    sess.status_text = state.cfg.auto_scrobble and "Matched on Trakt" or "Matched (auto-scrobble off)"
+    sess.status_text = state.cfg.auto_scrobble and "Found on Trakt" or "Found on Trakt. Marking is off."
     render_main()
 
     local metrics = read_playback_metrics()
@@ -1568,7 +1574,7 @@ function start_or_update_session(force_recheck)
     length_s = metrics.length_s,
     progress = metrics.progress,
     play_state = metrics.status,
-    status_text = parsed and "Pending match..." or "Unrecognized filename/metadata",
+    status_text = parsed and "Looking it up on Trakt…" or "The file's name doesn't say which film or episode it is, so it isn't marked.",
     status_bad = parsed == nil,
   }
   state.session = sess
@@ -1793,7 +1799,7 @@ end
 function sync_now()
   if state.syncing then return end
   if not is_signed_in() then
-    revlc.notify("Sign in to Trakt before syncing", "error")
+    revlc.notify("Sign in to Trakt first", "error")
     return
   end
 
@@ -1812,9 +1818,9 @@ function sync_now()
     state.syncing = false
 
     if #err_msgs > 0 and not pb_items and not hist_items then
-      state.sync_error = table.concat(err_msgs, " | ")
-      revlc.notify("Trakt sync failed", "error")
-      log_activity("warning", "Sync failed", state.sync_error, true)
+      state.sync_error = "Trakt didn't answer, so nothing was synced. Check that you're online and try again."
+      log_warn("Sync failed: " .. table.concat(err_msgs, " | "))
+      revlc.notify("Couldn't sync with Trakt", "error")
       render_main()
       return
     end
@@ -1833,18 +1839,18 @@ function sync_now()
     local hist_count = #state.remote_history
     local parts = {
       string.format("%d in progress", pb_count),
-      string.format("%d recent watches", hist_count),
+      string.format("%d watched lately", hist_count),
     }
     if merged_count > 0 then
-      parts[#parts + 1] = string.format("updated %d local resume %s", merged_count, merged_count == 1 and "point" or "points")
+      parts[#parts + 1] = string.format("%d now %s where you stopped", merged_count, merged_count == 1 and "resumes" or "resume")
     end
     state.last_sync_summary = table.concat(parts, " · ")
     if #err_msgs > 0 then
-      state.sync_error = table.concat(err_msgs, " | ")
+      state.sync_error = "Only part of it came from Trakt. Try again."
+      log_warn("Sync incomplete: " .. table.concat(err_msgs, " | "))
     end
 
-    revlc.notify("Trakt synced: " .. state.last_sync_summary)
-    log_activity("sync", "Playback & history synced", state.last_sync_summary, false)
+    revlc.notify("Synced with Trakt: " .. state.last_sync_summary)
     render_main()
   end
 
@@ -1880,304 +1886,223 @@ end
 
 -- UI Builders ---------------------------------------------------------------
 
-local function credential_blocks(prefix_id)
-  local blocks = {}
-
-  blocks[#blocks + 1] = {
-    id = prefix_id .. "_id_form",
-    kind = "form",
-    label = "Trakt Client ID",
-    placeholder = state.cfg.client_id ~= ""
-      and ("Saved (" .. mask_id(state.cfg.client_id) .. ") - paste new ID to replace")
-      or "Paste your Trakt Client ID",
-    button = "Save ID",
-    secret = false,
-    error = state.form_err_id,
-    submit = function(val)
-      local cleaned = trim(val)
-      if cleaned == "" then
-        state.form_err_id = "Client ID cannot be empty."
-        render_main()
-        render_settings()
-        return
-      end
-      state.cfg.client_id = cleaned
-      state.form_err_id = ""
-      state.auth_error = nil
-      save_state()
-      revlc.notify("Trakt Client ID saved")
-      render_main()
-      render_settings()
-    end,
-  }
-
-  blocks[#blocks + 1] = {
-    id = prefix_id .. "_secret_form",
-    kind = "form",
-    label = "Trakt Client Secret",
-    placeholder = state.cfg.client_secret ~= ""
-      and "Saved (hidden) - paste new secret to replace"
-      or "Paste your Trakt Client Secret",
-    button = "Save Secret",
-    secret = true,
-    error = state.form_err_secret,
-    submit = function(val)
-      local cleaned = trim(val)
-      if cleaned == "" then
-        state.form_err_secret = "Client Secret cannot be empty."
-        render_main()
-        render_settings()
-        return
-      end
-      state.cfg.client_secret = cleaned
-      state.form_err_secret = ""
-      state.auth_error = nil
-      save_state()
-      revlc.notify("Trakt Client Secret saved")
-      render_main()
-      render_settings()
-    end,
-  }
-
-  local status_items = {
-    {
-      icon = state.cfg.client_id ~= "" and "check" or "warning",
-      title = "Client ID",
-      sub = state.cfg.client_id ~= "" and mask_id(state.cfg.client_id) or "Not configured",
-      dim = state.cfg.client_id == "",
-    },
-    {
-      icon = state.cfg.client_secret ~= "" and "check" or "warning",
-      title = "Client Secret",
-      sub = state.cfg.client_secret ~= "" and "Stored privately (masked)" or "Not configured",
-      dim = state.cfg.client_secret == "",
-    },
-  }
-
-  if state.cfg.client_id ~= "" or state.cfg.client_secret ~= "" then
-    status_items[2].buttons = {
-      {
-        title = "Clear credentials",
-        icon = "trash",
-        confirm = "Remove saved Client ID and Client Secret? You will also be signed out.",
-        pressed = function()
-          if is_signed_in() then sign_out() end
-          state.cfg.client_id = ""
-          state.cfg.client_secret = ""
-          state.form_err_id = ""
-          state.form_err_secret = ""
-          save_state()
-          revlc.notify("Trakt credentials cleared")
-          render_main()
-          render_settings()
-        end,
-      },
-    }
+-- Shows a changed credential, or what's wrong with it, wherever it's asked for.
+local function save_credential(field, err_field, name, val)
+  local cleaned = trim(val)
+  if cleaned == "" then
+    state[err_field] = "Paste the " .. name .. " first."
+  else
+    state.cfg[field] = cleaned
+    state[err_field] = ""
+    state.auth_error = nil
+    save_state()
   end
-
-  blocks[#blocks + 1] = {
-    id = prefix_id .. "_cred_status",
-    kind = "list",
-    look = "rows",
-    label = "Saved API credentials",
-    items = status_items,
-  }
-
-  return blocks
+  render_main()
+  render_settings()
 end
 
+local function client_id_form(id, label, button)
+  return {
+    id = id,
+    kind = "form",
+    label = label,
+    placeholder = "Client ID",
+    button = button,
+    error = state.form_err_id,
+    submit = function(val) save_credential("client_id", "form_err_id", "Client ID", val) end,
+  }
+end
+
+local function client_secret_form(id, label, button)
+  return {
+    id = id,
+    kind = "form",
+    label = label,
+    placeholder = "Client Secret",
+    button = button,
+    secret = true,
+    error = state.form_err_secret,
+    submit = function(val) save_credential("client_secret", "form_err_secret", "Client Secret", val) end,
+  }
+end
+
+local function forget_credentials()
+  if is_signed_in() then sign_out() end
+  state.auth_flow = nil
+  state.auth_error = nil
+  state.cfg.client_id = ""
+  state.cfg.client_secret = ""
+  state.form_err_id = ""
+  state.form_err_secret = ""
+  save_state()
+  -- Back to the page, which is at its first step again.
+  if state.settings_view and state.settings_view:is_open() then state.page:back() end
+  render_main()
+end
+
+-- Setting up, one step at a time: the app on Trakt, its secret, signing in.
 local function build_setup_view()
   local blocks = {}
-
-  blocks[#blocks + 1] = {
-    id = "setup_heading",
-    kind = "heading",
-    text = "Connect Trakt",
-    button = {
-      title = "Create Trakt App",
-      icon = "external",
-      tip = "Open trakt.tv/oauth/applications/new",
-      pressed = function() revlc.browse(CREATE_APP_URL) end,
-    },
-  }
-
-  blocks[#blocks + 1] = {
-    id = "setup_instructions",
-    kind = "note",
-    text = "Scrobble movies and TV episodes automatically and sync playback progress with Trakt.tv.\n\n1. Open trakt.tv and create a free API application (set Redirect URI to urn:ietf:wg:oauth:2.0:oob).\n2. Save your Client ID and Client Secret below.\n3. Sign in with Trakt using the Device Code.",
-  }
-
-  if state.auth_error then
-    blocks[#blocks + 1] = {
-      id = "auth_error",
-      kind = "note",
-      text = state.auth_error,
-      error = true,
-    }
+  local function add(block) blocks[#blocks + 1] = block end
+  local function step(n, title)
+    add({ id = "step", kind = "heading", small = true, text = "Step " .. n .. " of 3" })
+    add({ id = "step_title", kind = "heading", text = title })
+  end
+  local function step_error()
+    if state.auth_error then
+      add({ id = "auth_error", kind = "note", text = state.auth_error, error = true })
+    end
   end
 
-  -- Active Device Code authorization panel
-  if state.auth_flow then
-    local flow = state.auth_flow
-    if flow.stage == "requesting" then
-      blocks[#blocks + 1] = {
-        id = "auth_flow_card",
-        kind = "note",
-        text = "Requesting activation code from Trakt...",
-        busy = true,
-      }
-    else
-      local left = math.max(0, flow.expires_at - os.time())
-      blocks[#blocks + 1] = {
-        id = "auth_flow_card",
-        kind = "list",
-        look = "cards",
-        label = "Authorize this device on Trakt",
-        items = {
-          {
-            icon = "tv",
-            label = "ACTIVATION CODE",
-            title = flow.user_code,
-            sub = "Visit " .. flow.verification_url .. " and enter this code",
-            text = "Waiting for Trakt approval... Expires in " .. format_duration(left),
-            busy = true,
-            current = true,
-            buttons = {
-              {
-                title = "Copy code",
-                icon = "link",
-                tip = "Copy activation code to clipboard",
-                copy = flow.user_code,
-              },
-              {
-                title = "Open trakt.tv/activate",
-                icon = "external",
-                tip = "Open Trakt activation page in browser",
-                pressed = function() revlc.browse(flow.verification_url) end,
-              },
-              {
-                title = "Cancel",
-                icon = "trash",
-                pressed = function() cancel_device_auth() end,
-              },
-            },
-          },
-        },
-      }
-    end
-  elseif has_credentials() then
-    blocks[#blocks + 1] = {
-      id = "auth_start_card",
+  if state.cfg.client_id == "" then
+    step(1, "Create a free Trakt app")
+    add({
+      id = "step_text",
+      kind = "note",
+      text = "Trakt marks what you watch and remembers where you stopped. It asks everyone who connects a player to make their own app there first. It's free and takes a minute.",
+    })
+    step_error()
+    add({
+      id = "step_rows",
       kind = "list",
-      look = "cards",
+      look = "rows",
+      label = "What to do on Trakt",
       items = {
         {
           icon = "tv",
-          title = "Ready to sign in",
-          sub = "Credentials saved. Authenticate with Trakt using a one-time device code.",
+          title = "Make an app on trakt.tv",
+          sub = "Any name will do",
           buttons = {
-            {
-              title = "Sign in with Trakt",
-              icon = "tv",
-              pressed = function() start_device_auth() end,
-            },
+            { title = "Create Trakt app", tip = "Opens trakt.tv in your browser", pressed = function() revlc.browse(CREATE_APP_URL) end },
           },
         },
+        {
+          icon = "link",
+          title = "Paste this as its Redirect URI",
+          sub = OOB_REDIRECT,
+          buttons = { { title = "Copy", tip = "Copy the Redirect URI", copy = OOB_REDIRECT } },
+        },
       },
-    }
+    })
+    add(client_id_form("client_id", "Then paste the Client ID Trakt gives you", "Next"))
+    return { blocks = blocks }
   end
 
-  blocks[#blocks + 1] = {
-    id = "cred_heading",
-    kind = "heading",
-    text = "Trakt API Credentials",
-    small = true,
+  local app_row = {
+    icon = "check",
+    title = "Client ID",
+    sub = mask_id(state.cfg.client_id),
+    buttons = { { title = "Start over", tip = "Paste another Client ID and Client Secret", pressed = forget_credentials } },
   }
 
-  for _, b in ipairs(credential_blocks("setup")) do
-    blocks[#blocks + 1] = b
+  if state.cfg.client_secret == "" then
+    step(2, "Paste the Client Secret")
+    add({
+      id = "step_text",
+      kind = "note",
+      text = "It's on the same page on Trakt, under the Client ID. Both are kept on this computer, in a file only you can read.",
+    })
+    step_error()
+    add({ id = "step_rows", kind = "list", look = "rows", label = "Your Trakt app", items = { app_row } })
+    add(client_secret_form("client_secret", "Client Secret", "Next"))
+    return { blocks = blocks }
   end
 
-  return {
-    blocks = blocks,
-    buttons = {
+  local flow = state.auth_flow
+  if flow and flow.stage ~= "requesting" then
+    step(3, "Type this code on Trakt")
+    local minutes = math.max(1, math.ceil((flow.expires_at - os.time()) / 60))
+    add({
+      id = "step_rows",
+      kind = "list",
+      look = "rows",
+      label = "Signing in",
+      items = {
+        {
+          icon = "link",
+          title = flow.user_code,
+          sub = "Your code",
+          buttons = { { title = "Copy", tip = "Copy the code", copy = flow.user_code } },
+        },
+        {
+          icon = "external",
+          title = "Open Trakt and type the code",
+          sub = flow.verification_url,
+          buttons = { { title = "Open Trakt", pressed = function() revlc.browse(flow.verification_url) end } },
+        },
+      },
+    })
+    add({
+      id = "step_wait",
+      kind = "note",
+      busy = true,
+      text = "Waiting for you on Trakt. The code works for another " .. (minutes == 1 and "minute" or minutes .. " minutes") .. ".",
+      button = { title = "Cancel", pressed = function() cancel_device_auth() end },
+    })
+    return { blocks = blocks }
+  end
+
+  step(3, "Sign in to Trakt")
+  add({
+    id = "step_text",
+    kind = "note",
+    text = "You get a short code to type on trakt.tv. ReVLC never sees your password.",
+  })
+  step_error()
+  add({
+    id = "step_rows",
+    kind = "list",
+    look = "rows",
+    label = "Signing in",
+    items = {
       {
-        title = "Create Trakt App",
-        icon = "external",
-        tip = "Open trakt.tv/oauth/applications/new",
-        pressed = function() revlc.browse(CREATE_APP_URL) end,
+        icon = "users",
+        title = "Your Trakt account",
+        sub = flow and "Asking Trakt for a code…" or "Not signed in",
+        busy = flow ~= nil,
+        buttons = { { title = state.auth_error and "Try again" or "Sign in", disabled = flow ~= nil, pressed = function() start_device_auth() end } },
       },
+      app_row,
     },
-  }
+  })
+  return { blocks = blocks }
 end
 
-local function build_now_scrobbling_block()
+local function build_now_playing_block()
   local sess = state.session
   if not sess then
     return {
-      id = "now_scrobbling",
-      kind = "list",
-      look = "cards",
-      items = {
-        {
-          icon = "tv",
-          title = "Nothing playing",
-          sub = state.cfg.auto_scrobble
-            and "Play a movie or TV episode in ReVLC to scrobble automatically."
-            or "Auto-scrobbling is currently paused in settings.",
-          dim = true,
-        },
-      },
+      id = "now_playing",
+      kind = "note",
+      text = state.cfg.auto_scrobble
+        and "Nothing is playing. Films and episodes you play here are marked on Trakt."
+        or "Nothing is playing.",
     }
   end
-
-  local title = sess.resolved and format_resolved_label(sess.resolved)
-    or (sess.parsed and format_parsed_label(sess.parsed))
-    or (sess.raw_name ~= "" and sess.raw_name)
-    or "Current media"
-
-  local kind_label = "MEDIA"
-  if sess.resolved then
-    kind_label = sess.resolved.kind == "episode" and "EPISODE" or "MOVIE"
-  elseif sess.parsed then
-    kind_label = sess.parsed.kind == "episode" and "EPISODE" or "MOVIE"
-  end
-
-  local state_word = sess.play_state == "playing" and "Playing"
-    or (sess.play_state == "paused" and "Paused" or "Active")
-
-  local time_part = sess.length_s > 0
-    and (format_duration(sess.time_s) .. " / " .. format_duration(sess.length_s))
-    or ""
-
-  local progress_part = string.format("%.1f%%", sess.progress or 0)
-  local icon = sess.resolving and "sync"
-    or (sess.play_state == "playing" and "play" or "pause")
 
   local buttons = {}
   if sess.parsed and (not sess.resolved or sess.status_bad) and not sess.resolving then
-    buttons[#buttons + 1] = {
-      title = "Retry match",
-      icon = "refresh",
-      pressed = function() resolve_session_media(sess, true) end,
-    }
+    buttons[1] = { title = "Try again", pressed = function() resolve_session_media(sess, true) end }
   end
-
   return {
-    id = "now_scrobbling",
+    id = "now_playing",
     kind = "list",
-    look = "cards",
+    look = "rows",
+    label = "Playing now",
     items = {
       {
-        icon = icon,
-        label = kind_label,
-        title = title,
-        sub = joined(state_word, progress_part, time_part),
-        status = sess.status_text or "",
+        icon = sess.play_state == "playing" and "play" or "pause",
+        title = sess.resolved and format_resolved_label(sess.resolved)
+          or (sess.parsed and format_parsed_label(sess.parsed))
+          or (sess.raw_name ~= "" and sess.raw_name)
+          or "What's playing",
+        sub = not sess.status_bad and sess.status_text or "",
+        status = sess.status_bad and sess.status_text or "",
         bad = sess.status_bad == true,
         busy = sess.resolving or sess.sending,
-        current = sess.play_state == "playing" and sess.resolved ~= nil,
-        ["end"] = string.format("%.0f%%", sess.progress or 0),
+        ["end"] = sess.length_s > 0
+          and (format_duration(sess.time_s) .. " / " .. format_duration(sess.length_s))
+          or string.format("%.0f%%", sess.progress or 0),
         buttons = buttons,
       },
     },
@@ -2186,40 +2111,10 @@ end
 
 local function build_dashboard_view()
   local blocks = {}
-
-  -- Connected account summary
-  local user_title = state.auth.username ~= ""
-    and ("Connected as @" .. state.auth.username)
-    or "Connected to Trakt"
-  local user_sub = joined(
-    state.auth.name ~= "" and state.auth.name or nil,
-    state.auth.vip and "Trakt VIP" or nil,
-    state.cfg.auto_scrobble and ("Auto-scrobble at " .. tostring(state.cfg.threshold) .. "%") or "Auto-scrobble off"
-  )
-
-  blocks[#blocks + 1] = {
-    id = "account_card",
-    kind = "list",
-    look = "rows",
-    items = {
-      {
-        icon = "check",
-        title = user_title,
-        sub = user_sub,
-        buttons = {
-          {
-            title = "Sign out",
-            icon = "trash",
-            confirm = "Sign out of Trakt? Your saved Client ID and Client Secret will stay configured.",
-            pressed = function() sign_out() end,
-          },
-        },
-      },
-    },
-  }
+  local function add(block) blocks[#blocks + 1] = block end
 
   if state.last_error then
-    blocks[#blocks + 1] = {
+    add({
       id = "last_error",
       kind = "note",
       text = state.last_error,
@@ -2231,38 +2126,61 @@ local function build_dashboard_view()
           render_main()
         end,
       },
-    }
+    })
   end
 
-  -- Now Scrobbling section
-  blocks[#blocks + 1] = {
-    id = "now_heading",
-    kind = "heading",
-    text = "Now Scrobbling",
-    small = true,
-  }
-  blocks[#blocks + 1] = build_now_scrobbling_block()
-
-  -- Scrobble settings section
-  blocks[#blocks + 1] = {
-    id = "settings_heading",
-    kind = "heading",
-    text = "Scrobble Settings",
-    small = true,
-  }
-
-  blocks[#blocks + 1] = {
-    id = "settings_list",
+  local sync_title, sync_sub = "Not synced yet", "Sync brings in where you stopped on your other devices"
+  if state.syncing then
+    sync_title, sync_sub = "Syncing with Trakt…", ""
+  elseif state.last_sync_at > 0 then
+    sync_title, sync_sub = "Synced " .. format_time_short(state.last_sync_at), state.last_sync_summary
+  end
+  add({
+    id = "account",
     kind = "list",
     look = "rows",
+    label = "Your Trakt account",
+    items = {
+      {
+        icon = "check",
+        title = state.auth.username ~= "" and ("Connected as " .. state.auth.username) or "Connected to Trakt",
+        sub = joined(state.auth.name, state.auth.vip and "Trakt VIP" or nil),
+        buttons = {
+          {
+            title = "Sign out",
+            confirm = "Sign out of Trakt? Your Client ID and Client Secret stay here for next time.",
+            pressed = function() sign_out() end,
+          },
+        },
+      },
+      {
+        icon = state.sync_error and "warning" or "sync",
+        title = sync_title,
+        sub = sync_sub,
+        status = state.sync_error or "",
+        bad = state.sync_error ~= nil,
+        busy = state.syncing,
+      },
+    },
+  })
+
+  add({ id = "now_heading", kind = "heading", text = "Playing now", small = true })
+  add(build_now_playing_block())
+
+  add({ id = "marking_heading", kind = "heading", text = "Marking what you watch", small = true })
+  add({
+    id = "marking",
+    kind = "list",
+    look = "rows",
+    label = "Marking what you watch",
     items = {
       {
         icon = "tv",
-        title = "Automatic scrobbling",
-        sub = "Send start, pause, and stop updates to Trakt while watching",
+        title = "Mark what I watch on Trakt",
+        sub = "Films and episodes, and where you stopped",
         switch = {
           on = state.cfg.auto_scrobble,
-          tip = "Enable or disable automatic scrobbling",
+          tip = "Mark what I watch on Trakt",
           changed = function(on)
             state.cfg.auto_scrobble = on
             save_state()
@@ -2277,274 +2195,134 @@ local function build_dashboard_view()
           end,
         },
       },
-      {
-        icon = "settings",
-        title = "Trakt API credentials",
-        sub = "Client ID: " .. mask_id(state.cfg.client_id),
-        buttons = {
-          {
-            title = "Manage",
-            icon = "settings",
-            pressed = function() open_settings_view() end,
-          },
-        },
-      },
     },
-  }
-
-  blocks[#blocks + 1] = {
-    id = "threshold_choice",
+  })
+  add({ id = "threshold_heading", kind = "heading", text = "Counts as watched after", small = true })
+  add({
+    id = "threshold",
     kind = "choice",
-    label = "Scrobble threshold",
+    label = "Counts as watched after",
     options = THRESHOLD_LABELS,
     picked = threshold_index(state.cfg.threshold),
     pick = function(i)
-      local chosen = THRESHOLD_OPTIONS[i]
-      if chosen then
-        state.cfg.threshold = chosen
+      if THRESHOLD_OPTIONS[i] then
+        state.cfg.threshold = THRESHOLD_OPTIONS[i]
         save_state()
-        revlc.notify("Scrobble threshold set to " .. tostring(chosen) .. "%")
         render_main()
       end
     end,
-  }
+  })
 
-  -- Playback progress & watch history sync
-  blocks[#blocks + 1] = {
-    id = "sync_heading",
-    kind = "heading",
-    text = "Playback Progress & History",
-    small = true,
-    button = {
-      title = state.syncing and "Syncing..." or "Sync Playback Progress",
-      icon = "sync",
-      disabled = state.syncing,
-      pressed = function() sync_now() end,
-    },
-  }
-
-  if state.syncing then
-    blocks[#blocks + 1] = {
-      id = "sync_status",
-      kind = "note",
-      text = "Fetching in-progress playback and watch history from Trakt...",
-      busy = true,
-    }
-  elseif state.sync_error then
-    blocks[#blocks + 1] = {
-      id = "sync_status",
-      kind = "note",
-      text = "Sync warning: " .. state.sync_error,
-      error = true,
-    }
-  elseif state.last_sync_at > 0 then
-    blocks[#blocks + 1] = {
-      id = "sync_status",
-      kind = "note",
-      text = "Last synced " .. format_time_short(state.last_sync_at) .. " · " .. state.last_sync_summary,
-    }
-  else
-    blocks[#blocks + 1] = {
-      id = "sync_status",
-      kind = "note",
-      text = "Click Sync Playback Progress to pull Trakt in-progress items, merge newer resume points into ReVLC history, and load your recent watches.",
-    }
-  end
-
-  -- In-progress list from Trakt
   if #state.remote_playback > 0 then
-    local pb_rows = {}
+    local rows = {}
     for _, item in ipairs(state.remote_playback) do
-      pb_rows[#pb_rows + 1] = {
+      rows[#rows + 1] = {
         icon = item.type == "episode" and "tv" or "movie",
         title = item.title,
         sub = joined(
-          item.sub_title ~= "" and item.sub_title or nil,
-          item.paused_at > 0 and ("Paused " .. format_time_short(item.paused_at)) or nil,
-          item.merged and "Synced to ReVLC history" or nil
+          item.sub_title,
+          item.paused_at > 0 and ("Stopped " .. format_time_short(item.paused_at)) or nil,
+          item.merged and "Resumes here too" or nil
         ),
         ["end"] = string.format("%.0f%%", item.progress),
       }
     end
-    blocks[#blocks + 1] = {
-      id = "remote_playback",
-      kind = "list",
-      look = "rows",
-      label = "In-progress on Trakt",
-      items = pb_rows,
-    }
-  elseif state.last_sync_at > 0 then
-    blocks[#blocks + 1] = {
-      id = "remote_playback",
-      kind = "note",
-      text = "No in-progress items on Trakt.",
-    }
+    add({ id = "remote_playback_heading", kind = "heading", text = "In progress on Trakt", small = true })
+    add({ id = "remote_playback", kind = "list", look = "rows", label = "In progress on Trakt", items = rows })
   end
 
-  -- Recent watches list from Trakt
   if #state.remote_history > 0 then
-    local hist_rows = {}
+    local rows = {}
     for _, item in ipairs(state.remote_history) do
-      hist_rows[#hist_rows + 1] = {
-        icon = "check",
+      rows[#rows + 1] = {
+        icon = item.type == "episode" and "tv" or "movie",
         title = item.title,
-        sub = joined(
-          item.sub_title ~= "" and item.sub_title or nil,
-          item.action ~= "" and item.action or nil
-        ),
-        ["end"] = item.watched_at > 0 and format_time_short(item.watched_at) or "",
+        sub = item.sub_title,
+        ["end"] = format_time_short(item.watched_at),
       }
     end
-    blocks[#blocks + 1] = {
-      id = "remote_history",
-      kind = "list",
-      look = "rows",
-      label = "Recent watches on Trakt",
-      items = hist_rows,
-    }
-  elseif state.last_sync_at > 0 then
-    blocks[#blocks + 1] = {
-      id = "remote_history",
-      kind = "note",
-      text = "No recent watches found on Trakt.",
-    }
+    add({ id = "remote_history_heading", kind = "heading", text = "Watched lately", small = true })
+    add({ id = "remote_history", kind = "list", look = "rows", label = "Watched lately", items = rows })
   end
-
-  -- Recent Scrobble Activity Log (last 20 events)
-  blocks[#blocks + 1] = {
-    id = "activity_heading",
-    kind = "heading",
-    text = "Recent Scrobble Activity",
-    small = true,
-    button = #state.activity > 0 and {
-      title = "Clear",
-      icon = "trash",
-      pressed = function()
-        state.activity = {}
-        save_state()
-        render_main()
-      end,
-    } or nil,
-  }
 
   if #state.activity > 0 then
-    local act_rows = {}
+    local rows = {}
     for _, e in ipairs(state.activity) do
-      act_rows[#act_rows + 1] = {
+      rows[#rows + 1] = {
         icon = e.icon,
         title = e.title,
-        sub = e.detail,
-        ["end"] = format_clock(e.at),
+        sub = not e.is_error and e.detail or "",
+        status = e.is_error and e.detail or "",
         bad = e.is_error,
+        ["end"] = format_clock(e.at),
       }
     end
-    blocks[#blocks + 1] = {
-      id = "activity_log",
-      kind = "list",
-      look = "rows",
-      items = act_rows,
-    }
-  else
-    blocks[#blocks + 1] = {
-      id = "activity_log",
-      kind = "note",
-      text = "No scrobble activity recorded yet.",
-    }
+    add({
+      id = "activity_heading",
+      kind = "heading",
+      text = "Sent from this computer",
+      small = true,
+      button = {
+        title = "Clear",
+        pressed = function()
+          state.activity = {}
+          save_state()
+          render_main()
+        end,
+      },
+    })
+    add({ id = "activity", kind = "list", look = "rows", label = "Sent from this computer", items = rows })
   end
 
   return {
     blocks = blocks,
     buttons = {
       {
-        title = state.syncing and "Syncing..." or "Sync Playback Progress",
+        title = state.syncing and "Syncing…" or "Sync now",
         icon = "sync",
-        tip = "Fetch Trakt playback progress and watch history",
+        tip = "Bring in where you stopped, and what you watched, from Trakt",
         disabled = state.syncing,
         pressed = function() sync_now() end,
       },
-      {
-        title = "Settings",
-        icon = "settings",
-        tip = "Manage Trakt API credentials and token",
-        pressed = function() open_settings_view() end,
-      },
+      { title = "Settings", icon = "settings", tip = "Your Trakt app's Client ID and Client Secret", pressed = function() open_settings_view() end },
     },
   }
 end
 
 local function build_settings_view()
-  local blocks = {
-    {
-      id = "s_heading",
-      kind = "heading",
-      text = "Trakt API Settings",
-      button = {
-        title = "Create Trakt App",
-        icon = "external",
-        pressed = function() revlc.browse(CREATE_APP_URL) end,
-      },
-    },
-    {
-      id = "s_info",
-      kind = "note",
-      text = "Your Client ID and Client Secret are saved locally in ReVLC's private extension storage. Use Redirect URI urn:ietf:wg:oauth:2.0:oob when creating your app on trakt.tv.",
-    },
-  }
-
-  for _, b in ipairs(credential_blocks("settings")) do
-    blocks[#blocks + 1] = b
-  end
-
-  if is_signed_in() then
-    local expiry_sub = "Unknown"
-    if state.auth.expires_at > 0 then
-      local left = state.auth.expires_at - os.time()
-      if left <= 0 then
-        expiry_sub = "Expired (will refresh automatically)"
-      else
-        expiry_sub = "Valid for " .. format_duration(left)
-      end
-    end
-    blocks[#blocks + 1] = {
-      id = "s_token_heading",
-      kind = "heading",
-      text = "OAuth Token",
-      small = true,
-    }
-    blocks[#blocks + 1] = {
-      id = "s_token_list",
-      kind = "list",
-      look = "rows",
-      items = {
-        {
-          icon = "info",
-          title = "Access token status",
-          sub = expiry_sub,
-          buttons = {
-            {
-              title = "Refresh token",
-              icon = "refresh",
-              disabled = state.refreshing or state.auth.refresh_token == "",
-              pressed = function()
-                ensure_token(true, function(tok, err)
-                  if tok then
-                    revlc.notify("Trakt token refreshed")
-                  else
-                    revlc.notify(err or "Token refresh failed", "error")
-                  end
-                  render_settings()
-                end)
-              end,
-            },
-          },
-        },
-      },
-    }
-  end
-
   return {
     back = "Trakt",
-    blocks = blocks,
+    blocks = {
+      { id = "s_heading", kind = "heading", text = "Your Trakt app" },
+      {
+        id = "s_text",
+        kind = "note",
+        text = "ReVLC talks to Trakt through the app you made there. Its two codes are kept on this computer, in a file only you can read.",
+      },
+      {
+        id = "s_saved",
+        kind = "list",
+        look = "rows",
+        label = "Saved",
+        items = {
+          {
+            icon = "check",
+            title = "Client ID",
+            sub = mask_id(state.cfg.client_id),
+            buttons = {
+              {
+                title = "Forget both",
+                confirm = "Forget the Client ID and Client Secret? You'll be signed out too.",
+                pressed = forget_credentials,
+              },
+            },
+          },
+          { icon = "check", title = "Client Secret", sub = "Saved, not shown" },
+        },
+      },
+      client_id_form("s_client_id", "Use another Client ID", "Save"),
+      client_secret_form("s_client_secret", "Use another Client Secret", "Save"),
+    },
   }
 end
 
@@ -2573,13 +2351,14 @@ end
 
 function activate()
   if not revlc then
-    log_warn("Trakt Sync requires ReVLC's extension API")
+    log_warn("Trakt Sync needs ReVLC")
     if vlc and vlc.deactivate then vlc.deactivate() end
     return
   end
 
   state.alive = true
   load_state()
+  update_setup()
 
   state.page = revlc.page({
     title = "Trakt",
@@ -2610,7 +2389,7 @@ function activate()
     if state.auth.username == "" then
       fetch_user_profile()
     end
-    -- Pick up anything already playing when the extension activates
+    -- Pick up anything already playing when the add-on is turned on
     start_or_update_session(false)
   end
 end

@@ -3,14 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import { getBootData } from "./boot";
 import type { Visualisation } from "./visualisation.svelte";
 
-export type Resume = "ask" | "always" | "never";
 
 /** Mirrors src-tauri/src/settings.rs. */
 export type Wheel = "volume" | "seek" | "seekreversed" | "none";
 
 /** Mirrors src-tauri/src/settings.rs. */
 export interface Settings {
-  resume: Resume;
   stopAfterEach: boolean;
   pauseWhenMinimized: boolean;
   openInNewWindow: boolean;
@@ -28,8 +26,6 @@ export interface Settings {
 
   video: boolean;
   startFullscreen: boolean;
-  /** Windows and Linux: the menus in the player's top row. */
-  playerMenus: boolean;
   alwaysOnTop: boolean;
   deinterlace: number;
   deinterlaceMode: string;
