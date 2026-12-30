@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
@@ -358,17 +358,11 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
-static ACTIVE_RUNTIME: OnceLock<Mutex<Option<Arc<TorrentRuntime>>>> = OnceLock::new();
+/// Those that are running: the app has one, each test its own.
+static RUNNING: Mutex<Vec<Arc<TorrentRuntime>>> = Mutex::new(Vec::new());
 
-fn global_runtime_slot() -> &'static Mutex<Option<Arc<TorrentRuntime>>> {
-    ACTIVE_RUNTIME.get_or_init(|| Mutex::new(None))
-}
-
-fn active_runtime() -> Option<Arc<TorrentRuntime>> {
-    global_runtime_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+fn running() -> std::sync::MutexGuard<'static, Vec<Arc<TorrentRuntime>>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Lazy-initialized `librqbit::Session` + loopback HTTP Range server shared
@@ -469,7 +463,7 @@ impl TorrentManager {
         });
 
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
-        *global_runtime_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+        running().push(rt.clone());
         Ok(rt)
     }
 
@@ -700,6 +694,17 @@ impl TorrentManager {
         self.folders.delete(folder, files).map_err(|e| Failed::new("Some of its files couldn't be deleted. If one of them is playing, stop it and try again.", e))
     }
 
+    /// Why `uri` didn't play, if it's from a torrent.
+    pub fn trouble(&self, uri: &str) -> Option<&'static str> {
+        if is_torrent_url(uri) {
+            return Some(match file_of(uri) {
+                Some(_) => "It's still downloading, and this part of it isn't there yet. Try again in a moment.",
+                None => "It was played while it was still downloading. Play it from your downloads again.",
+            });
+        }
+        (!uri.contains("://") && Path::new(uri).exists() && self.folders.is_download(Path::new(uri))).then_some("It may not be downloaded to the end. Look at it in your downloads, and go on with it there if it isn't finished.")
+    }
+
     /// Forgets which folders were made for `extension`, which is uninstalled
     /// with what it saved. What's in them stays, and is the user's.
     pub fn forget_all_of(&self, extension: &str) {
@@ -719,12 +724,7 @@ impl TorrentManager {
         let runtime = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(rt) = runtime {
             rt.cancel_all();
-            {
-                let mut global = global_runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
-                if global.as_ref().is_some_and(|g| Arc::ptr_eq(g, &rt)) {
-                    *global = None;
-                }
-            }
+            running().retain(|other| !Arc::ptr_eq(other, &rt));
             tauri::async_runtime::block_on(async {
                 let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, rt.session.stop()).await;
             });
@@ -761,15 +761,59 @@ fn parse_torrent_path(path: &str) -> Option<(&str, usize, usize)> {
     Some((token, torrent_id, file_idx))
 }
 
+/// The running torrent that the stream `uri` is from, and which of its files.
+fn streamed(uri: &str) -> Option<(Arc<TorrentRuntime>, Arc<ManagedTorrent>, usize)> {
+    let (port, token, torrent_id, file_idx) = parse_torrent_url(uri)?;
+    let rt = running().iter().find(|rt| rt.port == port && rt.token == token).cloned()?;
+    let handle = rt.session.get(TorrentIdOrHash::Id(torrent_id))?;
+    Some((rt, handle, file_idx))
+}
+
+/// Where each of a running torrent's files is on the disk.
+fn paths(handle: &ManagedTorrent) -> Vec<PathBuf> {
+    let names = handle.with_metadata(|meta| on_disk(&meta.info).unwrap_or_default()).unwrap_or_default();
+    names.into_iter().map(|name| handle.output_folder().join(name)).collect()
+}
+
+fn is_whole(handle: &ManagedTorrent, file_idx: usize) -> bool {
+    let size = handle.with_metadata(|meta| meta.file_infos.get(file_idx).map(|file| file.len)).ok().flatten();
+    size.is_some_and(|size| handle.stats().file_progress.get(file_idx).is_some_and(|done| *done >= size))
+}
+
+/// The file on the disk that the stream `uri` is of. A stream's address is
+/// only good until its torrent stops, the file stays.
+pub fn file_of(uri: &str) -> Option<String> {
+    let (_, handle, file_idx) = streamed(uri)?;
+    Some(paths(&handle).get(file_idx)?.to_string_lossy().into_owned())
+}
+
+/// What to open for `uri` instead: the stream of a file that's still being
+/// downloaded, which waits for what isn't there yet, and the file of a stream
+/// that's all there.
+pub fn better_source(uri: &str) -> Option<String> {
+    if is_torrent_url(uri) {
+        let (_, handle, file_idx) = streamed(uri)?;
+        return if is_whole(&handle, file_idx) { file_of(uri) } else { None };
+    }
+    if uri.contains("://") {
+        return None;
+    }
+    let path = Path::new(uri);
+    let all = running().clone();
+    all.iter().find_map(|rt| {
+        let its: Vec<_> = rt.session.with_torrents(|all| all.filter(|(_, handle)| path.starts_with(handle.output_folder())).map(|(_, handle)| handle.clone()).collect());
+        its.iter().find_map(|handle| {
+            let file_idx = paths(handle).iter().position(|file| file == path)?;
+            (!is_whole(handle, file_idx)).then(|| build_stream_url(rt, handle.id(), file_idx, path))
+        })
+    })
+}
+
 /// Live downloaded ranges and buffering state for a torrent stream URI,
 /// matching the exact format `webcache::player_kept` returns to the seek bar.
 pub fn kept(uri: &str, length_ms: i64) -> Option<crate::webcache::Kept> {
-    let (port, token, torrent_id, file_idx) = parse_torrent_url(uri)?;
-    let rt = active_runtime()?;
-    if rt.port != port || rt.token != token {
-        return None;
-    }
-    let handle = rt.session.get(TorrentIdOrHash::Id(torrent_id))?;
+    let (rt, handle, file_idx) = streamed(uri)?;
+    let torrent_id = handle.id();
     let waiting = rt.is_waiting(torrent_id, file_idx);
 
     let file_meta = handle

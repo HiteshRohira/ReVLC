@@ -312,6 +312,10 @@ struct Session {
     saved_place: Mutex<Option<(String, i64)>>,
     /// When what's open was last played before that, in case it doesn't play.
     played_before: Mutex<Option<(String, u64)>>,
+    /// What's open, if that's the stream of a download, and the file it ends
+    /// up in: that goes into the history, as the stream's address soon is
+    /// nobody's.
+    downloading: Mutex<Option<(String, String)>>,
     /// Bumped when another link is picked and when anything else is played or
     /// stopped: a link still being checked then no longer takes over.
     link_pick: AtomicU64,
@@ -1004,7 +1008,7 @@ impl Session {
             advanced::opened(&self.label);
             self.kept_reopened();
             let subtitles = self.subtitles().clone();
-            let shown = if item.in_history() { self.shown_file(&item.uri) } else { subtitles.last().filter(|_| subtitles_on).cloned() };
+            let shown = if item.in_history() { self.shown_file(&self.in_history_as(&item.uri)) } else { subtitles.last().filter(|_| subtitles_on).cloned() };
             let _ = self.open_with_subtitles(&item, self.user_options(&item), &subtitles, shown.as_deref(), beside);
             (state, self.engine.generation())
         };
@@ -1187,7 +1191,8 @@ impl Session {
             *self.track_restore() = None;
             return;
         }
-        let (audio, subtitle, _) = self.history().tracks(&item.uri);
+        let known_as = self.in_history_as(&item.uri);
+        let (audio, subtitle, _) = self.history().tracks(&known_as);
         // A file is picked as it's added.
         let subtitle = subtitle.filter(|p| !matches!(p, TrackPick::File(_)));
         *self.track_restore() = (audio.is_some() || subtitle.is_some()).then(|| TrackRestore {
@@ -1273,7 +1278,8 @@ impl Session {
             let out = self.history().thumb_path(uri);
             let kind = JobKind::Frame(time as f64 / length as f64);
             self.queue_thumbnails(
-                vec![ThumbJob { uri: uri.to_string(), out, kind, replaced: true, is_resume: true }],
+                // From the stream, while the file isn't all there.
+                vec![ThumbJob { uri: self.current_uri().filter(|open| self.in_history_as(open) == uri).unwrap_or_else(|| uri.to_string()), out, kind, replaced: true, is_resume: true }],
                 false,
             );
         }
@@ -1288,9 +1294,20 @@ impl Session {
         self.current_item().map(|it| it.uri)
     }
 
-    /// The current item's address, if the history is for it.
+    /// What the history has for the current item, if it's for it.
     fn current_in_history(&self) -> Option<String> {
-        self.current_item().filter(Item::in_history).map(|it| it.uri)
+        self.current_item().filter(Item::in_history).map(|it| self.in_history_as(&it.uri))
+    }
+
+    /// What's open, as the history and the bookmarks know it.
+    fn known_uri(&self) -> Option<String> {
+        self.current_uri().map(|uri| self.in_history_as(&uri))
+    }
+
+    /// What `uri`, if it's open, goes by in the history.
+    fn in_history_as(&self, uri: &str) -> String {
+        let downloading = self.downloading.lock().unwrap_or_else(|e| e.into_inner());
+        downloading.as_ref().filter(|d| d.0 == uri).map_or(uri, |d| &d.1).to_string()
     }
 
     /// The names of the formats of what's open.
@@ -1359,7 +1376,7 @@ impl Session {
     }
 
     fn current_bookmarks(&self) -> Vec<Bookmark> {
-        self.current_uri().map(|uri| self.bookmarks().list(&uri)).unwrap_or_default()
+        self.known_uri().map(|uri| self.bookmarks().list(&uri)).unwrap_or_default()
     }
 
     fn emit_bookmarks(&self) {
@@ -1487,7 +1504,8 @@ impl Session {
             }
         };
         view.title = self.current_title();
-        view.in_history = self.history().entries().iter().any(|e| e.uri == view.uri);
+        let known_as = self.in_history_as(&view.uri);
+        view.in_history = self.history().entries().iter().any(|e| e.uri == known_as);
         Some(view)
     }
 
@@ -1496,7 +1514,11 @@ impl Session {
     fn explain(self: &Arc<Self>, case: failure::Case, stays: bool) {
         let core = self.clone();
         tauri::async_runtime::spawn(async move {
-            let reason = failure::reason(&case).await;
+            let mut reason = failure::reason(&case).await;
+            // A format ReVLC can't play is one however much of the file is there.
+            if case.streams != Some(false) && let Some(why) = core.extensions.download_trouble(&case.item.uri) {
+                reason.text = why.into();
+            }
             messages::own(messages::Level::Error, &format!("{}: {}", case.item.title, reason.text));
             if !stays {
                 return core.send_notice(Notice { kind: "skipped", text: reason.text, title: Some(case.item.title) });
@@ -1712,14 +1734,23 @@ impl Session {
         self.drop_link_check();
         self.scrub_cancel();
         self.save_progress(true);
+        let known = self.playlist().items.get(index).ok_or("no such playlist item")?.uri.clone();
+        let better = extensions::torrent::better_source(&known);
+        let moved = better.is_some();
         let (item, delta) = {
             let mut playlist = self.playlist();
-            let item = playlist.items.get(index).ok_or("no such playlist item")?.clone();
+            let item = playlist.items.get_mut(index).ok_or("no such playlist item")?;
+            if let Some(better) = better.filter(|_| item.uri == known) {
+                item.uri = better;
+            }
+            let item = item.clone();
             playlist.play(index);
             let base = self.playlist_rev.fetch_add(1, Ordering::AcqRel);
             (item, PlaylistDelta::Current { base, rev: base + 1, current: playlist.current })
         };
         let (uri, title) = (&item.uri, &item.title);
+        *self.downloading.lock().unwrap_or_else(|e| e.into_inner()) = extensions::torrent::file_of(uri).map(|file| (uri.clone(), file));
+        let known_as = &self.in_history_as(uri);
         // Tried again: from where it was.
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
@@ -1746,18 +1777,22 @@ impl Session {
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
-                self.set_resume(uri);
+                self.set_resume(known_as);
             }
             let mut history = self.history();
-            let before = history.entries().iter().find(|e| e.uri == *uri).map(|e| (uri.clone(), e.updated));
+            let before = history.entries().iter().find(|e| e.uri == *known_as).map(|e| (known_as.clone(), e.updated));
             *self.played_before.lock().unwrap_or_else(|e| e.into_inner()) = before;
-            history.touch(uri, title);
+            history.touch(known_as, title);
             drop(history);
             self.save_history();
         }
-        self.emit_playlist_delta(delta);
+        if moved {
+            self.emit_playlist();
+        } else {
+            self.emit_playlist_delta(delta);
+        }
         self.emit_bookmarks();
-        let (_, picked, files) = if item.in_history() { self.history().tracks(uri) } else { (None, None, Vec::new()) };
+        let (_, picked, files) = if item.in_history() { self.history().tracks(known_as) } else { (None, None, Vec::new()) };
         let shown = match &picked {
             Some(TrackPick::File(file)) => Some(file.as_str()),
             _ => None,
@@ -3174,7 +3209,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 // Its media is new to libVLC: the delays start over.
                 core.kept_reopened();
                 if let Some(uri) = core.current_uri() {
-                    core.set_resume(&uri);
+                    core.set_resume(&core.in_history_as(&uri));
                 }
             }
             SubitemExpansion::Replace(subitems) => {
@@ -5227,7 +5262,7 @@ fn navigate(player: Player, action: Navigate) -> Res {
 #[tauri::command]
 async fn bookmark_add(player: Player, name: Option<String>) -> Res {
     off_main(player, move |core| {
-        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        let uri = core.known_uri().ok_or("Nothing is playing")?;
         let time = core.engine.time();
         core.bookmarks().add(&uri, time, name)?;
         core.emit_bookmarks();
@@ -5240,7 +5275,7 @@ async fn bookmark_add(player: Player, name: Option<String>) -> Res {
 #[tauri::command]
 async fn bookmark_remove(player: Player, time: i64) -> Res {
     off_main(player, move |core| {
-        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        let uri = core.known_uri().ok_or("Nothing is playing")?;
         core.bookmarks().remove(&uri, time)?;
         core.emit_bookmarks();
         Ok(())
@@ -5251,7 +5286,7 @@ async fn bookmark_remove(player: Player, time: i64) -> Res {
 #[tauri::command]
 async fn bookmark_rename(player: Player, time: i64, name: String) -> Res {
     off_main(player, move |core| {
-        let uri = core.current_uri().ok_or("Nothing is playing")?;
+        let uri = core.known_uri().ok_or("Nothing is playing")?;
         core.bookmarks().rename(&uri, time, &name)?;
         core.emit_bookmarks();
         Ok(())
@@ -5595,6 +5630,7 @@ impl Session {
             failed_link: Mutex::default(),
             saved_place: Mutex::default(),
             played_before: Mutex::default(),
+            downloading: Mutex::default(),
             link_pick: AtomicU64::new(0),
             link_trying: AtomicU64::new(0),
             chosen_volume,
@@ -8858,6 +8894,52 @@ mod tests {
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What's watched while it downloads goes into the history as the file it
+    /// becomes: the address it's streamed from is nobody's after a restart.
+    #[test]
+    fn a_download_goes_on_from_its_file() {
+        let (core, mock, _ui, dir) = test_core("download");
+        let torrents = extensions::TorrentManager::new(dir.join("torrents"));
+        std::fs::create_dir_all(dir.join("made")).unwrap();
+        std::fs::write(dir.join("made/film.mkv"), vec![0; 40_000]).unwrap();
+        let source = dir.join("film.torrent");
+        tauri::async_runtime::block_on(async {
+            let options = librqbit::CreateTorrentOptions { name: Some("Film"), ..Default::default() };
+            let made = librqbit::create_torrent(&dir.join("made"), options, &librqbit::spawn_utils::BlockingSpawner::new(1)).await.unwrap();
+            std::fs::write(&source, made.as_bytes().unwrap()).unwrap();
+        });
+        let add = || {
+            let owner = torrents.owner("t.lua");
+            let info = torrents.add(source.to_string_lossy().into_owned(), dir.join("downloads").to_string_lossy().into_owned(), false, owner);
+            tauri::async_runtime::block_on(info).unwrap()
+        };
+        let film = add().files[0].clone();
+        let stream = film.stream_url.unwrap();
+        let known = || core.history().uris();
+        core.add(vec![stream.clone()], true).unwrap();
+        assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
+
+        // Picked from the history, it goes on, and still waits for what isn't there.
+        core.history().update(&film.path, 120_000, 600_000);
+        core.add(vec![film.path.clone()], true).unwrap();
+        assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 120_000, .. })));
+
+        // Once it's all there, or isn't running, the file itself plays.
+        assert!(wait_until(Duration::from_secs(5), || std::fs::metadata(&film.path).is_ok_and(|m| m.len() == 40_000)));
+        torrents.stopped("t.lua");
+        core.add(vec![film.path.clone()], true).unwrap();
+        assert_eq!(mock.opened_uris.lock().unwrap().last(), Some(&film.path));
+        assert!(torrents.trouble(&film.path).is_some() && torrents.trouble(&stream).unwrap().starts_with("It was played while"));
+        assert_eq!(torrents.trouble(&source.to_string_lossy()), None);
+        let whole = add();
+        assert!(wait_until(Duration::from_secs(5), || torrents.get(&whole.info_hash).is_some_and(|t| t.finished)));
+        core.add(vec![whole.files[0].stream_url.clone().unwrap()], true).unwrap();
+        assert_eq!((core.current_uri(), known()), (Some(film.path.clone()), vec![film.path]));
+        torrents.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

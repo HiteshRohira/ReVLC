@@ -949,6 +949,11 @@ impl Manager {
         });
     }
 
+    /// Why `uri` didn't play, if it's from an add-on's download.
+    pub fn download_trouble(&self, uri: &str) -> Option<&'static str> {
+        self.host.torrent_manager()?.trouble(uri)
+    }
+
     pub fn log(&self) -> Vec<LogLine> {
         self.inner().log.iter().cloned().collect()
     }

@@ -303,6 +303,15 @@ impl Folders {
         }
     }
 
+    /// Whether `path` is where one of a torrent's files goes.
+    pub fn is_download(&self, path: &Path) -> bool {
+        let folders = self.read();
+        path.ancestors().skip(1).any(|folder| {
+            let made = key(folder).ok().and_then(|key| folders.get(&key));
+            made.is_some_and(|made| made.files.iter().any(|file| folder.join(file) == path))
+        })
+    }
+
     /// Deletes these of its files, then the folders that are empty without
     /// them. What else is in there is the user's, and so is the folder then.
     pub fn delete(&self, folder: &Path, files: &[PathBuf]) -> Result<(), String> {
