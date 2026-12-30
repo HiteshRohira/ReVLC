@@ -9,13 +9,27 @@ use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HWND_BOTTOM, RegisterClassW, SWP_NOACTIVATE,
-    SetWindowPos, WM_NCDESTROY, WM_SIZE, WNDCLASSW, WS_CHILD, WS_DISABLED, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HWND_BOTTOM, RegisterClassW, SC_KEYMENU, SWP_NOACTIVATE,
+    SetWindowPos, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_CHILD, WS_DISABLED, WS_VISIBLE,
 };
 
-/// Keeps the video window the size of its player window's client area.
+/// Whether a message to a player window asks for its menu by a tap of Alt or
+/// F10. The window has none, but Windows would go into its menu mode all the
+/// same, unseen, and wait there for a key. The web view, which passed the key
+/// on, waits along with it, so the page freezes. Alt+Space, for the window's
+/// own menu, comes with the space.
+fn is_menu_tap(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    // The low four bits are the system's own.
+    msg == WM_SYSCOMMAND && wp & 0xFFF0 == SC_KEYMENU as WPARAM && lp == 0
+}
+
+/// Keeps the video window the size of its player window's client area, and
+/// the window out of a menu mode it has no menu for.
 unsafe extern "system" fn parent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, video: usize) -> LRESULT {
     unsafe {
+        if is_menu_tap(msg, wp, lp) {
+            return 0;
+        }
         if msg == WM_SIZE {
             fit(hwnd, video as HWND);
         }
@@ -79,5 +93,19 @@ pub fn attach(parent: *mut c_void) -> Result<*mut c_void, String> {
             return Err("could not follow the window's size".into());
         }
         Ok(video)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SC_CLOSE;
+
+    #[test]
+    fn only_a_tap_of_alt_or_f10_is_left_out() {
+        let tap = |command: u32, key: char| is_menu_tap(WM_SYSCOMMAND, command as WPARAM, key as u32 as LPARAM);
+        assert!(tap(SC_KEYMENU, '\0') && tap(SC_KEYMENU | 3, '\0'));
+        assert!(!tap(SC_KEYMENU, ' '), "Alt+Space");
+        assert!(!tap(SC_CLOSE, '\0'), "Alt+F4");
     }
 }
