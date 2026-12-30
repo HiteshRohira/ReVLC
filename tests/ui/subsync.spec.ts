@@ -18,7 +18,7 @@ test.beforeEach(async ({ page }) => {
 
 test("is in the Subtitles menu while subtitles are on, with the delay slider a step away", async ({ page }) => {
   await page.locator(".player").getByRole("button", { name: "Subtitles", exact: true }).click();
-  const menu = page.getByRole("menu", { name: "Subtitles" });
+  const menu = page.getByRole("dialog", { name: "Subtitles" });
   await expect(bar(page).getByRole("button", { name: "Heard speech" })).toBeVisible();
   const slider = menu.getByRole("slider", { name: "Subtitle delay" });
   await expect(slider).toHaveCount(0);
@@ -175,7 +175,7 @@ test("clears a pending tap on video switch, and closes on stop", async ({ page }
 test("Subtitles menu delay slider widens cleanly for synced delays beyond ±5 s", async ({ page }) => {
   await page.evaluate(() => window.__mock.setState({ subtitleDelay: -12_000 }));
   await page.locator(".player").getByRole("button", { name: "Subtitles", exact: true }).click();
-  const menu = page.getByRole("menu", { name: "Subtitles" });
+  const menu = page.getByRole("dialog", { name: "Subtitles" });
   await menu.getByRole("button", { name: /^Custom delay/ }).click();
   const slider = menu.getByRole("slider", { name: "Subtitle delay" });
   await expect(slider).toHaveAttribute("min", "-15000");

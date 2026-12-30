@@ -44,7 +44,7 @@ test("the wheel works over the picture, not over panels, menus or controls", asy
   await scroll(page, page.getByText("Sintel").first(), 0, -400);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await scroll(page, page.getByRole("menu", { name: "Settings" }), 0, -400);
+  await scroll(page, page.getByRole("dialog", { name: "Settings" }), 0, -400);
   await page.getByRole("button", { name: /^Effects and filters/ }).click();
   await scroll(page, page.getByRole("heading", { name: /Effects/ }).first(), 0, -400);
   await scroll(page, page.getByRole("button", { name: "Pause", exact: true }), 0, -400);

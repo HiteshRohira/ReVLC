@@ -377,12 +377,13 @@
     display: flex;
     gap: calc(8 * var(--u) - 4px);
   }
-  /* Up to the right end of the row, three buttons on. */
+  /* Up to the right end of the row, three buttons on, and clear of the seek
+     bar: .menu-wrap ends 11u above the window's bottom. */
   .pop {
     z-index: 4;
     position: absolute;
     right: calc(-3 * (44 * var(--u) - 4px));
-    bottom: calc(48 * var(--u));
+    bottom: calc(var(--bar) + 4px - 11 * var(--u));
   }
   /* The scrubbed-to frame over the video, scaled up from a small preview. */
   .scrubbed {

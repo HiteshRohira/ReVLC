@@ -202,9 +202,9 @@ test("a click on the video pauses; a double click goes fullscreen without pausin
 
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
-  await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await page.locator(".player").click({ position: { x: 640, y: 400 } });
-  await expect(page.getByRole("menu", { name: "Settings" })).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
   await page.waitForTimeout(500);
   expect(await calls(page, "toggle_pause")).toHaveLength(0);
 });
@@ -233,14 +233,47 @@ test("one panel is open beside the video, clear of the control bar", async ({ pa
   await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
 });
 
+test("the player's menus are clear of the seek bar and the top row at every size", async ({ page }) => {
+  for (const [width, height] of [[720, 450], [1280, 800], [1920, 1080]]) {
+    await page.setViewportSize({ width, height });
+    for (const name of ["Settings", "Subtitles"]) {
+      await page.getByRole("button", { name, exact: true }).click();
+      const menu = (await page.getByRole("dialog", { name }).boundingBox())!;
+      const seek = (await page.locator(".seek").boundingBox())!;
+      const top = (await page.getByRole("button", { name: "Back to home" }).boundingBox())!;
+      expect(menu.y + menu.height, `${name}, ${width}x${height}`).toBeLessThan(seek.y);
+      expect(menu.y, `${name}, ${width}x${height}`).toBeGreaterThan(top.y + top.height);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog", { name })).toHaveCount(0);
+    }
+  }
+});
+
+test("a dropdown opened with the mouse takes the keys, and Space doesn't pause", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  await page.getByRole("tab", { name: "Video" }).click();
+  const flip = page.getByRole("combobox", { name: "Rotate / flip" });
+  await flip.click();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "set_transform")).toHaveLength(1);
+  await page.keyboard.press("Space");
+  await expect(page.getByRole("listbox")).toBeVisible();
+  // Only the list closes.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(flip).toBeVisible();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
 test("the settings menu works from the keyboard", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
-  const menu = page.getByRole("menu", { name: "Settings" });
+  const menu = page.getByRole("dialog", { name: "Settings" });
   await expect(menu).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
   await page.keyboard.press("ArrowRight");
-  await expect(menu.getByRole("menuitemradio", { name: "Normal" })).toBeFocused();
+  await expect(menu.getByRole("radio", { name: "Normal" })).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await expect.poll(() => calls(page, "set_rate")).toHaveLength(1);
@@ -602,11 +635,11 @@ test("a visualisation chosen in the Audio menu is saved, and takes the audio scr
   await expect(page.locator(".audio")).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("button", { name: /^Audio Track 1/ }).click();
-  const choices = page.getByRole("group", { name: "Visualisation" });
-  await expect(choices.getByRole("menuitemradio", { name: "Off" })).toBeChecked();
-  await expect(choices.getByRole("menuitemradio", { name: "projectM" })).toHaveCount(0); // not in this libVLC
-  await choices.getByRole("menuitemradio", { name: "Spectrum", exact: true }).click();
-  await expect(choices.getByRole("menuitemradio", { name: "Spectrum", exact: true })).toBeChecked();
+  const choices = page.getByRole("radiogroup", { name: "Visualisation" });
+  await expect(choices.getByRole("radio", { name: "Off" })).toBeChecked();
+  await expect(choices.getByRole("radio", { name: "projectM" })).toHaveCount(0); // not in this libVLC
+  await choices.getByRole("radio", { name: "Spectrum", exact: true }).click();
+  await expect(choices.getByRole("radio", { name: "Spectrum", exact: true })).toBeChecked();
   await expect.poll(() => lastCall(page, "settings_set")).toMatchObject({ settings: { visualisation: "spectrum" } });
   await page.evaluate(() => window.__mock.setState({ visualising: true }));
   await expect(page.locator(".audio")).toHaveCount(0);
@@ -634,15 +667,15 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   await page.mouse.move(400, 300);
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: /^Remember for this video/ }).click();
-  await page.getByRole("menuitemcheckbox", { name: "Remember for this video" }).click();
+  await page.getByRole("switch", { name: "Remember for this video" }).click();
   expect((await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: true, volume: false, options: "" });
   await page.evaluate(() => window.__mock.setState({ rate: 1.5, audioDelay: -250 }));
-  const menu = page.getByRole("menu", { name: "Settings" });
+  const menu = page.getByRole("dialog", { name: "Settings" });
   await expect(menu.locator("dl")).toHaveText(/Speed\s*1.5×\s*Audio delay\s*-0.25 s/);
   // Leaving the options field by clicking something saves both, in order.
   await page.evaluate(() => (window.__mock.delays.keep_video_settings = [300, 0, 300, 0]));
   await menu.getByLabel("Advanced options").fill(":start-time=30");
-  await menu.getByRole("menuitemcheckbox", { name: "The volume too" }).click();
+  await menu.getByRole("switch", { name: "The volume too" }).click();
   await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(1)).toEqual([
     { on: true, volume: false, options: ":start-time=30" },
     { on: true, volume: true, options: ":start-time=30" },
@@ -656,8 +689,8 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   // The crop a video was opened with shows in the menu.
   await page.evaluate(() => window.__mock.emit("player://kept", { available: true, on: true, volume: false, options: "", aspect: null, crop: "4:3", deinterlace: true }));
   await menu.getByRole("button", { name: "Remember for this video" }).first().click();
-  await expect(menu.getByRole("button", { name: /^Crop & aspect/ })).toContainText("Crop 4:3");
-  await expect(menu.getByRole("menuitemcheckbox", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
+  await expect(menu.getByRole("button", { name: /^Crop and aspect/ })).toContainText("Crop 4:3");
+  await expect(menu.getByRole("switch", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
 });
 
 test("the Messages panel shows, filters, pauses and saves the log", async ({ page }) => {
