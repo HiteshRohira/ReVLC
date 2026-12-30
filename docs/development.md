@@ -15,7 +15,7 @@ sidecar is bundled. On Linux, ReVLC uses the distribution's `ffmpeg` package
 falls back to libVLC if it isn't installed. Video files played over HTTP(S) get
 previews on macOS and Windows using range requests, and go through a small local
 cache (`src-tauri/src/webcache.rs`) so seeking doesn't reopen connections on
-every demuxer step (toggleable in **Settings → Input & Codecs**).
+every demuxer step (toggleable in **Settings → Input and codecs**).
 
 ## Building on macOS and Windows
 

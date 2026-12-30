@@ -693,10 +693,10 @@ impl Manager {
         {
             let inner = self.inner();
             if !Self::is_allowed(&inner, &descriptor) {
-                return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
+                return Err(format!("{} needs your permission first. Turn it on in Add-ons.", descriptor.title));
             }
             if descriptor.capabilities.trigger {
-                return Err(format!("{} runs once each time you choose Run", descriptor.title));
+                return Err(format!("{} runs once each time you choose Run.", descriptor.title));
             }
             if inner.running.get(name).is_some_and(|e| e.is_alive()) {
                 return Ok(());
@@ -769,10 +769,10 @@ impl Manager {
         let name = &*self.in_folder(name)?;
         let descriptor = self.fresh(name)?;
         if !Self::is_allowed(&self.inner(), &descriptor) {
-            return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
+            return Err(format!("{} needs your permission first. Turn it on in Add-ons.", descriptor.title));
         }
         if !descriptor.capabilities.trigger {
-            return Err(format!("{} is turned on and off rather than run once", descriptor.title));
+            return Err(format!("{} is turned on and off rather than run once.", descriptor.title));
         }
         let result = super::trigger(&descriptor, self.relay());
         match &result {

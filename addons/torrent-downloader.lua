@@ -2509,7 +2509,7 @@ local function build_detail_files_block(info)
         }
         buttons[#buttons + 1] = {
           title = "Queue",
-          tip = "Add to the queue",
+          tip = "Add to queue",
           pressed = function()
             play_torrent_stream(info, f, true)
           end,

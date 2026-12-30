@@ -19,6 +19,11 @@
     opacity: 1;
   }
 
+  /* Browsers leave an icon's own colour alone, and ours are for a dark app. */
+  svg {
+    color: inherit !important;
+  }
+
   /* What's chosen: tabs, segmented controls, chips, the sidebar, and the row
      of a menu or list that Enter would pick. */
   [role="tab"][aria-selected="true"],
