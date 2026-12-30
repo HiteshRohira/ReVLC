@@ -4168,6 +4168,12 @@ async fn stop(player: Player) -> Res {
     off_main(player, Session::stop).await
 }
 
+/// Where to start looking for the file `uri`, which isn't there any more.
+#[tauri::command]
+async fn closest_folder(uri: String) -> Option<PathBuf> {
+    failure::closest_folder(&uri).await
+}
+
 /// Plays `path`, where the file that didn't play has gone.
 #[tauri::command]
 async fn locate_file(player: Player, uri: String, path: String) -> Res {
@@ -7369,6 +7375,7 @@ pub fn run() {
             settings_get,
             settings_set,
             open_settings,
+            closest_folder,
             set_menu_shortcuts,
             shortcut_recording::shortcut_recording,
             app_menu_item,

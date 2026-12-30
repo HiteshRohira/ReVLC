@@ -1035,6 +1035,8 @@ class Player {
   nextFrame = () => this.#call("next_frame");
 
   seek = (ms: number) => this.#call("seek", { ms: Math.round(ms) });
+  /** The folder `uri` was in, or the closest one above it that's still there. */
+  closestFolder = (uri: string) => invoke<string | null>("closest_folder", { uri }).catch(() => null);
   seekBy = (deltaMs: number) => this.#call("seek_by", { deltaMs: Math.round(deltaMs) });
 
   setVolume(volume: number) {

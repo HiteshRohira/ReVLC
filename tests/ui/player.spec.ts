@@ -773,7 +773,7 @@ test("what didn't play says why, and offers what helps", async ({ page }) => {
   await fail({ why: "The file isn't there.", missing: true });
   await expect(page.getByRole("alert")).toContainText("The file isn't there.");
 
-  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = "/media/Moved.mp4"));
+  await page.evaluate(() => Object.assign(window.__mock.answers, { closest_folder: "/media", "plugin:dialog|open": "/media/Moved.mp4" }));
   await page.getByRole("button", { name: "Locate…" }).click();
   await expect.poll(() => calls(page, "locate_file")).toEqual([{ uri: failure.uri, path: "/media/Moved.mp4" }]);
   await page.getByRole("button", { name: "Try again" }).click();
@@ -787,6 +787,7 @@ test("what didn't play says why, and offers what helps", async ({ page }) => {
 
 test("what the queue skipped stays readable until it's dismissed", async ({ page }) => {
   await open(page, "playing");
+  expect(await calls(page, "plugin:dialog|open")).toMatchObject([{ options: { defaultPath: "/media" } }]);
   await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
   const skip = (title: string) => page.evaluate((title) => window.__mock.emit("player://notice", { kind: "skipped", title, text: "The file is empty." }), title);
   await skip("One");

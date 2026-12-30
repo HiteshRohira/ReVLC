@@ -16,6 +16,8 @@ use crate::{is_capture, playlist_file, stream, web};
 /// How long a drive gets to say whether it has the file: a network share
 /// whose server is gone can keep the system waiting for minutes.
 const DRIVE_WITHIN: Duration = Duration::from_secs(10);
+/// How long it gets to say which folders it has, with someone waiting to choose a file.
+const FOLDER_WITHIN: Duration = Duration::from_secs(2);
 /// How long a server gets to take a connection.
 const CONNECT_WITHIN: Duration = Duration::from_secs(6);
 /// How long a web server gets to answer. libVLC has waited for it already.
@@ -83,6 +85,14 @@ pub fn kind(uri: &str) -> &'static str {
 /// The path of a file on this computer or a mounted share.
 fn local(uri: &str) -> Option<String> {
     playlist_file::file_uri_path(uri).or_else(|| (!uri.contains("://")).then(|| uri.to_string()))
+}
+
+/// The folder the file `uri` was in, or the closest one above it that's
+/// still there, to look for the file from. `None` when a drive doesn't say.
+pub async fn closest_folder(uri: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(local(uri)?);
+    let looking = tauri::async_runtime::spawn_blocking(move || path.ancestors().skip(1).find(|folder| folder.is_dir()).map(Path::to_path_buf));
+    tokio::time::timeout(FOLDER_WITHIN, looking).await.ok()?.ok()?
 }
 
 /// Why `case` didn't play.
@@ -311,6 +321,10 @@ mod tests {
             std::os::unix::fs::symlink(path("gone.mkv"), path("link.mkv")).unwrap();
             assert!(why(&path("link.mkv"), None, &[]).text.contains("link to a file"));
         }
+        let from = |uri: &str| tauri::async_runtime::block_on(closest_folder(uri));
+        assert_eq!(from(&path("gone.mkv")).as_deref(), Some(dir.as_path()));
+        assert_eq!(from(&path("Moved/Films/gone.mkv")).as_deref(), Some(dir.as_path()));
+        assert_eq!(from("https://example.com/a.mkv"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
