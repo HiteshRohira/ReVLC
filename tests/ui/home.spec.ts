@@ -361,7 +361,18 @@ test("a video's menu opens with the mouse or the keyboard", async ({ page }) => 
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Movies/Clip 1.mp4"], play: false });
-  await expect(page.getByText("Added to Up next")).toBeVisible();
+  await expect(page.getByText("Added to the queue")).toBeVisible();
+});
+
+test("something half watched can be added to the queue from its menu, and started from there", async ({ page }) => {
+  await open(page, "home");
+  const uri = "/media/Big Buck Bunny.mp4";
+  await page.locator(".tile").first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Add to queue" }).click();
+  expect(await calls(page, "open")).toEqual([{ uris: [uri], play: false }]);
+  await page.evaluate((uri) => window.__mock.emit("player://playlist", { items: [{ uri: "/media/Sintel.mkv", title: "Sintel.mkv" }, { uri, title: "Big Buck Bunny.mp4" }], current: null, repeat: "off", shuffle: false }), uri);
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  expect(await calls(page, "play_index")).toEqual([{ index: 1 }]);
 });
 
 test("Add folder shows the folder and plays nothing, and removing one can be undone", async ({ page }) => {

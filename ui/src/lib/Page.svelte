@@ -114,6 +114,7 @@
     padding-block: 0;
   }
   .page :global(.row:hover),
+  .page :global(.row.picked),
   .page :global(.row:focus-within) {
     background: var(--hover);
   }
