@@ -739,6 +739,8 @@ struct LibraryList {
 /// which case every command reports the error.
 struct Players(Result<Arc<Shared>, String>);
 
+const NO_ENGINE: &str = "The playback engine couldn't start";
+
 /// What a command works with: the shared state, and the session of the
 /// window that called it (none for Settings). Resolved from the calling
 /// window's label, so a command acts on its own window's player.
@@ -748,10 +750,11 @@ struct Player {
 }
 
 impl Player {
-    /// The calling window's session.
+    /// The calling window's session. Without an engine only [`snapshot`]
+    /// says what went wrong with it, under "Technical details".
     fn core(&self) -> Result<&Arc<Session>, String> {
         match (&self.shared, &self.session) {
-            (Err(e), _) => Err(e.clone()),
+            (Err(_), _) => Err(NO_ENGINE.into()),
             (_, Some(session)) => Ok(session),
             (_, None) => Err("this window has no player".into()),
         }
@@ -759,7 +762,7 @@ impl Player {
 
     /// The app-wide state, which every window (Settings too) can use.
     fn shared(&self) -> Result<&Arc<Shared>, String> {
-        self.shared.as_ref().map_err(Clone::clone)
+        self.shared.as_ref().map_err(|_| NO_ENGINE.into())
     }
 }
 
@@ -3430,6 +3433,7 @@ fn format_time(ms: i64) -> String {
 async fn snapshot(player: Player) -> Result<Snapshot, String> {
     perf::mark("cmd_snapshot", None, serde_json::Value::Null);
     if let Err(e) = player.core() {
+        let e = player.shared.as_ref().err().cloned().unwrap_or(e);
         return Ok(Snapshot {
             state: None,
             tracks: None,

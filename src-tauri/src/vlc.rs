@@ -797,7 +797,7 @@ impl VlcEngine {
             let mp = (api.libvlc_media_player_new)(instance.inst);
             sp_mp.end();
             if mp.is_null() {
-                return Err(LoadError::new("player", format!("libVLC couldn't create a media player: {}", errmsg(api))));
+                return Err(LoadError::new("player", format!("The playback engine couldn't start a player: {}", errmsg(api))));
             }
             // The web UI handles all keyboard and mouse input.
             (api.libvlc_video_set_key_input)(mp, 0);
@@ -897,7 +897,7 @@ impl Instance {
             return Err(LoadError::new(
                 "not_found",
                 format!(
-                    "libVLC 3 was not found. Looked in: {}",
+                    "The playback engine wasn't found. Looked in: {}",
                     dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
                 ),
             ));
@@ -931,7 +931,7 @@ impl Instance {
         // libvlc.dylib refers to libvlccore through @rpath, so load the core first.
         let core_lib = load(core_name)?;
         let lib = load(lib_name)?;
-        let missing = |e: libloading::Error| LoadError::new("symbol", format!("libVLC is missing a symbol: {e}"));
+        let missing = |e: libloading::Error| LoadError::new("symbol", format!("The playback engine is missing a part: {e}"));
         let api = unsafe { Api::load(lib) }.map_err(missing)?;
         let core = unsafe {
             CoreApi {
@@ -980,7 +980,7 @@ impl Instance {
         let version = unsafe { CStr::from_ptr((api.libvlc_get_version)()) }.to_string_lossy().into_owned();
         // `put_config` relies on how libVLC 3 lays out its instance.
         if !version.starts_with("3.") {
-            return Err(LoadError::new("version", format!("ReVLC needs libVLC 3, but {location} has libVLC {version}")));
+            return Err(LoadError::new("version", format!("ReVLC needs version 3 of the playback engine, but {location} has version {version}")));
         }
         unsafe {
             let sp_new = crate::perf::Span::start("vlc_libvlc_new");
@@ -997,7 +997,7 @@ impl Instance {
             if inst.is_null() {
                 return Err(LoadError::new(
                     "init",
-                    format!("libVLC loaded from {location} but couldn't start: {}", errmsg(&api)),
+                    format!("The playback engine loaded from {location} but couldn't start: {}", errmsg(&api)),
                 ));
             }
             if crate::messages::echo(extra_args.iter().chain(user_args.iter().filter(|_| rejected_args.is_empty()))) {
