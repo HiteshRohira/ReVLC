@@ -571,7 +571,7 @@ const NO_ANSWER = new Set([
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",
   "set_subtitle_track", "subtitle_site", "set_teletext", "set_teletext_transparent", "set_title", "set_transform", "set_video_track", "set_zoom",
-  "stream_play", "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
+  "stream_play", "stream_retry", "stream_stop", "take_snapshot", "update_check", "update_install", "update_restart"
 ]);
 
 mockWindows(view === "settings" ? "settings" : "main", "main", "settings");

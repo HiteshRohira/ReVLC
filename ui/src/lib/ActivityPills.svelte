@@ -8,12 +8,16 @@
   // watch, and nothing else says so once playback stops.
   let { controlsHidden }: { controlsHidden: boolean } = $props();
   const failed = $derived(jobs.unseen.some((j) => j.state === "failed"));
+  const failedStreams = $derived(jobs.streams.filter((s) => s.state === "failed").length);
   const percent = $derived(jobs.running?.progress != null ? ` ${Math.floor(jobs.running.progress * 100)}%` : "");
     const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
 </script>
 
-{#if jobs.streaming.length}
-  <button class="pill" data-tip="Show streams" onclick={() => (ui.dialog = "streams")}><Cast size={13} />{jobs.streaming.length > 1 ? `${jobs.streaming.length} streams` : "Streaming"}</button>
+<!-- One pill for all of them: in a small window there's no room for two next to the menus. -->
+{#if jobs.streaming.length || (failedStreams && !controlsHidden)}
+  <button class="pill" data-tip={failedStreams ? "Show streams. Not all of them work" : "Show streams"} onclick={() => (ui.dialog = "streams")}>
+    {#if failedStreams}<TriangleAlert size={13} />{:else}<Cast size={13} />{/if}{jobs.streaming.length > 1 ? `${jobs.streaming.length} streams` : jobs.streaming.length ? "Streaming" : failedStreams > 1 ? `${failedStreams} streams failed` : "Stream failed"}
+  </button>
 {/if}
 {#if controlsHidden}<!-- Only streams. -->
 {:else if jobs.running || jobs.waiting}

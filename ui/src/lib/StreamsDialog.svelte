@@ -1,11 +1,15 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { Check, Copy } from "@lucide/svelte";
+  import { Check, Copy, TriangleAlert } from "@lucide/svelte";
   import Dialog from "./Dialog.svelte";
   import { jobs, type Stream } from "./jobs.svelte";
+  import { player } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
   let copied = $state<number | null>(null);
+
+  const stop = (id: number) => invoke("stream_stop", { id }).catch(() => {});
+  const retry = (id: number) => invoke("stream_retry", { id }).catch((e) => player.notify("error", String(e)));
 
   async function copy(stream: Stream, e: MouseEvent) {
     const input = (e.currentTarget as HTMLElement).parentElement!.querySelector("input")!;
@@ -27,14 +31,24 @@
       <li>
         <div class="top">
           <span class="title">{stream.title}</span>
-          <span class="state">{stream.state === "starting" ? "Starting…" : stream.state === "running" ? stream.method.toUpperCase() : "Stopped"}</span>
-          <button type="button" class="btn" aria-label="Stop streaming {stream.title} by {stream.method.toUpperCase()}" onclick={() => invoke("stream_stop", { id: stream.id }).catch(() => {})}>Stop</button>
+          {#if stream.state === "failed"}
+            <span class="state bad"><TriangleAlert size={13} />Failed</span>
+            <button type="button" class="btn" aria-label="Try streaming {stream.title} again" onclick={() => retry(stream.id)}>Try again</button>
+            <button type="button" class="btn" aria-label="Remove {stream.title}" onclick={() => stop(stream.id)}>Remove</button>
+          {:else}
+            <span class="state">{stream.state === "starting" ? "Starting…" : stream.state === "running" ? stream.method.toUpperCase() : "Ended"}</span>
+            {#if stream.state !== "ended"}<button type="button" class="btn" aria-label="Stop streaming {stream.title} by {stream.method.toUpperCase()}" onclick={() => stop(stream.id)}>Stop</button>{/if}
+          {/if}
         </div>
+        {#if stream.state === "failed"}
+          <p>{stream.error ?? "ReVLC couldn't find out why."}</p>
+        {:else if stream.state !== "ended"}
         <p>{stream.address ? `Sent to ${stream.address}. Open it there with` : "Open it on another device with"}</p>
         <div class="url">
           <input type="text" readonly value={stream.url} aria-label="{stream.method.toUpperCase()} address of {stream.title}" onfocus={(e) => e.currentTarget.select()} />
           <button type="button" class="btn" onclick={(e) => copy(stream, e)}>{#if copied === stream.id}<Check size={14} />Copied{:else}<Copy size={14} />Copy{/if}</button>
         </div>
+        {/if}
       </li>
     {/each}
   </ul>
@@ -78,7 +92,13 @@
     font-weight: 600;
   }
   .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     color: var(--muted);
     font-size: 12px;
+  }
+  .bad {
+    color: #ff8f96;
   }
 </style>

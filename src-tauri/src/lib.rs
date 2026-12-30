@@ -7141,6 +7141,7 @@ pub fn run() {
             stream::stream_play,
             stream::stream_list,
             stream::stream_stop,
+            stream::stream_retry,
             convert::convert_options,
             convert::convert_profile_save,
             convert::convert_profile_delete,
