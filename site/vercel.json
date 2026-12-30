@@ -1,4 +1,4 @@
 {
-  "buildCommand": "node inject-analytics.mjs",
+  "buildCommand": "test -f addons/catalog.json || { echo 'No add-ons: deploy with npm run deploy:site'; exit 1; }; node inject-analytics.mjs",
   "outputDirectory": "."
 }

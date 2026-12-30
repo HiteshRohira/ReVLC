@@ -12,7 +12,7 @@
   let { x, controls }: { x: ExtensionInfo; controls: AddonControls } = $props();
 
   const item = $derived(controls.itemOf(x.name));
-  const about = $derived((controls.isOurs(x) && item?.description) || x.shortdesc || x.description);
+  const about = $derived(x.official?.description || x.shortdesc || x.description);
   const page = $derived(shown.pages.find((p) => p.extension === x.name));
 </script>
 

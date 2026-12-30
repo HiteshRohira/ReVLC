@@ -40,7 +40,8 @@ jobs:
       - id: scope
         uses: ./.github/actions/scope
 
-  # The download page's platform detection (site/*.test.js) and the UI's
+  # The download page's platform detection (site/*.test.js), the script
+  # that publishes add-ons (scripts/*.test.js) and the UI's
   # plain functions (tests/unit). Cheap, so they run for every change, site-only
   # ones included.
   site:

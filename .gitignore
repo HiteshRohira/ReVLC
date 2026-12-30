@@ -29,3 +29,6 @@ local-extensions/
 .env.*
 site/.vercel/
 site/analytics-config.js
+
+# The add-ons as the site serves them (scripts/site-addons.mjs)
+site/addons/

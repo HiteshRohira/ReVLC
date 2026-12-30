@@ -873,10 +873,15 @@ fn manager(test: &str) -> (Arc<Manager>, Arc<Recorder>, PathBuf, Arc<std::sync::
     (manager, host, dir, changes)
 }
 
+/// The site while it can't be reached.
+fn no_site(dir: &Path) -> Site {
+    Site::asking(dir.join("addons-catalog.json"), |_, _, _| Err("couldn't be reached".into()))
+}
+
 /// The manager as the next launch makes it.
 fn reopen(dir: &Path, host: &Arc<Recorder>, changes: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<Manager> {
     let counting = changes.clone();
-    Manager::new(dir.join("extensions"), dir.join("extensions.json"), host.clone(), move || {
+    Manager::new(dir.join("extensions"), dir.join("extensions.json"), host.clone(), no_site(dir), move || {
         counting.fetch_add(1, Ordering::Relaxed);
     })
 }
@@ -1573,7 +1578,7 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
     let host = Arc::new(Recorder::default());
     let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let c = changes.clone();
-    let manager = Manager::new(ext_dir.clone(), state_file, host, move || {
+    let manager = Manager::new(ext_dir.clone(), state_file, host, no_site(&dir), move || {
         c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
 
@@ -1611,7 +1616,8 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
     assert!(trakt.installed);
     assert!(!trakt.allowed);
     // Another file under its name is told apart from the one that comes with ReVLC.
-    assert!(trakt.bundled_hash.is_some() && trakt.bundled_hash != trakt.hash);
+    assert!(trakt.built_in && Some(&trakt.offered_hash) != trakt.hash.as_ref());
+    assert_eq!(info_url.official, None);
     assert!(catalog_after.iter().all(|c| !c.uses.is_empty()));
 
     // Allow, activate, then uninstall cleanly removes permissions and file.
@@ -1713,7 +1719,7 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
     let ext_dir = dir.join("extensions");
     let state_file = dir.join("extensions.json");
     let host = Arc::new(Recorder::default());
-    let manager = Manager::new(ext_dir.clone(), state_file, host.clone(), || {});
+    let manager = Manager::new(ext_dir.clone(), state_file, host.clone(), no_site(&dir), || {});
 
     let catalog = manager.catalog();
     assert_eq!(catalog.len(), 4);
@@ -1780,7 +1786,7 @@ fn an_extension_says_what_is_left_to_set_up_until_it_is_done() {
     let dir = folder("setup-step");
     let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let c = changes.clone();
-    let manager = Manager::new(dir.join("extensions"), dir.join("extensions.json"), Arc::new(Recorder::default()), move || {
+    let manager = Manager::new(dir.join("extensions"), dir.join("extensions.json"), Arc::new(Recorder::default()), no_site(&dir), move || {
         c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
     let script = r#"
@@ -1822,7 +1828,7 @@ fn torrent_downloader_addon_activates_and_opens_page_cleanly() {
     let state_file = dir.join("extensions.json");
     let host = Arc::new(Recorder::default());
     *host.torrents.lock().unwrap() = Some(Arc::new(TorrentManager::new(dir.join("torrents"))));
-    let manager = Manager::new(ext_dir, state_file, host.clone(), || {});
+    let manager = Manager::new(ext_dir, state_file, host.clone(), no_site(&dir), || {});
 
     let info = manager
         .install_bundled("torrent-downloader")
@@ -1858,6 +1864,200 @@ fn torrent_downloader_addon_activates_and_opens_page_cleanly() {
         .collect();
     assert!(errors.is_empty(), "torrent-downloader logged errors: {errors:?}");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file the site was asked for, and the ETag sent along.
+type Asked = (String, Option<String>);
+
+/// A stand-in for the site: what it has by file name, and what it was asked.
+#[derive(Clone, Default)]
+struct Shelf {
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Shelf {
+    fn put(&self, file: &str, bytes: impl Into<Vec<u8>>) {
+        self.files.lock().unwrap().insert(file.into(), bytes.into());
+    }
+    fn catalog(&self, entries: &[serde_json::Value]) {
+        self.put("catalog.json", serde_json::to_vec(entries).unwrap());
+    }
+    fn asked(&self) -> Vec<Asked> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+    fn manager(&self, dir: &Path) -> Arc<Manager> {
+        let shelf = self.clone();
+        let site = Site::asking(dir.join("addons-catalog.json"), move |file, etag, limit| {
+            shelf.asked.lock().unwrap().push((file.into(), etag.map(str::to_string)));
+            let bytes = shelf.files.lock().unwrap().get(file).cloned().ok_or("answered with 404")?;
+            assert!(bytes.len() <= limit);
+            let now = catalog::sha256_hex(&bytes);
+            Ok(if etag == Some(now.as_str()) { site::Answer::Same } else { site::Answer::Body { bytes, etag: Some(now) } })
+        });
+        Manager::new(dir.join("extensions"), dir.join("extensions.json"), Arc::new(Recorder::default()), site, || {})
+    }
+}
+
+fn addon(title: &str, version: &str) -> String {
+    format!("function descriptor() return {{ title = '{title}', version = '{version}' }} end\nfunction activate() end\nfunction deactivate() end")
+}
+
+fn entry(id: &str, version: &str, source: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "file": format!("{id}.lua"), "title": id, "version": version, "author": "ReVLC", "category": "Test", "icon": "tv",
+        "description": "From the site.", "uses": [{ "icon": "globe", "text": "Does as the site says" }], "sha256": catalog::sha256_hex(source.as_bytes()), "revlc": 3,
+    })
+}
+
+fn item(manager: &Manager, id: &str) -> CatalogItem {
+    manager.catalog().into_iter().find(|i| i.id == id).unwrap()
+}
+
+#[test]
+fn the_newer_of_the_built_in_and_the_sites_add_on_is_offered_and_installed() {
+    let dir = folder("site-newer");
+    let shelf = Shelf::default();
+    let (trakt, extra) = (addon("Trakt Sync", "9.0.0"), addon("Extra", "1.0"));
+    let mut later = entry("later", "1.0", &extra);
+    later["revlc"] = 99.into();
+    let mut too_new = entry("discord-rpc", "9.0.0", &extra);
+    too_new["revlc"] = 99.into();
+    shelf.catalog(&[entry("trakt-sync", "9.0.0", &trakt), entry("watch-party", "0.1", &extra), entry("extra", "1.0", &extra), later, too_new]);
+    shelf.put("trakt-sync.lua", trakt.as_str());
+    shelf.put("extra.lua", extra.as_str());
+    let manager = shelf.manager(&dir);
+
+    // The page isn't held up: first what's built in.
+    let first = manager.catalog();
+    assert!(first.len() == 4 && first.iter().all(|i| i.available && i.built_in && !i.uses.is_empty()));
+    wait_for(|| manager.catalog().len() == 6);
+    let trakt_item = item(&manager, "trakt-sync");
+    assert!(!trakt_item.built_in && trakt_item.version == "9.0.0" && trakt_item.uses[0].text == "Does as the site says");
+    // Older there, or not for this ReVLC: the built-in one stays.
+    assert!(item(&manager, "watch-party").built_in && item(&manager, "discord-rpc").built_in);
+    assert!(!item(&manager, "later").available);
+    assert!(manager.install_bundled("later").unwrap_err().contains("Update ReVLC to get it"));
+
+    // The one built in, then its update, as after an update on the site.
+    let own = catalog::built_in().iter().find(|s| s.id == "trakt-sync").unwrap();
+    let old = manager.install_bytes("trakt-sync.lua", catalog::bundled_source("trakt-sync.lua").unwrap().as_bytes()).unwrap();
+    assert_eq!(old.official, Some(own.about()));
+    manager.allow("trakt-sync.lua", true, Some(&old.hash)).unwrap();
+    assert!(item(&manager, "trakt-sync").update_available);
+    let new = manager.install_bundled("trakt-sync").unwrap();
+    assert_eq!(new.hash, trakt_item.offered_hash);
+    assert!(new.changed && !new.allowed, "a new file is asked about again");
+    let said = new.official.unwrap();
+    assert!(!said.built_in && said.description == "From the site.");
+    assert!(!item(&manager, "trakt-sync").update_available);
+    manager.install_bundled("extra").unwrap();
+
+    // Asked for once in all this, and not again at the next launch.
+    assert_eq!(shelf.asked().iter().filter(|(file, _)| file == "catalog.json").count(), 1);
+    let again = shelf.manager(&dir);
+    assert_eq!(again.catalog().len(), 6);
+    assert_eq!(shelf.asked(), []);
+
+    // What was said of the installed file holds, though the site moved on or is gone.
+    std::fs::remove_file(dir.join("addons-catalog.json")).unwrap();
+    let offline = shelf.manager(&dir);
+    let installed = offline.list().extensions;
+    assert!(installed.iter().all(|e| e.official.as_ref().is_some_and(|o| o.description == "From the site.")) && installed.len() == 2);
+    // Not of another file by its name.
+    offline.install_bytes("extra.lua", addon("Extra", "2.0").as_bytes()).unwrap();
+    assert_eq!(offline.list().extensions.iter().find(|e| e.name == "extra.lua").unwrap().official, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_that_is_not_the_one_the_site_lists_is_never_installed() {
+    let dir = folder("site-hash");
+    let shelf = Shelf::default();
+    let (listed, sent) = (addon("Extra", "1.0"), addon("Extra", "1.1"));
+    shelf.catalog(&[entry("extra", "1.0", &listed), entry("gone", "1.0", &listed), entry("trakt-sync", "9.0.0", &listed)]);
+    shelf.put("extra.lua", sent.as_str());
+    shelf.put("trakt-sync.lua", sent.as_str());
+    let manager = shelf.manager(&dir);
+    manager.catalog();
+    wait_for(|| manager.catalog().len() == 6);
+
+    assert!(manager.install_bundled("extra").unwrap_err().contains("didn't arrive as it should"));
+    assert!(manager.install_bundled("gone").unwrap_err().contains("couldn't be downloaded"));
+    assert!(manager.log().iter().any(|l| l.extension == "gone.lua" && l.text == "the site answered with 404"));
+    assert!(manager.list().extensions.is_empty() && !dir.join("extensions/extra.lua").exists());
+    // The one that comes with the app does instead, and says so.
+    let own = manager.install_bundled("trakt-sync").unwrap();
+    assert!(own.official.unwrap().built_in && own.hash != item(&manager, "trakt-sync").offered_hash);
+    // But not in place of an installed one.
+    assert!(manager.install_bundled("trakt-sync").is_err());
+
+    // The site has a newer one than the list from a while ago says.
+    shelf.asked();
+    shelf.catalog(&[entry("extra", "1.1", &sent)]);
+    assert!(manager.install_bundled("extra").unwrap_err().contains("newer version of extra by now"));
+    let asked = shelf.asked();
+    assert!(asked.len() == 2 && asked[1].1.is_some(), "with the ETag: {asked:?}");
+    manager.install_bundled("extra").unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_bad_entry_in_the_sites_catalogue_is_left_out_and_the_others_stay() {
+    let ok = addon("X", "1.0");
+    let changed = |field: &str, value: serde_json::Value| {
+        let mut e = entry("bad", "1.0", &ok);
+        e[field] = value;
+        e
+    };
+    let use_of = |text: &str| serde_json::json!({ "icon": "tv", "text": text });
+    let mut bad = vec![
+        serde_json::json!(null),
+        serde_json::json!([[[]]]),
+        serde_json::json!({ "id": "bad" }),
+        changed("file", "../bad.lua".into()),
+        changed("file", "other.lua".into()),
+        changed("title", 5.into()),
+        changed("title", "x".repeat(10_000).into()),
+        changed("title", "a\nb".into()),
+        changed("description", "abc\u{202e}def".into()),
+        changed("version", "1.0-beta".into()),
+        changed("version", "99999999999999999999".into()),
+        changed("sha256", "abc".into()),
+        changed("sha256", serde_json::json!(null)),
+        changed("revlc", "3".into()),
+        changed("revlc", (-1).into()),
+        changed("revlc", 0.into()),
+        changed("uses", serde_json::json!([])),
+        changed("uses", serde_json::json!([use_of("same"), use_of("same")])),
+        changed("uses", vec![use_of("x"); 1000].into()),
+        entry("good", "9.0", &addon("Another", "9.0")),
+    ];
+    for id in ["", "..", "../up", "a/b", "a\\b", "Upper", "con", "com1", "-a", "a.b", "é", "c:a"] {
+        bad.push(entry(id, "1.0", &ok));
+    }
+    let mut odd = entry("odd-icons", "1.0", &ok);
+    odd["icon"] = "../../x".into();
+    let mut all = vec![entry("good", "1.0", &ok), odd];
+    let count = bad.len();
+    all.extend(bad);
+    let (specs, wrong) = catalog::parse(&serde_json::to_vec(&all).unwrap()).unwrap();
+    assert_eq!(wrong.len(), count, "{wrong:#?}");
+    assert!(wrong.iter().all(|w| w.len() < 100), "{wrong:#?}");
+    assert_eq!(specs.iter().map(|s| (s.id.as_str(), s.version.as_str(), s.icon.as_str())).collect::<Vec<_>>(), [("good", "1.0", "tv"), ("odd-icons", "1.0", "puzzle")]);
+    assert_eq!(catalog::parse(&serde_json::to_vec(&vec![1; 5000]).unwrap()).unwrap().1.len(), 101);
+
+    // Not a list at all: what there was stays, and Messages says so.
+    let dir = folder("site-bad");
+    let shelf = Shelf::default();
+    for page in ["<!DOCTYPE html>".to_string(), "{}".into(), format!("\"{}\"", "x".repeat(5000)), "[".repeat(5000)] {
+        shelf.put("catalog.json", page);
+        let manager = shelf.manager(&dir);
+        assert_eq!(manager.catalog().len(), 4);
+        wait_for(|| manager.log().iter().any(|l| l.extension == "Add-ons" && l.text.contains("isn't a list of add-ons") && l.text.len() < 200));
+        assert_eq!(manager.catalog().len(), 4);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

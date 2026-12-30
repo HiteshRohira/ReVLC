@@ -46,15 +46,15 @@
           </label>
         {/if}
       {:else}
-        {#if ask.uses}
-          <div class="by"><ShieldCheck size={14} />Made by ReVLC, comes with the app</div>
+        {#if ask.official}
+          <div class="by"><ShieldCheck size={14} />Made by {ask.official.author}, {ask.official.builtIn ? "comes with the app" : "from ReVLC's website"}</div>
         {:else}
           <div class="by"><TriangleAlert size={14} />Not from ReVLC · {ask.name}</div>
         {/if}
         {#if ask.changed}<p class="changed">Its file has changed since you last allowed it.</p>{/if}
-        {#if ask.uses}
+        {#if ask.official}
           <ul>
-            {#each ask.uses as use (use.text)}<li><ExtensionIcon name={use.icon} />{use.text}</li>{/each}
+            {#each ask.official.uses as use (use.text)}<li><ExtensionIcon name={use.icon} />{use.text}</li>{/each}
           </ul>
           <p>Like every add-on, it runs with your permissions and could do more than this. ReVLC asks again if its file changes.</p>
         {:else}

@@ -26,6 +26,8 @@ export interface ExtensionInfo {
   hash: string;
   /** It saved something, which uninstalling it can delete too. */
   hasData: boolean;
+  /** What it does, if this is the file of an official add-on. Null for any other, whatever it calls itself. */
+  official: Official | null;
 }
 
 export interface Listing {
@@ -34,10 +36,19 @@ export interface Listing {
   failed: { file: string; error: string }[];
 }
 
-/** One thing an add-on that comes with ReVLC does with the user's things. */
+/** One thing an official add-on does with the user's things. */
 export interface AddonUse {
   icon: string;
   text: string;
+}
+
+/** What an official add-on's file does, as said where the file came from. */
+export interface Official {
+  author: string;
+  description: string;
+  uses: AddonUse[];
+  /** It comes with the app, rather than from ReVLC's site. */
+  builtIn: boolean;
 }
 
 /** Mirrors `CatalogItem` in src-tauri/src/extensions/catalog.rs. */
@@ -50,17 +61,18 @@ export interface CatalogItem {
   category: string;
   icon: string;
   description: string;
-  url: string | null;
   installed: boolean;
   active: boolean;
   allowed: boolean;
+  /** False if it needs a newer ReVLC. */
   available: boolean;
   updateAvailable: boolean;
   installedVersion: string | null;
   hash: string | null;
   uses: AddonUse[];
-  /** The hash of the file that comes with ReVLC, which `author` and `uses` are about. */
-  bundledHash: string | null;
+  /** The hash of the file that Get and Update install, which `author` and `uses` are about. */
+  offeredHash: string;
+  builtIn: boolean;
 }
 
 /** One allowed extension in the player's panel of them. */
@@ -167,6 +179,7 @@ class Extensions {
   trigger = (name: string) => invoke("extension_trigger", { name });
   menuItem = (name: string, id: number) => invoke("extension_menu_item", { name, id });
   openFolder = () => invoke("extensions_open_folder");
+  /** Installs an official add-on. Offline it can be another version than the one offered: its hash says which. */
   installBundled = (id: string) => invoke<ExtensionInfo>("extension_install_bundled", { id });
   installUrl = (url: string) => invoke<ExtensionInfo>("extension_install_url", { url });
   installFile = (path: string) => invoke<ExtensionInfo>("extension_install_file", { path });

@@ -13,6 +13,7 @@ mod fault;
 mod ipc;
 mod manager;
 mod revlc;
+mod site;
 mod stream;
 mod strings;
 pub mod torrent;
@@ -38,6 +39,7 @@ pub use catalog::CatalogItem;
 pub use dialog::{DialogView, WidgetValue};
 use fault::{Fault, Kind};
 pub use manager::{Info, Listing, LogLine, MAX_INSTALL_BYTES, Manager, MenuGroup};
+pub use site::Site;
 pub use torrent::TorrentManager;
 pub use ui::{Change, Event, View};
 

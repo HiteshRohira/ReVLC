@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::history::Place;
 
-use super::catalog::{self, CatalogItem};
+use super::catalog::{self, CatalogItem, CatalogSpec, Official};
 use super::fault::{self, Fault, Kind};
 use super::revlc::saved_file;
+use super::site::{NoFile, Site};
 use super::{
     describe, describe_source, scan, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Level,
     Limits, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
@@ -36,6 +37,8 @@ const DEACTIVATE_WAIT: Duration = Duration::from_secs(5);
 const QUIT_WAIT: Duration = Duration::from_secs(2);
 /// How many log lines are kept, for every extension together.
 const LOG_LINES: usize = 300;
+/// Whom Messages names when it's about the site's list of add-ons.
+const LIST: &str = "Add-ons";
 
 /// What is remembered between launches, in `extensions.json`.
 #[derive(Default, Serialize, Deserialize)]
@@ -46,6 +49,10 @@ struct Saved {
     /// The extensions that were on, to start again at launch.
     #[serde(default)]
     active: Vec<String>,
+    /// What was said of the official add-ons when they were installed: a
+    /// later catalogue is about later files.
+    #[serde(default)]
+    official: BTreeMap<String, Official>,
 }
 
 /// One extension, for the list of add-ons.
@@ -75,6 +82,8 @@ pub struct Info {
     pub hash: String,
     /// It saved something, which uninstalling it can delete too.
     pub has_data: bool,
+    /// What it does, if this is the file of an official add-on.
+    pub official: Option<Official>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -137,6 +146,7 @@ pub struct Manager {
     folder: PathBuf,
     state_file: PathBuf,
     host: Arc<dyn Host>,
+    site: Site,
     /// Tells the UI the list or a menu changed.
     changed: Box<dyn Fn() + Send + Sync>,
     me: Weak<Manager>,
@@ -193,7 +203,7 @@ fn filename_from_url(url: &str) -> Option<String> {
 impl Manager {
     /// Extensions are read from `folder`; what the user allowed is kept in
     /// `state_file`. `changed` is called whenever the list changes.
-    pub fn new(folder: PathBuf, state_file: PathBuf, host: Arc<dyn Host>, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+    pub fn new(folder: PathBuf, state_file: PathBuf, host: Arc<dyn Host>, site: Site, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         let saved = match crate::store::read_json::<Saved>(&state_file) {
             Ok(Some(saved)) => saved,
             // A damaged file is set aside: nothing is allowed until the user says so again.
@@ -203,6 +213,7 @@ impl Manager {
             folder,
             state_file,
             host,
+            site,
             changed: Box::new(changed),
             me: me.clone(),
             changes: Mutex::new(()),
@@ -279,7 +290,16 @@ impl Manager {
             setup: inner.setups.get(&d.name).filter(|_| active).cloned(),
             hash: d.hash.clone(),
             has_data: !self.saved_data(inner, &d.name).is_empty(),
+            official: self.official(inner, d),
         }
+    }
+
+    /// What the catalogue that extension `d` came from says about it, if it's
+    /// one of the official files and not another by its name.
+    fn official(&self, inner: &Inner, d: &super::Descriptor) -> Option<Official> {
+        let of = |specs: &[CatalogSpec]| specs.iter().find(|s| s.file == d.name && s.sha256 == d.hash).map(CatalogSpec::about);
+        let installed_as = || inner.saved.official.get(&d.name).filter(|o| o.hash == d.hash).cloned();
+        of(catalog::built_in()).or_else(installed_as).or_else(|| of(&self.site.specs()))
     }
 
     /// The files that hold what extension `name` saved with `revlc.save()`,
@@ -320,10 +340,31 @@ impl Manager {
         self.failed(name, &fault.detail, fault.say(name))
     }
 
-    /// Built-in catalog enriched with live installed/allowed/active status.
+    /// The official add-ons, with live installed/allowed/active status: as far
+    /// as is known now. If it's time to ask the site again, that's done in the
+    /// background, and `changed` is called if there's something new.
     pub fn catalog(&self) -> Vec<CatalogItem> {
-        let listing = self.list();
-        catalog::catalog_items(&listing)
+        if self.site.is_due()
+            && let Some(me) = self.me.upgrade()
+        {
+            let _ = std::thread::Builder::new().name("add-ons list".into()).spawn(move || me.update_catalog());
+        }
+        catalog::catalog_items(&self.list(), &self.site.specs())
+    }
+
+    /// Asks the site for its catalogue. Whether that brought another one.
+    fn update_catalog(&self) -> bool {
+        let (new, said) = match self.site.update() {
+            Ok((new, wrong)) => (new, wrong.into_iter().map(|w| format!("The list of add-ons on the site has a mistake: {w}")).collect()),
+            Err(e) => (false, vec![format!("Couldn't check the site for new add-ons: it {e}")]),
+        };
+        for line in &said {
+            Self::write_down(&mut self.inner(), LIST, Level::Warning, line);
+        }
+        if new || !said.is_empty() {
+            (self.changed)();
+        }
+        new
     }
 
     /// Validates `bytes` as a Lua source extension and installs it as `file_name`.
@@ -389,11 +430,47 @@ impl Manager {
         Ok(info)
     }
 
-    /// Installs a bundled add-on from the built-in catalog by id or file name.
+    /// Installs an official add-on, by id or file name: the one built into the
+    /// app, or the site's if that's newer. If the site's can't be had and none
+    /// is installed, the built-in one does. Which one it is shows in its hash.
     pub fn install_bundled(&self, id: &str) -> Result<Info, String> {
-        let spec = catalog::find_spec(id).ok_or("That add-on isn't in this version of ReVLC. Update ReVLC to get it.")?;
-        let source = catalog::bundled_source(&spec.file).ok_or_else(|| format!("{} needs a newer version of ReVLC. Update ReVLC to get it.", spec.title))?;
-        self.install_bytes(&spec.file, source.as_bytes())
+        let site = self.site.specs();
+        let spec = catalog::offers(&site).into_iter().find(|s| s.id == id || s.file == id).ok_or("That add-on isn't available any more.")?;
+        if !spec.fits() {
+            return Err(format!("{} needs a newer version of ReVLC. Update ReVLC to get it.", spec.title));
+        }
+        if spec.built_in {
+            return self.install_built_in(spec);
+        }
+        let title = &spec.title;
+        let (detail, say) = match self.site.file(spec) {
+            Ok(bytes) => return self.install_official(spec, &bytes),
+            // The site may have a newer one than the catalogue read some time ago.
+            Err(NoFile::Other) if self.update_catalog() => {
+                return Err(self.failed(&spec.file, "the site has another version by now", format!("There's a newer version of {title} by now. Try again to get it.")));
+            }
+            Err(NoFile::Other) => ("the site's file isn't the one its list is about, so it wasn't used".to_string(), format!("{title} didn't arrive as it should, so it wasn't installed. Try again later.")),
+            Err(NoFile::Failed(e)) => (format!("the site {e}"), format!("{title} couldn't be downloaded. Check your internet connection, then try again.")),
+        };
+        let say = self.failed(&spec.file, &detail, say);
+        match catalog::built_in().iter().find(|own| own.id == spec.id) {
+            Some(own) if !self.folder.join(&own.file).exists() => self.install_built_in(own),
+            _ => Err(say),
+        }
+    }
+
+    fn install_built_in(&self, spec: &CatalogSpec) -> Result<Info, String> {
+        self.install_official(spec, catalog::bundled_source(&spec.file).unwrap_or_default().as_bytes())
+    }
+
+    /// Installs the file `spec` is about, and remembers what it says of it.
+    fn install_official(&self, spec: &CatalogSpec, bytes: &[u8]) -> Result<Info, String> {
+        let mut info = self.install_bytes(&spec.file, bytes)?;
+        let mut inner = self.inner();
+        inner.saved.official.insert(spec.file.clone(), spec.about());
+        self.save(&inner);
+        info.official = Some(spec.about());
+        Ok(info)
     }
 
     /// Installs downloaded bytes fetched from `url`, deriving a safe `.lua` filename.
@@ -445,6 +522,7 @@ impl Manager {
         let stopping = {
             let mut inner = self.inner();
             inner.saved.allowed.remove(name);
+            inner.saved.official.remove(name);
             inner.saved.active.retain(|n| n != name);
             inner.found.remove(name);
             inner.errors.remove(name);
