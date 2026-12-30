@@ -245,6 +245,75 @@ table.remove(asked, 1) -- the one waiting for news
 expect(answer("/event", { seq = 6 }).body.text == ("日"):rep(500), "the message was cut wrongly")
 expect(not block(app.main, "room_chat_form").busy, "it stays busy")
 
+-- In a room, with a film of `length` seconds just opened; the other one has
+-- one of 6000 seconds open.
+local function opens(length, seq, state)
+  local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" })
+  app.open()
+  block(app.main, "lobby_room_form").submit("room")
+  other.file, other.duration = "one.mkv", 6000
+  answer("/join", { seq = seq, state = state, serverTime = 1000, members = { me, other }, messages = {} })
+  player.uri, player.status, player.length = "file:///mine.mkv", "playing", length
+  env.input_changed()
+  return env
+end
+local function sent(kind)
+  for _, request in ipairs(asked) do
+    if request.body and request.body.type == kind then return request.body end
+  end
+end
+local there = { playing = true, time = 4000, rate = 1, updatedAt = 1000, updatedBy = "other" }
+
+-- Another film than the room's is left where it is, and doesn't move the others.
+env = opens(20, 5, there)
+tick()
+expect(player.time == 0, "the wrong film was moved to " .. player.time)
+expect(block(app.main, "room_overview").items[2].status:find("Only films of about the same length", 1, true), "it doesn't say so")
+player.status = "paused"
+player.clock = player.clock + 3
+env.playing_changed(3)
+expect(not sent("pause"), "the wrong film paused the others")
+-- The right one goes there, also where it's a little shorter, but never to its end.
+opens(5990, 5, there)
+tick()
+expect(player.time == 4000, "it didn't catch up")
+opens(5990, 5, { playing = false, time = 5989, rate = 1, updatedAt = 1000, updatedBy = "other" })
+tick()
+expect(player.time == 0, "it was moved to its end")
+
+-- Nobody has moved the room: the first to open the film says where they are
+-- once someone else has it, and where a film resumes isn't a jump.
+opens(6000, 5)
+answer("/event", { seq = 6 })
+player.time, player.clock = 500, player.clock + 3
+tick()
+expect(not sent("seek") and not sent("sync"), "the second one moved the first")
+local function news(events) answer("/events", { seq = 9, members = { me, other }, events = events }) end
+opens(6000, 5)
+player.time, player.clock = 500, player.clock + 3
+tick()
+news({ { seq = 6, type = "file", clientId = "me", file = "mine.mkv" }, { seq = 7, type = "file", clientId = "other", file = "again.mkv" } })
+expect(sent("sync") and sent("sync").time == 500, "the first one didn't say where they are")
+
+-- Another speed is told as soon as ReVLC says that something changed.
+env = party()
+player.rate = 1.25
+env.playing_changed(2)
+expect(sent("rate") and block(app.main, "room_log_list").items[1].title == "You set the speed to 1.25×", "the speed wasn't told")
+
+-- The password changes: the film stays where it is until the right one is
+-- typed, which can be done right there.
+env = opens(6000, 5, there)
+tick()
+answer("/events", nil, 401)
+player.time, player.clock = 100, player.clock + 9
+tick()
+expect(player.time == 100, "it still follows the room")
+block(app.main, "room_conn_note_password").submit("new")
+expect(app.saved.token == "new", "the password wasn't saved")
+answer("/join", { seq = 9, state = there, members = { me, other }, messages = {} })
+expect(player.time == 4009, "it isn't back in the room")
+
 -- Torrent Downloader ------------------------------------------------------------
 
 local function downloader()
