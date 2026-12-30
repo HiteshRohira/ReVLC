@@ -336,8 +336,9 @@
   }
   function onKey(e: KeyboardEvent) {
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.stopPropagation();
-    if (e.key === "ArrowLeft") player.seekBy(-5000);
-    if (e.key === "ArrowRight") player.seekBy(5000);
+    const step = e.shiftKey ? 30_000 : 5000;
+    if (e.key === "ArrowLeft") player.seekBy(-step);
+    if (e.key === "ArrowRight") player.seekBy(step);
   }
 </script>
 
