@@ -111,6 +111,7 @@ pub async fn reason(case: &Case) -> Reason {
         },
         ("file", None) => "ReVLC found no video or sound in this file. It may be damaged, or not be a media file.".into(),
         ("file", _) => "ReVLC knows this file's format, but couldn't get any picture or sound out of it. It may be damaged or incomplete.".to_string(),
+        (_, None) if !known(&case.item.uri) => "ReVLC doesn't know this kind of address.".into(),
         (_, None) => "The server answered, but ReVLC found no video or sound at this address.".into(),
         _ => "The server answered, but no picture or sound came from it.".into(),
     })
@@ -230,6 +231,23 @@ fn away(path: &Path) -> Option<String> {
         let Some(Component::Normal(name)) = root.components().next_back() else { return None };
         Some(format!("The drive “{}” isn't connected.", name.to_string_lossy()))
     }
+}
+
+/// Whether libVLC knows `uri`'s kind of address: its own names for them,
+/// some only on one system, beside those of the web and [`server_of`].
+fn known(uri: &str) -> bool {
+    let scheme = uri.split_once("://").map_or(uri, |(scheme, _)| scheme).to_ascii_lowercase();
+    // One that names a format too: "http/ts".
+    let scheme = scheme.split('/').next().unwrap_or_default();
+    web::is_http(uri)
+        || server_of(&format!("{scheme}://server")).is_some()
+        || scheme.starts_with("dvb")
+        || [
+            "udp", "udp4", "udp6", "udpstream", "udplite", "rtp", "rtptcp", "tcp", "srt", "rist", "sdp", "satip", "live", "livedotcom", "mmsu", "rtmps", "rtmpe", "rtmpt",
+            "rtmpte", "rtmpts", "unsv", "itpc", "icyx", "cifs", "upnp", "mtp", "vnc", "rdp", "atsc", "cable", "satellite", "terrestrial", "vcd", "svcd", "dvdnav", "dvdread",
+            "file", "directory", "dir", "stream", "fd", "concat", "concast", "list", "attachment", "timecode", "imem", "shm", "vdr", "avio", "vlc",
+        ]
+        .contains(&scheme)
 }
 
 /// The server and port in an address that isn't the web's. `None` for what
@@ -353,6 +371,8 @@ mod tests {
         assert!(why(&format!("http://127.0.0.1:{port}/a.mp4"), None, &[]).text.contains("doesn't allow"));
         // Reached, and so nothing wrong with the connection.
         assert!(why(&format!("rtsp://127.0.0.1:{port}/a"), None, &[]).text.contains("no video or sound"));
+        assert!(why("udp://@239.0.0.1:1234", None, &[]).text.contains("no video or sound"));
+        assert_eq!(why("foo://bar", None, &[]), Reason::new("ReVLC doesn't know this kind of address."));
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(why(&format!("http://127.0.0.1:{free}/a.mp4"), None, &[]).text.contains("nothing is being served"));
     }
