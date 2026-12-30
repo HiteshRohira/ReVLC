@@ -41,7 +41,7 @@ export const MENUS: MenuDef[] = [
       ["open", "Open File…"],
       ["openFolder", "Add Folder…"],
       ["openDisc", "Open Disc…"],
-      ["openUrl", "Open Network Stream…"],
+      ["openUrl", "Open URL…"],
       ["openCapture", "Open Capture Device…"],
       SEP,
       ["savePlaylist", "Save Playlist…"],

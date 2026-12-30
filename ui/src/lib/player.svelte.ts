@@ -3,6 +3,7 @@ import { listenHere as listen } from "./events";
 import { settings, type Settings } from "./settings.svelte";
 import { releaseTitle } from "./releaseName";
 import { getBootData, perfMark } from "./boot";
+import type { Episode } from "./podcasts.svelte";
 
 export type PlayState = "idle" | "opening" | "buffering" | "playing" | "paused" | "stopped" | "ended" | "error";
 export type Repeat = "off" | "all" | "one";
@@ -540,8 +541,8 @@ class Player {
   scrubShown = $state<string | null>(null);
   /** Closes the seek bar's zoomed strip and plays from its chosen spot, while it's open. */
   closeStrip: (() => void) | null = null;
-  /** Moves the strip's chosen spot, while it's open: jumps go there, and the video stays where it is. */
-  moveStrip: ((deltaMs: number) => void) | null = null;
+  /** Moves the strip's chosen spot from where it is, while it's open: jumps go there, and the video stays where it is. */
+  moveStrip: ((to: (from: number) => number) => void) | null = null;
   /** The spot being chosen on the seek bar or its strip, until the video goes there. */
   chosenTime = $state<number | null>(null);
   engine = $state("");
@@ -660,6 +661,7 @@ class Player {
         for (const k of Object.keys(next) as (keyof PlayerState)[]) {
           if (this.state[k] !== next[k]) (this.state as unknown as Record<string, unknown>)[k] = next[k];
         }
+        if (this.showing) this.#added = [];
       }),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
       listen<PlaylistSnapshot>("player://playlist", (e) => {
@@ -934,6 +936,10 @@ class Player {
   playStation = (station: Station) => this.#call("radio_play", { station: $state.snapshot(station) });
   queueStation = (station: Station) => this.#queue(station.url, this.#call("radio_play", { station: $state.snapshot(station), queue: true }));
 
+  /** Plays podcast episodes one after another. */
+  playEpisodes = (list: Episode[]) => this.#call("podcast_play", { episodes: list.map(({ url, title }) => ({ url, title })) });
+  queueEpisode = ({ url, title }: Episode) => this.#queue(url, this.#call("podcast_play", { episodes: [{ url, title }], queue: true }));
+
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
   // Thumbnails arrive one by one; refresh the lists at most every couple of seconds.
   #refreshLibrarySoon() {
@@ -1015,14 +1021,19 @@ class Player {
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
   /** Adds files to the end of the queue. */
   enqueue = (uris: string[]) => this.#queue(uris[0], this.open(uris, false));
-  /** Says that `adding`, which starts with `first`, is in the queue. With nothing playing, offers to start it. */
+  /** What's been added to the queue since something last played: the first of each time. */
+  #added: string[] = [];
+  /** Says that `adding`, which starts with `first`, is in the queue. With nothing playing, offers to
+   *  start it, from the first when several were added one after another. */
   async #queue(first: string, adding: Promise<boolean>) {
-    const end = this.playlist.items.length;
     if (!(await adding)) return;
+    if (!this.showing) this.#added = [...this.#added.filter((uri) => uri !== first), first];
     const run = () => {
-      // Where it was added, or wherever the queue has it by then.
+      // Wherever the queue has it by now: after what played last, which can be the same.
       const uris = this.playlist.items.map((i) => i.uri);
-      return this.playIndex(uris[end] === first ? end : Math.max(0, uris.lastIndexOf(first)));
+      const last = this.playlist.current ?? -1;
+      const at = this.#added.map((uri) => (uris.includes(uri, last + 1) ? uris.indexOf(uri, last + 1) : uris.indexOf(uri)));
+      return this.playIndex(at.find((i) => i >= 0) ?? 0);
     };
     this.notify("info", "Added to the queue", this.showing ? undefined : { label: "Play", run });
   }
@@ -1048,8 +1059,10 @@ class Player {
   previous = () => this.#call("previous");
   nextFrame = () => this.#call("next_frame");
 
+  /** Goes to `ms`, or has precise seeking choose it. */
+  seekTo = (ms: number) => (this.moveStrip ? this.moveStrip(() => ms) : this.seek(ms));
   seek = (ms: number) => this.#call("seek", { ms: Math.round(ms) });
-  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip(deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
+  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip((from) => from + deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
 
   setVolume(volume: number) {
     volume = Math.max(0, Math.min(200, Math.round(volume)));

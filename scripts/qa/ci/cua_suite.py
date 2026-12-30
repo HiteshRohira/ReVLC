@@ -2341,13 +2341,13 @@ def streams(ctx):
     app.finish_onboarding()
 
     def dialog():
-        app.command(("File", "Open Network Stream…"), "n")
+        app.command(("File", "Open URL…"), "n")
         app.type_into(app.text_field("Stream address"), url)
         app.key("return")
         app.wait_playing(30)
         return "opened from the dialog and playing"
 
-    ctx.check("Open network stream dialog", dialog, app=app)
+    ctx.check("Open URL dialog", dialog, app=app)
 
 
 @scenario

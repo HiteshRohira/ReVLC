@@ -236,7 +236,7 @@
   // jumping back or forward moves along it.
   $effect(() => {
     player.closeStrip = fineOpen ? () => closeFine(true) : null;
-    player.moveStrip = fineOpen ? (by) => glideTo(fineT + by) : null;
+    player.moveStrip = fineOpen ? (to) => glideTo(to(fineT)) : null;
     return () => (player.closeStrip = player.moveStrip = null);
   });
   // Playing again, by any means, takes the chosen spot with it.

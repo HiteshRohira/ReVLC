@@ -591,14 +591,15 @@ impl Pick {
     }
 }
 
-/// Plays episodes one after another, under their names rather than their addresses.
+/// Plays episodes one after another, under their names rather than their
+/// addresses, or adds them to the end of the queue.
 #[tauri::command]
-pub(crate) async fn podcast_play(player: Player, episodes: Vec<Pick>) -> Res {
+pub(crate) async fn podcast_play(player: Player, episodes: Vec<Pick>, queue: Option<bool>) -> Res {
     let items: Vec<Item> = episodes.into_iter().filter(|e| radio::playable(&e.url)).map(Pick::item).collect();
     if items.is_empty() {
         return Err("That episode has no address to play".into());
     }
-    off_main(player, move |core| core.add_items(items, true)).await?
+    off_main(player, move |core| core.add_items(items, queue != Some(true))).await?
 }
 
 /// Where a copy of a show's artwork is, fetching it the first time. The page

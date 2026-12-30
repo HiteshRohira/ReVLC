@@ -249,10 +249,10 @@ test("a library grid keeps its place when a resize changes the columns", async (
   }
 });
 
-test("Open network stream only takes something that can be an address", async ({ page }) => {
+test("Open URL only takes something that can be an address", async ({ page }) => {
   await open(page, "home");
   await page.getByRole("button", { name: "Open URL" }).first().click();
-  const dialog = page.getByRole("dialog", { name: "Open network stream" });
+  const dialog = page.getByRole("dialog", { name: "Open URL" });
   const input = dialog.getByRole("textbox", { name: "Stream address" });
   const play = dialog.getByRole("button", { name: "Play" });
   for (const bad of ["not a url at all", "hello", "foo:bar"]) {

@@ -20,19 +20,24 @@ test("podcasts are searched, played, queued, subscribed to and added by URL", as
   expect(await episodes.getByRole("listitem").count()).toBeLessThan(60);
 
   await episodes.getByRole("button", { name: /^Episode 2000/ }).click();
-  await page.getByRole("button", { name: "Queue Episode 1998" }).click();
+  await page.getByRole("button", { name: "Add Episode 1998 to queue" }).click();
   await page.getByRole("button", { name: "Oldest first" }).click();
-  await page.getByRole("button", { name: "Queue Episode 2", exact: true }).click();
-  await page.getByRole("button", { name: "Play queue" }).click();
+  await page.getByRole("button", { name: "Add Episode 2 to queue", exact: true }).click();
+  // In the queue they can be taken out again, and Play starts from the first.
+  await page.evaluate(() => window.__mock.emit("player://playlist", { items: [2000, 1998, 2].map((n) => ({ uri: `https://cdn.example/${n}.mp3`, title: `Episode ${n}` })), current: 0, repeat: "off", shuffle: false }));
+  await page.locator(".notices").getByRole("button", { name: "Play" }).click();
+  expect(await calls(page, "play_index")).toEqual([{ index: 1 }]);
+  await page.getByRole("button", { name: "Remove Episode 2 from queue", exact: true }).click();
+  expect(await calls(page, "playlist_remove")).toEqual([{ index: 2 }]);
   await page.getByRole("textbox", { name: "Search episodes" }).fill("episode 100");
   await page.getByRole("button", { name: "Play these" }).click();
   const pick = (n: number) => ({ url: `https://cdn.example/${n}.mp3`, title: `Episode ${n}` });
   expect(await calls(page, "podcast_play")).toEqual([
     { episodes: [pick(2000)] },
-    { episodes: [pick(1998), pick(2)] },
+    { episodes: [pick(1998)], queue: true },
+    { episodes: [pick(2)], queue: true },
     { episodes: [100, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1100].map(pick) },
   ]);
-  await expect(page.getByRole("region", { name: "Queue" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Subscribe", exact: true }).click();
   await expect(page.getByRole("button", { name: "Subscribed", exact: true })).toBeVisible();

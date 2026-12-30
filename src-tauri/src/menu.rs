@@ -221,7 +221,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
             &sep()?,
             &item("open", "Open…")?,
             &item("openFolder", "Add Folder…")?,
-            &item("openUrl", "Open Network Stream…")?,
+            &item("openUrl", "Open URL…")?,
             &item("openDisc", "Open Disc…")?,
             &item("openCapture", "Open Capture Device…")?,
             &sep()?,
