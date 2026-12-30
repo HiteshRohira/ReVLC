@@ -36,7 +36,13 @@
   {:else if block.busy}<p class="note" role="status">Loading…</p>{/if}
 {:else if block.kind === "about"}<ExtensionAbout about={block} />
 {:else if block.kind === "heading"}
-  {#if block.small}<p class="label">{block.text}</p>
+  {#if block.small && !block.button && !block.choice}<p class="label">{block.text}</p>
+  {:else if block.small}
+    <div class="small">
+      <p class="label">{block.text}</p>
+      {#if block.choice}<Select value={block.choice.picked || 1} options={options(block.choice)} label={block.choice.label} onchange={(i) => use(block.choice!.pick, i)} />{/if}
+      {#if block.button}<ExtensionButton {extension} button={block.button} icon={!block.button.title} class={block.button.title ? "btn small" : "round"} />{/if}
+    </div>
   {:else}
     <div class="heading">
       <h2>{block.text}</h2>
@@ -58,8 +64,8 @@
     {#if block.icon}<ExtensionIcon name={block.icon} size={44} />{/if}
     <h2>{block.title}</h2>
     <p>{block.text}</p>
-    {#if block.form}<ExtensionForm {extension} form={block.form} />{/if}
-    {#if block.button}<div class="btns"><ExtensionButton {extension} button={block.button} /></div>{/if}
+    {#if block.form}<ExtensionForm {extension} form={block.form} centred />{/if}
+    {#if block.button}<div class="btns"><ExtensionButton {extension} button={block.button} class={block.form ? "btn" : "btn pri"} /></div>{/if}
   </div>
 {/if}
 
@@ -76,13 +82,25 @@
   .heading .sp {
     flex: 1;
   }
-  .heading :global(.round) {
+  .small {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    margin: 18px 0 8px;
+  }
+  .small .label {
+    flex: 1;
+    margin: 0;
+  }
+  .heading :global(.round),
+  .small :global(.round) {
     width: 28px;
     height: 28px;
     border-radius: 50%;
     color: var(--muted);
   }
-  .heading :global(.round:hover) {
+  .heading :global(.round:hover),
+  .small :global(.round:hover) {
     background: var(--hover-strong);
     color: var(--text);
   }

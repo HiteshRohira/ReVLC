@@ -5,10 +5,10 @@
 function descriptor()
   return {
     title = "Watch Party",
-    version = "1.0.0",
+    version = "1.1.0",
     author = "ReVLC",
-    shortdesc = "Watch local movies together in sync",
-    description = "Watch local movies together with friends in real time using your own Watch Party server. Syncs play, pause, seek, playback speed, ready checks, file duration verification, and live room chat right beside the video.",
+    shortdesc = "Watch the same film in time with friends",
+    description = "Watch the same film in time with friends, on your own server, with a chat beside the video.",
     capabilities = { "input-listener", "playing-listener", "meta-listener" },
   }
 end
@@ -18,6 +18,7 @@ end
 --------------------------------------------------------------------------------
 
 local C = {
+  SERVER_GUIDE = "https://github.com/HiteshRohira/ReVLC/blob/main/docs/watch-party-server.md",
   POLL_TIMEOUT = 25,
   HEARTBEAT_SECONDS = 3.0,
   DRIFT_THRESHOLD = 1.5,
@@ -61,6 +62,7 @@ local S = {
   active_room = "",
   connection_state = "idle", -- "idle" | "connecting" | "connected" | "reconnecting" | "error"
   last_error = "",
+  last_detail = "",
   reconnect_attempts = 0,
   poll_gen = 0,
   heartbeat_gen = 0,
@@ -92,11 +94,9 @@ local S = {
   url_error = "",
   room_error = "",
   name_error = "",
-  token_error = "",
   chat_error = "",
   test_busy = false,
   test_banner = nil, -- { text = "...", is_error = bool }
-  settings_notice = nil, -- { text = "...", is_error = bool }
 }
 
 --------------------------------------------------------------------------------
@@ -146,11 +146,11 @@ end
 local function parse_server_url(raw)
   local url = trim(raw)
   if url == "" then
-    return nil, "Server URL cannot be empty."
+    return nil, "Paste the server's address first."
   end
   local scheme, rest = string.match(url, "^([Hh][Tt][Tt][Pp][Ss]?)://(.+)$")
   if not scheme then
-    return nil, "URL must start with http:// or https://"
+    return nil, "The address should start with https:// or http://."
   end
   scheme = string.lower(scheme)
   local slash_pos = string.find(rest, "/", 1, true)
@@ -158,14 +158,14 @@ local function parse_server_url(raw)
   local path = slash_pos and string.sub(rest, slash_pos) or ""
   local at_pos = string.find(authority, "@", 1, true)
   if at_pos then
-    return nil, "Do not embed credentials in the URL. Use the Room Secret field instead."
+    return nil, "Leave the name and password out of the address. A password goes in Settings."
   end
   if authority == "" or string.find(authority, "%s") then
-    return nil, "Server URL has an invalid host."
+    return nil, "That address isn't complete. Check it and paste it again."
   end
   local host = string.match(authority, "^%[([^%]]+)%]") or string.match(authority, "^([^:]+)") or ""
   if host == "" then
-    return nil, "Server URL is missing a hostname."
+    return nil, "That address isn't complete. Check it and paste it again."
   end
   -- Strip query/fragment and trailing slashes from base path.
   local q = string.find(path, "[?#]")
@@ -689,21 +689,17 @@ local function analyze_file_match(members)
   if total == 0 or loaded == 0 then
     return {
       status = "none",
-      badge = "No video",
-      summary = "No one has a movie loaded yet. Open your local copy in ReVLC to start watching.",
-      warning = "No one has a video loaded yet. Open your local movie file in ReVLC.",
+      summary = "Nobody has the film open yet. Open your copy to start.",
       mismatches = per_member_mismatch,
     }
   end
 
   if has_dur_mismatch then
     local diff = format_duration(max_dur - min_dur)
-    local extra = (#missing_names > 0) and (" Also waiting on: " .. table.concat(missing_names, ", ") .. ".") or ""
+    local extra = (#missing_names > 0) and (" Still waiting for " .. table.concat(missing_names, ", ") .. ".") or ""
     return {
       status = "mismatch",
-      badge = "Duration mismatch",
-      summary = "Movie lengths differ by " .. diff .. " (>3s)." .. extra,
-      warning = "File duration differs by " .. diff .. " across members — check that everyone opened the same cut." .. extra,
+      summary = "The films differ in length by " .. diff .. ", so they may be different versions." .. extra,
       mismatches = per_member_mismatch,
     }
   end
@@ -712,29 +708,22 @@ local function analyze_file_match(members)
     local who = table.concat(missing_names, ", ")
     return {
       status = "waiting",
-      badge = tostring(loaded) .. "/" .. tostring(total) .. " loaded",
-      summary = "Waiting for " .. who .. " to open the movie.",
-      warning = "Waiting for " .. who .. " to load a local video file.",
+      summary = "Waiting for " .. who .. " to open the film.",
       mismatches = per_member_mismatch,
     }
   end
 
-  local avg_dur = (dur_count > 0) and format_duration(sum_dur / dur_count) or ""
   if file_variants > 1 then
     return {
       status = "ok",
-      badge = "Durations match",
-      summary = "Everyone has a matching length" .. (avg_dur ~= "" and (" (" .. avg_dur .. ")") or "") .. " (different filenames).",
-      warning = nil,
+      summary = "Everyone has a film of the same length open",
       mismatches = per_member_mismatch,
     }
   end
 
   return {
     status = "ok",
-    badge = "All matched",
-    summary = "Everyone has the same movie loaded" .. (avg_dur ~= "" and (" (" .. avg_dur .. ")") or "") .. ".",
-    warning = nil,
+    summary = "Everyone has the same film open",
     mismatches = per_member_mismatch,
   }
 end
@@ -772,7 +761,7 @@ end
 
 local function api_request(opts, done)
   if not (revlc and revlc.fetch) then
-    if done then done(nil, "Network API is not available", nil) end
+    if done then done(nil, "This version of ReVLC can't reach it", nil) end
     return
   end
   local sent_mono = now_mono()
@@ -802,19 +791,26 @@ local function api_request(opts, done)
 end
 
 local function friendly_http_error(why, status)
-  if status == 401 or status == 403 then
-    return "Access denied (" .. tostring(status) .. "). Check your Room Secret / Access Token."
-  elseif status == 404 then
-    return "Endpoint not found (404). Make sure the server is running a Watch Party server."
-  elseif status == 429 then
-    return "Rate limited by server (429). Retrying shortly."
-  elseif status then
-    return "Server error (" .. tostring(status) .. "): " .. sanitize_text(why or "Request failed")
+  -- Once each: a lost server is tried again and again.
+  local detail = "Server: " .. sanitize_text(tostring(why)) .. " " .. tostring(status or "")
+  if detail ~= S.last_detail then
+    S.last_detail = detail
+    log_msg("warn", detail)
   end
-  return sanitize_text(why or "Could not reach the Watch Party server.")
+  if status == 401 or status == 403 then
+    return "The server wants a password, or another one. Set it in Settings."
+  elseif status == 404 then
+    return "There's no Watch Party server at that address. Check it in Settings."
+  elseif status == 429 then
+    return "The server is busy. Try again in a moment."
+  elseif status then
+    return "The server had a problem. Ask whoever runs it to have a look."
+  end
+  return "The server didn't answer. Check that it's running and that you're online."
 end
 
-local function test_server_connection()
+local test_server_connection
+test_server_connection = function()
   if S.test_busy then return end
   local parsed, perr = parse_server_url(S.cfg.server_url)
   if not parsed then
@@ -823,7 +819,7 @@ local function test_server_connection()
     return
   end
   S.test_busy = true
-  S.test_banner = { text = "Checking server connection...", is_error = false }
+  S.test_banner = nil
   refresh_ui(true)
 
   api_request({
@@ -833,12 +829,12 @@ local function test_server_connection()
   }, function(data, why, status)
     if not S.active then return end
     S.test_busy = false
+    -- Another address was saved meanwhile.
+    if S.cfg.server_url ~= parsed.base_url then return test_server_connection() end
     if data then
-      S.test_banner = { text = "Connected to " .. parsed.base_url .. " successfully.", is_error = false }
-      notify_user("Watch Party server is reachable.")
+      S.test_banner = { text = "", is_error = false }
     else
       S.test_banner = { text = friendly_http_error(why, status), is_error = true }
-      notify_user(S.test_banner.text, true)
     end
     refresh_ui(true)
   end)
@@ -867,7 +863,7 @@ local function handle_incoming_events(events)
         ui_dirty = true
         if not from_self then
           append_room_log("join", actor .. " joined the room", "")
-          show_osd(actor .. " joined the Watch Party")
+          show_osd(actor .. " joined")
         end
       elseif ev_type == "leave" then
         ui_dirty = true
@@ -889,7 +885,7 @@ local function handle_incoming_events(events)
                 S.room_state.playing = false
                 S.room_state.time = pb.time
               end
-              append_room_log("pause", "Auto-paused (" .. actor .. " " .. verb .. ")", "")
+              append_room_log("pause", "Paused, because " .. actor .. " " .. verb, "")
               show_osd("Paused because " .. actor .. " " .. verb)
             end
           end
@@ -942,14 +938,14 @@ local function handle_incoming_events(events)
             show_osd(actor .. " paused (" .. t_str .. ")")
           elseif ev_type == "seek" then
             append_room_log("seek", actor .. " jumped to " .. t_str, "")
-            show_osd(actor .. " sought to " .. t_str)
+            show_osd(actor .. " jumped to " .. t_str)
           elseif ev_type == "rate" then
             local r_str = string.format("%.2gx", target_state.rate)
-            append_room_log("rate", actor .. " set speed to " .. r_str, "")
-            show_osd(actor .. " set speed to " .. r_str)
+            append_room_log("rate", actor .. " set the speed to " .. r_str, "")
+            show_osd(actor .. " set the speed to " .. r_str)
           elseif ev_type == "sync" then
             local verb = target_state.playing and "playing" or "paused"
-            append_room_log("sync", actor .. " synced room (" .. verb .. " at " .. t_str .. ")", "")
+            append_room_log("sync", actor .. " took everyone to " .. t_str, "")
             show_osd("Synced to " .. actor .. " (" .. t_str .. ")")
           end
         end
@@ -967,7 +963,7 @@ send_event = function(payload, done)
   end
   local url = room_endpoint(S.active_room, "/event")
   if not url then
-    if done then done(nil, "Server URL is not configured") end
+    if done then done(nil, "No server is set") end
     return
   end
   payload.clientId = S.client_id
@@ -1027,7 +1023,7 @@ local function rejoin_room_silent(my_gen)
           apply_remote_playback(S.room_state, 0.8, true)
         end
       end
-      append_room_log("info", "Reconnected to room " .. S.active_room, "")
+      append_room_log("info", "Reconnected", "")
       refresh_ui(true)
       start_long_poll(my_gen)
     else
@@ -1118,7 +1114,7 @@ start_long_poll = function(my_gen)
     if status == 401 or status == 403 then
       S.connection_state = "error"
       S.last_error = friendly_http_error(why, status)
-      append_room_log("error", "Authentication error", S.last_error)
+      append_room_log("error", "The server turned you away", S.last_error)
       notify_user(S.last_error, true)
       refresh_ui(true)
       return
@@ -1126,7 +1122,7 @@ start_long_poll = function(my_gen)
 
     if status == 404 then
       S.connection_state = "reconnecting"
-      S.last_error = "Room session expired on server — rejoining..."
+      S.last_error = "The room was closed, so you're joining it again."
       refresh_ui(true)
       if revlc and revlc.later then
         revlc.later(1.5, function() rejoin_room_silent(my_gen) end)
@@ -1161,7 +1157,7 @@ join_room = function(optional_room)
 
   local target_room = optional_room and normalize_room_code(optional_room) or normalize_room_code(S.cfg.room)
   if target_room == "" then
-    S.room_error = "Enter a room code or click Generate Room Code."
+    S.room_error = "Type the room's code, or start a new room."
     notify_user(S.room_error, true)
     refresh_ui(true)
     return
@@ -1208,7 +1204,7 @@ join_room = function(optional_room)
     if type(data) ~= "table" then
       S.connection_state = "error"
       S.last_error = friendly_http_error(why, status)
-      notify_user("Could not join room: " .. S.last_error, true)
+      notify_user("You couldn't join. " .. S.last_error, true)
       refresh_ui(true)
       return
     end
@@ -1237,9 +1233,8 @@ join_room = function(optional_room)
       end
     end
 
-    append_room_log("join", "Joined room " .. target_room, tostring(#S.room_members) .. " member(s) connected")
-    show_osd("Joined room " .. target_room)
-    notify_user("Joined Watch Party room: " .. target_room)
+    append_room_log("join", "You joined " .. target_room, "")
+    show_osd("Joined " .. target_room)
 
     -- Initial playback alignment:
     local cur_pb = read_local_playback()
@@ -1251,7 +1246,7 @@ join_room = function(optional_room)
       if has_remote_state then
         apply_remote_playback(S.room_state, 0.6, true)
         local t_str = format_duration(compute_room_position(S.room_state))
-        append_room_log("sync", "Synced playback to room (" .. t_str .. ")", "")
+        append_room_log("sync", "Caught up with the room at " .. t_str, "")
       elseif #S.room_members <= 1 then
         -- First member in room with a video loaded: seed room state.
         send_event({
@@ -1304,8 +1299,7 @@ leave_room = function(silent)
       }, function() end)
     end
     if not silent then
-      show_osd("Left room " .. prev_room)
-      notify_user("Left Watch Party room: " .. prev_room)
+      notify_user("You left " .. prev_room)
     end
   end
 
@@ -1322,7 +1316,7 @@ local function broadcast_sync_to_me()
   if not S.in_room then return end
   local pb = read_local_playback()
   if not pb.has_media then
-    notify_user("Open a local video in ReVLC before syncing the room to you.", true)
+    notify_user("Open your copy of the film first.", true)
     return
   end
   record_local_observation(pb)
@@ -1343,12 +1337,11 @@ local function broadcast_sync_to_me()
     rate = pb.rate,
   }, function(ok, err)
     if ok then
-      append_room_log("sync", "Synced everyone to you (" .. verb .. " at " .. t_str .. ")", "")
-      show_osd("Synced room to " .. t_str)
-      notify_user("Synced room to " .. t_str)
+      append_room_log("sync", "You took everyone to " .. t_str, "")
+      show_osd("Everyone is at " .. t_str .. " now")
       refresh_ui(true)
     elseif err then
-      notify_user("Sync failed: " .. err, true)
+      notify_user("The others weren't synced. " .. err, true)
     end
   end)
 end
@@ -1369,10 +1362,10 @@ local function toggle_ready()
     ready = S.is_ready,
   }, function(ok, err)
     if ok then
-      append_room_log("ready", S.is_ready and "Marked yourself ready" or "Marked yourself not ready", "")
+      append_room_log("ready", S.is_ready and "You are ready" or "You are not ready", "")
       refresh_ui(true)
     elseif err then
-      notify_user("Could not update ready state: " .. err, true)
+      notify_user("The others weren't told. " .. err, true)
     end
   end)
 end
@@ -1381,7 +1374,7 @@ local function send_chat_message(raw_text)
   if not S.in_room then return end
   local text = trim(raw_text)
   if text == "" then
-    S.chat_error = "Message cannot be empty."
+    S.chat_error = "Type a message first."
     refresh_ui(true)
     return
   end
@@ -1403,8 +1396,7 @@ local function send_chat_message(raw_text)
       })
       refresh_ui(true)
     elseif err then
-      S.chat_error = err
-      notify_user("Could not send message: " .. err, true)
+      S.chat_error = "That wasn't sent. " .. err
       refresh_ui(true)
     end
   end)
@@ -1463,7 +1455,7 @@ local function heartbeat_tick(my_gen)
           playing = pb.playing,
           rate = pb.rate,
         })
-        append_room_log("rate", "You changed speed to " .. r_str, "")
+        append_room_log("rate", "You set the speed to " .. r_str, "")
         record_local_observation(pb)
         refresh_ui(true)
         schedule_heartbeat()
@@ -1492,7 +1484,7 @@ local function heartbeat_tick(my_gen)
             playing = pb.playing,
             rate = pb.rate,
           })
-          append_room_log("seek", "You sought to " .. t_str, "")
+          append_room_log("seek", "You jumped to " .. t_str, "")
           record_local_observation(pb)
           refresh_ui(true)
           schedule_heartbeat()
@@ -1508,7 +1500,7 @@ local function heartbeat_tick(my_gen)
       if drift > C.DRIFT_THRESHOLD then
         log_msg("dbg", string.format("Drift %.2fs detected (local=%.2f, room=%.2f); re-syncing", drift, pb.time, target))
         apply_remote_playback(S.room_state, C.DRIFT_THRESHOLD, false)
-        append_room_log("sync", "Auto-corrected " .. string.format("%.1fs", drift) .. " drift", "")
+        append_room_log("sync", "Caught up " .. string.format("%.1f", drift) .. " seconds", "")
         schedule_heartbeat()
         return
       end
@@ -1537,17 +1529,9 @@ end
 -- UI Helpers & Builders (Strictly conforms to src-tauri/src/extensions/ui.rs)
 --------------------------------------------------------------------------------
 
-local function connection_badge()
-  if S.joining or S.connection_state == "connecting" then return "Connecting..." end
-  if S.connection_state == "connected" then return "Connected" end
-  if S.connection_state == "reconnecting" then return "Reconnecting..." end
-  if S.connection_state == "error" then return "Error" end
-  return "Not connected"
-end
-
 local function playback_summary()
   if type(S.room_state) ~= "table" or ((tonumber(S.room_state.updatedAt) or 0) <= 0 and not S.room_state.playing) then
-    return "Waiting for playback"
+    return "Nothing is playing yet"
   end
   local pos = format_duration(compute_room_position(S.room_state))
   local prefix = S.room_state.playing and "Playing" or "Paused"
@@ -1566,114 +1550,95 @@ local function build_member_items(match)
     if mname == "" then mname = "Viewer" end
     local fname = trim(tostring(m.file or ""))
     local dur = tonumber(m.duration) or 0
-    local sub_text = "No video loaded"
+    local sub_text = "No film open"
     if fname ~= "" then
       sub_text = fname .. (dur > 0 and (" · " .. format_duration(dur)) or "")
     end
     local has_mismatch = match.mismatches[tostring(m.clientId or i)] == true
-    local status = "Not ready"
-    local bad = false
-    local icon = "film"
-    if has_mismatch then
-      status = "Duration differs"
-      bad = true
-      icon = "warning"
-    elseif fname == "" then
-      status = "No video"
-      icon = "info"
-    elseif m.ready then
-      status = "Ready"
-      icon = "check"
-    end
+    local icon = m.ready and "check" or "film"
+    if has_mismatch then icon = "warning" end
 
     items[#items + 1] = {
       icon = icon,
-      title = mname .. (is_me and " (You)" or ""),
+      title = mname .. (is_me and " (you)" or ""),
       sub = sub_text,
-      status = status,
-      bad = bad,
-      current = is_me,
+      status = has_mismatch and "Not the same length as yours" or "",
+      bad = has_mismatch,
+      ["end"] = m.ready and "Ready" or "Not ready",
     }
   end
   if #items == 0 then
     items[1] = {
       icon = "info",
-      title = "No members listed yet",
+      title = "Nobody yet",
       dim = true,
     }
   end
   return items
 end
 
-local function build_chat_items(limit)
+-- The chat, newest first, or that there's none yet.
+local function build_chat_block(id, limit)
+  if #S.chat == 0 then
+    return { id = id, kind = "note", text = "No messages yet." }
+  end
   local items = {}
-  local max_n = limit or 20
-  local count = math.min(#S.chat, max_n)
-  for i = 1, count do
+  for i = 1, math.min(#S.chat, limit) do
     local msg = S.chat[i]
-    local is_me = (msg.clientId == S.client_id)
-    items[#items + 1] = {
-      title = msg.name .. (is_me and " (You)" or ""),
+    items[i] = {
+      title = msg.name .. ((msg.clientId == S.client_id) and " (you)" or ""),
       text = msg.text,
       ["end"] = format_clock_time(msg.at),
-      current = is_me,
     }
   end
-  if #items == 0 then
-    items[1] = {
-      icon = "info",
-      title = "No messages yet",
-      sub = "Say hello or coordinate when to press play.",
-      dim = true,
-    }
+  return { id = id, kind = "list", look = "rows", label = "Chat", items = items }
+end
+
+-- The server and whether it answers.
+local function build_server_item(button)
+  local parsed = parse_server_url(S.cfg.server_url)
+  local open = parsed and parsed.scheme == "http" and not is_local_host(parsed.host)
+  local failed = S.test_banner ~= nil and S.test_banner.is_error
+  local sub = "Your Watch Party server"
+  if S.test_busy then
+    sub = "Checking that it answers…"
+  elseif open then
+    sub = "Its address starts with http, so others could read what you send. Ask for an https one."
+  elseif S.test_banner and not failed then
+    sub = "It answers"
   end
-  return items
+  return {
+    icon = failed and "warning" or "server",
+    title = safe_display_url(S.cfg.server_url),
+    sub = not failed and sub or "",
+    status = failed and S.test_banner.text or "",
+    bad = failed,
+    busy = S.test_busy == true,
+    buttons = button and { button } or (failed and { { title = "Try again", pressed = test_server_connection } } or nil),
+  }
 end
 
 local function build_preferences_items()
+  local function option(icon, title, sub, key)
+    return {
+      icon = icon,
+      title = title,
+      sub = sub,
+      switch = {
+        on = S.cfg[key] == true,
+        tip = title,
+        changed = function(on)
+          S.cfg[key] = (on == true)
+          save_config()
+          refresh_ui(true)
+        end,
+      },
+    }
+  end
   return {
-    {
-      icon = "sync",
-      title = "Auto-sync playback drift",
-      sub = "Automatically seek if playback drifts by more than 1.5 seconds while playing.",
-      switch = {
-        on = S.cfg.auto_sync == true,
-        tip = "Toggle automatic drift correction",
-        changed = function(on)
-          S.cfg.auto_sync = (on == true)
-          save_config()
-          refresh_ui(true)
-        end,
-      },
-    },
-    {
-      icon = "tv",
-      title = "On-screen notifications",
-      sub = "Show ReVLC OSD messages when members play, pause, seek, join, or chat.",
-      switch = {
-        on = S.cfg.show_osd == true,
-        tip = "Toggle on-screen overlay notifications",
-        changed = function(on)
-          S.cfg.show_osd = (on == true)
-          save_config()
-          refresh_ui(true)
-        end,
-      },
-    },
-    {
-      icon = "pause",
-      title = "Pause when someone disconnects",
-      sub = "Automatically pause local playback if another room member leaves or times out.",
-      switch = {
-        on = S.cfg.pause_on_disconnect == true,
-        tip = "Toggle auto-pause on disconnect",
-        changed = function(on)
-          S.cfg.pause_on_disconnect = (on == true)
-          save_config()
-          refresh_ui(true)
-        end,
-      },
-    },
+    option("sync", "Catch up by itself", "Jumps to where the others are when you're 1.5 seconds off", "auto_sync"),
+    option("tv", "Say what the others do", "Shows over the video when someone plays, pauses, jumps or writes", "show_osd"),
+    option("pause", "Pause when someone leaves", "Also when their connection drops", "pause_on_disconnect"),
   }
 end
 
@@ -1681,24 +1646,20 @@ local function on_save_server_url(raw)
   local parsed, perr = parse_server_url(raw)
   if not parsed then
     S.url_error = perr
-    S.settings_notice = { text = perr, is_error = true }
     refresh_ui(true)
     return
   end
   S.cfg.server_url = parsed.base_url
   S.url_error = ""
   S.test_banner = nil
-  S.settings_notice = { text = "Saved server URL: " .. parsed.base_url, is_error = false }
   save_config()
-  notify_user("Watch Party server saved.")
-  refresh_ui(true)
+  test_server_connection()
 end
 
 local function on_save_name(raw)
   local clean = trim(raw)
   if clean == "" then
-    S.name_error = "Display name cannot be empty."
-    S.settings_notice = { text = S.name_error, is_error = true }
+    S.name_error = "Type a name first."
     refresh_ui(true)
     return
   end
@@ -1707,132 +1668,81 @@ local function on_save_name(raw)
   end
   S.cfg.name = clean
   S.name_error = ""
-  S.settings_notice = { text = "Display name updated to " .. clean, is_error = false }
   save_config()
-  notify_user("Display name saved.")
+  notify_user("The others now see you as " .. clean)
   refresh_ui(true)
 end
 
 local function on_save_token(raw)
   local clean = trim(raw)
   S.cfg.token = clean
-  S.token_error = ""
   save_config()
-  if clean == "" then
-    S.settings_notice = { text = "Room secret cleared.", is_error = false }
-    notify_user("Room secret cleared.")
-  else
-    S.settings_notice = { text = "Room secret saved privately.", is_error = false }
-    notify_user("Room secret saved.")
-  end
+  notify_user(clean == "" and "Password forgotten" or "Password saved")
   refresh_ui(true)
 end
 
-local function on_generate_room_code()
-  S.cfg.room = generate_room_code()
-  S.room_error = ""
-  save_config()
-  notify_user("Generated room code: " .. S.cfg.room)
-  refresh_ui(true)
+-- A new room with a code of its own, for others to join.
+local function on_start_room()
+  join_room(generate_room_code())
 end
 
 local function open_settings_view()
   if not S.page then return end
-  S.settings_notice = nil
   local view_obj
   local function build_settings()
     local blocks = {}
-    if S.settings_notice then
-      blocks[#blocks + 1] = {
-        id = "settings_notice",
-        kind = "note",
-        text = S.settings_notice.text,
-        error = S.settings_notice.is_error == true,
-      }
-    end
-    if S.test_banner then
-      blocks[#blocks + 1] = {
-        id = "settings_test",
-        kind = "note",
-        text = S.test_banner.text,
-        busy = S.test_busy == true,
-        error = S.test_banner.is_error == true,
-      }
-    end
-
-    local parsed = parse_server_url(S.cfg.server_url)
-    if parsed and parsed.scheme == "http" and not is_local_host(parsed.host) then
-      blocks[#blocks + 1] = {
-        id = "settings_http_warn",
-        kind = "note",
-        text = "Warning: Using plain http:// over a non-local host. Use HTTPS (e.g. Caddy, Nginx, or Tailscale Serve) outside your LAN.",
-        error = false,
-      }
-    end
-
+    blocks[#blocks + 1] = { id = "settings_server_heading", kind = "heading", text = "Server", small = true }
     blocks[#blocks + 1] = {
-      id = "settings_conn_heading",
-      kind = "heading",
-      text = "Server & Identity",
-      button = {
-        title = S.test_busy and "Testing..." or "Test Server",
-        icon = "server",
-        disabled = S.test_busy or (S.cfg.server_url == ""),
-        pressed = test_server_connection,
-      },
+      id = "settings_server",
+      kind = "list",
+      look = "rows",
+      label = "Server",
+      items = { build_server_item({ title = S.test_busy and "Checking…" or "Check it", disabled = S.test_busy, pressed = test_server_connection }) },
     }
     blocks[#blocks + 1] = {
       id = "settings_url_form",
       kind = "form",
-      label = "Watch Party Server URL",
-      placeholder = S.cfg.server_url ~= "" and safe_display_url(S.cfg.server_url) or "https://party.example.com or http://192.168.1.10:8787",
-      button = "Save Server",
+      label = "Use another server",
+      placeholder = "https://party.example.com",
+      button = "Save",
       error = S.url_error,
       submit = on_save_server_url,
     }
     blocks[#blocks + 1] = {
+      id = "settings_token_form",
+      kind = "form",
+      label = (S.cfg.token ~= "") and "Change its password" or "Its password, if it has one",
+      placeholder = "Password",
+      button = "Save",
+      secret = true,
+      submit = on_save_token,
+    }
+    if S.cfg.token ~= "" then
+      blocks[#blocks + 1] = {
+        id = "settings_token",
+        kind = "note",
+        text = "A password is saved, in a file only you can read.",
+        button = { title = "Forget it", pressed = function() on_save_token("") end },
+      }
+    end
+
+    blocks[#blocks + 1] = { id = "settings_you_heading", kind = "heading", text = "You", small = true }
+    blocks[#blocks + 1] = {
       id = "settings_name_form",
       kind = "form",
-      label = "Display Name",
+      label = "Your name, as the others see it",
       placeholder = S.cfg.name,
-      button = "Save Name",
+      button = "Save",
       error = S.name_error,
       submit = on_save_name,
     }
 
-    local has_token = (S.cfg.token ~= "")
-    blocks[#blocks + 1] = {
-      id = "settings_sec_heading",
-      kind = "heading",
-      text = "Room Secret / Access Token",
-      small = true,
-      button = has_token and {
-        title = "Clear Secret",
-        icon = "trash",
-        pressed = function() on_save_token("") end,
-      } or nil,
-    }
-    blocks[#blocks + 1] = {
-      id = "settings_token_form",
-      kind = "form",
-      label = has_token and "Secret configured (enter a new value to replace)" or "Optional bearer token (sent in Authorization header)",
-      placeholder = has_token and "Saved privately — enter new secret to replace" or "Optional access token",
-      button = "Save Secret",
-      secret = true,
-      error = S.token_error,
-      submit = on_save_token,
-    }
-
-    blocks[#blocks + 1] = {
-      id = "settings_prefs_heading",
-      kind = "heading",
-      text = "Sync & Notification Preferences",
-      small = true,
-    }
+    blocks[#blocks + 1] = { id = "settings_prefs_heading", kind = "heading", text = "While you watch", small = true }
     blocks[#blocks + 1] = {
       id = "settings_prefs_list",
       kind = "list",
       look = "rows",
+      label = "While you watch",
       items = build_preferences_items(),
     }
 
@@ -1850,288 +1760,116 @@ local function open_settings_view()
 end
 
 local function build_setup_view()
-  local blocks = {
-    {
-      id = "setup_empty",
-      kind = "empty",
-      icon = "tv",
-      title = "Watch Local Movies Together",
-      text = "Connect to a custom Watch Party server so everyone in the same room stays in sync while playing their own local copy of the movie. See docs/watch-party-server.md for copy-paste Node.js and Python servers.",
-      form = {
-        label = "Watch Party Server URL",
-        placeholder = "https://party.example.com or http://192.168.1.10:8787",
-        button = "Save Server",
-        error = S.url_error,
-        submit = on_save_server_url,
-      },
-    },
-    {
-      id = "setup_identity_heading",
-      kind = "heading",
-      text = "Profile & Room",
-      small = true,
-      button = {
-        title = "Generate Room Code",
-        icon = "refresh",
-        pressed = on_generate_room_code,
-      },
-    },
-    {
-      id = "setup_name_form",
-      kind = "form",
-      label = "Display Name",
-      placeholder = S.cfg.name,
-      button = "Save Name",
-      error = S.name_error,
-      submit = on_save_name,
-    },
-    {
-      id = "setup_token_form",
-      kind = "form",
-      label = "Room Secret / Access Token (optional)",
-      placeholder = (S.cfg.token ~= "") and "Saved privately — enter new secret to replace" or "Optional bearer token",
-      button = "Save Secret",
-      secret = true,
-      error = S.token_error,
-      submit = on_save_token,
-    },
-  }
-
   return {
-    blocks = blocks,
+    blocks = {
+      {
+        id = "setup_empty",
+        kind = "empty",
+        icon = "sync",
+        title = "Watch together, wherever you are",
+        text = "Everyone plays their own copy of the film, and a small server that one of you runs keeps you in time. Paste its address, which whoever runs it can send you.",
+        form = {
+          label = "Server address",
+          placeholder = "https://party.example.com",
+          button = "Next",
+          error = S.url_error,
+          submit = on_save_server_url,
+        },
+        button = {
+          title = "How to set up a server",
+          icon = "external",
+          tip = "Opens the guide in your browser",
+          pressed = function() revlc.browse(C.SERVER_GUIDE) end,
+        },
+      },
+    },
   }
 end
 
 local function build_lobby_view()
   local pb = read_local_playback()
-  local has_token = (S.cfg.token ~= "")
-  local parsed = parse_server_url(S.cfg.server_url)
-
-  local top_buttons = {
-    {
-      title = S.joining and "Joining..." or "Join Room",
-      icon = "play",
-      disabled = S.joining or (S.cfg.room == ""),
-      pressed = function() join_room(S.cfg.room) end,
-    },
-    {
-      title = "Generate Code",
-      icon = "refresh",
-      tip = "Generate a random room code",
-      pressed = on_generate_room_code,
-    },
-  }
-  if S.cfg.room ~= "" then
-    top_buttons[#top_buttons + 1] = {
-      title = "Copy Invite Code",
-      icon = "link",
-      tip = "Copy room code to clipboard",
-      copy = S.cfg.room,
-    }
-  end
-  top_buttons[#top_buttons + 1] = {
-    title = S.test_busy and "Testing..." or "Test Server",
-    icon = "server",
-    disabled = S.test_busy,
-    pressed = test_server_connection,
-  }
-  top_buttons[#top_buttons + 1] = {
-    title = "Settings",
-    icon = "settings",
-    pressed = open_settings_view,
-  }
-
   local blocks = {}
 
   if S.joining then
     blocks[#blocks + 1] = {
       id = "lobby_joining",
       kind = "note",
-      text = "Joining room " .. S.cfg.room .. "...",
+      text = "Joining " .. S.cfg.room .. "…",
       busy = true,
     }
   elseif S.last_error ~= "" then
     blocks[#blocks + 1] = {
       id = "lobby_error",
       kind = "note",
-      text = S.last_error,
+      text = "You couldn't join " .. S.cfg.room .. ". " .. S.last_error,
       error = true,
     }
   end
 
-  if S.test_banner then
-    blocks[#blocks + 1] = {
-      id = "lobby_test",
-      kind = "note",
-      text = S.test_banner.text,
-      busy = S.test_busy == true,
-      error = S.test_banner.is_error == true,
-    }
-  end
-
-  if parsed and parsed.scheme == "http" and not is_local_host(parsed.host) then
-    blocks[#blocks + 1] = {
-      id = "lobby_http_warn",
-      kind = "note",
-      text = "Using unencrypted http:// on a non-local address. Consider placing your server behind HTTPS.",
-      error = false,
-    }
-  end
-
-  local room_buttons = {
+  local ways = {
     {
-      title = "Generate",
-      icon = "refresh",
-      pressed = on_generate_room_code,
+      icon = "plus",
+      title = "Start a new room",
+      sub = "You get a code to send to your friends",
+      buttons = { { title = "Start", tip = "Start a new room", disabled = S.joining, pressed = on_start_room } },
     },
   }
   if S.cfg.room ~= "" then
-    room_buttons[#room_buttons + 1] = {
-      title = "Copy Code",
-      icon = "link",
-      copy = S.cfg.room,
+    ways[2] = {
+      icon = "history",
+      title = "Go back to " .. S.cfg.room,
+      sub = "The last room you were in",
+      buttons = { { title = "Rejoin", tip = "Rejoin " .. S.cfg.room, disabled = S.joining, pressed = function() join_room(S.cfg.room) end } },
     }
   end
+  blocks[#blocks + 1] = {
+    id = "lobby_room_form",
+    kind = "form",
+    label = "Room code from a friend",
+    placeholder = "movie-night-42",
+    button = "Join",
+    busy = S.joining == true,
+    error = S.room_error,
+    submit = join_room,
+  }
+  blocks[#blocks + 1] = { id = "lobby_ways", kind = "list", look = "rows", label = "Rooms", items = ways }
 
+  blocks[#blocks + 1] = { id = "lobby_heading", kind = "heading", text = "Before you join", small = true }
   blocks[#blocks + 1] = {
     id = "lobby_summary",
     kind = "list",
-    label = "Watch Party Lobby",
-    look = "cards",
+    look = "rows",
+    label = "Before you join",
     items = {
-      {
-        icon = "server",
-        label = "Server",
-        title = safe_display_url(S.cfg.server_url),
-        sub = has_token and "Bearer access token configured" or "No room secret set (open server)",
-        status = "Ready",
-      },
-      {
-        icon = "tv",
-        label = "Room Code",
-        title = S.cfg.room ~= "" and S.cfg.room or "No room selected",
-        sub = "Share this code with friends connected to the same server.",
-        buttons = room_buttons,
-      },
-      {
-        icon = "globe",
-        label = "Display Name",
-        title = S.cfg.name,
-        sub = "How you appear to everyone in the room.",
-      },
+      build_server_item(nil),
+      { icon = "users", title = S.cfg.name, sub = "How the others see you" },
       {
         icon = "film",
-        label = "Local Movie",
-        title = pb.has_media and pb.file or "No video loaded yet",
-        sub = pb.has_media and ("Duration: " .. format_duration(pb.duration) .. " (only filename & duration are shared)") or "Open your local movie in ReVLC before or after joining.",
-        dim = not pb.has_media,
+        title = pb.has_media and pb.file or "No film open yet",
+        sub = pb.has_media and "The others see its name and length, never the film itself" or "Open your copy now or once you're in the room",
+        ["end"] = (pb.has_media and pb.duration > 0) and format_duration(pb.duration) or "",
       },
     },
   }
 
-  blocks[#blocks + 1] = {
-    id = "lobby_join_heading",
-    kind = "heading",
-    text = "Join a Room",
-    small = true,
-  }
-  blocks[#blocks + 1] = {
-    id = "lobby_room_form",
-    kind = "form",
-    label = "Room Code / Name",
-    placeholder = S.cfg.room ~= "" and S.cfg.room or "e.g. movie-night-42",
-    button = "Join Room",
-    busy = S.joining == true,
-    error = S.room_error,
-    submit = function(text)
-      local code = normalize_room_code(text)
-      if code == "" then
-        code = normalize_room_code(S.cfg.room)
-      end
-      if code == "" then
-        S.room_error = "Enter a room code or click Generate Code."
-        refresh_ui(true)
-        return
-      end
-      join_room(code)
-    end,
-  }
-  blocks[#blocks + 1] = {
-    id = "lobby_name_form",
-    kind = "form",
-    label = "Display Name",
-    placeholder = S.cfg.name,
-    button = "Save Name",
-    error = S.name_error,
-    submit = on_save_name,
-  }
-
   return {
-    buttons = top_buttons,
+    buttons = { { title = "Settings", icon = "settings", tip = "Server, your name and more", pressed = open_settings_view } },
     blocks = blocks,
   }
 end
 
-local function build_room_view()
-  local pb = read_local_playback()
-  local match = analyze_file_match(S.room_members)
-
-  local top_buttons = {
-    {
-      title = "Sync Everyone to Me",
-      icon = "sync",
-      tip = "Snap everyone in the room to your current playback position and play/pause state",
-      disabled = not pb.has_media,
-      pressed = broadcast_sync_to_me,
-    },
-    {
-      title = S.is_ready and "Mark Not Ready" or "Mark Ready",
-      icon = "check",
-      tip = "Toggle your ready indicator for the room",
-      pressed = toggle_ready,
-    },
-    {
-      title = "Copy Invite Code",
-      icon = "link",
-      tip = "Copy room code to clipboard",
-      copy = S.active_room,
-    },
-    {
-      title = "Player Panel",
-      icon = "tv",
-      tip = "Open the Watch Party panel beside the video",
-      pressed = function()
-        if S.panel then
-          pcall(function() S.panel:open() end)
-        end
-      end,
-    },
-    {
-      title = "Leave Room",
-      icon = "trash",
-      tip = "Disconnect from this Watch Party room",
-      confirm = "Leave Watch Party room '" .. S.active_room .. "'?",
-      pressed = function() leave_room(false) end,
-    },
-  }
-
-  local blocks = {}
-
+-- What's wrong with the connection, if anything.
+local function connection_block(id)
   if S.connection_state == "reconnecting" then
-    blocks[#blocks + 1] = {
-      id = "room_conn_note",
-      kind = "note",
-      text = "Reconnecting to server... " .. S.last_error,
-      busy = true,
-    }
+    return { id = id, kind = "note", text = "Reconnecting… " .. S.last_error, busy = true }
   elseif S.connection_state == "error" and S.last_error ~= "" then
-    blocks[#blocks + 1] = {
-      id = "room_conn_note",
+    return {
+      id = id,
       kind = "note",
       text = S.last_error,
       error = true,
       button = {
-        title = "Reconnect",
+        title = "Try again",
         icon = "refresh",
         pressed = function()
           S.connection_state = "reconnecting"
@@ -2142,139 +1880,129 @@ local function build_room_view()
       },
     }
   end
+end
 
-  if match.warning then
-    blocks[#blocks + 1] = {
-      id = "room_file_warn",
-      kind = "note",
-      text = match.warning,
-      error = (match.status == "mismatch"),
-    }
-  end
+-- The room, the film and whether you're ready: the same on the page and in the panel.
+local function build_room_items(match)
+  local pb = read_local_playback()
+  return {
+    {
+      icon = "sync",
+      title = S.active_room,
+      sub = "Send this code to your friends",
+      buttons = { { title = "Copy code", copy = S.active_room } },
+    },
+    {
+      icon = (match.status == "mismatch") and "warning" or "film",
+      title = pb.has_media and pb.file or "No film open",
+      sub = (match.status ~= "mismatch") and match.summary or "",
+      status = (match.status == "mismatch") and match.summary or "",
+      bad = (match.status == "mismatch"),
+      ["end"] = (pb.has_media and pb.duration > 0) and format_duration(pb.duration) or "",
+    },
+    {
+      icon = "check",
+      title = "I'm ready",
+      sub = "Tells the others you can start",
+      switch = { on = S.is_ready == true, tip = "I'm ready", changed = toggle_ready },
+    },
+  }
+end
 
+local function build_room_view()
+  local pb = read_local_playback()
+  local match = analyze_file_match(S.room_members)
+  local blocks = {}
+  blocks[1] = connection_block("room_conn_note")
+
+  blocks[#blocks + 1] = { id = "room_state_heading", kind = "heading", text = playback_summary() }
   blocks[#blocks + 1] = {
     id = "room_overview",
     kind = "list",
-    look = "cards",
-    items = {
-      {
-        icon = "tv",
-        label = "Active Room",
-        title = S.active_room,
-        sub = safe_display_url(S.cfg.server_url),
-        status = connection_badge(),
-        bad = (S.connection_state == "error"),
-        busy = (S.connection_state == "reconnecting"),
-        ["end"] = playback_summary(),
-      },
-      {
-        icon = (match.status == "mismatch") and "warning" or "film",
-        label = "Movie Verification",
-        title = pb.has_media and pb.file or "No local movie loaded",
-        sub = match.summary,
-        status = match.badge,
-        bad = (match.status == "mismatch"),
-      },
-    },
+    look = "rows",
+    label = "This room",
+    items = build_room_items(match),
   }
 
   blocks[#blocks + 1] = {
     id = "room_members_heading",
     kind = "heading",
-    text = "Members (" .. tostring(#S.room_members) .. ")",
+    text = "In the room (" .. tostring(#S.room_members) .. ")",
     small = true,
   }
   blocks[#blocks + 1] = {
     id = "room_members_list",
     kind = "list",
     look = "rows",
+    label = "In the room",
     items = build_member_items(match),
   }
 
-  blocks[#blocks + 1] = {
-    id = "room_chat_heading",
-    kind = "heading",
-    text = "Room Chat",
-    small = true,
-  }
+  blocks[#blocks + 1] = { id = "room_chat_heading", kind = "heading", text = "Chat", small = true }
   blocks[#blocks + 1] = {
     id = "room_chat_form",
     kind = "form",
-    placeholder = "Send a message to the room...",
+    placeholder = "Message everyone",
     button = "Send",
     error = S.chat_error,
     submit = send_chat_message,
   }
-  blocks[#blocks + 1] = {
-    id = "room_chat_list",
-    kind = "list",
-    look = "rows",
-    items = build_chat_items(15),
-  }
+  blocks[#blocks + 1] = build_chat_block("room_chat_list", 15)
 
-  blocks[#blocks + 1] = {
-    id = "room_prefs_heading",
-    kind = "heading",
-    text = "Room Settings",
-    small = true,
-  }
+  blocks[#blocks + 1] = { id = "room_prefs_heading", kind = "heading", text = "While you watch", small = true }
   blocks[#blocks + 1] = {
     id = "room_prefs_list",
     kind = "list",
     look = "rows",
+    label = "While you watch",
     items = build_preferences_items(),
   }
 
-  local log_items = {}
-  local log_count = math.min(#S.room_log, 12)
-  for i = 1, log_count do
-    local entry = S.room_log[i]
-    local icon = "activity"
-    if entry.kind == "play" then icon = "play"
-    elseif entry.kind == "pause" then icon = "pause"
-    elseif entry.kind == "sync" or entry.kind == "seek" then icon = "sync"
-    elseif entry.kind == "join" or entry.kind == "ready" then icon = "check"
-    elseif entry.kind == "leave" then icon = "info"
-    elseif entry.kind == "error" then icon = "warning" end
-    log_items[#log_items + 1] = {
-      icon = icon,
-      title = entry.summary,
-      sub = entry.detail,
-      ["end"] = format_clock_time(entry.at),
-      bad = (entry.kind == "error"),
+  if #S.room_log > 0 then
+    local log_items = {}
+    for i = 1, math.min(#S.room_log, 12) do
+      local entry = S.room_log[i]
+      local icon = "activity"
+      if entry.kind == "play" then icon = "play"
+      elseif entry.kind == "pause" then icon = "pause"
+      elseif entry.kind == "sync" or entry.kind == "seek" then icon = "sync"
+      elseif entry.kind == "join" or entry.kind == "ready" then icon = "check"
+      elseif entry.kind == "leave" then icon = "info"
+      elseif entry.kind == "error" then icon = "warning" end
+      log_items[i] = {
+        icon = icon,
+        title = entry.summary,
+        sub = entry.detail,
+        ["end"] = format_clock_time(entry.at),
+      }
+    end
+    blocks[#blocks + 1] = {
+      id = "room_log_heading",
+      kind = "heading",
+      text = "What happened",
+      small = true,
+      button = {
+        title = "Clear",
+        pressed = function()
+          S.room_log = {}
+          refresh_ui(true)
+        end,
+      },
     }
+    blocks[#blocks + 1] = { id = "room_log_list", kind = "list", look = "rows", label = "What happened", items = log_items }
   end
-  if #log_items == 0 then
-    log_items[1] = {
-      icon = "info",
-      title = "No room activity yet",
-      dim = true,
-    }
-  end
-
-  blocks[#blocks + 1] = {
-    id = "room_log_heading",
-    kind = "heading",
-    text = "Recent Room Log",
-    small = true,
-    button = (#S.room_log > 0) and {
-      title = "Clear",
-      icon = "trash",
-      pressed = function()
-        S.room_log = {}
-        refresh_ui(true)
-      end,
-    } or nil,
-  }
-  blocks[#blocks + 1] = {
-    id = "room_log_list",
-    kind = "list",
-    look = "rows",
-    items = log_items,
-  }
 
   return {
-    buttons = top_buttons,
+    buttons = {
+      {
+        title = "Sync everyone to me",
+        icon = "sync",
+        tip = "Takes everyone to where you are in the film",
+        disabled = not pb.has_media,
+        pressed = broadcast_sync_to_me,
+      },
+      { title = "Leave", tip = "Leave this room", pressed = function() leave_room(false) end },
+    },
     blocks = blocks,
   }
 end
@@ -2292,130 +2020,53 @@ end
 local function build_panel_view()
   local pb = read_local_playback()
   local match = analyze_file_match(S.room_members)
-  local st = S.room_state or {}
-  local playing = (st.playing == true)
-  local updated_by = trim(tostring(st.updatedByName or ""))
-  local state_sub = (updated_by ~= "") and ("Last updated by " .. updated_by) or "Shared room playback state"
-
-  local buttons = {
-    {
-      title = "Sync to Me",
-      icon = "sync",
-      tip = "Sync everyone in the room to your current playback position",
-      disabled = not pb.has_media,
-      pressed = broadcast_sync_to_me,
-    },
-    {
-      title = S.is_ready and "Not Ready" or "Ready",
-      icon = "check",
-      tip = "Toggle your ready badge",
-      pressed = toggle_ready,
-    },
-    {
-      title = "Copy Code",
-      icon = "link",
-      tip = "Copy room invite code",
-      copy = S.active_room,
-    },
-    {
-      title = "Leave",
-      icon = "trash",
-      tip = "Leave this Watch Party room",
-      confirm = "Leave room '" .. S.active_room .. "'?",
-      pressed = function() leave_room(false) end,
-    },
-  }
-
   local blocks = {}
-
-  if S.connection_state == "reconnecting" then
-    blocks[#blocks + 1] = {
-      id = "panel_conn",
-      kind = "note",
-      text = "Reconnecting... " .. S.last_error,
-      busy = true,
-    }
-  elseif S.connection_state == "error" and S.last_error ~= "" then
-    blocks[#blocks + 1] = {
-      id = "panel_conn",
-      kind = "note",
-      text = S.last_error,
-      error = true,
-      button = {
-        title = "Reconnect",
-        icon = "refresh",
-        pressed = function()
-          S.connection_state = "reconnecting"
-          S.reconnect_attempts = 0
-          refresh_ui(true)
-          rejoin_room_silent(S.poll_gen)
-        end,
-      },
-    }
-  end
-
-  if match.warning then
-    blocks[#blocks + 1] = {
-      id = "panel_file_warn",
-      kind = "note",
-      text = match.warning,
-      error = (match.status == "mismatch"),
-    }
-  end
+  blocks[1] = connection_block("panel_conn")
 
   blocks[#blocks + 1] = {
-    id = "panel_state",
+    id = "panel_room",
     kind = "list",
     look = "rows",
-    items = {
-      {
-        icon = playing and "play" or "pause",
-        title = playback_summary(),
-        sub = state_sub,
-        status = connection_badge(),
-        bad = (S.connection_state == "error"),
-        busy = (S.connection_state == "reconnecting"),
-      },
-    },
+    label = "This room",
+    items = build_room_items(match),
   }
-
   blocks[#blocks + 1] = {
     id = "panel_members_heading",
     kind = "heading",
-    text = "Members (" .. tostring(#S.room_members) .. ")",
+    text = "In the room (" .. tostring(#S.room_members) .. ")",
     small = true,
+    button = { title = "Leave", tip = "Leave this room", pressed = function() leave_room(false) end },
   }
   blocks[#blocks + 1] = {
     id = "panel_members",
     kind = "list",
     look = "rows",
+    label = "In the room",
     items = build_member_items(match),
   }
 
-  blocks[#blocks + 1] = {
-    id = "panel_chat_heading",
-    kind = "heading",
-    text = "Room Chat",
-    small = true,
-  }
+  blocks[#blocks + 1] = { id = "panel_chat_heading", kind = "heading", text = "Chat", small = true }
   blocks[#blocks + 1] = {
     id = "panel_chat_form",
     kind = "form",
-    placeholder = "Chat with the room...",
+    placeholder = "Message everyone",
     button = "Send",
     error = S.chat_error,
     submit = send_chat_message,
   }
-  blocks[#blocks + 1] = {
-    id = "panel_chat_list",
-    kind = "list",
-    look = "rows",
-    items = build_chat_items(20),
-  }
+  blocks[#blocks + 1] = build_chat_block("panel_chat_list", 20)
 
   return {
-    subtitle = "Room " .. S.active_room .. " · " .. playback_summary(),
-    buttons = buttons,
+    subtitle = playback_summary(),
+    buttons = {
+      {
+        title = "Sync everyone to me",
+        icon = "sync",
+        tip = "Takes everyone to where you are in the film",
+        disabled = not pb.has_media,
+        pressed = broadcast_sync_to_me,
+      },
+    },
     blocks = blocks,
   }
 end
@@ -2475,7 +2126,7 @@ function activate()
   if revlc and revlc.page then
     S.page = revlc.page({
       title = "Watch Party",
-      icon = "tv",
+      icon = "sync",
       opened = function()
         if not S.active then return end
         S.settings_view = nil
@@ -2496,7 +2147,7 @@ function activate()
     })
   end
 
-  log_msg("info", "Watch Party add-on activated.")
+  log_msg("info", "Watch Party is on.")
 end
 
 function deactivate()
@@ -2517,7 +2168,7 @@ function deactivate()
   end
   S.main_view = nil
   S.settings_view = nil
-  log_msg("info", "Watch Party add-on deactivated.")
+  log_msg("info", "Watch Party is off.")
 end
 
 function close()
@@ -2557,8 +2208,8 @@ function input_changed()
         if settled_pb.has_media and type(S.room_state) == "table" then
           apply_remote_playback(S.room_state, 0.6, true)
           local t_str = format_duration(compute_room_position(S.room_state))
-          append_room_log("sync", "Synced newly opened video to room (" .. t_str .. ")", "")
-          show_osd("Synced to room (" .. t_str .. ")")
+          append_room_log("sync", "Caught up with the room at " .. t_str, "")
+          show_osd("Caught up with the room (" .. t_str .. ")")
           refresh_ui(true)
         end
       end)

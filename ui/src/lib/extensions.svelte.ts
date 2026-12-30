@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { player } from "./player.svelte";
 import { ui } from "./ui.svelte";
 
 /** Mirrors `Info` in src-tauri/src/extensions/manager.rs. */
@@ -23,6 +24,8 @@ export interface ExtensionInfo {
   setup: string | null;
   /** The SHA-256 of the file as listed: allowing it names this. */
   hash: string;
+  /** It saved something, which uninstalling it can delete too. */
+  hasData: boolean;
 }
 
 export interface Listing {
@@ -60,7 +63,7 @@ export interface CatalogItem {
   bundledHash: string | null;
 }
 
-/** One allowed extension in the Extensions panel. */
+/** One allowed extension in the player's panel of them. */
 export interface MenuGroup {
   name: string;
   title: string;
@@ -167,21 +170,20 @@ class Extensions {
   installBundled = (id: string) => invoke<ExtensionInfo>("extension_install_bundled", { id });
   installUrl = (url: string) => invoke<ExtensionInfo>("extension_install_url", { url });
   installFile = (path: string) => invoke<ExtensionInfo>("extension_install_file", { path });
-  uninstall = (name: string) => invoke("extension_uninstall", { name });
+  /** `data`: deletes what it saved too. */
+  uninstall = (name: string, data: boolean) => invoke("extension_uninstall", { name, data });
   refreshActiveCount = () => {
     this.list().catch(() => {});
   };
-  /** Settings, on its Extensions tab. */
-  manage = () => {
-    ui.settingsTab = "extensions";
-    ui.settingsOpen = true;
-  };
-  /** Opens the Add-ons sidebar page. */
+  /** Opens the Add-ons page. What plays would cover it, so then it's the
+   *  panel instead, which turns them on and off. */
   openAddons = () => {
     ui.settingsOpen = false;
-    ui.dialog = null;
-    ui.homeView = "addons";
+    ui.dialog = player.active ? "extensions" : null;
+    if (!player.active) ui.homeView = "addons";
   };
+  /** The same in the player window, for Settings in a window of its own. */
+  openAddonsThere = () => invoke("open_addons");
   /** Calls `changed` whenever extensions are turned on or off, or allowed. */
   onChanged = (changed: () => void) => listen("extensions://changed", changed);
 }

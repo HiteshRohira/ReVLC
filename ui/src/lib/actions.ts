@@ -146,7 +146,7 @@ export const ACTIONS: Action[] = [
   { id: "codecInfo", label: "Codec information", group: "App", keys: "Cmd+J", run: () => openInfo("codec") },
   // VLC's keys: ⌘M minimises on macOS.
   { id: "messages", label: "Messages", group: "App", keys: isMac ? "Shift+Cmd+M" : "Cmd+M", run: () => toggleSide("messages") },
-  { id: "extensions", label: "Extensions", group: "App", keys: "", run: () => (ui.dialog = "extensions") },
+  { id: "extensions", label: "Add-ons", group: "App", keys: "", run: () => (ui.dialog = "extensions") },
   { id: "help", label: "Keyboard shortcuts", group: "App", keys: "?", run: () => (ui.helpOpen = !ui.helpOpen) },
 ];
 

@@ -31,7 +31,7 @@ export function comesFrom(uri: string): string {
   if (!/^(https?|rtmp\w*|rtsp\w*|mms\w*|rtp|udp|srt|rist):\/\//i.test(uri)) return shownLocation(uri.replace(/^(\w+:\/\/)[^/?#]*@/, "$1"), isWindows);
   ask(uri);
   const extension = extensions.get(uri);
-  if (extension) return `From the ${extension} extension`;
+  if (extension) return `From the ${extension} add-on`;
   const host = /^[^:]+:\/\/(?:[^/?#]*@)?(\[[^\]]*\]|[^/?#:]+)/.exec(uri)?.[1].replace(/^www\./, "");
   return host ? `External link · ${host}` : "External link";
 }

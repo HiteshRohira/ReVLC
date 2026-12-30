@@ -29,7 +29,7 @@
     { id: "input", label: "Input & Codecs", icon: Cpu },
     { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
     { id: "advanced", label: "Advanced", icon: ListTree },
-    { id: "extensions", label: "Extensions", icon: Puzzle },
+    { id: "extensions", label: "Add-ons", icon: Puzzle },
   ] as const;
   type Tab = (typeof TABS)[number]["id"];
   const isTab = (t: string | null): t is Tab => TABS.some((x) => x.id === t);
@@ -406,7 +406,7 @@
         <Row label="Keep web videos in memory" help="Video files played from the web keep what's been downloaded, so skipping back and forth doesn't fetch it again. Uses up to 256 MB for each of the last three played.">{@render toggle("webCache")}</Row>
       </div>
     {:else if tab === "extensions"}
-      {#await import("./ExtensionsSettings.svelte") then { default: ExtensionsSettings }}<ExtensionsSettings />{/await}
+      {#await import("./ExtensionsSettings.svelte") then { default: ExtensionsSettings }}<ExtensionsSettings {modal} />{/await}
     {:else if tab === "shortcuts"}
       <p class="intro">Click a shortcut and press new keys. <kbd>Delete</kbd> removes it, <kbd>Esc</kbd> cancels.</p>
       {#each ["Playback", "Audio", "Video", "Subtitles", "App"] as group}

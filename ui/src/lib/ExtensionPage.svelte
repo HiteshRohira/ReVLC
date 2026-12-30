@@ -149,6 +149,14 @@
     -webkit-mask-image: linear-gradient(to bottom, #000 25%, transparent);
     mask-image: linear-gradient(to bottom, #000 25%, transparent);
   }
+  /* In line with the groups and fields around them, which have no rows' inset. */
+  .scroll :global(.note.note),
+  .scroll :global(.label.label) {
+    margin-inline: 0;
+  }
+  .scroll :global(.after.after) {
+    margin-inline: 0;
+  }
   .crumbs {
     position: relative;
   }

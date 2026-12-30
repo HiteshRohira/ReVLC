@@ -10,7 +10,7 @@
 //! the user's rights, as in VLC: it can read and write files and start
 //! programs.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -20,9 +20,11 @@ use serde::{Deserialize, Serialize};
 use crate::history::Place;
 
 use super::catalog::{self, CatalogItem};
+use super::fault::{self, Fault, Kind};
+use super::revlc::saved_file;
 use super::{
-    describe, scan, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Level,
-    Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
+    describe, describe_source, scan, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Level,
+    Limits, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
     TorrentManager,
 };
 
@@ -46,7 +48,7 @@ struct Saved {
     active: Vec<String>,
 }
 
-/// One extension, for the list in Settings.
+/// One extension, for the list of add-ons.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
@@ -71,6 +73,8 @@ pub struct Info {
     /// The SHA-256 of the file as listed, which allowing it must name, so
     /// the user allows the version they were shown.
     pub hash: String,
+    /// It saved something, which uninstalling it can delete too.
+    pub has_data: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -114,11 +118,13 @@ struct Inner {
     saved: Saved,
     /// The last scan of the folder, by file name.
     found: BTreeMap<String, super::Descriptor>,
-    failed: Vec<(String, String)>,
+    failed: Vec<(String, Fault)>,
     running: HashMap<String, Arc<Extension>>,
     /// Extensions turned off whose thread hadn't ended in time (a long call
     /// into C, such as a web request): not started again until it has.
     stopping: HashMap<String, Arc<Extension>>,
+    /// Extensions whose saved data goes once their thread has ended.
+    erasing: HashSet<String>,
     errors: HashMap<String, String>,
     /// What each running extension says is left to set up.
     setups: HashMap<String, String>,
@@ -142,12 +148,12 @@ pub struct Manager {
 }
 
 /// Maximum `.lua` file size accepted by add-on install commands (2 MiB).
-const MAX_INSTALL_BYTES: usize = 2 << 20;
+pub const MAX_INSTALL_BYTES: usize = 2 << 20;
 
 /// Only a `.lua` file directly in the extensions folder can be named.
 fn checked_name(name: &str) -> Result<&str, String> {
     let plain = Path::new(name).file_name().is_some_and(|n| n == name) && !name.contains(['/', '\\']);
-    if plain && name.to_ascii_lowercase().ends_with(".lua") { Ok(name) } else { Err(format!("“{name}” is not an extension file")) }
+    if plain && name.to_ascii_lowercase().ends_with(".lua") { Ok(name) } else { Err(format!("“{name}” isn't an add-on file. It should end in .lua.")) }
 }
 
 /// Turns a raw filename or title into a safe `.lua` file name.
@@ -228,6 +234,10 @@ impl Manager {
         let found = scan(&self.folder);
         let mut inner = self.inner();
         inner.found = found.found.into_iter().map(|d| (d.name.clone(), d)).collect();
+        // Once each: the folder is read again and again.
+        for (file, fault) in found.failed.iter().filter(|f| !inner.failed.contains(f)).cloned().collect::<Vec<_>>() {
+            Self::write_down(&mut inner, &file, Level::Error, &fault.detail);
+        }
         inner.failed = found.failed;
     }
 
@@ -244,13 +254,13 @@ impl Manager {
         let extensions = inner
             .found
             .values()
-            .map(|d| Self::info_for(&inner, d))
+            .map(|d| self.info_for(&inner, d))
             .collect();
-        let failed = inner.failed.iter().map(|(file, error)| Failed { file: file.clone(), error: error.clone() }).collect();
+        let failed = inner.failed.iter().map(|(file, error)| Failed { file: file.clone(), error: error.say(file) }).collect();
         Listing { folder: self.folder.to_string_lossy().into_owned(), extensions, failed }
     }
 
-    fn info_for(inner: &Inner, d: &super::Descriptor) -> Info {
+    fn info_for(&self, inner: &Inner, d: &super::Descriptor) -> Info {
         let allowed = Self::is_allowed(inner, d);
         let active = inner.running.get(&d.name).is_some_and(|e| e.is_alive());
         Info {
@@ -268,7 +278,46 @@ impl Manager {
             error: inner.errors.get(&d.name).cloned(),
             setup: inner.setups.get(&d.name).filter(|_| active).cloned(),
             hash: d.hash.clone(),
+            has_data: !self.saved_data(inner, &d.name).is_empty(),
         }
+    }
+
+    /// The files that hold what extension `name` saved with `revlc.save()`,
+    /// and the copies set aside when one was damaged. None that another
+    /// extension could have saved.
+    fn saved_data(&self, inner: &Inner, name: &str) -> Vec<PathBuf> {
+        let dir = self.host.data_dir();
+        let own = saved_file(&dir, name);
+        let Some(stem) = own.file_stem().and_then(|s| s.to_str()) else { return Vec::new() };
+        let others: HashSet<String> = inner
+            .found
+            .keys()
+            .chain(inner.failed.iter().map(|(file, _)| file))
+            .filter(|other| *other != name)
+            .filter_map(|other| Some(saved_file(&dir, other).file_name()?.to_string_lossy().to_lowercase()))
+            .collect();
+        let its = |file: &str| {
+            let rest = file.strip_suffix(".json").and_then(|f| f.strip_prefix(stem));
+            let aside = |r: &str| r.strip_prefix("-damaged-").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || c == '-'));
+            rest.is_some_and(|r| r.is_empty() || aside(r)) && !others.contains(&file.to_lowercase())
+        };
+        let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        entries.filter(|e| e.file_name().to_str().is_some_and(its) && e.file_type().is_ok_and(|t| !t.is_dir())).map(|e| e.path()).collect()
+    }
+
+    fn erase(files: &[PathBuf]) -> std::io::Result<()> {
+        let removed = files.iter().map(std::fs::remove_file).filter(|r| !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+        removed.fold(Ok(()), std::io::Result::and)
+    }
+
+    /// Puts the technical reason in Messages, and gives back what to tell the user.
+    fn failed(&self, name: &str, detail: &str, say: String) -> String {
+        Self::write_down(&mut self.inner(), name, Level::Error, detail);
+        say
+    }
+
+    fn unusable(&self, name: &str, fault: &Fault) -> String {
+        self.failed(name, &fault.detail, fault.say(name))
     }
 
     /// Built-in catalog enriched with live installed/allowed/active status.
@@ -280,28 +329,36 @@ impl Manager {
     /// Validates `bytes` as a Lua source extension and installs it as `file_name`.
     pub fn install_bytes(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
         let file_name = checked_name(file_name)?;
-        if bytes.is_empty() {
-            return Err("the add-on file is empty".into());
-        }
-        if bytes.len() > MAX_INSTALL_BYTES {
-            return Err("the add-on file is too large (2 MB max)".into());
-        }
-        if bytes.first() == Some(&0x1b) {
-            return Err("compiled Lua is not supported; the extension must be a .lua source file".into());
-        }
+        let descriptor = self.checked(file_name, bytes)?;
+        self.put(descriptor)
+    }
 
-        std::fs::create_dir_all(&self.folder).map_err(|e| format!("could not create extensions folder: {e}"))?;
+    /// Reads `bytes` as extension `file_name`, which it isn't yet.
+    fn checked(&self, file_name: &str, bytes: &[u8]) -> Result<super::Descriptor, String> {
+        if bytes.len() > MAX_INSTALL_BYTES {
+            return Err(self.unusable(file_name, &Fault::new(Kind::TooLarge, format!("{} bytes", bytes.len()))));
+        }
+        describe_source(&self.folder.join(file_name), bytes.to_vec(), Limits::default()).map_err(|fault| self.unusable(file_name, &fault))
+    }
+
+    /// Installs a file the user chose, unless they have it.
+    fn install_chosen(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
+        let descriptor = self.checked(checked_name(file_name)?, bytes)?;
+        self.refresh();
+        if let Some(there) = self.inner().found.values().find(|d| d.hash == descriptor.hash) {
+            return Err(format!("“{}” is already installed. It's in the list under Yours.", there.title));
+        }
+        self.put(descriptor)
+    }
+
+    /// Writes a checked file into the extensions folder.
+    fn put(&self, descriptor: super::Descriptor) -> Result<Info, String> {
+        let (file_name, bytes) = (descriptor.name.as_str(), &descriptor.source);
+        let failed = |e: &dyn std::fmt::Display| self.failed(file_name, &format!("could not save it: {e}"), format!("“{file_name}” couldn't be saved in the add-ons folder. Check that there's space on the disk and that the folder can be changed."));
+        std::fs::create_dir_all(&self.folder).map_err(|e| failed(&e))?;
         let tmp_name = format!(".install-{}-{}.lua.tmp", std::process::id(), uuid::Uuid::new_v4());
         let tmp_path = self.folder.join(tmp_name);
-        std::fs::write(&tmp_path, bytes).map_err(|e| format!("could not write add-on file: {e}"))?;
-        let desc = describe(&tmp_path);
-        let desc = match desc {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("not a valid add-on: {e}"));
-            }
-        };
+        std::fs::write(&tmp_path, bytes).map_err(|e| failed(&e))?;
 
         let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         let running = {
@@ -312,26 +369,19 @@ impl Manager {
             self.end(file_name, ext);
         }
 
-        let target = self.folder.join(file_name);
-        if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        if let Err(e) = std::fs::rename(&tmp_path, &descriptor.path) {
             // Fallback across devices / Windows overwrite edge cases.
-            if let Err(w) = std::fs::write(&target, bytes) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("could not save add-on: {e} / {w}"));
-            }
+            let written = std::fs::write(&descriptor.path, bytes);
             let _ = std::fs::remove_file(&tmp_path);
+            written.map_err(|w| failed(&format!("{e} / {w}")))?;
         }
-
-        let mut descriptor = desc;
-        descriptor.path = target;
-        descriptor.name = file_name.to_string();
 
         let info = {
             let mut inner = self.inner();
             inner.errors.remove(file_name);
             inner.failed.retain(|(f, _)| f != file_name);
             inner.found.insert(file_name.to_string(), descriptor.clone());
-            Self::info_for(&inner, &descriptor)
+            self.info_for(&inner, &descriptor)
         };
         (self.changed)();
         Ok(info)
@@ -339,59 +389,55 @@ impl Manager {
 
     /// Installs a bundled add-on from the built-in catalog by id or file name.
     pub fn install_bundled(&self, id: &str) -> Result<Info, String> {
-        let spec = catalog::find_spec(id).ok_or_else(|| format!("unknown add-on “{id}”"))?;
-        let source = catalog::bundled_source(&spec.file)
-            .ok_or_else(|| format!("{} is not bundled in this build yet", spec.title))?;
+        let spec = catalog::find_spec(id).ok_or("That add-on isn't in this version of ReVLC. Update ReVLC to get it.")?;
+        let source = catalog::bundled_source(&spec.file).ok_or_else(|| format!("{} needs a newer version of ReVLC. Update ReVLC to get it.", spec.title))?;
         self.install_bytes(&spec.file, source.as_bytes())
     }
 
     /// Installs downloaded bytes fetched from `url`, deriving a safe `.lua` filename.
     pub fn install_url_bytes(&self, url: &str, bytes: &[u8]) -> Result<Info, String> {
-        if bytes.is_empty() {
-            return Err("downloaded file is empty".into());
-        }
-        if bytes.len() > MAX_INSTALL_BYTES {
-            return Err("the add-on file is too large (2 MB max)".into());
-        }
-        if bytes.first() == Some(&0x1b) {
-            return Err("compiled Lua is not supported; the extension must be a .lua source file".into());
-        }
-        let file_name = filename_from_url(url).or_else(|| {
-            // Probe descriptor title in a temp file if the URL didn't end with .lua.
-            let tmp = std::env::temp_dir().join(format!("revlc-probe-{}.lua", uuid::Uuid::new_v4()));
-            std::fs::write(&tmp, bytes).ok()?;
-            let title = describe(&tmp).ok().map(|d| d.title);
-            let _ = std::fs::remove_file(&tmp);
-            title.and_then(|t| safe_lua_filename(&t))
-        }).ok_or_else(|| "could not determine a valid .lua file name for this URL".to_string())?;
-        self.install_bytes(&file_name, bytes)
+        let file_name = match filename_from_url(url) {
+            Some(name) => name,
+            // An address that doesn't end with a file name: the add-on's own title names it.
+            None => {
+                let server = fault::named(url).1;
+                let title = describe_source(Path::new(&server), bytes.to_vec(), Limits::default()).map_err(|fault| match fault.kind {
+                    Kind::WebPage => self.failed(&server, &fault.detail, format!("That address opens a web page on {server}, not an add-on. Use the address of the .lua file itself (on GitHub, the one behind its Raw button).")),
+                    _ => self.failed(&server, &fault.detail, fault.say(&format!("The file from {server}"))),
+                })?.title;
+                safe_lua_filename(&title).unwrap_or_else(|| "add-on.lua".into())
+            }
+        };
+        self.install_chosen(&file_name, bytes)
+    }
+
+    /// The add-on at `url` couldn't be fetched: what to tell the user.
+    pub fn not_fetched(&self, url: &str, failure: &crate::web::Failure) -> String {
+        let (file, server) = fault::named(url);
+        self.failed(file.as_deref().unwrap_or("Install"), &format!("{server} {}", failure.why), fault::not_fetched(url, failure))
     }
 
     /// Installs a local `.lua` file by copying it into the extensions folder.
     pub fn install_file(&self, path: &Path) -> Result<Info, String> {
-        if !path.is_file() {
-            return Err("selected path is not a file".into());
-        }
-        let raw_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "invalid file name".to_string())?;
+        let raw_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !raw_name.to_ascii_lowercase().ends_with(".lua") {
-            return Err("only .lua extension files can be installed".into());
+            return Err(Fault::new(Kind::NotLua, "").say(&raw_name));
         }
-        let file_name = checked_name(raw_name)
-            .map(str::to_string)
-            .or_else(|_| safe_lua_filename(raw_name).ok_or_else(|| format!("“{raw_name}” is not a valid extension file name")))?;
-        let meta = std::fs::metadata(path).map_err(|e| format!("could not read file: {e}"))?;
-        if meta.len() as usize > MAX_INSTALL_BYTES {
-            return Err("the add-on file is too large (2 MB max)".into());
+        let file_name = checked_name(&raw_name).map(str::to_string).or_else(|e| safe_lua_filename(&raw_name).ok_or(e))?;
+        let file_name = file_name.as_str();
+        let unreadable = |e: std::io::Error| self.unusable(file_name, &Fault::new(Kind::Unreadable, e.to_string()));
+        let meta = std::fs::metadata(path).map_err(unreadable)?;
+        if meta.len() > MAX_INSTALL_BYTES as u64 {
+            return Err(self.unusable(file_name, &Fault::new(Kind::TooLarge, format!("{} bytes", meta.len()))));
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("could not read file: {e}"))?;
-        self.install_bytes(&file_name, &bytes)
+        let bytes = std::fs::read(path).map_err(unreadable)?;
+        self.install_chosen(file_name, &bytes)
     }
 
-    /// Stops, forgets permissions, and deletes an installed extension file.
-    pub fn uninstall(&self, name: &str) -> Result<(), String> {
+    /// Stops, forgets permissions, and deletes an installed extension file,
+    /// and with `data` what it saved. That goes last, once nothing can save
+    /// it again.
+    pub fn uninstall(&self, name: &str, data: bool) -> Result<(), String> {
         let name = checked_name(name)?;
         let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         let stopping = {
@@ -411,15 +457,25 @@ impl Manager {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("could not delete {name}: {e}")),
+            Err(e) => return Err(self.failed(name, &e.to_string(), format!("“{name}” couldn't be deleted. Check that the add-ons folder can be changed, then try again."))),
         }
+        let erased = if data { self.erase_data(name) } else { Ok(()) };
         (self.changed)();
-        Ok(())
+        erased.map_err(|e| self.failed(name, &e.to_string(), format!("“{name}” is uninstalled, but what it saved couldn't be deleted. It's in the data folder inside the add-ons folder.")))
+    }
+
+    fn erase_data(&self, name: &str) -> std::io::Result<()> {
+        let mut inner = self.inner();
+        // Still in a long call: it could save once more, so again when it ends.
+        if inner.stopping.get(name).is_some_and(|e| e.is_alive()) {
+            inner.erasing.insert(name.to_string());
+        }
+        Self::erase(&self.saved_data(&inner, name))
     }
 
     /// The extension's descriptor, read from its file now.
     fn fresh(&self, name: &str) -> Result<super::Descriptor, String> {
-        let descriptor = describe(&self.folder.join(checked_name(name)?))?;
+        let descriptor = describe(&self.folder.join(checked_name(name)?)).map_err(|fault| self.unusable(name, &fault))?;
         self.inner().found.insert(descriptor.name.clone(), descriptor.clone());
         Ok(descriptor)
     }
@@ -434,7 +490,7 @@ impl Manager {
             let mut inner = self.inner();
             let stopping = if let Some(descriptor) = descriptor {
                 if hash.is_some_and(|h| h != descriptor.hash) {
-                    return Err(format!("{} has changed since it was listed. Look at it again before allowing it.", descriptor.title));
+                    return Err(format!("The file of {} changed while you were deciding, so it wasn't turned on. Turn it on again if you trust the new version.", descriptor.title));
                 }
                 inner.saved.allowed.insert(name.to_string(), descriptor.hash);
                 inner.errors.remove(name);
@@ -475,10 +531,10 @@ impl Manager {
         {
             let inner = self.inner();
             if !Self::is_allowed(&inner, &descriptor) {
-                return Err(format!("{} needs your permission to run first, in Settings → Extensions", descriptor.title));
+                return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
             }
             if descriptor.capabilities.trigger {
-                return Err(format!("{} runs each time it is chosen from the Extensions menu", descriptor.title));
+                return Err(format!("{} runs once each time you choose Run", descriptor.title));
             }
             if inner.running.get(name).is_some_and(|e| e.is_alive()) {
                 return Ok(());
@@ -544,7 +600,7 @@ impl Manager {
     pub fn trigger(&self, name: &str) -> Result<(), String> {
         let descriptor = self.fresh(name)?;
         if !Self::is_allowed(&self.inner(), &descriptor) {
-            return Err(format!("{} needs your permission to run first, in Settings → Extensions", descriptor.title));
+            return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
         }
         if !descriptor.capabilities.trigger {
             return Err(format!("{} is turned on and off rather than run once", descriptor.title));
@@ -679,6 +735,12 @@ impl Manager {
         let running: Vec<Arc<Extension>> = {
             let mut inner = self.inner();
             inner.closing = true;
+            // One that ended itself a moment ago stays off, though nothing noted it yet.
+            let ended: Vec<String> = inner.running.iter().filter(|(_, e)| !e.is_alive()).map(|(name, _)| name.clone()).collect();
+            if !ended.is_empty() {
+                inner.saved.active.retain(|n| !ended.contains(n));
+                self.save(&inner);
+            }
             inner.running.drain().map(|(_, e)| e).collect()
         };
         if running.is_empty() {
@@ -695,12 +757,16 @@ impl Manager {
         self.inner().log.iter().cloned().collect()
     }
 
-    fn note(&self, extension: &str, level: Level, text: &str) {
-        let mut inner = self.inner();
+    fn write_down(inner: &mut Inner, extension: &str, level: Level, text: &str) {
         if inner.log.len() >= LOG_LINES {
             inner.log.pop_front();
         }
         inner.log.push_back(LogLine { extension: extension.to_string(), level, text: text.to_string() });
+    }
+
+    fn note(&self, extension: &str, level: Level, text: &str) {
+        let mut inner = self.inner();
+        Self::write_down(&mut inner, extension, level, text);
         if level == Level::Error {
             inner.errors.insert(extension.to_string(), text.to_string());
         }
@@ -727,6 +793,9 @@ impl Manager {
     fn stopped(&self, name: &str) {
         {
             let mut inner = self.inner();
+            if inner.erasing.remove(name) {
+                let _ = Self::erase(&self.saved_data(&inner, name));
+            }
             if inner.closing {
                 return;
             }

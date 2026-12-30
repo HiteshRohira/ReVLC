@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Play, Puzzle, Settings2 } from "@lucide/svelte";
+  import { Play, Puzzle } from "@lucide/svelte";
   import { extensions, type MenuGroup } from "./extensions.svelte";
   import { focusFirst, focusTrap } from "./focusTrap";
   import { player } from "./player.svelte";
@@ -11,6 +11,13 @@
   let busy = $state<string | null>(null);
 
   const close = () => (ui.dialog = null);
+
+  /** Where they're got, set up and uninstalled. The player would cover it. */
+  async function openPage() {
+    close();
+    if (player.active) await player.stop();
+    ui.homeView = "addons";
+  }
 
   async function load() {
     try {
@@ -48,12 +55,12 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="panel" role="dialog" aria-modal="true" aria-label="Extensions" {@attach focusFirst} {@attach focusTrap}>
-    <h2><Puzzle size={18} />Extensions</h2>
+  <div class="panel" role="dialog" aria-modal="true" aria-label="Add-ons" {@attach focusFirst} {@attach focusTrap}>
+    <h2><Puzzle size={18} />Add-ons</h2>
     {#if groups === null}
       <p class="note">Loading…</p>
     {:else if !groups.length}
-      <p class="note">No extensions to use yet. Install them from Add-ons on the home screen, then turn on the ones you trust.</p>
+      <p class="note">No add-ons to use yet. Get some on the Add-ons page, then turn on the ones you trust.</p>
     {:else}
       <div class="groups">
         {#each groups as g (g.name)}
@@ -81,10 +88,7 @@
       </div>
     {/if}
     <div class="buttons">
-      {#if !player.active}
-        <button class="btn" onclick={() => { extensions.openAddons(); close(); }}><Puzzle size={14} />Add-ons…</button>
-      {/if}
-      <button class="btn" onclick={() => { extensions.manage(); close(); }}><Settings2 size={14} />Manage extensions…</button>
+      <button class="btn" onclick={openPage}>{player.active ? "Stop and open the Add-ons page" : "Open the Add-ons page"}</button>
       <button class="btn primary" data-not-first onclick={close}>Done</button>
     </div>
   </div>

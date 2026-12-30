@@ -8,6 +8,7 @@
   // or whether to delete it.
   let { ask, controls }: { ask: Ask; controls: AddonControls } = $props();
 
+  let deleteData = $state(false);
   const verb = $derived(ask.kind === "get" ? "Get" : ask.kind === "update" ? "Update" : ask.kind === "uninstall" ? "Uninstall" : ask.trigger ? "Run" : "Turn on");
   const heading = $derived(`${verb} ${ask.title}?`);
 
@@ -22,7 +23,7 @@
 
   function onKey(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
-    // Not Settings' too, if it's over that.
+    // Not what's under it too.
     e.preventDefault();
     e.stopPropagation();
     controls.cancel();
@@ -37,7 +38,13 @@
     <h2>{heading}</h2>
     <div id="addon-ask">
       {#if ask.kind === "uninstall"}
-        <p>This turns it off, deletes {ask.name} and forgets its permission. What it saved stays, in case you get it back.</p>
+        <p>This turns it off, deletes {ask.name} and forgets its permission.</p>
+        {#if ask.hasData}
+          <label>
+            <input type="checkbox" bind:checked={deleteData} />
+            <span>Also delete what it saved<small>Sign-ins, settings and lists it keeps in ReVLC. Leave this off to have them back if you install it again. Your videos and watch history stay either way.</small></span>
+          </label>
+        {/if}
       {:else}
         {#if ask.uses}
           <div class="by"><ShieldCheck size={14} />Made by ReVLC, comes with the app</div>
@@ -60,7 +67,7 @@
     </div>
     <div class="buttons">
       <button class="btn" onclick={controls.cancel}>Cancel</button>
-      <button class="btn" class:pri={ask.kind !== "uninstall"} class:danger={ask.kind === "uninstall"} onclick={controls.confirm}>
+      <button class="btn" class:pri={ask.kind !== "uninstall"} class:danger={ask.kind === "uninstall"} onclick={() => controls.confirm(deleteData)}>
         {ask.kind === "get" ? "Get and turn on" : verb}
       </button>
     </div>
@@ -148,6 +155,50 @@
   }
   h2 + div > p:first-child {
     margin-top: 6px;
+  }
+  label {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+    padding: 11px 12px;
+    border-radius: 11px;
+    background: rgb(255 255 255 / 0.04);
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  small {
+    display: block;
+    margin-top: 3px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  /* As in Dialog.svelte. */
+  input {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    margin: 1px 0 0;
+    border-radius: 4px;
+    border: 1px solid rgb(255 255 255 / 0.3);
+    background: rgb(0 0 0 / 0.3);
+  }
+  input:checked {
+    border-color: var(--acc);
+    background: var(--acc);
+  }
+  input:checked::after {
+    content: "";
+    width: 4px;
+    height: 8px;
+    margin-top: -2px;
+    border: solid var(--on-acc);
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
   }
   .changed {
     color: #ffb36b;

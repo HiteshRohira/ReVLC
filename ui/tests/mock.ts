@@ -213,19 +213,19 @@ const containers = [
 /** The extensions folder: one with a menu, one run each time, one not allowed. */
 const extension = (name: string, title: string, more: Json = {}): Json => ({
   name, title, version: "1.0", author: "ReVLC", description: `${title} for tests.`, shortdesc: null, url: null,
-  trigger: false, allowed: true, changed: false, active: false, error: null, setup: null, hash: `hash-${name}`, ...more,
+  trigger: false, allowed: true, changed: false, active: false, error: null, setup: null, hash: `hash-${name}`, hasData: false, ...more,
 });
 const extensionList: Json[] = [
-  extension("discover.lua", "Discover", { version: "1.0.0", author: "ReVLC", description: "Browse and play curated streams and catalogues.", allowed: true, active: false }),
+  extension("discover.lua", "Discover", { version: "1.0.0", author: "ReVLC", description: "Browse and play curated streams and catalogues.", allowed: true, active: false, hasData: true }),
   extension("now_playing.lua", "Now Playing", { active: true }),
   extension("note_timestamp.lua", "Note Timestamp", { trigger: true }),
   extension("wikipedia_lookup.lua", "Wikipedia Lookup", { allowed: false }),
 ];
 const catalogSpecs: Json[] = [
-  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.0.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Marks what you watch on Trakt and keeps your history in sync.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "globe", text: "Connects to trakt.tv" }, { icon: "history", text: "Reads and updates your watch history" }] },
-  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.0.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch the same film in time with friends, on your own server.", url: null, uses: [{ icon: "play", text: "Sees and controls what you play" }, { icon: "server", text: "Connects to the Watch Party server you choose" }, { icon: "users", text: "Shows your name, chat and progress to everyone in the room" }] },
+  { id: "trakt-sync", file: "trakt-sync.lua", title: "Trakt Sync", version: "1.1.0", author: "ReVLC", category: "Sync", icon: "tv", description: "Marks what you watch on Trakt and keeps your history in sync.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "globe", text: "Connects to trakt.tv" }, { icon: "history", text: "Reads and updates your watch history" }] },
+  { id: "watch-party", file: "watch-party.lua", title: "Watch Party", version: "1.1.0", author: "ReVLC", category: "Social", icon: "sync", description: "Watch the same film in time with friends, on your own server.", url: null, uses: [{ icon: "play", text: "Sees and controls what you play" }, { icon: "server", text: "Connects to the Watch Party server you choose" }, { icon: "users", text: "Shows your name, chat and progress to everyone in the room" }] },
   { id: "discord-rpc", file: "discord-rpc.lua", title: "Discord Rich Presence", version: "1.0.0", author: "ReVLC", category: "Social", icon: "activity", description: "Shows what you're watching as your Discord status.", url: null, uses: [{ icon: "play", text: "Sees what you play and how far you got" }, { icon: "activity", text: "Talks to the Discord app on this computer" }, { icon: "users", text: "Shows what's playing to people who can see your Discord status" }] },
-  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.0.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into your library.", url: null, uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
+  { id: "torrent-downloader", file: "torrent-downloader.lua", title: "Torrent Downloader", version: "1.1.0", author: "ReVLC", category: "Downloads", icon: "download", description: "Downloads magnets and .torrent files into your library.", url: null, uses: [{ icon: "folder", text: "Saves files in the folder you choose" }, { icon: "users", text: "Connects to other people sharing the same files, who can see your IP address" }, { icon: "film", text: "Can add your download folder to your library" }] },
 ];
 /** What's left to do once they're on. */
 const setups: Record<string, string> = { "trakt-sync.lua": "sign in to Trakt to start syncing" };
@@ -495,12 +495,12 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null }),
-  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "broken.lua:3: unexpected symbol" }] }),
+  extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "“broken.lua” has a mistake in its code, so ReVLC can't use it. Download it again, or ask its author for a working version. The details are under Messages." }] }),
   extensions_menus: () =>
     extensionList
       .filter((x) => x.allowed)
       .map((x) => ({ name: x.name, title: x.title, trigger: x.trigger, active: x.active, entries: x.active ? (extensionMenus[x.name as string] ?? []) : [], error: null })),
-  extensions_log: () => [{ extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
+  extensions_log: () => [{ extension: "broken.lua", level: "error", text: "syntax error: broken.lua:3: unexpected symbol near 'end'" }, { extension: "now_playing.lua", level: "info", text: "Now Playing is on" }],
   extensions_dialogs: () => [],
   // None unless a test shows some: extensions://shown.
   extensions_shown: () => ({ rev: 0, pages: [], panels: [] }),
@@ -541,7 +541,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   },
   extension_install_url: (a) => {
     const url = String(a.url ?? "");
-    if (!/^https?:\/\//i.test(url)) throw "isn't a web address";
+    if (!/^https?:\/\//i.test(url)) throw "That isn't a web address. It should start with https:// and end in .lua.";
     const file = url.split(/[?#]/)[0].split("/").pop() || "custom.lua";
     const name = file.endsWith(".lua") ? file : `${file}.lua`;
     const title = name.replace(/\.lua$/i, "").replace(/[-_]+/g, " ");
@@ -555,7 +555,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   extension_install_file: (a) => {
     const path = String(a.path ?? "");
     const file = path.split(/[\\/]/).pop() || "local.lua";
-    if (!file.toLowerCase().endsWith(".lua")) throw "only .lua extension files can be installed";
+    if (!file.toLowerCase().endsWith(".lua")) throw `“${file}” isn't a Lua file. An add-on is one text file that ends in .lua.`;
     const title = file.replace(/\.lua$/i, "").replace(/[-_]+/g, " ");
     const created = extension(file, title, { version: "1.0.0", author: "Local", description: `Installed from ${path}`, allowed: false, active: false });
     const idx = extensionList.findIndex((x) => x.name === file);
@@ -579,7 +579,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
   "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
-  "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
+  "network_leave", "next", "next_frame", "open", "open_addons", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",

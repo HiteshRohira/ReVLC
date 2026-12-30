@@ -1,7 +1,9 @@
 <script lang="ts">
   import { shown, type Form } from "./shown.svelte";
 
-  let { extension, form }: { extension: string; form: Form } = $props();
+  // `centred`: under text that says what it's for, so its label isn't shown.
+  let { extension, form, centred = false }: { extension: string; form: Form; centred?: boolean } = $props();
+  const id = $props.id();
   let typed = $state("");
 
   // What was typed stays while it's looked at, and if it's wrong.
@@ -19,21 +21,33 @@
   }
 </script>
 
-<form onsubmit={submit}>
-  <input type={form.secret ? "password" : "text"} bind:value={typed} placeholder={form.placeholder} aria-label={form.label} spellcheck="false" autocapitalize="off" autocomplete="off" />
+<form class:centred onsubmit={submit}>
+  {#if form.label && !centred}<label for={id}>{form.label}</label>{/if}
+  <input {id} type={form.secret ? "password" : "text"} bind:value={typed} placeholder={form.placeholder} aria-label={form.label || form.placeholder} spellcheck="false" autocapitalize="off" autocomplete="off" />
   <button class="btn pri" disabled={form.busy || !typed.trim()}>{form.button || "OK"}</button>
 </form>
-{#if form.error}<p class="wrong" role="alert">{form.error}</p>{/if}
+{#if form.error}<div class="wrong" role="alert">{form.error}</div>{/if}
 
 <style>
   form {
-    display: flex;
-    gap: 8px;
+    display: grid;
+    /* Fields under each other are as wide, whatever their buttons say. */
+    grid-template-columns: minmax(0, 1fr) minmax(88px, auto);
+    gap: 6px 8px;
     width: min(560px, 100%);
     margin: 14px 0 12px;
   }
+  .centred {
+    width: min(560px, 100% - 32px);
+  }
+  label {
+    grid-column: 1 / -1;
+    font-size: 12.5px;
+    font-weight: 600;
+    text-align: left;
+    color: var(--muted);
+  }
   input {
-    flex: 1;
     min-width: 0;
     box-sizing: border-box;
     height: 34px;
@@ -52,7 +66,7 @@
     border-color: var(--acc);
   }
   .btn {
-    flex: none;
+    justify-content: center;
   }
   .wrong {
     margin: 0 0 12px;

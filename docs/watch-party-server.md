@@ -26,10 +26,10 @@ You can host a Watch Party server on a laptop on your Wi-Fi, a Raspberry Pi, a N
    ```
 
 4. In ReVLC, open **Watch Party** in the sidebar:
-   - Enter the **Server URL** (e.g. `http://192.168.1.10:8787` on your LAN, or `https://party.example.com` behind HTTPS).
-   - Enter your **Display Name** and optional **Room Secret / Access Token**.
-   - Click **Generate Code** (or type a room name), click **Copy Invite Code** to share it with friends, and click **Join Room**.
-   - Open your local movie file in ReVLC. The **Watch Party** side panel appears right beside the video with live sync state, member file checks, quick sync buttons, and room chat.
+   - Paste the **Server address** (e.g. `http://192.168.1.10:8787` on your LAN, or `https://party.example.com` behind HTTPS) and click **Next**.
+   - If the server has an access token, open **Settings** and save it as the server's password. Your name is there too.
+   - Click **Start** to make a new room, then **Copy code** and send the code to your friends. They paste it as **Room code from a friend** and click **Join**.
+   - Open your copy of the film in ReVLC. The **Watch Party** panel beside the video has the room, who's ready, and the chat.
 
 ---
 
@@ -41,7 +41,7 @@ Room names `<room>` are URL-encoded path segments (1-64 characters).
 
 ### Authentication (Optional)
 
-When configured with a Room Secret / Access Token, ReVLC sends:
+When the server's password (its access token) is saved in the add-on's settings, ReVLC sends:
 
 ```http
 Authorization: Bearer <token>
@@ -1198,4 +1198,4 @@ WATCH_PARTY_TOKEN="your-secret-token" HOST="0.0.0.0" PORT="8787" python3 watch_p
   tailscale serve --bg http://127.0.0.1:8787
   ```
 
-- **Privacy**: ReVLC stores your Watch Party server URL, display name, and optional access token privately inside your local extension data folder, never logs secrets, and only sends the movie's **filename** (basename) and **duration** to the room—never full local file paths or media bytes.
+- **Privacy**: ReVLC stores your Watch Party server URL, display name, and optional access token privately in its add-on data folder on your computer, never logs secrets, and only sends the movie's **filename** (basename) and **duration** to the room—never full local file paths or media bytes.
