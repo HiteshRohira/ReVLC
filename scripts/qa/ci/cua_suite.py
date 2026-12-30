@@ -587,8 +587,9 @@ class App:
 
     def click_el(self, e, window_id=None):
         """Clicks an element through accessibility, or at its centre when
-        it has no action (WebKitGTK menu items have none)."""
-        if e.get("actions"):
+        it has no action that presses it (WebKitGTK menu items have none, and
+        its radio buttons can only be selected, which isn't a click)."""
+        if [a for a in e.get("actions") or [] if a.lower() != "select"]:
             return cua("click", {"element_token": e["element_token"]})
         f = e.get("frame")
         ensure(f, f'"{e.get("label")}" has no action and no position')
@@ -2267,10 +2268,10 @@ def playback_controls(ctx):
         app.click_el(app.find(contains="Sleep timer")[0])
         choice = wait_for(lambda: [e for e in app.read() if (e.get("label") or "").endswith("minutes")], "sleep timer choices", 5)[0]
         app.click_el(choice)
-        # On the Sleep timer sub-page, Escape closes the gear menu.
+        # On the Sleep timer sub-page, Escape goes back to the gear menu's start.
         app.key("escape")
         app.wait_gone(choice["label"], timeout=5)
-        badge = wait_for(lambda: app.find(contains="Turn off", button=True), "the sleep timer badge", 5)[0]
+        badge = wait_for(lambda: app.find(contains="Turn off", button=True), f"the sleep timer badge (choice's actions: {choice.get('actions')})", 5)[0]
         app.click_el(badge)
         wait_for(lambda: not app.find(contains="Turn off", button=True), "the badge to clear", 5)
         return f"{choice['label']}, shown and turned off"
