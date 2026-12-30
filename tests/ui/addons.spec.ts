@@ -20,8 +20,9 @@ test.describe("Add-ons sidebar page", () => {
   test("lists the user's add-ons, then the others, and search looks in both", async ({ page }) => {
     for (const title of ["Discover", "Now Playing", "Wikipedia Lookup"]) await expect(yours(page, title)).toBeVisible();
     for (const title of ["Trakt Sync", "Watch Party", "Discord Rich Presence", "Torrent Downloader"]) await expect(more(page, title)).toBeVisible();
-    await expect(page.getByText("broken.lua:3: unexpected symbol")).toBeVisible();
+    await expect(page.getByText("“broken.lua” has a mistake in its code")).toBeVisible();
     await page.getByRole("button", { name: /^Messages/ }).click();
+    await expect(page.getByText("broken.lua:3: unexpected symbol")).toBeVisible();
     await expect(page.getByText("Now Playing is on")).toBeVisible();
 
     const search = page.getByRole("searchbox", { name: "Search add-ons" });
@@ -111,9 +112,68 @@ test.describe("Add-ons sidebar page", () => {
     await expect(remove).toHaveCount(0);
     expect(await calls(page, "extension_uninstall")).toEqual([]);
     await choose(page, "Wikipedia Lookup", "Uninstall…");
+    // It saved nothing, so there's nothing more to ask.
+    await expect(remove.getByRole("checkbox")).toHaveCount(0);
     await remove.getByRole("button", { name: "Uninstall" }).click();
-    expect(await calls(page, "extension_uninstall")).toEqual([{ name: "wikipedia_lookup.lua" }]);
+    expect(await calls(page, "extension_uninstall")).toEqual([{ name: "wikipedia_lookup.lua", data: false }]);
     await expect(yours(page, "Wikipedia Lookup")).toHaveCount(0);
+  });
+
+  test("uninstalling deletes what an add-on saved only if that's ticked", async ({ page }) => {
+    const remove = page.getByRole("alertdialog", { name: "Uninstall Discover?" });
+    await choose(page, "Discover", "Uninstall…");
+    const data = remove.getByRole("checkbox", { name: "Also delete what it saved" });
+    await expect(data).not.toBeChecked();
+    await data.check();
+    // Asked anew, it's off again.
+    await page.keyboard.press("Escape");
+    await choose(page, "Discover", "Uninstall…");
+    await expect(data).not.toBeChecked();
+    await data.check();
+    await remove.getByRole("button", { name: "Uninstall" }).click();
+    expect(await calls(page, "extension_uninstall")).toEqual([{ name: "discover.lua", data: true }]);
+  });
+
+  test("a version that can't be allowed isn't turned on", async ({ page }) => {
+    await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
+    await page.evaluate(() => (window.__mock.failing.extension_allow = "The file of Wikipedia Lookup changed while you were deciding."));
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn on" }).click();
+    await expect(page.getByRole("alert")).toContainText("changed while you were deciding");
+    await expect(page.getByRole("switch", { name: "Wikipedia Lookup" })).toHaveAttribute("aria-checked", "false");
+    expect(await calls(page, "extension_set_active")).toEqual([]);
+  });
+
+  test("allowing sends the version the user was shown, though the list reloads meanwhile", async ({ page }) => {
+    await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
+    const loads = (await calls(page, "extensions_list")).length;
+    await page.evaluate(() => window.__mock.setExtension("wikipedia_lookup.lua", { hash: "hash-changed" }));
+    await expect.poll(() => calls(page, "extensions_list").then((c) => c.length)).toBeGreaterThan(loads);
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn on" }).click();
+    expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
+  });
+
+  test("one that is on can be turned off after its file changed, and asks before it's on again", async ({ page }) => {
+    await page.evaluate(() => window.__mock.setExtension("now_playing.lua", { allowed: false, changed: true }));
+    const row = yours(page, "Now Playing");
+    await expect(row.getByText("Changed since you allowed it")).toBeVisible();
+    await row.getByRole("switch").click();
+    await expect(row.getByRole("switch")).toHaveAttribute("aria-checked", "false");
+    expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
+    await row.getByRole("switch").click();
+    await expect(page.getByRole("alertdialog", { name: "Turn on Now Playing?" })).toBeVisible();
+    expect(await calls(page, "extension_set_active")).toHaveLength(1);
+  });
+
+  test("taking the permission back needs no confirmation", async ({ page }) => {
+    await choose(page, "Now Playing", "Remove permission");
+    expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false, hash: null }]);
+  });
+
+  test("an install that fails says why where it was asked for", async ({ page }) => {
+    await page.getByRole("button", { name: "Install it…" }).click();
+    await page.getByRole("textbox", { name: "Add-on URL" }).fill("example.org/addon");
+    await page.getByRole("button", { name: "Install", exact: true }).click();
+    await expect(page.locator(".installer").getByRole("alert")).toContainText("isn't a web address");
   });
 
   test("a run-once add-on that isn't allowed asks before it runs", async ({ page }) => {

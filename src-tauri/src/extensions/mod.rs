@@ -9,6 +9,7 @@
 mod api;
 pub mod catalog;
 mod dialog;
+mod fault;
 mod ipc;
 mod manager;
 mod revlc;
@@ -35,7 +36,8 @@ use crate::history::Place;
 
 pub use catalog::CatalogItem;
 pub use dialog::{DialogView, WidgetValue};
-pub use manager::{Info, Listing, LogLine, Manager, MenuGroup};
+use fault::{Fault, Kind};
+pub use manager::{Info, Listing, LogLine, MAX_INSTALL_BYTES, Manager, MenuGroup};
 pub use torrent::TorrentManager;
 pub use ui::{Change, Event, View};
 
@@ -96,7 +98,7 @@ pub struct Descriptor {
 pub struct Scan {
     pub found: Vec<Descriptor>,
     /// File name and what was wrong with it.
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<(String, Fault)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -365,7 +367,7 @@ do
   end
 end
 require = function(name)
-  error_("module '" .. tostring_(name) .. "' is not available: ReVLC extensions cannot load modules", 2)
+  error_("module '" .. tostring_(name) .. "' is not available: ReVLC add-ons cannot load modules", 2)
 end
 if os then os.exit = nil end
 local loadstring_, byte_, io_open = loadstring, string.byte, io and io.open
@@ -402,13 +404,16 @@ dofile = function(path)
 end
 "#;
 
-/// The script's text. Compiled Lua is refused: see [`PRELUDE`].
-fn source(path: &Path) -> Result<Vec<u8>, String> {
-    let source = std::fs::read(path).map_err(|e| e.to_string())?;
-    if source.first() == Some(&0x1b) {
-        return Err("compiled Lua is not supported; the extension must be a .lua source file".into());
+/// Whether `source` can be the text of a script. Compiled Lua is refused:
+/// see [`PRELUDE`].
+fn check_text(source: &[u8]) -> Result<(), Fault> {
+    let wrong = |kind, detail: &str| Err(Fault::new(kind, detail));
+    match source {
+        [] => wrong(Kind::Empty, "the file is empty"),
+        [0x1b, ..] => wrong(Kind::Compiled, "compiled Lua is not supported; it must be a .lua source file"),
+        _ if fault::is_web_page(source) => wrong(Kind::WebPage, "the file starts as a web page does"),
+        _ => Ok(()),
     }
-    Ok(source)
 }
 
 /// A Lua state with the given libraries, whose scripts are stopped at
@@ -458,20 +463,35 @@ fn file_name(path: &Path) -> String {
 /// Reads one extension's descriptor. VLC runs the script with every library
 /// here; ReVLC gives it Lua's own (strings, tables, maths), which top-level
 /// code often uses, but no files or programs: the user hasn't allowed it yet.
-pub fn describe(path: &Path) -> Result<Descriptor, String> {
+pub fn describe(path: &Path) -> Result<Descriptor, Fault> {
     describe_within(path, Limits::default())
 }
 
-fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, String> {
+fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, Fault> {
+    let source = std::fs::read(path).map_err(|e| Fault::new(Kind::Unreadable, e.to_string()))?;
+    describe_source(path, source, limits)
+}
+
+/// [`describe`] for a file that holds, or is to hold, `source`.
+fn describe_source(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descriptor, Fault> {
+    check_text(&source)?;
     let watch = Watch::new(limits.scan);
-    let source: Arc<[u8]> = source(path)?.into();
+    let source: Arc<[u8]> = source.into();
     let hash = Sha256::digest(&source).iter().map(|b| format!("{b:02x}")).collect();
-    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, &watch)?;
-    load(&lua, path, &source)?;
-    let table: Value = call(&lua, "descriptor", ())?;
+    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, &watch).map_err(Fault::broken)?;
+    load(&lua, path, &source).map_err(|e| Fault::new(if source.contains(&0) { Kind::NotLua } else { Kind::Broken }, e))?;
+    if !matches!(lua.globals().get("descriptor"), Ok(Value::Function(_))) {
+        return Err(Fault::new(Kind::NotAddon, "function descriptor() not found"));
+    }
+    let table: Value = call(&lua, "descriptor", ()).map_err(Fault::broken)?;
     let Value::Table(table) = table else {
-        return Err("function descriptor() did not return a table".into());
+        return Err(Fault::broken("function descriptor() did not return a table"));
     };
+    if let Ok(Some(needs)) = table.get::<Option<f64>>("revlc")
+        && needs > f64::from(revlc::VERSION)
+    {
+        return Err(Fault::new(Kind::TooNew, format!("it needs revlc.version {needs}; this is {}", revlc::VERSION)));
+    }
     let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten() };
     let name = file_name(path);
     let mut capabilities = Capabilities::default();
@@ -689,7 +709,7 @@ impl Extension {
         match start.recv() {
             Ok(Ok(())) => Ok(Self { commands, watch, alive, ended, thread: Mutex::new(Some(thread)) }),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err("the extension stopped while starting".into()),
+            Err(_) => Err("the add-on stopped while starting".into()),
         }
     }
 
@@ -703,11 +723,11 @@ impl Extension {
     /// now, if any, and for menu().
     pub fn menu_within(&self, limit: Duration) -> Result<Vec<(i64, String)>, String> {
         let (reply, answer) = mpsc::channel();
-        self.commands.send(Command::Menu(reply)).map_err(|_| "the extension is not running".to_string())?;
+        self.commands.send(Command::Menu(reply)).map_err(|_| "the add-on is not running".to_string())?;
         match answer.recv_timeout(limit) {
             Ok(entries) => entries,
             Err(mpsc::RecvTimeoutError::Timeout) => Err("busy".into()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the extension is not running".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the add-on is not running".into()),
         }
     }
 
@@ -922,7 +942,7 @@ fn run(
             break;
         }
         if watch.over() {
-            host.log(name, Level::Error, "The extension took too long and was stopped.");
+            host.log(name, Level::Error, "The add-on took too long and was stopped.");
             break;
         }
         // A hook that fails is reported; the extension stays active, as in VLC.

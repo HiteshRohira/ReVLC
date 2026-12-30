@@ -14,6 +14,8 @@
   let installing = $state(false);
   let installOpen = $state(false);
   let installUrl = $state("");
+  // It didn't work: why is said there, not at the top of the page.
+  let installFailed = $state(false);
   let urlInput = $state<HTMLInputElement>();
   let logsOpen = $state(false);
   const controls = new AddonControls();
@@ -27,7 +29,10 @@
   /** Installs one that doesn't come with ReVLC. */
   async function install(what: string, work: () => Promise<ExtensionInfo>) {
     installing = true;
-    if (await controls.install(what, work)) {
+    installFailed = false;
+    const installed = await controls.install(what, work);
+    installFailed = !installed;
+    if (installed) {
       installUrl = "";
       installOpen = false;
       query = "";
@@ -66,7 +71,7 @@
   {/snippet}
 
   <div class="scroll">
-    {#if controls.error}<p class="banner" role="alert">{controls.error}</p>{/if}
+    {#if controls.error && !(installOpen && installFailed)}<p class="banner" role="alert">{controls.error}</p>{/if}
 
     {#if !controls.listing}
       {#if !controls.error}<p class="empty-msg">Loading…</p>{/if}
@@ -105,9 +110,9 @@
         <div class="installer" role="region" aria-label="Install add-on">
           <div class="installer-head">
             <strong>Install a .lua add-on</strong>
-            <button class="icon-close" aria-label="Close installer" onclick={() => (installOpen = false)}><X size={15} /></button>
+            <button class="icon-close" aria-label="Close installer" onclick={() => (installOpen = installFailed = false)}><X size={15} /></button>
           </div>
-          <form class="installer-row" onsubmit={submitInstallUrl}>
+          <form class="installer-row" novalidate onsubmit={submitInstallUrl}>
             <div class="url-field">
               <Link size={14} />
               <input type="url" aria-label="Add-on URL" placeholder="https://example.org/my-addon.lua" bind:this={urlInput} bind:value={installUrl} spellcheck="false" />
@@ -116,6 +121,7 @@
             <button class="btn small" type="button" disabled={installing} onclick={pickInstallFile}><Upload size={14} />Choose file…</button>
             <button class="btn small" type="button" onclick={() => extensions.openFolder().catch(controls.fail)}><FolderOpen size={14} />Open add-ons folder</button>
           </form>
+          {#if installFailed && controls.error}<p class="banner inside" role="alert">{controls.error}</p>{/if}
           <p class="installer-note">It stays off until you allow it.</p>
         </div>
       {/if}
@@ -330,6 +336,9 @@
     border: 1px solid rgb(255 123 114 / 0.25);
     color: #ff8f96;
     overflow-wrap: anywhere;
+  }
+  .banner.inside {
+    margin: 10px 0 0;
   }
   .group {
     border-radius: 12px;

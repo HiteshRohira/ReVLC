@@ -16,11 +16,13 @@ export interface Ask {
   changed: boolean;
   /** What it does, for the file that comes with ReVLC. Null for any other, whatever it calls itself. */
   uses: AddonUse[] | null;
-  work: () => Promise<unknown>;
+  /** It saved something, which can go too. */
+  hasData: boolean;
+  work: (deleteData: boolean) => Promise<unknown>;
 }
 
 /**
- * The add-ons there are, and what the Add-ons page and Settings do with them.
+ * The add-ons there are, and what the Add-ons page does with them.
  * One switch covers both permission and power: turning on an add-on that
  * isn't allowed asks first, then allows and starts it. Turning it off keeps
  * the permission, which holds for that version of the file only.
@@ -89,10 +91,10 @@ export class AddonControls {
     }
   }
 
-  #question(kind: Ask["kind"], x: Pick<ExtensionInfo, "name" | "title" | "hash" | "trigger" | "changed">, uses: Ask["uses"], work: Ask["work"]) {
+  #question(kind: Ask["kind"], x: Pick<ExtensionInfo, "name" | "title" | "hash" | "trigger" | "changed" | "hasData">, uses: Ask["uses"], work: Ask["work"]) {
     this.#error = null;
-    const { name, title, hash, trigger, changed } = x;
-    this.ask = { kind, name, title, hash, trigger, changed, icon: this.iconOf(name), uses, work };
+    const { name, title, hash, trigger, changed, hasData } = x;
+    this.ask = { kind, name, title, hash, trigger, changed, hasData, icon: this.iconOf(name), uses, work };
   }
 
   /** Whether to trust an add-on, before it runs for the first time or since its file changed. */
@@ -104,7 +106,7 @@ export class AddonControls {
   }
 
   askToUninstall(x: ExtensionInfo) {
-    this.#question("uninstall", x, null, () => extensions.uninstall(x.name));
+    this.#question("uninstall", x, null, (deleteData) => extensions.uninstall(x.name, deleteData));
   }
 
   /** Installs one that comes with ReVLC, or its newer version, and turns it on. */
@@ -113,7 +115,7 @@ export class AddonControls {
     // Not part of this version of ReVLC: like any other file from the web.
     if (!hash) return void (url && this.install(name, () => extensions.installUrl(url)));
     const start = !item.installed || item.active;
-    this.#question(item.installed ? "update" : "get", { name, title, hash, trigger: false, changed: false }, item.uses, async () => {
+    this.#question(item.installed ? "update" : "get", { name, title, hash, trigger: false, changed: false, hasData: false }, item.uses, async () => {
       const x = await extensions.installBundled(id);
       await extensions.allow(name, true, hash);
       if (start && !x.trigger) await extensions.setActive(name, true);
@@ -151,10 +153,10 @@ export class AddonControls {
   };
 
   /** The user agreed to what `ask` asks. */
-  confirm = () => {
+  confirm = (deleteData = false) => {
     const asked = this.ask;
     if (!asked || this.isBusy(asked.name)) return;
     this.ask = null;
-    void this.act(asked.name, asked.kind !== "uninstall" && !asked.trigger, asked.work);
+    void this.act(asked.name, asked.kind !== "uninstall" && !asked.trigger, () => asked.work(deleteData));
   };
 }

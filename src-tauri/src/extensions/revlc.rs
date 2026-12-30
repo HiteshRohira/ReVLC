@@ -6,6 +6,7 @@
 //! VLC has no such table, so a script for both asks `if revlc then`.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -23,7 +24,7 @@ use crate::history::Place;
 use crate::{store, web};
 
 /// Goes up when something is added a script may want to ask for.
-const VERSION: i32 = 3;
+pub(super) const VERSION: i32 = 3;
 /// The most a web request brings in.
 const MAX_ANSWER: usize = 32 << 20;
 /// The longest line about what is left to set up.
@@ -186,7 +187,7 @@ fn panels(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
 
 /// Keeps `callback` for when an answer comes, and gives what sends it.
 fn wait_for(lua: &Lua, waiting: &Rc<RefCell<Waiting>>, commands: &Option<Sender<Command>>, callback: Function) -> mlua::Result<impl FnOnce(Answer) + Send + 'static> {
-    let commands = commands.clone().ok_or_else(|| err("this extension runs once, so there is nothing to wait with"))?;
+    let commands = commands.clone().ok_or_else(|| err("this add-on runs once, so there is nothing to wait with"))?;
     let id = waiting.borrow_mut().add(lua, callback)?;
     Ok(move |answer| {
         let _ = commands.send(Command::Answer(id, answer));
@@ -254,11 +255,15 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)
 }
 
+/// Where the extension in file `name` keeps its table.
+pub(super) fn saved_file(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join(format!("{}.json", name.rsplit_once('.').map_or(name, |(stem, _)| stem)))
+}
+
 /// `revlc.save()` and `revlc.load()`: one table each extension keeps, in a
 /// file only the user can read, since it may hold keys.
 fn saved(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
-    let name = cx.name.rsplit_once('.').map_or(cx.name.as_str(), |(stem, _)| stem);
-    let file = cx.host.data_dir().join(format!("{name}.json"));
+    let file = saved_file(&cx.host.data_dir(), &cx.name);
     let to = file.clone();
     revlc.set("save", lua.create_function(move |lua, table: Table| {
         let value = plain(lua, Value::Table(table))?;

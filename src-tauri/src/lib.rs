@@ -4160,6 +4160,11 @@ fn app_menu_item(app: AppHandle, id: String) {
 }
 
 fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    show_in_player(app, "ui://open-settings")
+}
+
+/// Brings the player window that last had the focus to the front, and sends it `event`.
+fn show_in_player(app: &AppHandle, event: &str) -> tauri::Result<()> {
     let label = target_label(app).unwrap_or_else(|| roster::MAIN.to_string());
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
@@ -4168,7 +4173,7 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
-    app.emit_to(label.as_str(), "ui://open-settings", ())
+    app.emit_to(label.as_str(), event, ())
 }
 
 /// Turns off what WebView2 does as a browser: its shortcuts (F5 and Ctrl+R
@@ -7114,6 +7119,7 @@ pub fn run() {
             extension_host::extension_install_url,
             extension_host::extension_install_file,
             extension_host::extension_uninstall,
+            extension_host::open_addons,
         ])
         .build(context)
     {

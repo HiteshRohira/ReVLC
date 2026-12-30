@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 
 use reqwest::Url;
 
+/// Why [`ask`] failed, when the reason matters to who asked.
+pub const TOO_SLOW: &str = "took too long to answer";
+pub const TOO_MUCH: &str = "sent too much";
+
 pub fn is_http(url: &str) -> bool {
     crate::container::source::is_http(url)
 }
@@ -64,7 +68,7 @@ pub async fn ask(request: Request, limit: usize) -> Result<Vec<u8>, Failure> {
     if !is_http(&request.url) {
         return Err("isn't a web address".into());
     }
-    let failed = |e: reqwest::Error| if e.is_timeout() { "took too long to answer" } else { offline };
+    let failed = |e: reqwest::Error| if e.is_timeout() { TOO_SLOW } else { offline };
     let mut asking = client().ok_or(offline)?.request(request.method, &request.url).headers(request.headers);
     if let Some(body) = request.body {
         asking = asking.body(body);
@@ -77,7 +81,7 @@ pub async fn ask(request: Request, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
         if body.len() + chunk.len() > limit {
-            return Err("sent too much".into());
+            return Err(TOO_MUCH.into());
         }
         body.extend_from_slice(&chunk);
     }

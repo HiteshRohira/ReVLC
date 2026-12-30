@@ -381,6 +381,10 @@
         openSettings();
         wake();
       }),
+      listen("ui://open-addons", () => {
+        void leaveMini().then(extensions.openAddons);
+        wake();
+      }),
     ];
     // Run non-essential listeners and background checks after the first paint
     // so they don't compete with initial frame rendering or startup IPCs.

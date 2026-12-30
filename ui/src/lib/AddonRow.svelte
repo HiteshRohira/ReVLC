@@ -5,7 +5,6 @@
   import type { AddonControls } from "./addonControls.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import type { ExtensionInfo } from "./extensions.svelte";
-  import { player } from "./player.svelte";
   import { pageKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
 
@@ -14,14 +13,7 @@
 
   const item = $derived(controls.itemOf(x.name));
   const about = $derived((controls.isOurs(x) && item?.description) || x.shortdesc || x.description);
-  // Its page, which the player covers while something plays.
-  const page = $derived(player.active ? undefined : shown.pages.find((p) => p.extension === x.name));
-
-  function openPage() {
-    if (!page) return;
-    ui.settingsOpen = false;
-    ui.homeView = pageKey(page);
-  }
+  const page = $derived(shown.pages.find((p) => p.extension === x.name));
 </script>
 
 <div class="ext">
@@ -45,7 +37,7 @@
     <div class="next">
       <ChevronRight size={15} />
       <span>One more step: {x.setup.replace(/\.$/, "")}.</span>
-      {#if page}<button class="btn small" aria-label="Set up {x.title}" onclick={openPage}>Set up</button>{/if}
+      {#if page}<button class="btn small" aria-label="Set up {x.title}" onclick={() => (ui.homeView = pageKey(page))}>Set up</button>{/if}
     </div>
   {/if}
 </div>
