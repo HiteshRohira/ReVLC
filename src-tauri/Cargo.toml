@@ -75,7 +75,10 @@ libc = "0.2"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Not "abort": Lua leaves a failed call with longjmp, which on Windows unwinds
+# the stack. With "abort", any error an add-on is given would end the app. A
+# panic still ends it: see `end_on_panic`.
+panic = "unwind"
 strip = true
 
 [dev-dependencies]

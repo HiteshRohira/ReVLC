@@ -1291,6 +1291,16 @@ impl VlcEngine {
         }
     }
 
+    /// Has what's open now count as failed, as an error of libVLC's does.
+    pub fn fail(&self) {
+        let sub = self.subscription.load(Ordering::Acquire);
+        if let Some(sub) = unsafe { sub.as_ref() }
+            && let Some(tx) = sub.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            let _ = tx.send(EngineEvent { kind: EventKind::Error, generation: self.generation(), at: Instant::now(), cache: 0.0, time: -1, plays: false });
+        }
+    }
+
     /// Sets the native view libVLC draws into (an `NSView*` on macOS).
     #[cfg(target_os = "macos")]
     pub fn set_nsview(&self, view: *mut c_void) {
@@ -3372,6 +3382,10 @@ impl Engine for VlcEngine {
 
     fn subscribe(&self, tx: Sender<EngineEvent>) {
         VlcEngine::subscribe(self, tx)
+    }
+
+    fn fail(&self) {
+        VlcEngine::fail(self)
     }
 
     fn shutdown(&self) {

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::Metadata;
 use std::io::{ErrorKind, IoSlice};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
 use librqbit::file_info::FileInfo;
@@ -231,6 +232,9 @@ struct Made {
     /// The add-ons that had it downloaded.
     #[serde(default)]
     of: BTreeSet<String>,
+    /// Which of the files aren't all there yet, by their place in `files`.
+    #[serde(default)]
+    unfinished: BTreeSet<usize>,
 }
 
 impl Made {
@@ -242,7 +246,7 @@ impl Made {
         let number = Some(std::os::unix::fs::MetadataExt::ino(&about));
         #[cfg(not(unix))]
         let number = None;
-        Some(Self { torrent: torrent.into(), at, number, files: Vec::new(), of: BTreeSet::new() })
+        Some(Self { torrent: torrent.into(), at, number, files: Vec::new(), of: BTreeSet::new(), unfinished: BTreeSet::new() })
     }
 
     fn is(&self, now: &Self) -> bool {
@@ -258,12 +262,24 @@ impl Made {
 /// The download folders ReVLC made, kept in a file. One that isn't here is
 /// the user's own, whatever its name and also when it's empty: nothing is
 /// written to it or deleted from it.
-pub(super) struct Folders(pub PathBuf);
+pub(super) struct Folders {
+    file: PathBuf,
+    /// Held while the file is changed.
+    changing: Mutex<()>,
+}
 
 impl Folders {
+    pub fn new(file: PathBuf) -> Self {
+        Self { file, changing: Mutex::default() }
+    }
+
+    fn changing(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn read(&self) -> BTreeMap<String, Made> {
         // A damaged file is set aside: what was downloaded before is the user's then.
-        store::read_json(&self.0).ok().flatten().unwrap_or_default()
+        store::read_json(&self.file).ok().flatten().unwrap_or_default()
     }
 
     /// The folder in `base` for torrent `hash` and its `files`, there for it
@@ -303,13 +319,40 @@ impl Folders {
         }
     }
 
+    /// The folder of the torrent that has a file that goes to `path`, and
+    /// which of its files that is.
+    fn with(&self, path: &Path) -> Option<(PathBuf, Made, usize)> {
+        self.read().into_iter().find_map(|(at, made)| {
+            let index = made.files.iter().position(|file| path.ends_with(file))?;
+            let folder = path.ancestors().nth(made.files[index].components().count())?;
+            (key(folder).ok()? == at).then(|| (folder.to_path_buf(), made, index))
+        })
+    }
+
     /// Whether `path` is where one of a torrent's files goes.
     pub fn is_download(&self, path: &Path) -> bool {
-        let folders = self.read();
-        path.ancestors().skip(1).any(|folder| {
-            let made = key(folder).ok().and_then(|key| folders.get(&key));
-            made.is_some_and(|made| made.files.iter().any(|file| folder.join(file) == path))
-        })
+        self.with(path).is_some()
+    }
+
+    /// The torrent and which of its files is at `path`, if that isn't all
+    /// there yet.
+    pub fn unfinished(&self, path: &Path) -> Option<(String, usize)> {
+        let (folder, made, index) = self.with(path)?;
+        (made.unfinished.contains(&index) && made.is(&Made::now(&folder, &made.torrent)?)).then_some((made.torrent, index))
+    }
+
+    /// Remembers which files in `folder` aren't all there yet.
+    pub fn set_unfinished(&self, folder: &Path, hash: &str, unfinished: BTreeSet<usize>) {
+        let _changing = self.changing();
+        let mut folders = self.read();
+        let Some(made) = key(folder).ok().and_then(|key| folders.get_mut(&key)).filter(|made| made.torrent == hash && made.unfinished != unfinished) else { return };
+        made.unfinished = unfinished;
+        self.write(&folders);
+    }
+
+    /// The add-ons that had torrent `hash` downloaded.
+    pub fn owners(&self, hash: &str) -> BTreeSet<String> {
+        self.read().into_values().filter(|made| made.torrent == hash).flat_map(|made| made.of).collect()
     }
 
     /// Deletes these of its files, then the folders that are empty without
@@ -337,15 +380,19 @@ impl Folders {
     }
 
     fn add(&self, folder: &Path, hash: &str, files: &[PathBuf], extension: &str) -> Result<(), String> {
-        let mut of = self.made(folder, hash).map(|made| made.of).unwrap_or_default();
+        let _changing = self.changing();
+        let (mut of, unfinished) = match self.made(folder, hash) {
+            Some(made) => (made.of, made.unfinished),
+            None => (BTreeSet::new(), (0..files.len()).collect()),
+        };
         of.insert(extension.into());
-        let made = Made { files: files.to_vec(), of, ..Made::now(folder, hash).ok_or("it went away again")? };
+        let made = Made { files: files.to_vec(), of, unfinished, ..Made::now(folder, hash).ok_or("it went away again")? };
         let mut folders = self.read();
         if folders.len() >= MANY {
             folders.retain(|folder, _| Path::new(folder).exists());
         }
         folders.insert(key(folder).map_err(|e| e.to_string())?, made);
-        store::write_json_private(&self.0, &folders, false)
+        store::write_json_private(&self.file, &folders, false)
     }
 
     /// The folder's torrent is gone with its files. What may still be in it
@@ -370,12 +417,17 @@ impl Folders {
     }
 
     fn keep(&self, wanted: impl Fn(&str, &mut Made) -> bool) {
+        let _changing = self.changing();
         let mut folders = self.read();
         if folders.is_empty() {
             return;
         }
         folders.retain(|path, made| wanted(path, made));
-        if let Err(e) = store::write_json_private(&self.0, &folders, false) {
+        self.write(&folders);
+    }
+
+    fn write(&self, folders: &BTreeMap<String, Made>) {
+        if let Err(e) = store::write_json_private(&self.file, folders, false) {
             eprintln!("revlc: {e}");
         }
     }
