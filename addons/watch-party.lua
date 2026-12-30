@@ -28,6 +28,7 @@ local C = {
   DURATION_MISMATCH_SECONDS = 3.0,
   OPENING_SECONDS = 2.0,
   ENDING_SECONDS = 5.0,
+  APART_SECONDS = 5.0,
   MAX_CHAT_MESSAGES = 50,
   MAX_ROOM_LOG = 30,
   MAX_ROOM_NAME_LEN = 64,
@@ -101,6 +102,7 @@ local S = {
   opening_gen = 0,
   opening = false, -- a film was just opened: where it starts isn't a jump
   told_apart = false,
+  apart_since = nil,
 
   -- UI transient banners & form errors
   url_error = "",
@@ -965,7 +967,7 @@ test_server_connection = function()
     if data then
       S.test_banner = { text = "", is_error = false }
     else
-      S.test_banner = { text = friendly_http_error(why, status, "below"), is_error = true }
+      S.test_banner = { text = friendly_http_error(why, status, "below"), is_error = true, needs_password = (status == 401) }
     end
     refresh_ui(true)
   end)
@@ -1215,6 +1217,9 @@ end
 -- Says so, once, when your film isn't the others'.
 local function tell_apart(pb)
   local apart = pb.has_media and others_differ(pb)
+  -- Going on to the next film, you're apart for a moment.
+  S.apart_since = apart and (S.apart_since or now_mono()) or nil
+  if apart and now_mono() - S.apart_since < C.APART_SECONDS then return false end
   if apart and not S.told_apart then
     append_room_log("info", "You and the others have different films open, so they aren't kept in time", "")
     show_osd("You and the others have different films open, so they aren't kept in time")
@@ -1489,6 +1494,7 @@ join_room = function(optional_room, is_new)
     S.seen_state = ""
     S.room_behind = false
     S.told_apart = false
+    S.apart_since = nil
     S.opened, S.had = {}, {}
     note_who_was_first(S.room_seq)
     take_state(data.state, true)
@@ -1731,7 +1737,6 @@ local function heartbeat_tick(my_gen)
   end
   local now = now_mono()
   local file_updated = report_file_if_changed(pb)
-  -- Only here: going on to the next film, you're apart for a moment.
   if tell_apart(pb) then file_updated = true end
   if file_updated then refresh_ui(true) end
 
@@ -2130,6 +2135,10 @@ local function build_lobby_view()
       },
     },
   }
+
+  if S.test_banner and S.test_banner.needs_password then
+    blocks[#blocks + 1] = { id = "lobby_password", kind = "form", label = "Server password", placeholder = "Password", button = "Save", secret = true, submit = on_save_token }
+  end
 
   return {
     buttons = { { title = "Settings", icon = "settings", tip = "Server, your name and more", pressed = open_settings_view } },
