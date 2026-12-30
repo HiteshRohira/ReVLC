@@ -196,9 +196,9 @@
     font-weight: 700;
   }
   input {
-    flex: 0 1 170px;
+    flex: 1 1 90px;
     width: 0;
-    min-width: 90px;
+    max-width: 170px;
     height: 30px;
     padding: 0 10px;
     border: 1px solid var(--border);

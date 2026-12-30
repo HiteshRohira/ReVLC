@@ -93,6 +93,7 @@
   import { pageKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
+  import { jobs } from "./jobs.svelte";
   import VirtualGrid from "./VirtualGrid.svelte";
   import VirtualGroups from "./VirtualGroups.svelte";
   import MusicView from "./MusicView.svelte";
@@ -243,6 +244,9 @@
       <button class="nv" onclick={() => (ui.dialog = "url")}><Link size={17} />Open URL…</button>
       <button class="nv" onclick={() => (ui.dialog = "capture")}><Webcam size={17} />Capture device…</button>
     </nav>
+    {#if jobs.streams.length || jobs.list.length}
+      {#await import("./ActivityPills.svelte") then { default: ActivityPills }}<div class="doing"><ActivityPills controlsHidden={false} /></div>{/await}
+    {/if}
     <div class="appearance">
       <button class="nv" onclick={() => (ui.settingsOpen = true)}><Settings size={17} />Settings</button>
       <UpdateButton />
@@ -385,6 +389,30 @@
   .appearance .nv {
     flex: 1;
     min-width: 0;
+  }
+  /* Streams and conversions under way. */
+  .doing {
+    flex: none;
+    margin-top: auto;
+    display: grid;
+    gap: 2px;
+    padding-top: 6px;
+  }
+  .doing :global(.pill) {
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .doing :global(.pill:hover) {
+    background: var(--hover);
+    color: var(--text);
   }
   h6 {
     margin: 18px 10px 6px;

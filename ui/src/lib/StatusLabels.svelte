@@ -8,9 +8,8 @@
   import { ui } from "./ui.svelte";
 
   // What's going on besides playing: a recording, streams, conversions and
-  // the sleep timer. One row at the top right of the player, which its title
-  // leaves room for; at the bottom right on the home screen.
-  let { player: inPlayer, controlsHidden }: { player: boolean; controlsHidden: boolean } = $props();
+  // the sleep timer. One row at the top right, which the title leaves room for.
+  let { controlsHidden }: { controlsHidden: boolean } = $props();
 
   // Minutes left on the sleep timer, refreshed every few seconds.
   let now = $state(Date.now());
@@ -26,10 +25,10 @@
   $effect(() => () => (ui.labelsWidth = 0));
 </script>
 
-<div class="labels" class:in-player={inPlayer} class:captions={!isMac && !ui.fullscreen} bind:clientWidth={ui.labelsWidth}>
-  {#if inPlayer && jobs.recording.on}<RecordingBadge since={jobs.recording.since} />{/if}
+<div class="labels" class:captions={!isMac && !ui.fullscreen} bind:clientWidth={ui.labelsWidth}>
+  {#if jobs.recording.on}<RecordingBadge since={jobs.recording.since} />{/if}
   {#if jobs.streams.length || (jobs.list.length && !controlsHidden)}<ActivityPills {controlsHidden} />{/if}
-  {#if sleepLeft && inPlayer && !controlsHidden}
+  {#if sleepLeft && !controlsHidden}
     <button class="pill tnum" data-tip="Sleep timer (click to turn off)" aria-label="Sleep timer: {sleepLeft}. Turn off" onclick={() => player.setSleepTimer(null)}><Moon size={13} />{sleepLeft}</button>
   {/if}
 </div>
@@ -37,22 +36,16 @@
 <style>
   .labels {
     position: absolute;
-    right: 20px;
-    bottom: 16px;
-    display: flex;
-    gap: 6px;
-    z-index: 3;
-  }
-  /* In the middle of the player's top row. */
-  .in-player {
     top: 0;
     right: 14px;
-    bottom: auto;
+    display: flex;
     align-items: center;
+    gap: 6px;
     height: var(--top);
+    z-index: 3;
   }
   /* Left of the window buttons (120 px wide) in Windows and Linux title bars. */
-  .in-player.captions {
+  .labels.captions {
     right: 134px;
   }
   .labels :global(.pill) {
@@ -72,7 +65,7 @@
   }
   /* The icon and a figure say enough where the title needs the room. */
   @media (max-width: 900px) {
-    .in-player :global(.pill .more) {
+    .labels :global(.pill .more) {
       display: none;
     }
   }

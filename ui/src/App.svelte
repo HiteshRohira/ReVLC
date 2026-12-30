@@ -452,8 +452,8 @@
     <div class="drop"><div>{#if ui.dialog === "convert"}Drop to convert{:else if ui.dialog === "stream"}Drop to stream{:else}Drop to play{#if player.active} · subtitle files are added to this video{/if}{/if}</div></div>
   {/if}
 
-  {#if !ui.mini && theme.onboarded && (jobs.streams.length || jobs.list.length || jobs.recording.on || player.state.sleepAt !== null || player.state.sleepAfterItem)}
-    {#await import("./lib/StatusLabels.svelte") then { default: StatusLabels }}<StatusLabels player={showPlayer} {controlsHidden} />{/await}
+  {#if !ui.mini && showPlayer && (jobs.streams.length || jobs.list.length || jobs.recording.on || player.state.sleepAt !== null || player.state.sleepAfterItem)}
+    {#await import("./lib/StatusLabels.svelte") then { default: StatusLabels }}<StatusLabels {controlsHidden} />{/await}
   {/if}
 
   {#if ui.mini && (jobs.streams.length || jobs.recording.on)}
