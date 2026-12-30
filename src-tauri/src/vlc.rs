@@ -43,6 +43,13 @@ type LockCb = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void
 type UnlockCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *const *mut c_void);
 type DisplayCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FormatCb = unsafe extern "C" fn(*mut *mut c_void, *mut c_char, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_uint;
+/// Copies made with an older set of VLC's files lack what records.
+const NO_RECORDER: &str = if cfg!(target_os = "linux") {
+    "Recording needs a part of VLC that isn't installed. Install VLC's plugins (vlc-plugin-base) and open ReVLC again."
+} else {
+    "This copy of ReVLC can't record: a part of VLC that it needs is missing. Install ReVLC again to get it."
+};
+
 type LogCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *const c_char, *mut c_void);
 type CleanupCb = unsafe extern "C" fn(*mut c_void);
 
@@ -2542,6 +2549,12 @@ impl Vlc {
         self.each_child_of(self.mp, kind, f);
     }
 
+    /// Whether this libVLC comes with the plugin `name`.
+    fn has_module(&self, name: &str) -> bool {
+        let name = cstr(name);
+        self.core.module_find.is_none_or(|find| unsafe { !find(name.as_ptr()).is_null() })
+    }
+
     /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
     pub fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
         // INPUT_EVENT_DEAD and INPUT_EVENT_RECORD, sent as "intf-event".
@@ -2562,6 +2575,9 @@ impl Vlc {
                 }
             }
             0
+        }
+        if !["stream_out_record", "access_output_file"].iter().all(|m| self.has_module(m)) {
+            return Err(NO_RECORDER.into());
         }
         let slot = *self.record_slot.get_or_init(|| {
             Box::into_raw(Box::new(RecordSlot { var_get: self.core.var_get, recording: Mutex::default() })) as usize
