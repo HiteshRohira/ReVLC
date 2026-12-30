@@ -4666,6 +4666,9 @@ async fn library_rescan(player: Player) -> Result<LibraryList, String> {
 #[tauri::command]
 async fn library_add(player: Player, path: String) -> Result<LibraryList, String> {
     off_shared(player, move |core| {
+        if let Some(why) = unreadable(Path::new(&path)) {
+            return Err(why);
+        }
         core.library().add(&path)?;
         Ok(core.library_list())
     })
