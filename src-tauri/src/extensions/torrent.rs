@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
 use librqbit::file_info::FileInfo;
+use librqbit::storage::StorageFactoryExt;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ManagedTorrent,
     Session, SessionOptions, TorrentStatsState,
@@ -19,6 +20,8 @@ use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
+
+use super::torrent_files::{CheckedFiles, unsafe_file, unsafe_name};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const ADD_TIMEOUT: Duration = Duration::from_secs(45);
@@ -343,10 +346,12 @@ impl TorrentManager {
         std::fs::create_dir_all(&self.default_dir)
             .map_err(|e| format!("could not create torrent folder: {e}"))?;
         let opts = SessionOptions {
-            dht: Some(DhtSessionConfig {
+            // Tests stay off the network.
+            dht: (!cfg!(test)).then(|| DhtSessionConfig {
                 persistence: None,
                 ..Default::default()
             }),
+            default_storage_factory: Some(CheckedFiles::default().boxed()),
             persistence: None,
             fastresume: false,
             ..Default::default()
@@ -439,6 +444,9 @@ impl TorrentManager {
 
         let (info_hash_hex, target_dir) = match preview {
             AddTorrentResponse::ListOnly(list) => {
+                if let Some(file) = unsafe_name(&list.info) {
+                    return Err(refused(&file));
+                }
                 let hash = list.info_hash.as_string();
                 let name = list.info.name().map(|s| s.into_owned()).unwrap_or_default();
                 let expected: HashSet<PathBuf> = list
@@ -557,6 +565,7 @@ impl TorrentManager {
         let rt = self.current().ok_or("torrent session is not running")?;
         let key = parse_id(id)?;
         let handle = rt.session.get(key).ok_or("torrent not found")?;
+        check_files(&handle)?;
         rt.session.unpause(&handle).await.map_err(|e| e.to_string())?;
         if rt.is_sequential(handle.id()) {
             rt.start_prereader(handle);
@@ -567,9 +576,11 @@ impl TorrentManager {
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), String> {
         let rt = self.current().ok_or("torrent session is not running")?;
         let key = parse_id(id)?;
-        let tid = rt.session.get(key).map(|h| h.id());
-        if let Some(tid) = tid {
-            rt.cleanup_torrent(tid);
+        if let Some(handle) = rt.session.get(key) {
+            if delete_files {
+                check_files(&handle)?;
+            }
+            rt.cleanup_torrent(handle.id());
         }
         rt.session
             .delete(key, delete_files)
@@ -1199,7 +1210,7 @@ async fn handle_http_connection(
     }
     let file_meta = handle
         .with_metadata(|meta| {
-            let fi = meta.file_infos.get(file_idx)?;
+            let fi = meta.file_infos.get(file_idx).filter(|_| unsafe_file(&meta.file_infos).is_none())?;
             Some((fi.len, content_type_for_path(&fi.relative_filename)))
         })
         .ok()
@@ -1418,6 +1429,20 @@ fn safe_torrent_dir(
     Ok(fallback)
 }
 
+fn refused(file: &str) -> String {
+    eprintln!("revlc: refused a torrent with an unsafe file name: {file}");
+    "This torrent has a file name that isn't safe to use, so nothing was downloaded.".into()
+}
+
+/// Names are checked when a torrent is added. This is for whatever way
+/// around that there might be, before its files are touched again.
+fn check_files(handle: &ManagedTorrent) -> Result<(), String> {
+    match handle.with_metadata(|meta| unsafe_file(&meta.file_infos)) {
+        Ok(Some(file)) => Err(refused(&file)),
+        _ => Ok(()),
+    }
+}
+
 fn is_remote_source(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
     lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://")
@@ -1581,6 +1606,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
 
 #[cfg(test)]
 mod tests {
+    use super::super::torrent_files::is_safe_name;
     use super::*;
     use std::io::Cursor;
     use std::pin::Pin;
@@ -1723,6 +1749,89 @@ mod tests {
         ) -> Poll<std::io::Result<u64>> {
             Poll::Ready(Ok(self.inner.position()))
         }
+    }
+
+    /// A folder for one test, gone after it.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("revlc-torrent-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("downloads")).unwrap();
+            Self(dir)
+        }
+
+        fn downloads(&self) -> String {
+            self.0.join("downloads").to_string_lossy().into_owned()
+        }
+
+        /// A .torrent file for `files`, each with its path's parts and its size.
+        fn torrent(&self, name: &str, files: &[(&[&[u8]], usize)]) -> String {
+            let text = |out: &mut Vec<u8>, bytes: &[u8]| {
+                out.extend(format!("{}:", bytes.len()).bytes());
+                out.extend(bytes);
+            };
+            let mut out = b"d4:infod5:filesl".to_vec();
+            for (path, size) in files {
+                out.extend(format!("d6:lengthi{size}e4:pathl").bytes());
+                path.iter().for_each(|part| text(&mut out, part));
+                out.extend(b"ee");
+            }
+            out.extend(b"e4:name");
+            text(&mut out, name.as_bytes());
+            let pieces = files.iter().map(|(_, size)| size).sum::<usize>().div_ceil(16384);
+            out.extend(b"12:piece lengthi16384e6:pieces");
+            text(&mut out, &vec![7; pieces * 20]);
+            out.extend(b"ee");
+            let file = self.0.join(format!("{}.torrent", uuid::Uuid::new_v4()));
+            std::fs::write(&file, out).unwrap();
+            file.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_name_leads_nowhere_else_on_any_system() {
+        for name in ["", ".", "..", "...", "a/b", "a\\b", "/etc", "C:x", "C:", "a.mkv:stream", "a\0b", "a\nb", "a.", "a ", "CON", "con.mkv", "Aux.tar.gz", "nul .txt", "COM1", "lpt9.txt", "com¹", "CONIN$"] {
+            assert!(!is_safe_name(name), "{name:?}");
+        }
+        for name in ["Movie (2026) [1080p].mkv", ".pad", "..a", "a..b", " a", "console.txt", "com10", "comma", "é.mkv", "映画.mkv"] {
+            assert!(is_safe_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_torrent_cannot_reach_out_of_its_folder() {
+        let dir = Dir::new();
+        std::fs::write(dir.0.join("downloads/notes.txt"), "mine").unwrap();
+        std::fs::write(dir.0.join("notes.txt"), "mine").unwrap();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let up: &[u8] = b"\xef\xbb\xbf..";
+        let add = |source: String| tauri::async_runtime::block_on(manager.add(source, dir.downloads(), false, None));
+        for path in [&[up, b"notes.txt"][..], &[up, up, b"notes.txt"], &[b"a", up, up, b"notes.txt"], &[b"C:notes.txt"], &[b"aux.txt"], &[b"dir.", b"notes.txt"]] {
+            let error = add(dir.torrent("Show", &[(&[b"fine.mkv"], 20_000), (path, 5)])).err().unwrap();
+            assert!(error.contains("isn't safe"), "{error}");
+        }
+        assert!(manager.list().is_empty());
+        assert_eq!(std::fs::read_dir(dir.0.join("downloads")).unwrap().count(), 1);
+
+        // The engine itself refuses too, when a torrent gets there some other way.
+        let source = dir.torrent("Show", &[(&[up, b"notes.txt"], 5)]);
+        tauri::async_runtime::block_on(async {
+            let rt = manager.runtime().await.unwrap();
+            let opts = AddTorrentOptions { output_folder: Some(dir.downloads()), overwrite: true, ..Default::default() };
+            let added = rt.session.add_torrent(AddTorrent::from_bytes(std::fs::read(source).unwrap()), Some(opts)).await;
+            assert!(added.is_err());
+        });
+        for file in ["downloads/notes.txt", "notes.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.0.join(file)).unwrap(), "mine");
+        }
+        manager.shutdown();
     }
 
     struct CountGuard(Arc<AtomicUsize>);

@@ -17,6 +17,7 @@ mod site;
 mod stream;
 mod strings;
 pub mod torrent;
+mod torrent_files;
 mod ui;
 
 use std::cell::RefCell;
