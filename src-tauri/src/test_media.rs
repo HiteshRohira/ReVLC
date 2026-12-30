@@ -5,11 +5,12 @@
 use std::path::PathBuf;
 
 /// Where the generated media and captured output go: REVLC_IT_DIR (CI keeps
-/// it when a test fails), or a folder in the temp directory.
+/// it when a test fails), or a folder in the temp directory. With Windows' own
+/// slashes there: libVLC skips a `C:/` path given to some of its options.
 pub(crate) fn work() -> PathBuf {
     let dir = std::env::var_os("REVLC_IT_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("revlc-vlc-it"));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    dir.components().collect()
 }
 
 /// Makes `name` with FFmpeg once per machine (the media is deterministic).
