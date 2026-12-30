@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekEx
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
-use super::torrent_files::{CheckedFiles, Folders, link_inside, on_disk};
+use super::torrent_files::{CheckedFiles, Folders, link_inside, on_disk, readable};
 use crate::web;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1640,7 +1640,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
                     let ready_to_play = is_ready_to_play(fi.len, finished, head_bytes);
                     TorrentFileInfo {
                         index: idx,
-                        name: fi.relative_filename.to_string_lossy().into_owned(),
+                        name: readable(&fi.relative_filename.to_string_lossy()),
                         path: path.to_string_lossy().into_owned(),
                         size: fi.len,
                         downloaded,
@@ -1661,7 +1661,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
     TorrentInfo {
         id: torrent_id,
         info_hash: handle.info_hash().as_string(),
-        name: handle.name().unwrap_or_default(),
+        name: readable(&handle.name().unwrap_or_default()),
         folder: folder.to_string_lossy().into_owned(),
         state,
         finished: stats.finished,
@@ -1913,12 +1913,14 @@ mod tests {
     fn a_torrents_files_have_names_every_system_can_keep() {
         let dir = Dir::new();
         let manager = TorrentManager::new(dir.0.join("data"));
-        let source = dir.torrent("Who? What: *", &[(&[b"Extras?", b"Why?.mkv"], 20_000), (&[b"extras?", b"why*.mkv"], 30_000), (&[b"Part: 1.", b"aux.srt"], 40), (&[b"WHY.mkv"], 50), (&[b"why.mkv"], 60)]);
+        let source = dir.torrent("Who? What:\u{202e} *", &[(&[b"Extras?", b"Why?.mkv"], 20_000), (&[b"extras?", b"why*.mkv"], 30_000), (&[b"Part: 1.", b"aux.srt"], 40), (&[b"WHY.mkv"], 50), (&[b"why.mkv"], 60), (&["safe\u{202e}4pm\u{200b}.exe".as_bytes()], 70)]);
         let info = tauri::async_runtime::block_on(manager.add(source, dir.downloads(), false, manager.owner("t.lua"))).unwrap();
         assert_eq!(info.files[0].name, Path::new("Extras?").join("Why?.mkv").to_string_lossy());
+        // What only makes a name look like another one is gone altogether.
+        assert_eq!((info.name.as_str(), info.files[5].name.as_str()), ("Who? What: *", "safe4pm.exe"));
         let folder = Path::new(&info.folder);
         let on_disk: Vec<_> = info.files.iter().map(|file| Path::new(&file.path).strip_prefix(folder).unwrap().to_path_buf()).collect();
-        assert_eq!(on_disk, ["Extras_/Why_.mkv", "extras_/why_ (2).mkv", "Part_ 1_/_aux.srt", "WHY.mkv", "why (2).mkv"].map(PathBuf::from));
+        assert_eq!(on_disk, ["Extras_/Why_.mkv", "extras_/why_ (2).mkv", "Part_ 1_/_aux.srt", "WHY.mkv", "why (2).mkv", "safe4pm.exe"].map(PathBuf::from));
         for file in &info.files {
             assert!((0..500).any(|_| std::fs::metadata(&file.path).is_ok_and(|m| m.len() == file.size) || {
                 std::thread::sleep(Duration::from_millis(10));

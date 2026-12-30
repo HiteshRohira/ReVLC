@@ -42,15 +42,29 @@ fn is_safe_path(path: &Path) -> bool {
     parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(is_safe_name)))
 }
 
+/// What can't be seen in a name but changes how it reads, such as the
+/// characters that turn the text around: "4pm.exe" then looks like "exe.mp4".
+/// The joiners some languages are written with stay.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// A name a torrent gives, as it's shown.
+pub(super) fn readable(name: &str) -> String {
+    name.replace(is_hidden, "")
+}
+
 /// What Windows can't have in a name, besides what splits a path.
 fn is_unusual(c: char) -> bool {
-    c.is_control() || r#":*?"<>|"#.contains(c)
+    r#":*?"<>|"#.contains(c)
 }
 
 /// What a file or folder a torrent names `part` is called on the disk: the
 /// same on every system. None if the name could lead somewhere else.
 fn name_on_disk(part: &str) -> Option<String> {
-    if part.trim_end_matches(['.', ' ']).is_empty() || part.contains(['/', '\\', '\0']) {
+    let part = readable(part);
+    if part.trim_end_matches(['.', ' ']).is_empty() || part.contains(['/', '\\']) {
         return None;
     }
     let mut name: String = part.chars().map(|c| if is_unusual(c) { '_' } else { c }).collect();
@@ -340,7 +354,7 @@ fn key(folder: &Path) -> std::io::Result<String> {
 
 fn folder_name(name: &str, hash: &str) -> String {
     let edge = |c: char| c == '.' || c.is_whitespace();
-    let cleaned: String = name.chars().map(|c| if is_unusual(c) || matches!(c, '/' | '\\') { '_' } else { c }).collect();
+    let cleaned: String = readable(name).chars().map(|c| if is_unusual(c) || matches!(c, '/' | '\\') { '_' } else { c }).collect();
     let short: String = cleaned.trim_matches(edge).chars().take(80).collect();
     let short = short.trim_matches(edge);
     if is_safe_name(short) { short.into() } else { format!("torrent-{}", hash.chars().take(12).collect::<String>()) }
