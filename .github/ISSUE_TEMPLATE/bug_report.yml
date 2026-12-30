@@ -14,7 +14,7 @@ body:
     attributes:
       label: ReVLC version
       description: Settings → General → Updates shows it.
-      placeholder: 0.2.17
+      placeholder: 1.0.0
     validations:
       required: true
   - type: dropdown

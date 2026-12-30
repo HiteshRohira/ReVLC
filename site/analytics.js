@@ -16,8 +16,8 @@ if (POSTHOG_KEY && POSTHOG_HOST) {
     capture_pageleave: false,
   });
 
-  // Release files are named like ReVLC-0.2.17-alpha-arm64.dmg,
-  // ReVLC-0.2.17-alpha-x64-setup.exe and ReVLC-0.2.17-alpha-amd64.deb.
+  // Release files are named like ReVLC-1.0.0-arm64.dmg,
+  // ReVLC-1.0.0-x64-setup.exe and ReVLC-1.0.0-amd64.deb.
   document.addEventListener("click", (e) => {
     const link = e.target.closest?.('a[href*="/releases/download/"]');
     if (!link) return;

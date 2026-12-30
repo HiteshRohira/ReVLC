@@ -10,7 +10,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const [out, ...builds] = process.argv.slice(2);
 const version = JSON.parse(readFileSync("package.json", "utf8")).version;
-const tag = `v${version}-alpha`;
+const tag = `v${version}`;
 const current = (entry) => entry.url.includes(`/${tag}/`);
 
 const manifest = JSON.parse(readFileSync(out, "utf8"));
