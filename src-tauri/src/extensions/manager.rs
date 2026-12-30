@@ -876,25 +876,32 @@ impl Manager {
     }
 
     /// Turns on the extensions that were on when ReVLC last quit, if the
-    /// user still allows them as their files are now.
+    /// user still allows them as their files are now. All at once: one can
+    /// take long to start.
     pub fn restore(&self) {
         let names = self.inner().saved.active.clone();
         if names.is_empty() {
             return;
         }
         self.refresh();
-        for name in names {
-            if let Err(e) = self.set_active(&name, true) {
-                let mut inner = self.inner();
-                // Quitting, not failing: it stays on for next time.
-                if inner.closing {
-                    return;
-                }
-                eprintln!("revlc: extension {name} did not start again: {e}");
-                // Not to be tried at every launch from now on.
-                inner.saved.active.retain(|n| n != &name);
-                self.save(&inner);
+        std::thread::scope(|scope| {
+            for name in &names {
+                scope.spawn(|| self.restart(name));
             }
+        });
+    }
+
+    fn restart(&self, name: &str) {
+        if let Err(e) = self.set_active(name, true) {
+            let mut inner = self.inner();
+            // Quitting, not failing: it stays on for next time.
+            if inner.closing {
+                return;
+            }
+            eprintln!("revlc: extension {name} did not start again: {e}");
+            // Not to be tried at every launch from now on.
+            inner.saved.active.retain(|n| n != name);
+            self.save(&inner);
         }
     }
 

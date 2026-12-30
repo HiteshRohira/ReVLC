@@ -79,13 +79,16 @@ struct Limits {
     /// How much longer than `call` it may take to start before nothing waits
     /// for it: a web request, or a call that doesn't return.
     grace: Duration,
+    /// The longest it may take to start in all, however often it asks for
+    /// more time (`vlc.keep_alive()` and the like).
+    start: Duration,
     /// Bytes of Lua memory.
     memory: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { scan: Duration::from_secs(2), call: Duration::from_secs(10), grace: Duration::from_secs(12), memory: 64 << 20 }
+        Self { scan: Duration::from_secs(2), call: Duration::from_secs(10), grace: Duration::from_secs(12), start: Duration::from_secs(30), memory: 64 << 20 }
     }
 }
 
@@ -1008,12 +1011,13 @@ impl Extension {
             })
             .map_err(|e| NotStarted::Failed(e.to_string()))?;
         let extension = Self { commands, watch, alive, ended, requests, thread: Mutex::new(Some(thread)) };
+        let began = Instant::now();
         loop {
             match start.recv_timeout(Duration::from_millis(250)) {
                 Ok(Ok(())) => return Ok(extension),
                 Ok(Err(e)) => return Err(NotStarted::Failed(e)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NotStarted::Failed("the add-on stopped while starting".into())),
-                Err(mpsc::RecvTimeoutError::Timeout) if extension.watch.late().is_some_and(|late| late > limits.grace) => {
+                Err(mpsc::RecvTimeoutError::Timeout) if began.elapsed() > limits.start || extension.watch.late().is_some_and(|late| late > limits.grace) => {
                     extension.cancel();
                     return Err(NotStarted::Stuck(extension));
                 }

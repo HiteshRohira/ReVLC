@@ -220,7 +220,7 @@ pub(super) fn script(dir: &Path, name: &str, source: &str) -> PathBuf {
 }
 
 pub(super) fn quick() -> Limits {
-    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), grace: Duration::from_millis(500), memory: 8 << 20 }
+    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), grace: Duration::from_millis(500), start: Duration::from_secs(2), memory: 8 << 20 }
 }
 
 const HELLO: &str = r#"
@@ -590,6 +590,16 @@ fn keep_alive_gives_a_long_hook_more_time() {
     let host = Arc::new(Recorder::default());
     Extension::activate_within(&d, host.clone(), quick()).unwrap().deactivate();
     assert_eq!(host.calls(), ["stopped k.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn starting_ends_however_often_more_time_is_asked_for() {
+    let dir = folder("start-forever");
+    let d = describe(&script(&dir, "slow.lua", "function descriptor() return {} end function activate() while true do vlc.keep_alive() end end")).unwrap();
+    let started = Instant::now();
+    assert!(matches!(Extension::activate_within(&d, Arc::new(Recorder::default()), quick()), Err(NotStarted::Stuck(_))));
+    assert!(started.elapsed() < Duration::from_secs(4));
     let _ = std::fs::remove_dir_all(dir);
 }
 

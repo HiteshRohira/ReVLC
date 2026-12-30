@@ -96,7 +96,8 @@ ReVLC adds a few limits VLC doesn't have:
   runs each script's top level and `descriptor()` to show its title, with
   Lua's string, table and maths functions but no files or programs.)
 - Each hook has 10 seconds, extended by `vlc.keep_alive()` and by waiting
-  on the network. A script that runs past that is stopped and turned off;
+  on the network. Starting may take 30 seconds in all. A script that runs
+  past that is stopped and turned off;
   `pcall` and coroutines can't catch that. A single long call into C (a
   program started with `os.execute`, say) can't be interrupted: an
   add-on turned off during one ends when the call returns, and can't be
