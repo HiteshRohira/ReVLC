@@ -9094,7 +9094,7 @@ mod tests {
         core.history().touch(old, "Film");
         core.history().update(old, 200_000, 600_000);
         core.add(vec![stream.clone()], true).unwrap();
-        assert_eq!(known(), [film.path.clone()]);
+        assert_eq!(known(), std::slice::from_ref(&film.path));
         assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 200_000, .. })));
 
         // Picked from the history, it goes on, and still waits for what isn't there.
