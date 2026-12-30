@@ -733,7 +733,7 @@ mod tests {
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
             std::fs::write(dir.join("j.ts"), &code).unwrap();
-            std::fs::set_permissions(dir.join("j.ts"), std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(dir.join("j.ts"), std::fs::Permissions::from_mode(0o0)).unwrap();
             symlink(dir.join("a.ts"), dir.join("k.ts")).unwrap();
             symlink(dir.join("f.d.ts"), dir.join("l.ts")).unwrap();
             names.extend(["j.ts", "k.ts"]);
