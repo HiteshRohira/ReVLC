@@ -627,6 +627,7 @@ impl Manager {
         if let Some(torrents) = self.host.torrent_manager() {
             torrents.forget_all_of(name);
         }
+        self.host.forget_links(name);
         let mut inner = self.inner();
         // Still in a long call: it could save once more, so again when it ends.
         if inner.stopping.get(name).is_some_and(|e| e.is_alive()) {
@@ -1165,6 +1166,9 @@ impl Host for Relay {
     }
     fn link(&self, extension: &str) -> Option<OpenLink> {
         self.host.link(extension)
+    }
+    fn forget_links(&self, extension: &str) {
+        self.host.forget_links(extension)
     }
     fn switch_link(&self, extension: &str, link: NewLink, done: Switched) {
         self.host.switch_link(extension, link, done)

@@ -325,6 +325,9 @@ pub trait Host: Send + Sync + 'static {
     fn left_elsewhere(&self, extension: &str, places: HashMap<String, Place>);
     /// What's open, if it's one of the extension's links.
     fn link(&self, extension: &str) -> Option<OpenLink>;
+    /// The extension is uninstalled with what it saved: what's remembered of
+    /// its links goes too.
+    fn forget_links(&self, _extension: &str) {}
     /// Plays a link in the place of the extension's one that's open, and
     /// from where it was, once the new one's server has answered.
     fn switch_link(&self, extension: &str, link: NewLink, done: Switched);

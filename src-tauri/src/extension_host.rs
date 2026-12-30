@@ -749,6 +749,12 @@ impl Host for AppHost {
         Ok(())
     }
 
+    fn forget_links(&self, extension: &str) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.links.forget_all_of(extension);
+        }
+    }
+
     fn torrent_manager(&self) -> Option<Arc<TorrentManager>> {
         Some(self.torrents.clone())
     }
