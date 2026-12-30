@@ -290,7 +290,15 @@ local function load_state()
   end
 end
 
+-- Says in the list of add-ons that signing in is still to be done.
+local function update_setup()
+  if revlc.setup then
+    revlc.setup(not is_signed_in() and "sign in to Trakt to start syncing" or nil)
+  end
+end
+
 function save_state()
+  update_setup()
   local ok, why = revlc.save({
     cfg = {
       client_id = state.cfg.client_id,
@@ -2580,6 +2588,7 @@ function activate()
 
   state.alive = true
   load_state()
+  update_setup()
 
   state.page = revlc.page({
     title = "Trakt",

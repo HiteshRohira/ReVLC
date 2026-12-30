@@ -1,110 +1,168 @@
 <script lang="ts">
-  import { Trash2, TriangleAlert } from "@lucide/svelte";
+  import { ShieldCheck, Trash2, TriangleAlert } from "@lucide/svelte";
   import type { AddonControls, Ask } from "./addonControls.svelte";
+  import ExtensionIcon from "./ExtensionIcon.svelte";
+  import { focusTrap } from "./focusTrap";
 
-  // What an add-on needs an answer to, in its own row or card: whether to
-  // trust it, or whether to delete it.
+  // What needs an answer first: whether to trust an add-on, and with what,
+  // or whether to delete it.
   let { ask, controls }: { ask: Ask; controls: AddonControls } = $props();
 
-  const removing = $derived(ask.kind === "uninstall");
-  const heading = $derived(removing ? `Uninstall ${ask.title}?` : `Allow ${ask.title}?`);
+  const verb = $derived(ask.kind === "get" ? "Get" : ask.kind === "update" ? "Update" : ask.kind === "uninstall" ? "Uninstall" : ask.trigger ? "Run" : "Turn on");
+  const heading = $derived(`${verb} ${ask.title}?`);
 
-  /** Takes the focus while it's open, and brings itself into view. */
-  function opened(panel: HTMLElement) {
+  /** Takes the focus while it's open. */
+  function opened(dialog: HTMLElement) {
     const before = document.activeElement as HTMLElement | null;
-    panel.focus({ preventScroll: true });
-    panel.scrollIntoView({ block: "nearest" });
+    dialog.focus();
     return () => {
-      if (before?.isConnected && before !== document.body) before.focus({ preventScroll: true });
+      if (before?.isConnected && before !== document.body) before.focus();
     };
   }
 
   function onKey(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
+    // Not Settings' too, if it's over that.
     e.preventDefault();
     e.stopPropagation();
     controls.cancel();
   }
 </script>
 
-<div class="ask" class:removing role="alertdialog" aria-label={heading} aria-describedby="addon-ask" tabindex="-1" onkeydown={onKey} {@attach opened}>
-  {#if removing}<Trash2 size={16} />{:else}<TriangleAlert size={16} />{/if}
-  <div class="body">
-    <strong>{heading}</strong>
-    <p id="addon-ask">
-      {#if removing}
-        This turns it off, deletes {ask.name} and forgets its permission.
+<div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && controls.cancel()}>
+  <div class="dialog" role="alertdialog" aria-modal="true" aria-label={heading} aria-describedby="addon-ask" tabindex="-1" onkeydown={onKey} {@attach opened} {@attach focusTrap}>
+    <div class="icon" class:removing={ask.kind === "uninstall"}>
+      {#if ask.kind === "uninstall"}<Trash2 size={24} strokeWidth={1.5} />{:else}<ExtensionIcon name={ask.icon} size={25} />{/if}
+    </div>
+    <h2>{heading}</h2>
+    <div id="addon-ask">
+      {#if ask.kind === "uninstall"}
+        <p>This turns it off, deletes {ask.name} and forgets its permission. What it saved stays, in case you get it back.</p>
       {:else}
-        {#if ask.changed}Its file has changed since you last allowed it.{/if}
-        An add-on runs with your permissions: it can read and change your files, start programs and use the network. Only allow add-ons from people
-        you trust. If the file changes, ReVLC asks again.
+        {#if ask.uses}
+          <div class="by"><ShieldCheck size={14} />Made by ReVLC, comes with the app</div>
+        {:else}
+          <div class="by"><TriangleAlert size={14} />Not from ReVLC · {ask.name}</div>
+        {/if}
+        {#if ask.changed}<p class="changed">Its file has changed since you last allowed it.</p>{/if}
+        {#if ask.uses}
+          <ul>
+            {#each ask.uses as use (use.text)}<li><ExtensionIcon name={use.icon} />{use.text}</li>{/each}
+          </ul>
+          <p>Like every add-on, it runs with your permissions and could do more than this. ReVLC asks again if its file changes.</p>
+        {:else}
+          <p>
+            An add-on runs with your permissions: it can read and change your files, start programs and use the network. Only turn on add-ons from
+            people you trust. ReVLC asks again if its file changes.
+          </p>
+        {/if}
       {/if}
-    </p>
+    </div>
     <div class="buttons">
       <button class="btn" onclick={controls.cancel}>Cancel</button>
-      {#if removing}
-        <button class="btn danger" onclick={controls.confirm}>Uninstall</button>
-      {:else}
-        <button class="btn pri" onclick={controls.confirm}>{ask.trigger ? "Allow & Run" : "Allow & Turn on"}</button>
-      {/if}
+      <button class="btn" class:pri={ask.kind !== "uninstall"} class:danger={ask.kind === "uninstall"} onclick={controls.confirm}>
+        {ask.kind === "get" ? "Get and turn on" : verb}
+      </button>
     </div>
   </div>
 </div>
 
 <style>
-  .ask {
-    box-sizing: border-box;
-    display: flex;
-    gap: 10px;
-    width: 100%;
-    padding: 11px 12px;
-    border-radius: 10px;
-    background: rgb(255 179 107 / 0.08);
-    border: 1px solid rgb(255 179 107 / 0.25);
-    outline: none;
-    scroll-margin: 16px;
-    color: #ffcf9e;
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: rgb(0 0 0 / 0.55);
+    z-index: 60;
   }
-  .ask.removing {
-    background: rgb(255 123 114 / 0.08);
-    border-color: rgb(255 123 114 / 0.25);
+  .dialog {
+    box-sizing: border-box;
+    width: min(400px, calc(100vw - 48px));
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    padding: 22px;
+    border-radius: 16px;
+    background: linear-gradient(var(--panel), var(--panel)) var(--bg);
+    border: 1px solid var(--border);
+    box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
+    outline: none;
+  }
+  .icon {
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: var(--acc-soft);
+    color: var(--acc);
+  }
+  .icon.removing {
+    background: rgb(255 123 114 / 0.12);
     color: #ff8f96;
   }
-  .ask > :global(svg) {
-    flex: none;
-    margin-top: 1px;
+  h2 {
+    margin: 12px 0 2px;
+    font-size: 17px;
+    overflow-wrap: anywhere;
   }
-  .body {
-    flex: 1;
-    min-width: 0;
-    color: var(--text);
-  }
-  strong {
-    font-size: 13px;
-  }
-  p {
-    margin: 3px 0 10px;
-    font-size: 12.5px;
-    line-height: 1.45;
+  .by {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
     color: var(--muted);
     overflow-wrap: anywhere;
+  }
+  .by :global(svg) {
+    flex: none;
+  }
+  ul {
+    margin: 16px 0 0;
+    padding: 0;
+    list-style: none;
+    border-radius: 11px;
+    background: rgb(255 255 255 / 0.04);
+  }
+  li {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 12px;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  li + li {
+    border-top: 1px solid var(--border);
+  }
+  li :global(svg) {
+    flex: none;
+    color: var(--muted);
+  }
+  p {
+    margin: 14px 0 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  h2 + div > p:first-child {
+    margin-top: 6px;
+  }
+  .changed {
+    color: #ffb36b;
   }
   .buttons {
     display: flex;
     justify-content: flex-end;
-    flex-wrap: wrap;
-    gap: 6px;
+    gap: 8px;
+    margin-top: 18px;
   }
-  .btn {
-    height: 28px;
-    padding: 0 11px;
-    font-size: 12px;
-  }
-  .btn.danger {
+  .danger {
     background: rgb(190 40 52);
     color: #fff;
   }
-  .btn.danger:hover {
+  .danger:hover:not(:disabled) {
     background: rgb(205 48 60);
   }
 </style>

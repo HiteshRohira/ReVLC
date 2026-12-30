@@ -13,6 +13,7 @@
     Film,
     Folder,
     Globe,
+    History,
     Info,
     Layers,
     Link,
@@ -32,6 +33,7 @@
     Trash2,
     TriangleAlert,
     Tv,
+    Users,
     type LucideIcon,
   } from "@lucide/svelte";
 
@@ -47,6 +49,7 @@
     film: Film,
     folder: Folder,
     globe: Globe,
+    history: History,
     info: Info,
     layers: Layers,
     link: Link,
@@ -68,6 +71,7 @@
     trash: Trash2,
     tv: Tv,
     up: ChevronUp,
+    users: Users,
     warning: TriangleAlert,
   };
 </script>

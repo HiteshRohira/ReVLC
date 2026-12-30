@@ -15,7 +15,8 @@ const STOPS = ["a[href]", "button", "input", "select", "textarea", "summary", "a
  */
 export function focusTrap(dialog: HTMLElement) {
   function onKey(e: KeyboardEvent) {
-    if (e.key !== "Tab" || e.defaultPrevented || dialog.closest("[inert]")) return;
+    // One inside this one has it for itself.
+    if (e.key !== "Tab" || e.defaultPrevented || dialog.closest("[inert]") || dialog.querySelector("[aria-modal]")) return;
     e.preventDefault();
     const stops = [...dialog.querySelectorAll<HTMLElement>(STOPS)].filter((el) => !el.matches(":disabled") && el.getClientRects().length > 0);
     const at = stops.indexOf(document.activeElement as HTMLElement);

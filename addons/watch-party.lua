@@ -427,6 +427,10 @@ local function load_config()
 end
 
 local function save_config()
+  -- Says in the list of add-ons that the server is still missing.
+  if revlc and revlc.setup and S.cfg then
+    revlc.setup(S.cfg.server_url == "" and "add the address of your Watch Party server" or nil)
+  end
   if not (revlc and revlc.save and S.cfg) then return end
   local ok, err = revlc.save(S.cfg)
   if not ok and err then

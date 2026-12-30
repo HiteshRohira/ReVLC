@@ -66,6 +66,8 @@ pub struct Info {
     pub active: bool,
     /// Why it last failed or was stopped.
     pub error: Option<String>,
+    /// What the user still has to do before it works, while it is on.
+    pub setup: Option<String>,
     /// The SHA-256 of the file as listed, which allowing it must name, so
     /// the user allows the version they were shown.
     pub hash: String,
@@ -118,6 +120,8 @@ struct Inner {
     /// into C, such as a web request): not started again until it has.
     stopping: HashMap<String, Arc<Extension>>,
     errors: HashMap<String, String>,
+    /// What each running extension says is left to set up.
+    setups: HashMap<String, String>,
     log: VecDeque<LogLine>,
     /// Set while quitting: extensions ending then stay on for next time.
     closing: bool,
@@ -248,6 +252,7 @@ impl Manager {
 
     fn info_for(inner: &Inner, d: &super::Descriptor) -> Info {
         let allowed = Self::is_allowed(inner, d);
+        let active = inner.running.get(&d.name).is_some_and(|e| e.is_alive());
         Info {
             name: d.name.clone(),
             title: d.title.clone(),
@@ -259,8 +264,9 @@ impl Manager {
             trigger: d.capabilities.trigger,
             allowed,
             changed: !allowed && inner.saved.allowed.contains_key(&d.name),
-            active: inner.running.get(&d.name).is_some_and(|e| e.is_alive()),
+            active,
             error: inner.errors.get(&d.name).cloned(),
+            setup: inner.setups.get(&d.name).filter(|_| active).cloned(),
             hash: d.hash.clone(),
         }
     }
@@ -700,6 +706,22 @@ impl Manager {
         }
     }
 
+    /// What's left to set up, as the extension says, or nothing.
+    fn set_up(&self, name: &str, step: Option<String>) {
+        {
+            let mut inner = self.inner();
+            let before = match &step {
+                Some(step) => inner.setups.insert(name.to_string(), step.clone()),
+                None => inner.setups.remove(name),
+            };
+            // Said while it starts: the list changes once it's on.
+            if before == step || !inner.running.contains_key(name) {
+                return;
+            }
+        }
+        (self.changed)();
+    }
+
     /// An extension's thread ended. If it ended by itself (`vlc.deactivate()`
     /// or a time limit) it is now off.
     fn stopped(&self, name: &str) {
@@ -708,6 +730,7 @@ impl Manager {
             if inner.closing {
                 return;
             }
+            inner.setups.remove(name);
             inner.stopping.retain(|_, e| e.is_alive());
             if inner.running.get(name).is_some_and(|e| !e.is_alive()) {
                 inner.running.remove(name);
@@ -812,6 +835,11 @@ impl Host for Relay {
     }
     fn notify(&self, text: &str, error: bool) {
         self.host.notify(text, error)
+    }
+    fn setup(&self, extension: &str, step: Option<String>) {
+        if let Some(manager) = self.manager.upgrade() {
+            manager.set_up(extension, step);
+        }
     }
     fn browse(&self, url: &str) {
         self.host.browse(url)

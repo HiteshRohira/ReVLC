@@ -12,6 +12,14 @@ include!(concat!(env!("OUT_DIR"), "/bundled_addons.rs"));
 
 const CATALOG_JSON: &str = include_str!("../../../addons/catalog.json");
 
+/// One thing a bundled add-on does with the user's things, for the question
+/// asked before it's installed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Use {
+    pub icon: String,
+    pub text: String,
+}
+
 /// Static metadata for one catalog add-on from `addons/catalog.json`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct CatalogSpec {
@@ -25,6 +33,8 @@ pub struct CatalogSpec {
     pub description: String,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub uses: Vec<Use>,
 }
 
 /// Live catalog entry sent to the UI, enriched with install/active state.
@@ -47,6 +57,10 @@ pub struct CatalogItem {
     pub update_available: bool,
     pub installed_version: Option<String>,
     pub hash: Option<String>,
+    pub uses: Vec<Use>,
+    /// The SHA-256 of the file that comes with ReVLC. Only a file with this
+    /// hash is what `author` and `uses` describe: anyone can name theirs the same.
+    pub bundled_hash: Option<String>,
 }
 
 pub fn specs() -> &'static [CatalogSpec] {
@@ -105,11 +119,12 @@ pub fn catalog_items(listing: &Listing) -> Vec<CatalogItem> {
         .map(|spec| {
             let installed_info = listing.extensions.iter().find(|e| e.name == spec.file);
             let bundled = bundled_source(&spec.file);
+            let bundled_hash = bundled.map(|src| sha256_hex(src.as_bytes()));
             let available = bundled.is_some() || spec.url.as_deref().is_some_and(crate::web::is_http);
             let update_available = match installed_info {
                 Some(info) => {
                     let newer_ver = version_is_newer(&spec.version, info.version.as_deref());
-                    let bundled_changed = bundled.is_some_and(|src| sha256_hex(src.as_bytes()) != info.hash);
+                    let bundled_changed = bundled_hash.as_ref().is_some_and(|hash| *hash != info.hash);
                     newer_ver || (bundled_changed && info.version.is_none())
                 }
                 None => false,
@@ -131,6 +146,8 @@ pub fn catalog_items(listing: &Listing) -> Vec<CatalogItem> {
                 update_available,
                 installed_version: installed_info.and_then(|i| i.version.clone()),
                 hash: installed_info.map(|i| i.hash.clone()),
+                uses: spec.uses.clone(),
+                bundled_hash,
             }
         })
         .collect()

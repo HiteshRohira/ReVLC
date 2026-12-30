@@ -667,6 +667,14 @@ local function next_nonce()
   return "revlc-" .. tostring(os.time()) .. "-" .. tostring(state.nonce_seq)
 end
 
+-- Says in the list of add-ons that the Application ID is still missing.
+local function update_setup()
+  if revlc and revlc.setup then
+    local missing = settings.enabled and has_ipc_api() and get_client_id() == ""
+    revlc.setup(missing and "add a Discord Application ID to show your status" or nil)
+  end
+end
+
 local function load_settings()
   if not revlc or type(revlc.load) ~= "function" then
     return
@@ -696,6 +704,7 @@ local function load_settings()
 end
 
 local function save_settings()
+  update_setup()
   if not revlc or type(revlc.save) ~= "function" then
     return
   end
@@ -2010,6 +2019,7 @@ function activate()
   state.form_error = nil
 
   load_settings()
+  update_setup()
 
   state.page = revlc.page{
     title = "Discord",

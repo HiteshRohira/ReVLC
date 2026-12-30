@@ -15,23 +15,27 @@ that adds them there are no such pages or buttons.
 The easiest way to discover, install and manage add-ons is **Add-ons** in the
 sidebar:
 
-- **Explore** lists the built-in add-on catalog (filterable by category and
-  search), and **Install…** lets you install a `.lua` file from a web address
-  or from disk.
-- **Installed** shows every `.lua` add-on in your extensions folder, with a
-  switch to turn it on or off (or a **Run** button) and a button to
-  uninstall it, and lists failed files and extension messages.
+- **Yours** shows every `.lua` add-on in your extensions folder, with a
+  switch to turn it on or off (or a **Run** button). One that still needs
+  something, such as signing in, says so under it. The **…** menu has its
+  version and file, takes back its permission, and uninstalls it.
+- **More add-ons** lists those that come with ReVLC. **Get** says what one
+  does with your things first, then installs it and turns it on.
+- **Install it…** installs any other `.lua` file, from a web address or from
+  disk.
+
+Files that couldn't be read and extension messages are listed below those.
 
 You can also manage installed extensions from **Settings → Extensions**:
 
 1. Open **Settings → Extensions** and click **Open extensions folder** (or
-   the folder button in **Add-ons**).
-2. Put the extension's `.lua` file in that folder, then click **Reload**.
-   Compiled `.luac` files can't be used: ask the author for the source.
+   **Install it…** → **Open add-ons folder** in **Add-ons**).
+2. Put the extension's `.lua` file in that folder. It's listed when you come
+   back to ReVLC. Compiled `.luac` files can't be used: ask the author for the source.
 3. Turn on its switch. The first time, ReVLC asks whether you trust it:
    it never runs an extension you haven't allowed, and if its file changes
    afterwards it asks again. Turning one off keeps your permission; **Remove
-   permission** in Settings → Extensions takes it back.
+   permission** in its **…** menu takes it back.
 4. Open **Extensions…** (in the player's ⚙ menu, Window → Extensions… on
    macOS, Tools → Extensions… on Windows) to pick its entries. Extensions
    that run each time you choose them have a **Run** button instead of a
@@ -81,7 +85,7 @@ or the window.
 ## ReVLC's own API
 
 The global table `revlc` has what VLC's API doesn't. VLC has no such table,
-so a script for both asks `if revlc then`. `revlc.version` is 2. This part is
+so a script for both asks `if revlc then`. `revlc.version` is 3. This part is
 **experimental**: it may change between releases.
 
 A script describes what it shows as tables, and ReVLC draws it. Text is
@@ -143,9 +147,9 @@ Each block has a `kind`, and an `id` to change it by:
 | `empty` | `icon`, `title`, `text`, `form`, `button` |
 
 Icons: `activity`, `check`, `cloud`, `compass`, `down`, `download`, `external`,
-`film`, `folder`, `globe`, `info`, `layers`, `link`, `movie`, `music`, `pause`,
+`film`, `folder`, `globe`, `history`, `info`, `layers`, `link`, `movie`, `music`, `pause`,
 `play`, `plus`, `puzzle`, `queue`, `radio`, `refresh`, `search`, `server`,
-`settings`, `shield`, `star`, `sync`, `trash`, `tv`, `up`, `warning`. Pictures
+`settings`, `shield`, `star`, `sync`, `trash`, `tv`, `up`, `users`, `warning`. Pictures
 are web addresses; ReVLC fetches and keeps small copies of them.
 
 ### Links
@@ -178,6 +182,7 @@ known. The player stays open and says so meanwhile.
 | `revlc.later(seconds, done)` | Calls `done()` then |
 | `revlc.save(table)`, `revlc.load()` | One table kept for the extension, in a file only you can read |
 | `revlc.notify(text)`, `revlc.notify(text, "error")` | A short message in the window |
+| `revlc.setup(text)` | What the user still has to do before the extension works, shown under it in the list of add-ons with a button that opens its page: `"sign in to Trakt to start syncing"` shows as “One more step: sign in to Trakt to start syncing.” 120 characters at most. `revlc.setup(nil)` once it's done. Added in version 3 |
 | `revlc.browse(url)` | Opens a web page in the browser |
 | `revlc.platform` | Operating system string: `"macos"`, `"windows"`, or `"linux"` |
 | `revlc.pid()` | Current ReVLC process ID |

@@ -23,9 +23,11 @@ use crate::history::Place;
 use crate::{store, web};
 
 /// Goes up when something is added a script may want to ask for.
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 /// The most a web request brings in.
 const MAX_ANSWER: usize = 32 << 20;
+/// The longest line about what is left to set up.
+const MAX_SETUP: usize = 120;
 /// The keys in page, view and panel tables that hold their ids.
 const ID: &str = "__revlc_id";
 
@@ -100,6 +102,19 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
     revlc.set("notify", lua.create_function(move |lua, (text, kind): (Value, Option<String>)| {
         let text = lua.coerce_string(text)?.map(|s| s.to_string_lossy()).unwrap_or_default();
         h.notify(&text, kind.as_deref() == Some("error"));
+        Ok(())
+    })?)?;
+    let (h, name) = (cx.host.clone(), cx.name.clone());
+    revlc.set("setup", lua.create_function(move |lua, step: Value| {
+        let step = match step {
+            Value::Nil => None,
+            other => lua.coerce_string(other)?.map(|s| s.to_string_lossy()),
+        };
+        // One short line in the list of extensions.
+        let step = step
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_SETUP).collect::<String>())
+            .filter(|s| !s.is_empty());
+        h.setup(&name, step);
         Ok(())
     })?)?;
     let h = cx.host.clone();

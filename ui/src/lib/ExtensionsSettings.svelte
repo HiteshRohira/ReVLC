@@ -1,30 +1,12 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { FolderOpen, Puzzle, RotateCw } from "@lucide/svelte";
-  import AddonRow from "./AddonRow.svelte";
+  import { FolderOpen, Puzzle } from "@lucide/svelte";
+  import AddonAsk from "./AddonAsk.svelte";
   import { AddonControls } from "./addonControls.svelte";
-  import { extensions, type Listing, type LogLine } from "./extensions.svelte";
+  import AddonRow from "./AddonRow.svelte";
+  import { extensions } from "./extensions.svelte";
   import { player } from "./player.svelte";
 
-  let listing = $state<Listing | null>(null);
-  let log = $state<LogLine[]>([]);
-  const controls = new AddonControls(load);
-  // An extension's own error shows with it, so isn't repeated above the list.
-  const error = $derived(listing?.extensions.some((x) => x.error === controls.error) ? null : controls.error);
-
-  async function load() {
-    try {
-      [listing, log] = await Promise.all([extensions.list(), extensions.log()]);
-    } catch (e) {
-      controls.error = String(e);
-    }
-  }
-
-  onMount(() => {
-    void load();
-    const off = extensions.onChanged(load);
-    return () => off.then((f) => f());
-  });
+  const controls = new AddonControls();
 </script>
 
 <h3>Extensions</h3>
@@ -36,41 +18,42 @@
   {#if !player.active}
     <button class="btn" onclick={() => extensions.openAddons()}><Puzzle size={14} /> Open Add-ons</button>
   {/if}
-  <button class="btn" onclick={() => extensions.openFolder().catch((e) => (controls.error = String(e)))}><FolderOpen size={14} /> Open extensions folder</button>
-  <button class="btn" onclick={load}><RotateCw size={14} /> Reload</button>
+  <button class="btn" onclick={() => extensions.openFolder().catch(controls.fail)}><FolderOpen size={14} /> Open extensions folder</button>
 </div>
-{#if error}<p class="error" role="alert">{error}</p>{/if}
+{#if controls.error}<p class="error" role="alert">{controls.error}</p>{/if}
 
-{#if !listing}
+{#if !controls.listing}
   <p class="empty">Loading…</p>
 {:else}
   <h3>Installed</h3>
-  {#if !listing.extensions.length}
-    <div class="group"><p class="empty">No extensions yet. The folder is <span class="path">{listing.folder}</span></p></div>
+  {#if !controls.listing.extensions.length}
+    <div class="group"><p class="empty">No extensions yet. The folder is <span class="path">{controls.listing.folder}</span></p></div>
   {:else}
     <div class="group">
-      {#each listing.extensions as x (x.name)}<AddonRow {x} {controls} />{/each}
+      {#each controls.listing.extensions as x (x.name)}<AddonRow {x} {controls} />{/each}
     </div>
   {/if}
 
-  {#if listing.failed.length}
+  {#if controls.listing.failed.length}
     <h3>Couldn't be read</h3>
     <div class="group">
-      {#each listing.failed as f (f.file)}
+      {#each controls.listing.failed as f (f.file)}
         <div class="failed"><strong>{f.file}</strong><p>{f.error}</p></div>
       {/each}
     </div>
   {/if}
 
-  {#if log.length}
+  {#if controls.log.length}
     <h3>Messages</h3>
     <div class="group log">
-      {#each log.slice(-100) as line, i (i)}
+      {#each controls.log.slice(-100) as line, i (i)}
         <div class="line {line.level}"><span class="who">{line.extension}</span>{line.text}</div>
       {/each}
     </div>
   {/if}
 {/if}
+
+{#if controls.ask}{#key controls.ask}<AddonAsk ask={controls.ask} {controls} />{/key}{/if}
 
 <style>
   .intro {

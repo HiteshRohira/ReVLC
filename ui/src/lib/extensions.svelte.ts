@@ -19,6 +19,8 @@ export interface ExtensionInfo {
   changed: boolean;
   active: boolean;
   error: string | null;
+  /** What's left to do before it works, as it says itself, while it's on. */
+  setup: string | null;
   /** The SHA-256 of the file as listed: allowing it names this. */
   hash: string;
 }
@@ -27,6 +29,12 @@ export interface Listing {
   folder: string;
   extensions: ExtensionInfo[];
   failed: { file: string; error: string }[];
+}
+
+/** One thing an add-on that comes with ReVLC does with the user's things. */
+export interface AddonUse {
+  icon: string;
+  text: string;
 }
 
 /** Mirrors `CatalogItem` in src-tauri/src/extensions/catalog.rs. */
@@ -47,6 +55,9 @@ export interface CatalogItem {
   updateAvailable: boolean;
   installedVersion: string | null;
   hash: string | null;
+  uses: AddonUse[];
+  /** The hash of the file that comes with ReVLC, which `author` and `uses` are about. */
+  bundledHash: string | null;
 }
 
 /** One allowed extension in the Extensions panel. */

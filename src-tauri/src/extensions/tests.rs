@@ -1428,7 +1428,7 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
         r#"
         function descriptor() return {{ title = "V2 Test" }} end
         function activate()
-          assert(revlc.version == 2, "expected version 2")
+          assert(revlc.version == 3, "expected version 3")
           assert(revlc.platform == "macos" or revlc.platform == "windows" or revlc.platform == "linux")
           assert(type(revlc.pid()) == "number" and revlc.pid() > 0)
 
@@ -1597,6 +1597,9 @@ fn manager_catalog_install_and_uninstall_lifecycle() {
     let trakt = catalog_after.iter().find(|c| c.id == "trakt-sync").unwrap();
     assert!(trakt.installed);
     assert!(!trakt.allowed);
+    // Another file under its name is told apart from the one that comes with ReVLC.
+    assert!(trakt.bundled_hash.is_some() && trakt.bundled_hash != trakt.hash);
+    assert!(catalog_after.iter().all(|c| !c.uses.is_empty()));
 
     // Allow, activate, then uninstall cleanly removes permissions and file.
     manager.allow("custom_addon.lua", true, Some(&info.hash)).unwrap();
@@ -1662,7 +1665,11 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
         }
         assert!(pushed, "{id} did not push a view when its sidebar page opened");
 
+        // Nothing is signed in or filled in yet, and each says so while it's on.
+        let setup = || manager.list().extensions.into_iter().find(|e| e.name == info.name).unwrap().setup;
+        assert!(setup().is_some(), "{id} doesn't say what's left to set up");
         manager.set_active(&info.name, false).unwrap();
+        assert_eq!(setup(), None);
 
         let errors: Vec<_> = manager
             .log()
@@ -1671,6 +1678,36 @@ fn bundled_addons_install_activate_open_page_and_deactivate_cleanly() {
             .collect();
         assert!(errors.is_empty(), "{id} logged runtime errors: {errors:?}");
     }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_says_what_is_left_to_set_up_until_it_is_done() {
+    let dir = folder("setup-step");
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = changes.clone();
+    let manager = Manager::new(dir.join("extensions"), dir.join("extensions.json"), Arc::new(Recorder::default()), move || {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let script = r#"
+      function descriptor() return { title = "Needs a key", capabilities = { "menu" } } end
+      function activate() revlc.setup("  add\n your key ") end
+      function menu() return { "Done", "Long" } end
+      function trigger_menu(id) if id == 1 then revlc.setup(nil) else revlc.setup(string.rep("x", 500)) end end
+    "#;
+    let info = manager.install_bytes("key.lua", script.as_bytes()).unwrap();
+    manager.allow("key.lua", true, Some(&info.hash)).unwrap();
+    manager.set_active("key.lua", true).unwrap();
+    let setup = || manager.list().extensions[0].setup.clone();
+    assert_eq!(setup().as_deref(), Some("add your key"));
+
+    manager.trigger_menu("key.lua", 2).unwrap();
+    wait_for(|| setup().is_some_and(|s| s.len() == 120));
+    let before = changes.load(std::sync::atomic::Ordering::SeqCst);
+    manager.trigger_menu("key.lua", 1).unwrap();
+    wait_for(|| setup().is_none());
+    wait_for(|| changes.load(std::sync::atomic::Ordering::SeqCst) > before);
 
     let _ = std::fs::remove_dir_all(dir);
 }

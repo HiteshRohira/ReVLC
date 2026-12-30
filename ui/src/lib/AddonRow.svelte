@@ -1,50 +1,61 @@
 <script lang="ts">
-  import { Trash2 } from "@lucide/svelte";
-  import AddonAsk from "./AddonAsk.svelte";
+  import { ChevronRight } from "@lucide/svelte";
+  import AddonMenu from "./AddonMenu.svelte";
   import AddonPower from "./AddonPower.svelte";
-  import ExtensionIcon from "./ExtensionIcon.svelte";
   import type { AddonControls } from "./addonControls.svelte";
+  import ExtensionIcon from "./ExtensionIcon.svelte";
   import type { ExtensionInfo } from "./extensions.svelte";
+  import { player } from "./player.svelte";
+  import { pageKey, shown } from "./shown.svelte";
+  import { ui } from "./ui.svelte";
 
-  // An installed add-on in a list: the Add-ons page's has an icon and can be
-  // uninstalled, the one in Settings can have its permission taken back.
-  let { x, controls, icon }: { x: ExtensionInfo; controls: AddonControls; icon?: string } = $props();
-  const about = $derived(x.description || x.shortdesc);
+  // An installed add-on: what it is, its switch, and what's left to set up.
+  let { x, controls }: { x: ExtensionInfo; controls: AddonControls } = $props();
+
+  const item = $derived(controls.itemOf(x.name));
+  const about = $derived((controls.isOurs(x) && item?.description) || x.shortdesc || x.description);
+  // Its page, which the player covers while something plays.
+  const page = $derived(player.active ? undefined : shown.pages.find((p) => p.extension === x.name));
+
+  function openPage() {
+    if (!page) return;
+    ui.settingsOpen = false;
+    ui.homeView = pageKey(page);
+  }
 </script>
 
 <div class="ext">
-  {#if icon}<div class="icon"><ExtensionIcon name={icon} size={18} /></div>{/if}
+  <div class="icon"><ExtensionIcon name={controls.iconOf(x.name)} size={20} /></div>
   <div class="info">
     <div class="name">
       {x.title}
       {#if x.changed}<span class="changed">Changed since you allowed it</span>{/if}
     </div>
     {#if about}<p>{about}</p>{/if}
-    <div class="meta">
-      {#if x.version}<span>Version {x.version}</span>{/if}
-      {#if x.author}<span>{x.author}</span>{/if}
-      <span class="file">{x.name}</span>
-      {#if !icon && x.allowed}
-        <button aria-label="Remove permission from {x.title}" data-tip="ReVLC asks again before it runs" onclick={() => controls.forget(x)}>Remove permission</button>
-      {/if}
-    </div>
     {#if x.error}<p class="error">{x.error}</p>{/if}
   </div>
   <div class="ctl">
-    <AddonPower {x} {controls} />
-    {#if icon}
-      <button class="trash" aria-label="Uninstall {x.title}" data-tip="Uninstall" onclick={() => controls.question(x, "uninstall")}><Trash2 size={15} /></button>
+    {#if item?.updateAvailable && item.available}
+      <button class="btn small pri" aria-label="Update {x.title}" disabled={controls.isBusy(x.name)} onclick={() => controls.askToGet(item)}>Update</button>
     {/if}
+    <AddonPower {x} {controls} />
+    <AddonMenu {x} {controls} />
   </div>
-  {#if controls.ask?.name === x.name}{#key controls.ask}<AddonAsk ask={controls.ask} {controls} />{/key}{/if}
+  {#if x.setup && x.active}
+    <div class="next">
+      <ChevronRight size={15} />
+      <span>One more step: {x.setup.replace(/\.$/, "")}.</span>
+      {#if page}<button class="btn small" aria-label="Set up {x.title}" onclick={openPage}>Set up</button>{/if}
+    </div>
+  {/if}
 </div>
 
 <style>
   .ext {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-start;
-    gap: 12px 14px;
+    align-items: center;
+    gap: 10px 14px;
     padding: 12px 14px;
   }
   :global(.ext) + .ext {
@@ -54,11 +65,11 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
-    background: rgb(255 255 255 / 0.06);
-    color: var(--muted);
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: var(--acc-soft);
+    color: var(--acc);
   }
   .info {
     flex: 1;
@@ -86,28 +97,6 @@
     line-height: 1.45;
     color: var(--muted);
   }
-  .meta {
-    display: flex;
-    flex-wrap: wrap;
-    margin-top: 4px;
-    font-size: 11.5px;
-    color: var(--faint);
-  }
-  .meta > * + *::before {
-    content: "·";
-    display: inline-block;
-    padding: 0 5px;
-  }
-  .file {
-    overflow-wrap: anywhere;
-  }
-  .meta button {
-    display: inline;
-    text-align: left;
-  }
-  .meta button:hover {
-    color: var(--text);
-  }
   .error {
     color: #ff7b72;
     overflow-wrap: anywhere;
@@ -118,17 +107,31 @@
     flex: none;
     display: flex;
     align-items: center;
-    gap: 8px;
-    min-height: 34px;
+    gap: 10px;
   }
-  .trash {
-    width: 30px;
-    height: 30px;
-    border-radius: 7px;
+  .btn.small {
+    height: 28px;
+    padding: 0 13px;
+    font-size: 12px;
+  }
+  .next {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    margin: 2px -14px -12px;
+    padding: 9px 14px;
+    border-top: 1px solid var(--border);
+    font-size: 12.5px;
+    line-height: 1.4;
     color: var(--muted);
   }
-  .trash:hover {
-    background: var(--hover-strong);
-    color: #ff8f96;
+  .next :global(svg) {
+    flex: none;
+  }
+  .next span {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 </style>

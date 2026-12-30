@@ -75,19 +75,21 @@ test.describe("Settings, Extensions tab", () => {
     await expect(page.getByText("Now Playing is on")).toBeVisible();
   });
 
-  test("turning on one that isn't allowed asks first, and Cancel allows nothing", async ({ page }) => {
+  test("turning on one that isn't allowed asks first, and Escape allows nothing", async ({ page }) => {
     await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
-    const ask = page.getByRole("alertdialog", { name: "Allow Wikipedia Lookup?" });
+    const ask = page.getByRole("alertdialog", { name: "Turn on Wikipedia Lookup?" });
     await expect(ask).toContainText("runs with your permissions");
-    await ask.getByRole("button", { name: "Cancel" }).click();
+    // Escape closes the question, not Settings under it.
+    await page.keyboard.press("Escape");
     await expect(ask).toHaveCount(0);
+    await expect(page.getByRole("switch", { name: "Wikipedia Lookup" })).toBeVisible();
     expect(await calls(page, "extension_allow")).toEqual([]);
   });
 
   test("confirming allows it and turns it on", async ({ page }) => {
     const power = page.getByRole("switch", { name: "Wikipedia Lookup" });
     await power.click();
-    await page.getByRole("button", { name: "Allow & Turn on" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn on" }).click();
     await expect(power).toHaveAttribute("aria-checked", "true");
     expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
     expect(await calls(page, "extension_set_active")).toEqual([{ name: "wikipedia_lookup.lua", active: true }]);
@@ -96,7 +98,7 @@ test.describe("Settings, Extensions tab", () => {
   test("a version that can't be allowed isn't turned on", async ({ page }) => {
     await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
     await page.evaluate(() => (window.__mock.failing.extension_allow = "Wikipedia Lookup has changed since it was listed."));
-    await page.getByRole("button", { name: "Allow & Turn on" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn on" }).click();
     await expect(page.getByRole("alert")).toContainText("has changed since it was listed");
     await expect(page.getByRole("switch", { name: "Wikipedia Lookup" })).toHaveAttribute("aria-checked", "false");
     expect(await calls(page, "extension_set_active")).toEqual([]);
@@ -106,7 +108,7 @@ test.describe("Settings, Extensions tab", () => {
     await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
     await page.evaluate(() => window.__mock.setExtension("wikipedia_lookup.lua", { hash: "hash-changed" }));
     await expect.poll(() => calls(page, "extensions_list").then((c) => c.length)).toBeGreaterThan(1);
-    await page.getByRole("button", { name: "Allow & Turn on" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn on" }).click();
     expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
   });
 
@@ -118,12 +120,13 @@ test.describe("Settings, Extensions tab", () => {
     await expect(row.getByRole("switch")).toHaveAttribute("aria-checked", "false");
     expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
     await row.getByRole("switch").click();
-    await expect(row.getByRole("alertdialog", { name: "Allow Now Playing?" })).toBeVisible();
+    await expect(page.getByRole("alertdialog", { name: "Turn on Now Playing?" })).toBeVisible();
     expect(await calls(page, "extension_set_active")).toHaveLength(1);
   });
 
   test("taking the permission back needs no confirmation", async ({ page }) => {
-    await page.getByRole("button", { name: "Remove permission from Now Playing" }).click();
+    await page.getByRole("button", { name: "More for Now Playing" }).click();
+    await page.getByRole("menuitem", { name: "Remove permission" }).click();
     expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false, hash: null }]);
   });
 });

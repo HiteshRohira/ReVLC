@@ -46,10 +46,25 @@ test("Heard-first then Saw-second shifts subtitle delay earlier", async ({ page 
   await syncBar.getByRole("button", { name: /Saw subtitle/ }).click();
 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: -1500 });
-  await expect(syncBar.getByRole("status")).toHaveText("Shifted 1.50 s earlier");
+  await expect(syncBar.getByRole("status")).toHaveText("Subtitles moved 1.50 s earlier");
   await expect(syncBar).toContainText("-1.50 s");
-  await expect(syncBar.getByRole("button", { name: "Undo" })).toBeVisible();
-  await expect(syncBar.getByRole("button", { name: "Reset" })).toBeVisible();
+
+  // Then a last adjustment by ear.
+  await syncBar.getByRole("button", { name: "0.1 s earlier" }).click();
+  await syncBar.getByRole("button", { name: "0.1 s earlier" }).click();
+  await syncBar.getByRole("button", { name: "0.1 s later" }).click();
+  await expect.poll(async () => (await calls(page, "set_subtitle_delay")).map((c) => (c as { ms: number }).ms)).toEqual([-1500, -1600, -1700, -1600]);
+  await expect(syncBar.getByRole("status")).toHaveText("Subtitles moved 1.60 s earlier");
+  await syncBar.getByRole("button", { name: "Tap again" }).click();
+  await expect(syncBar.getByRole("button", { name: /Heard speech/ })).toHaveAttribute("aria-pressed", "false");
+  // A key marks the next line without that.
+  await page.keyboard.press("1");
+  await page.evaluate(() => window.__mock.setState({ time: 14_500 }));
+  await page.keyboard.press("2");
+  await expect(syncBar.getByRole("status")).toHaveText("Subtitles moved 1.00 s earlier");
+  await page.keyboard.press("1");
+  await expect(syncBar.getByRole("button", { name: /Heard speech/ })).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("Escape");
 });
 
 test("Saw-first then Heard-second shifts subtitle delay later via 1 and 2 keys without seeking", async ({ page }) => {
@@ -66,8 +81,10 @@ test("Saw-first then Heard-second shifts subtitle delay later via 1 and 2 keys w
   await page.keyboard.press("1");
 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 2250 });
-  await expect(syncBar.getByRole("status")).toHaveText("Shifted 2.25 s later");
+  await expect(syncBar.getByRole("status")).toHaveText("Subtitles moved 2.25 s later");
   await expect(syncBar).toContainText("+2.25 s");
+  await syncBar.getByRole("button", { name: "Done" }).click();
+  await expect(syncBar).toHaveCount(0);
   // Number keys 1 and 2 were consumed by SubSync, not percentage seek.
   expect(await calls(page, "seek")).toEqual([]);
 });
@@ -206,7 +223,7 @@ for (const accent of ["white", "orange"]) {
     // Pending state (marked + next-tap pulse button)
     await syncBar.getByRole("button", { name: /Heard speech/ }).click();
     await checkAxe("pending");
-    // Synced state (Undo + Reset visible)
+    // Synced state (the last adjustment)
     await page.evaluate(() => window.__mock.setState({ time: 13_200 }));
     await syncBar.getByRole("button", { name: /Saw subtitle/ }).click();
     await expect(syncBar.getByRole("button", { name: "Undo" })).toBeVisible();

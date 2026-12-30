@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { AudioLines, Captions, RotateCcw, Undo2, X } from "@lucide/svelte";
+  import { AudioLines, Captions, Minus, Plus, RotateCcw, Undo2, X } from "@lucide/svelte";
   import { player } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
@@ -22,6 +22,9 @@
   let liveElapsedMs = $state(0);
   let undoDelay = $state<number | null>(null);
   let feedback = $state<string | null>(null);
+  // Just synced: a last adjustment by ear, until it's right.
+  let tuning = $state(false);
+  const NUDGE_MS = 100;
 
   // Optimistic delay mirrors our last setSubtitleDelay call until the backend
   // emits an updated player://state.
@@ -50,6 +53,7 @@
       pending = null;
       undoDelay = null;
       feedback = null;
+      tuning = false;
       optimisticDelay = null;
     }
   });
@@ -110,6 +114,7 @@
     const nowMedia = player.state.time;
     const playingNow = player.state.state === "playing";
 
+    tuning = false;
     if (!pending || pending.kind === kind) {
       pending = {
         kind,
@@ -144,7 +149,8 @@
     const applied = next - prev;
     if (applied !== 0) {
       undoDelay = prev;
-      feedback = `Shifted ${fmtOffset(applied)} ${applied < 0 ? "earlier" : "later"}`;
+      feedback = null;
+      tuning = true;
     } else {
       feedback = "No change";
     }
@@ -154,7 +160,14 @@
     pending = null;
   }
 
+  /** What the sync and the adjustments since come to. */
+  const moved = $derived.by(() => {
+    const by = currentDelay - (undoDelay ?? 0);
+    return by === 0 ? "Subtitles are back where they were" : `Subtitles moved ${fmtOffset(by)} ${by < 0 ? "earlier" : "later"}`;
+  });
+
   function undo() {
+    tuning = false;
     if (undoDelay === null) return;
     const restored = applyDelay(undoDelay);
     undoDelay = null;
@@ -208,56 +221,74 @@
 
 <svelte:window onkeydowncapture={onKeyDown} />
 
-<div class="subsync" role="region" aria-label="Tap to sync subtitles">
-  <div class="controls">
-    <button
-      class="tap"
-      class:marked={pending?.kind === "heard"}
-      class:next={pending?.kind === "saw"}
-      aria-pressed={pending?.kind === "heard"}
-      data-tip="Tap when you hear the line (1 or H)"
-      onclick={() => tap("heard")}
-    >
-      <AudioLines size={16} />
-      <span>Heard speech</span>
-      <kbd>1</kbd>
-    </button>
+<div class="subsync" class:tuning role="region" aria-label="Tap to sync subtitles">
+  {#if tuning}
+    <div class="head">
+      <span class="tnum" role="status">{moved}</span>
+      <button class="close" data-tip="Close (Esc)" aria-label="Close subtitle sync" onclick={close}><X size={16} /></button>
+    </div>
+    <div class="tune">
+      <button class="act big" onclick={() => applyDelay(currentDelay - NUDGE_MS)}><Minus size={13} />0.1 s earlier</button>
+      <span class="now tnum">{fmtDelay(currentDelay)}<small>delay</small></span>
+      <button class="act big" onclick={() => applyDelay(currentDelay + NUDGE_MS)}>0.1 s later<Plus size={13} /></button>
+    </div>
+    <div class="check">
+      <span>Does the next line match?</span>
+      <button class="act big" onclick={() => (tuning = false)}>Tap again</button>
+      <button class="act big" data-tip="Restore previous delay" onclick={undo}><Undo2 size={13} />Undo</button>
+      <button class="act big done" onclick={close}>Done</button>
+    </div>
+  {:else}
+    <div class="controls">
+      <button
+        class="tap"
+        class:marked={pending?.kind === "heard"}
+        class:next={pending?.kind === "saw"}
+        aria-pressed={pending?.kind === "heard"}
+        data-tip="Tap when you hear the line (1 or H)"
+        onclick={() => tap("heard")}
+      >
+        <AudioLines size={16} />
+        <span>Heard speech</span>
+        <kbd>1</kbd>
+      </button>
 
-    <button
-      class="tap"
-      class:marked={pending?.kind === "saw"}
-      class:next={pending?.kind === "heard"}
-      aria-pressed={pending?.kind === "saw"}
-      data-tip="Tap when you see the subtitle (2 or S)"
-      onclick={() => tap("saw")}
-    >
-      <Captions size={16} />
-      <span>Saw subtitle</span>
-      <kbd>2</kbd>
-    </button>
+      <button
+        class="tap"
+        class:marked={pending?.kind === "saw"}
+        class:next={pending?.kind === "heard"}
+        aria-pressed={pending?.kind === "saw"}
+        data-tip="Tap when you see the subtitle (2 or S)"
+        onclick={() => tap("saw")}
+      >
+        <Captions size={16} />
+        <span>Saw subtitle</span>
+        <kbd>2</kbd>
+      </button>
 
-    <span class="badge tnum" data-tip="Current subtitle delay">{fmtDelay(currentDelay)}</span>
+      <span class="badge tnum" data-tip="Current subtitle delay">{fmtDelay(currentDelay)}</span>
 
-    <button class="close" data-tip="Close (Esc)" aria-label="Close subtitle sync" onclick={close}>
-      <X size={16} />
-    </button>
-  </div>
+      <button class="close" data-tip="Close (Esc)" aria-label="Close subtitle sync" onclick={close}>
+        <X size={16} />
+      </button>
+    </div>
 
-  <!-- On a line of their own: the two buttons stay put under the pointer. -->
-  <div class="below">
-    <span class="hint tnum" role="status" aria-live="polite">{hintText}</span>
-    {#if pending}
-      <span class="tick tnum">{(liveElapsedMs / 1000).toFixed(1)} s</span>
-      <button class="act" data-tip="Cancel mark (Esc)" onclick={cancelPending}>Cancel</button>
-    {:else}
-      {#if undoDelay !== null}
-        <button class="act" data-tip="Restore previous delay" onclick={undo}><Undo2 size={13} />Undo</button>
+    <!-- On a line of their own: the two buttons stay put under the pointer. -->
+    <div class="below">
+      <span class="hint tnum" role="status" aria-live="polite">{hintText}</span>
+      {#if pending}
+        <span class="tick tnum">{(liveElapsedMs / 1000).toFixed(1)} s</span>
+        <button class="act" data-tip="Cancel mark (Esc)" onclick={cancelPending}>Cancel</button>
+      {:else}
+        {#if undoDelay !== null}
+          <button class="act" data-tip="Restore previous delay" onclick={undo}><Undo2 size={13} />Undo</button>
+        {/if}
+        {#if currentDelay !== 0}
+          <button class="act" data-tip="Reset delay to 0 s" onclick={reset}><RotateCcw size={13} />Reset</button>
+        {/if}
       {/if}
-      {#if currentDelay !== 0}
-        <button class="act" data-tip="Reset delay to 0 s" onclick={reset}><RotateCcw size={13} />Reset</button>
-      {/if}
-    {/if}
-  </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -278,6 +309,53 @@
     background: var(--panel);
     border: 1px solid var(--border);
     box-shadow: 0 12px 36px rgb(0 0 0 / 0.55);
+  }
+  .subsync.tuning {
+    width: 430px;
+    padding: 10px 14px 12px;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .head .close {
+    margin-right: -6px;
+  }
+  .tune {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .now {
+    flex: 1;
+    text-align: center;
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.25;
+    white-space: nowrap;
+  }
+  .now small {
+    display: block;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .check span {
+    flex: 1;
+    white-space: nowrap;
   }
   .controls {
     display: flex;
@@ -356,6 +434,18 @@
   }
   .act:hover {
     background: rgb(255 255 255 / 0.18);
+  }
+  .act.big {
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 8px;
+  }
+  .act.done {
+    background: var(--acc);
+    color: var(--on-acc);
+  }
+  .act.done:hover {
+    filter: brightness(0.92);
   }
   .close {
     width: 28px;

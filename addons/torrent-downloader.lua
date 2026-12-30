@@ -411,7 +411,15 @@ local function mark_folder_in_library(folder)
   end
 end
 
+-- Says in the list of add-ons that the download folder is still to be chosen.
+local function update_setup()
+  if revlc and revlc.setup then
+    revlc.setup(not rt.prefs.download_folder and "choose where your downloads go" or nil)
+  end
+end
+
 local function persist_prefs()
+  update_setup()
   if not revlc or type(revlc.save) ~= "function" then
     return
   end
@@ -2420,6 +2428,7 @@ function activate()
   end
 
   load_prefs()
+  update_setup()
 
   rt.page = revlc.page({
     title = "Downloads",

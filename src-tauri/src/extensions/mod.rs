@@ -275,6 +275,9 @@ pub trait Host: Send + Sync + 'static {
     fn shown_gone(&self, extension: &str);
     /// Says something in the window for a moment.
     fn notify(&self, text: &str, error: bool);
+    /// What the user still has to do before the extension works, such as
+    /// signing in, or `None` once that's done.
+    fn setup(&self, _extension: &str, _step: Option<String>) {}
     /// Opens a web address in the browser.
     fn browse(&self, url: &str);
     /// Plays a link now, or adds it to the queue.
