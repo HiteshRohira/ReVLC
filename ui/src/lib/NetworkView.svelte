@@ -24,7 +24,15 @@
 
   const AUDIO = /\.(mp3|m4a|m4b|aac|flac|wav|ogg|oga|opus|wma|aiff?|ape|mka|wv)$/i;
 
-  let places = $state<Places>({ mounted: [], servers: [], found: [] });
+  let places = $state<Places>({ mounted: [], servers: [], found: [], problem: null });
+  /** Servers answer within a few seconds, if they do. */
+  const SEARCH_MS = 12_000;
+  const ASKED = "revlc.networkSearched";
+  let searching = $state(true);
+  let problem = $state<string | null>(null);
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  // Windows' firewall asks the first time ReVLC looks around.
+  let firewallAsks = $state(isWindows && !localStorage.getItem(ASKED));
   let loading = $state(false);
   let error = $state<string | null>(null);
 
@@ -42,16 +50,30 @@
   const systemSignIn = $derived((isMac && (scheme === "smb" || scheme === "afp")) || (isWindows && scheme === "smb"));
   const signsIn = $derived(!systemSignIn && scheme !== "upnp" && scheme !== "nfs");
 
-  async function loadPlaces() {
+  async function loadPlaces(again = false) {
     try {
-      places = await invoke<Places>("network_places");
-    } catch {
-      // The engine isn't there; Home says so.
+      places = await invoke<Places>("network_places", { again });
+      problem = places.problem;
+    } catch (e) {
+      problem = `ReVLC couldn't search your network: ${e}`;
     }
   }
 
+  /** Looks for servers, from the start if `again`. Late ones still turn up after. */
+  function search(again = false) {
+    searching = true;
+    problem = null;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searching = false;
+      firewallAsks = false;
+      localStorage.setItem(ASKED, "1");
+    }, SEARCH_MS);
+    loadPlaces(again);
+  }
+
   onMount(() => {
-    loadPlaces();
+    search();
     // Left while a folder was opening or had failed: open it again, so the
     // page isn't blank with nothing to press.
     if (here && !at.listing) browse(at.trail);
@@ -59,6 +81,7 @@
     const timer = setInterval(() => !here && loadPlaces(), 3000);
     return () => {
       clearInterval(timer);
+      clearTimeout(searchTimer);
       invoke("network_leave").catch(() => {});
     };
   });
@@ -222,10 +245,16 @@
           </li>
         {/each}
       </ul>
-      <p class="note" role="status">
-        {places.found.length ? "Still looking for more…" : "Looking for servers and shared folders on your network…"}
-        A share that doesn't show up can be opened by its address with Connect to server.
-      </p>
+      {#if firewallAsks && !problem}<p class="note">Windows may ask whether ReVLC can use your network. Allow it, so ReVLC can find servers and shared folders.</p>{/if}
+      <div class="search">
+        <p class="note" class:error={problem} role="status">
+          {#if problem}{problem}
+          {:else if searching}<span class="spin"></span>{places.found.length ? "Looking for more…" : "Looking for servers and shared folders on your network…"}
+          {:else}{places.found.length ? "That's everything found so far." : "No servers or shared folders were found."}{/if}
+        </p>
+        {#if problem || !searching}<button class="btn small" onclick={() => search(true)}><RefreshCw size={13} />Search again</button>{/if}
+      </div>
+      <p class="note">A share that doesn't show up can be opened by its address with Connect to server.</p>
     </div>
   {/if}
 </Page>
@@ -250,6 +279,34 @@
     display: flex;
     gap: 8px;
     margin: 0 0 12px;
+  }
+  .search {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .search .btn {
+    margin-left: 10px;
+  }
+  .search .note {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .spin {
+    flex: none;
+    width: 13px;
+    height: 13px;
+    box-sizing: border-box;
+    border: 2px solid rgb(255 255 255 / 0.2);
+    border-top-color: var(--text);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .hint {
     margin: 12px 0 0;

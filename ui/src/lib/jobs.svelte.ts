@@ -64,7 +64,7 @@ export interface Job {
 
 export type StreamMethod = "http" | "rtsp" | "rtp" | "udp";
 
-/** A running stream; mirrors src-tauri/src/stream.rs. */
+/** A stream running, or one that failed; mirrors src-tauri/src/stream.rs. */
 export interface Stream {
   id: number;
   title: string;

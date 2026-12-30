@@ -651,7 +651,7 @@ pub fn link_failed(core: &Arc<Session>) {
         {
             let mut failed = core.failed_link();
             let Some(failed) = failed.as_mut().filter(|f| f.uri == item.uri) else { return };
-            failed.why.clone_from(&why);
+            failed.why = Some(why.clone());
         }
         core.emit_state();
         tell(&core, &extension, Some(why));

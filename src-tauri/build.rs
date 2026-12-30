@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 fn main() {
     generate_bundled_addons();
+    check_vlc();
 
     // The linker adds the manifest, not Tauri, which only gives it to the
     // app: without one the test program gets the old common controls, lacks
@@ -15,6 +16,43 @@ fn main() {
     }
     let attrs = tauri_build::Attributes::new().windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
     tauri_build::try_build(attrs).expect("failed to run build script");
+}
+
+/// Stops the build when src-tauri/vlc, which goes into the app, holds other
+/// files of VLC's than this version of ReVLC needs: with those of an older
+/// one, things like recording don't work, and nothing says why.
+fn check_vlc() {
+    // Linux uses the system's libVLC.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        return;
+    }
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let script_path = manifest_dir.join("../scripts/prepare-libvlc.sh");
+    let vlc = manifest_dir.join("vlc");
+    println!("cargo:rerun-if-changed={}", script_path.display());
+    println!("cargo:rerun-if-env-changed=VLC_VERSION");
+    // None, or an empty folder: this build uses a VLC installed elsewhere.
+    if fs::read_dir(&vlc).map_or(true, |mut files| files.next().is_none()) {
+        return;
+    }
+    let script = fs::read_to_string(&script_path).unwrap_or_else(|e| panic!("can't read {}: {e}", script_path.display()));
+    let wanted = |line_start: &str, end: char| {
+        let value = script.lines().find_map(|l| l.strip_prefix(line_start)).and_then(|l| l.split(end).next());
+        value.unwrap_or_else(|| panic!("no {line_start} in prepare-libvlc.sh")).to_string()
+    };
+    let version = std::env::var("VLC_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| wanted("VLC_VERSION=\"${VLC_VERSION:-", '}'));
+    let checks = [("VERSION", version), ("PRUNE_VERSION", wanted("PRUNE_VERSION=\"", '"'))];
+    for (file, wanted) in checks {
+        println!("cargo:rerun-if-changed={}", vlc.join(file).display());
+        let found = fs::read_to_string(vlc.join(file)).unwrap_or_default();
+        if found.trim() != wanted {
+            let found = if found.trim().is_empty() { "nothing" } else { found.trim() };
+            panic!(
+                "\n\nThe VLC files in src-tauri/vlc are out of date ({file} says {found}, this version of ReVLC needs {wanted}).\n\
+                 Run this to replace them, then build again:\n\n    bash scripts/prepare-libvlc.sh\n\n"
+            );
+        }
+    }
 }
 
 fn generate_bundled_addons() {

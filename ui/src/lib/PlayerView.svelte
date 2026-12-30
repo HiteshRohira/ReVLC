@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { Captions, ChevronLeft, ListVideo, Maximize, Minimize, PictureInPicture2, Settings, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "@lucide/svelte";
+  import PlaybackFailure from "./PlaybackFailure.svelte";
   import SeekBar from "./SeekBar.svelte";
   import Transport from "./Transport.svelte";
   import { player, formatTime, genericChapter, cleanTitle, thumbUrl } from "./player.svelte";
@@ -11,13 +12,13 @@
   import { toggleSide, ui } from "./ui.svelte";
   import { enterMini } from "./mini.svelte";
   import { withKey } from "./actions";
+  import { hasNoEnd, isRemote } from "./location";
   import { videoClick, videoDoubleClick } from "./videoClick";
 
   let { hidden, onfullscreen, onadd }: { hidden: boolean; onfullscreen: () => void; onadd: () => void } = $props();
 
   const s = $derived(player.state);
-  // An extension's link that didn't play stays open for another to be picked.
-  const failed = $derived(s.linkFailed !== null);
+  const failed = $derived(player.failed);
   const trying = $derived(failed && s.linkTrying);
   const panel = $derived(shown.panels.find((p) => panelKey(p) === ui.side));
   // Leaving the player with the pointer on the bar mustn't keep the next
@@ -50,6 +51,11 @@
     const timer = setTimeout(() => (stalled = true), 700);
     return () => clearTimeout(timer);
   });
+
+  // An address that hasn't sent anything yet, or never will.
+  const connecting = $derived(isRemote(player.current?.uri) && player.playing && s.time <= 0 && s.length <= 0 && !s.hasVideo);
+  // A camera or a stream goes on for ever. A file or disc has a length, just not known yet.
+  const total = $derived(s.length > 0 ? formatTime(s.length) : hasNoEnd(player.current?.uri) ? "Live" : null);
 
   // A video on the web: what's kept of it, and whether it waits for a download.
   const webUri = $derived(/^https?:/i.test(player.current?.uri ?? "") ? player.current!.uri : null);
@@ -103,7 +109,7 @@
 
 <!-- Text, not a label on the spinner: WebView2 leaves an empty element out
      of UI Automation. Always there, so screen readers hear it change. -->
-<div class="status" role="status">{#if trying}Trying another link{:else if spinner}Buffering{/if}</div>
+<div class="status" role="status">{#if trying}Trying another link{:else if spinner}{connecting ? "Connecting" : "Buffering"}{/if}</div>
 {#if spinner || trying}
   <div class="loading" aria-hidden="true"><div class="ring"></div></div>
 {/if}
@@ -130,16 +136,7 @@
   {/if}
 
   {#if failed && !trying}
-    <div class="failed" class:beside={panel} data-backdrop>
-      <div role="alert">
-        <h2>This link didn't play</h2>
-        <p>{s.linkFailed ? `${s.linkFailed}.` : "It may have expired, or its server may be down."}</p>
-      </div>
-      <div class="acts">
-        {#if !panel}{#each shown.panels as p (panelKey(p))}<button class="btn pri" onclick={() => shown.openPanel(panelKey(p))}>{p.tip || p.title}</button>{/each}{/if}
-        <button class="btn" onclick={player.togglePause}>Try again</button>
-      </div>
-    </div>
+    <PlaybackFailure beside={!!panel} />
   {/if}
 
   <div class="top" data-tauri-drag-region>
@@ -167,7 +164,7 @@
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
         <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
-          {formatTime(s.time)}{#if !failed}&nbsp;<span>/ {s.length > 0 ? formatTime(s.length) : "Live"}</span>{/if}
+          {#if connecting}Connecting…{:else}{formatTime(s.time)}{#if !failed && total}&nbsp;<span>/ {total}</span>{/if}{/if}
         </button>
       </div>
       <div class="grp">
@@ -393,37 +390,6 @@
     object-fit: contain;
     background: #000;
     pointer-events: none;
-  }
-  .failed {
-    position: absolute;
-    inset: 84px 24px 110px;
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 18px;
-    text-align: center;
-  }
-  /* In what the panel leaves of the window. */
-  .failed.beside {
-    right: calc(var(--side) + 36px);
-  }
-  .failed h2 {
-    margin: 0 0 8px;
-    font-size: 20px;
-  }
-  .failed p {
-    max-width: 440px;
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--muted);
-    overflow-wrap: anywhere;
-  }
-  .acts {
-    display: flex;
-    gap: 10px;
   }
   .status {
     position: absolute;

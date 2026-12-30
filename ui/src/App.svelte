@@ -45,7 +45,7 @@
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let idleDeadline = 0;
 
-  const showPlayer = $derived(theme.onboarded && (player.active || player.state.linkFailed !== null));
+  const showPlayer = $derived(theme.onboarded && (player.active || player.failed));
   // On direct file launches (CLI/Finder), avoid flashing Home for a frame before
   // `snapshot` confirms active playback, and start loading PlayerView immediately.
   const expectingPlayer = $derived(!player.initialized && Boolean(getBootData()?.hasLaunchFiles));
@@ -85,7 +85,7 @@
   // Media opened before onboarding finishes (e.g. a first launch from
   // Finder) should play straight away; the accent can be picked later.
   $effect(() => {
-    if (player.active && !theme.onboarded) theme.finishOnboarding();
+    if ((player.active || player.failed) && !theme.onboarded) theme.finishOnboarding();
   });
 
   // Back on the home screen: refresh "continue watching" and close player panels.
@@ -109,7 +109,7 @@
 
   // The mini player has no room for the panel an extension offers others in.
   $effect(() => {
-    if (player.state.linkFailed !== null && ui.mini) player.notify("error", "This link didn't play. See the full window for more");
+    if (player.failed && ui.mini) player.notify("error", untrack(() => `This ${player.state.failure?.kind ?? "link"} didn't play. See the full window for more`));
   });
 
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
@@ -433,6 +433,7 @@
   {/if}
 
   <div class="notices" aria-live="polite">
+    {#if player.skipped.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
     {#each player.notices as notice (notice.id)}
       <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}

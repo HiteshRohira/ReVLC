@@ -264,7 +264,7 @@
     </div>
 
     {#if player.engineError}
-      <div class="drop error"><h2>The playback engine couldn't start</h2><p>{player.engineError}</p></div>
+      {#await import("./EngineError.svelte") then { default: EngineError }}<EngineError />{/await}
     {:else if view === "home"}
       {#if isEmpty}
         {@render dropZone("Drop a video here", "or open a file, add a folder to your library, or play a network stream")}
@@ -853,8 +853,5 @@
     margin: 0;
     font-size: 12px;
     color: var(--faint);
-  }
-  .error p {
-    font-size: 13px;
   }
 </style>

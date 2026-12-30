@@ -109,6 +109,14 @@ impl Store {
         (f(map), damaged)
     }
 
+    /// The file of `from` is at `to` now.
+    pub fn moved(&self, from: &str, to: &str) -> Res {
+        match self.with(|map| map.get(from).cloned()).0 {
+            Some(kept) => self.set(to, Some(kept)).and_then(|()| self.set(from, None)),
+            None => Ok(()),
+        }
+    }
+
     /// Keeps `kept` for `uri`, or nothing. Leaves the file alone when that's
     /// what it says already.
     fn set(&self, uri: &str, kept: Option<Kept>) -> Res {

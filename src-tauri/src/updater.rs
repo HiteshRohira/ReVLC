@@ -241,7 +241,7 @@ fn answer(app: &AppHandle, error: bool, text: String) {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn notice(app: &AppHandle, kind: &'static str, text: String) {
-    crate::notify(app, crate::Notice { kind, text });
+    crate::notify(app, crate::Notice { kind, text, title: None });
 }
 
 #[tauri::command]
