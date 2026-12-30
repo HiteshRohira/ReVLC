@@ -392,6 +392,14 @@ test("a video's menu opens with the mouse or the keyboard", async ({ page }) => 
   await page.keyboard.press("Enter");
   expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Movies/Clip 1.mp4"], play: false });
   await expect(page.getByText("Added to the queue")).toBeVisible();
+
+  // Something opened from outside meanwhile: it isn't there on coming back.
+  await tile.click({ button: "right" });
+  await expect(menu).toBeVisible();
+  await page.evaluate(() => window.__mock.setState({ state: "playing" }));
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(tile).toBeVisible();
+  await expect(menu).toHaveCount(0);
 });
 
 test("something half watched can be added to the queue from its menu, and started from there", async ({ page }) => {

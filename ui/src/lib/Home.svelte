@@ -80,6 +80,8 @@
     const off = extensions.onChanged(() => extensions.refreshActiveCount());
     return () => {
       void off.then((f) => f());
+      // Or it would be open again on coming back.
+      contextMenu.close();
     };
   });
 
