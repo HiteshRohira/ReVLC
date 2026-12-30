@@ -264,6 +264,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
         &[
             &item("help", "Keyboard Shortcuts")?,
             &MenuItem::with_id(app, "github", "ReVLC on GitHub", true, None::<&str>)?,
+            &MenuItem::with_id(app, "licenses", "Third-Party Licences", true, None::<&str>)?,
         ],
     )?;
 
