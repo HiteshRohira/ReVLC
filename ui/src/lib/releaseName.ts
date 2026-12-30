@@ -59,6 +59,8 @@ export function releaseTitle(name: string): string | null {
   // " [GROUP]" after them; not "Mr. Robot" or "S.W.A.T.".
   const first = s.trim().split(/\s/)[0];
   if (!/\s/.test(s.trim()) || first.split(".").filter((p) => p.length > 1).length >= 2) s = s.replace(/\./g, " ");
+  // And in the rest of a name with spaces: "Show S01E02.Title.1080p.WEB".
+  s = s.replace(/\S*\.\S*/g, (word) => (word.split(".").some((p) => isTag(p) || EPISODE.test(p)) ? word.replace(/\./g, " ") : word));
   s = s.replace(/\s+/g, " ").trim();
   const tokens = s.split(" ");
   const tagAt = tokens.findIndex((t, i) => i > 0 && isTag(t));

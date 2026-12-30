@@ -540,6 +540,10 @@ class Player {
   scrubShown = $state<string | null>(null);
   /** Closes the seek bar's zoomed strip and plays from its chosen spot, while it's open. */
   closeStrip: (() => void) | null = null;
+  /** Moves the strip's chosen spot, while it's open: jumps go there, and the video stays where it is. */
+  moveStrip: ((deltaMs: number) => void) | null = null;
+  /** The spot being chosen on the seek bar or its strip, until the video goes there. */
+  chosenTime = $state<number | null>(null);
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
@@ -904,9 +908,10 @@ class Player {
   deletePlaylist = (id: string) => this.#playlists("playlists_delete", { id });
   addToPlaylist = (id: string, uris: string[]) => this.#playlists("playlists_add", { id, uris });
   removeFromPlaylist = (id: string, index: number, uri: string) => this.#playlists("playlists_remove_item", { id, index, uri });
-  /** Plays a saved playlist from one of its items; it takes the queue's place. */
   /** Plays a saved playlist from the item picked, or all of it: with shuffle on that starts anywhere. */
   playPlaylist = (id: string, index?: number) => this.#call("playlists_play", { id, index });
+  /** Adds one item of a saved playlist to the end of the queue, or all of them. */
+  queuePlaylist = (list: SavedPlaylist, index?: number) => this.#queue(list.items[index ?? 0].uri, this.#call("playlists_play", { id: list.id, index, queue: true }));
 
   async loadStations() {
     try {
@@ -927,6 +932,7 @@ class Player {
   /** ReVLC's own stream, by its id. */
   playStream = (id: number) => this.#call("stream_play", { id });
   playStation = (station: Station) => this.#call("radio_play", { station: $state.snapshot(station) });
+  queueStation = (station: Station) => this.#queue(station.url, this.#call("radio_play", { station: $state.snapshot(station), queue: true }));
 
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
   // Thumbnails arrive one by one; refresh the lists at most every couple of seconds.
@@ -1007,12 +1013,18 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
-  /** Adds files to the end of the queue. With nothing playing, offers to start it. */
-  async enqueue(uris: string[]) {
-    if (!(await this.open(uris, false))) return;
-    // The first of them, wherever the queue has it by then.
-    const start = { label: "Play", run: () => this.playIndex(Math.max(0, this.playlist.items.map((i) => i.uri).lastIndexOf(uris[0]))) };
-    this.notify("info", "Added to Up next", this.showing ? undefined : start);
+  /** Adds files to the end of the queue. */
+  enqueue = (uris: string[]) => this.#queue(uris[0], this.open(uris, false));
+  /** Says that `adding`, which starts with `first`, is in the queue. With nothing playing, offers to start it. */
+  async #queue(first: string, adding: Promise<boolean>) {
+    const end = this.playlist.items.length;
+    if (!(await adding)) return;
+    const run = () => {
+      // Where it was added, or wherever the queue has it by then.
+      const uris = this.playlist.items.map((i) => i.uri);
+      return this.playIndex(uris[end] === first ? end : Math.max(0, uris.lastIndexOf(first)));
+    };
+    this.notify("info", "Added to the queue", this.showing ? undefined : { label: "Play", run });
   }
   /** Shows a file in Finder or Explorer. */
   showInFolder = (path: string) => this.#call("show_in_folder", { path });
@@ -1023,6 +1035,8 @@ class Player {
   /** Remembers this video's settings as they are and change, or forgets them. */
   keepSettings = (on: boolean, volume = false, options = "") => this.#call("keep_video_settings", { on, volume, options });
   playIndex = (index: number) => this.#call("play_index", { index });
+  /** The folder `uri` was in, or the closest one above it that's still there. */
+  closestFolder = (uri: string) => invoke<string | null>("closest_folder", { uri }).catch(() => null);
   /** Plays the file at `path` in place of `uri`, which isn't there any more. */
   locate = (uri: string, path: string) => this.#call("locate_file", { uri, path });
   togglePause = () => this.#call("toggle_pause");
@@ -1035,7 +1049,7 @@ class Player {
   nextFrame = () => this.#call("next_frame");
 
   seek = (ms: number) => this.#call("seek", { ms: Math.round(ms) });
-  seekBy = (deltaMs: number) => this.#call("seek_by", { deltaMs: Math.round(deltaMs) });
+  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip(deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
 
   setVolume(volume: number) {
     volume = Math.max(0, Math.min(200, Math.round(volume)));
@@ -1148,7 +1162,7 @@ class Player {
   async clear(byKeyboard = false) {
     try {
       const { id, removed } = await invoke<{ id: number; removed: number }>("playlist_clear");
-      if (removed) this.notify("info", `Removed ${removed} item${removed === 1 ? "" : "s"} from Up next`, { label: "Undo", run: () => this.#call("playlist_restore", { id }), focus: byKeyboard, own: true });
+      if (removed) this.notify("info", `Removed ${removed} item${removed === 1 ? "" : "s"} from the queue`, { label: "Undo", run: () => this.#call("playlist_restore", { id }), focus: byKeyboard, own: true });
     } catch (e) {
       this.notify("error", String(e));
     }

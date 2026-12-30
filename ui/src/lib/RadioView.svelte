@@ -16,6 +16,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { Radio, RefreshCw, Search, Star, X } from "@lucide/svelte";
+  import { contextMenu, playMenu } from "./menus.svelte";
   import Page from "./Page.svelte";
   import { player } from "./player.svelte";
 
@@ -112,7 +113,8 @@
       <ul class="rows" aria-label={at.tab === "favorites" ? "Favourite stations" : "Stations"}>
         {#each stations as station (station.id)}
           {@const starred = favorite.has(station.id)}
-          <li class="row">
+          <li class="row" class:picked={contextMenu.isFor(station.id)}
+            {...contextMenu.on(station.id, station.name, () => playMenu(() => player.playStation(station), () => player.queueStation(station)))}>
             <button class="main" data-tip={station.url} onclick={() => player.playStation(station)}>
               <Radio size={17} />
               <span class="t">{station.name}</span>

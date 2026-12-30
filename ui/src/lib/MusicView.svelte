@@ -92,6 +92,7 @@
 
 <script lang="ts">
   import { ChevronLeft, Disc3, FolderPlus, Music2, Play } from "@lucide/svelte";
+  import { contextMenu, playMenu } from "./menus.svelte";
   import Page from "./Page.svelte";
   import { player, formatTime, thumbUrl } from "./player.svelte";
   import VirtualGrid from "./VirtualGrid.svelte";
@@ -113,6 +114,10 @@
 
   /** Plays a song and the ones after it in its list. */
   const playFrom = (list: Song[], index: number) => player.playFrom(list.slice(index).map((s) => s.uri));
+
+  const play = (album: Album) => player.open(album.songs.map((s) => s.uri));
+  const albumMenu = (album: Album) => contextMenu.on(album.key, album.title, () => playMenu(() => play(album), () => player.enqueue(album.songs.map((s) => s.uri))));
+  const songMenu = (list: Song[], i: number) => contextMenu.on(list[i].uri, list[i].name, () => playMenu(() => playFrom(list, i), () => player.enqueue([list[i].uri]), list[i].uri));
 
   const count = (n: number) => `${n} song${n === 1 ? "" : "s"}`;
   const length = (ms: number) => (ms >= 3_600_000 ? `${Math.floor(ms / 3_600_000)} h ${Math.round((ms % 3_600_000) / 60_000)} min` : `${Math.max(1, Math.round(ms / 60_000))} min`);
@@ -143,12 +148,12 @@
           <h2>{open.title}</h2>
           <p>{open.artist}{#if open.year}&nbsp;· {open.year}{/if}</p>
           <p class="sub">{count(open.songs.length)}{#if open.duration}&nbsp;· {length(open.duration)}{/if}</p>
-          <button class="btn pri" onclick={() => player.open(open.songs.map((s) => s.uri))}><Play size={15} fill="currentColor" />Play</button>
+          <button class="btn pri" onclick={() => play(open)}><Play size={15} fill="currentColor" />Play</button>
         </div>
       </div>
       <VirtualList items={open.songs} keyOf={(song) => song.uri} ariaLabel="Songs on {open.title}">
         {#snippet children(song, i)}
-          <li class="row">
+          <li class="row" class:picked={contextMenu.isFor(song.uri)} {...songMenu(open.songs, i)}>
             <button class="main" data-tip={song.uri} onclick={() => playFrom(open.songs, i)}>
               <span class="num tnum">{song.track ?? i + 1}</span>
               <span class="t">{song.name}</span>
@@ -169,7 +174,7 @@
         <div hidden={at.mode !== "albums"}>
           <VirtualGrid items={albums} keyOf={(album) => album.key} minWidth={150} gapY={22} aspectRatio={1}>
             {#snippet children(album)}
-              <div class="tile">
+              <div class="tile" class:picked={contextMenu.isFor(album.key)} role="presentation" {...albumMenu(album)}>
                 <button class="art" aria-label="{album.title} by {album.artist}" onclick={() => (at.album = album.key)}>{@render cover(album.art, 40)}</button>
                 <div class="n" data-tip={album.title}>{album.title}</div>
                 <div class="m">{album.artist}</div>
@@ -182,7 +187,7 @@
         <div hidden={at.mode !== "songs"}>
           <VirtualList items={songs} keyOf={(song) => song.uri} ariaLabel="Songs">
             {#snippet children(song, i)}
-              <li class="row">
+              <li class="row" class:picked={contextMenu.isFor(song.uri)} {...songMenu(songs, i)}>
                 <button class="main" data-tip={song.uri} onclick={() => playFrom(songs, i)}>
                   <Music2 size={16} />
                   <span class="t">{song.name}</span>
@@ -217,7 +222,8 @@
     height: 100%;
     object-fit: cover;
   }
-  button.art:hover {
+  button.art:hover,
+  .picked .art {
     filter: brightness(1.12);
   }
   .art.big {

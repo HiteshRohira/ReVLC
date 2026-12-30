@@ -95,12 +95,20 @@
   const hoverK = $derived.by(() => (hover === null || !player.scrub ? null : Math.round(hover / player.scrub.step)));
   const frame = $derived.by(() => (fineOpen || hover === null ? null : player.nearestScrubFrame(hover, length)));
   // While scrubbing, the video shows the frame of the chosen spot, as on
-  // YouTube; the real seek comes when the user lets go or plays.
+  // YouTube, and the time says where that is; the real seek comes when the user lets go or plays.
   $effect(() => {
     const scrubbing = drag !== null || fineOpen;
     const shown = scrubbing ? player.nearestScrubFrame(position, length) : null;
-    untrack(() => (player.scrubShown = shown));
-    return () => untrack(() => (player.scrubShown = null));
+    const chosen = scrubbing ? position : null;
+    untrack(() => {
+      player.scrubShown = shown;
+      player.chosenTime = chosen;
+    });
+    return () =>
+      untrack(() => {
+        player.scrubShown = null;
+        player.chosenTime = null;
+      });
   });
   // Which frames can be on screen, so that others arriving change nothing here.
   $effect(() => {
@@ -217,10 +225,19 @@
     e.stopImmediatePropagation();
     cancelFine();
   }
-  // A click on the video closes the strip too (see PlayerView and App).
+  /** Slides the strip to `ms`. */
+  function glideTo(ms: number) {
+    gliding = true;
+    clearTimeout(glideTimer);
+    glideTimer = setTimeout(() => (gliding = false), 220);
+    fineT = clamp(ms);
+  }
+  // A click on the video closes the strip too (see PlayerView and App), and
+  // jumping back or forward moves along it.
   $effect(() => {
     player.closeStrip = fineOpen ? () => closeFine(true) : null;
-    return () => (player.closeStrip = null);
+    player.moveStrip = fineOpen ? (by) => glideTo(fineT + by) : null;
+    return () => (player.closeStrip = player.moveStrip = null);
   });
   // Playing again, by any means, takes the chosen spot with it.
   $effect(() => {
@@ -310,12 +327,7 @@
         (best, f) => (Math.abs(f.left - x) < Math.abs((best?.left ?? Infinity) - x) ? f : best),
         null,
       );
-      if (hit && Math.abs(hit.left - x) <= TILE / 2) {
-        gliding = true;
-        clearTimeout(glideTimer);
-        glideTimer = setTimeout(() => (gliding = false), 220);
-        fineT = clamp(hit.k * fineStep);
-      }
+      if (hit && Math.abs(hit.left - x) <= TILE / 2) glideTo(hit.k * fineStep);
     }
     stripDrag = null;
   }

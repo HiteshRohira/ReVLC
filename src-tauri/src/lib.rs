@@ -4168,6 +4168,12 @@ async fn stop(player: Player) -> Res {
     off_main(player, Session::stop).await
 }
 
+/// Where to start looking for the file `uri`, which isn't there any more.
+#[tauri::command]
+async fn closest_folder(uri: String) -> Option<PathBuf> {
+    failure::closest_folder(&uri).await
+}
+
 /// Plays `path`, where the file that didn't play has gone.
 #[tauri::command]
 async fn locate_file(player: Player, uri: String, path: String) -> Res {
@@ -5370,13 +5376,20 @@ async fn playlists_remove_item(player: Player, id: String, index: usize, uri: St
 }
 
 /// Plays a saved playlist from its item `index`, which the user picked, or
-/// all of it. It takes the queue's place.
+/// all of it. It takes the queue's place. `queue`: adds that one or all of
+/// it to the end of the queue instead.
 #[tauri::command]
-async fn playlists_play(player: Player, id: String, index: Option<usize>) -> Res {
+async fn playlists_play(player: Player, id: String, index: Option<usize>, queue: Option<bool>) -> Res {
     off_main(player, move |core| {
-        let items = core.playlists().items(&id)?;
+        let mut items = core.playlists().items(&id)?;
         if items.is_empty() {
             return Err("That playlist is empty".to_string());
+        }
+        if queue == Some(true) {
+            if let Some(index) = index {
+                items = items.into_iter().skip(index).take(1).collect();
+            }
+            return core.add_items(items, false);
         }
         core.play_instead(items, index)
     })
@@ -5471,14 +5484,15 @@ async fn radio_favorite(player: Player, station: Station, on: bool) -> Result<Ve
     .await?
 }
 
-/// Plays a station, under its name rather than its address.
+/// Plays a station, under its name rather than its address, or adds it to
+/// the end of the queue.
 #[tauri::command]
-async fn radio_play(player: Player, station: Station) -> Res {
+async fn radio_play(player: Player, station: Station, queue: Option<bool>) -> Res {
     if !radio::playable(&station.url) {
         return Err("That station has no address to play".into());
     }
     let item = Item { uri: station.url, title: station.name, options: Vec::new(), trusted: false, user_options: Vec::new(), stream: None };
-    off_main(player, move |core| core.add_items(vec![item], true)).await?
+    off_main(player, move |core| core.add_items(vec![item], queue != Some(true))).await?
 }
 
 /// The user's preferred languages as two-letter codes, most preferred first.
@@ -7361,6 +7375,7 @@ pub fn run() {
             play_index,
             toggle_pause,
             stop,
+            closest_folder,
             locate_file,
             engine_error::engine_details,
             engine_error::engine_retry,
