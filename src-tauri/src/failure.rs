@@ -101,6 +101,8 @@ pub async fn reason(case: &Case) -> Reason {
         return reason;
     }
     let kind = kind(&case.item.uri);
+    // There was a server to ask, and it answered: not so with udp://, say.
+    let asked = web::is_http(&case.item.uri) || server_of(&case.item.uri).is_some();
     Reason::new(match (kind, case.streams) {
         ("disc", _) if !case.played => "ReVLC couldn't read this disc. It may be scratched, copy-protected or no longer in the drive.".into(),
         ("device", _) => "ReVLC couldn't get anything from this device. It may be unplugged or in use by another app.".into(),
@@ -112,8 +114,10 @@ pub async fn reason(case: &Case) -> Reason {
         ("file", None) => "ReVLC found no video or sound in this file. It may be damaged, or not be a media file.".into(),
         ("file", _) => "ReVLC knows this file's format, but couldn't get any picture or sound out of it. It may be damaged or incomplete.".to_string(),
         (_, None) if !known(&case.item.uri) => "ReVLC doesn't know this kind of address.".into(),
-        (_, None) => "The server answered, but ReVLC found no video or sound at this address.".into(),
-        _ => "The server answered, but no picture or sound came from it.".into(),
+        (_, None) if asked => "The server answered, but ReVLC found no video or sound at this address.".into(),
+        (_, None) => "ReVLC found no video or sound at this address.".into(),
+        _ if asked => "The server answered, but no picture or sound came from it.".into(),
+        _ => "No picture or sound came from this address.".into(),
     })
 }
 
@@ -371,7 +375,7 @@ mod tests {
         assert!(why(&format!("http://127.0.0.1:{port}/a.mp4"), None, &[]).text.contains("doesn't allow"));
         // Reached, and so nothing wrong with the connection.
         assert!(why(&format!("rtsp://127.0.0.1:{port}/a"), None, &[]).text.contains("no video or sound"));
-        assert!(why("udp://@239.0.0.1:1234", None, &[]).text.contains("no video or sound"));
+        assert_eq!(why("udp://@239.0.0.1:1234", None, &[]), Reason::new("ReVLC found no video or sound at this address."));
         assert_eq!(why("foo://bar", None, &[]), Reason::new("ReVLC doesn't know this kind of address."));
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(why(&format!("http://127.0.0.1:{free}/a.mp4"), None, &[]).text.contains("nothing is being served"));
