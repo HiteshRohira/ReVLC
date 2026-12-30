@@ -1995,18 +1995,19 @@ impl Vlc {
 
     /// Starts looking for servers on the local network: Bonjour, UPnP, SAP
     /// and whatever else this libVLC has. Does nothing if already looking.
-    pub fn discovery_start(&self) {
+    /// Returns whether it is now.
+    pub fn discovery_start(&self) -> bool {
         // libvlc_media_discoverer_lan.
         const LAN: c_int = 1;
         let mut running = self.discoverers.lock().unwrap_or_else(|e| e.into_inner());
         if !running.is_empty() {
-            return;
+            return true;
         }
         unsafe {
             let mut services: *mut *mut DiscovererDescription = std::ptr::null_mut();
             let count = (self.api.libvlc_media_discoverer_list_get)(self.inst, LAN, &mut services);
             if services.is_null() {
-                return;
+                return false;
             }
             for i in 0..count {
                 let service = *services.add(i);
@@ -2027,6 +2028,7 @@ impl Vlc {
             }
             (self.api.libvlc_media_discoverer_list_release)(services, count);
         }
+        !running.is_empty()
     }
 
     pub fn discovery_stop(&self) {
@@ -3731,7 +3733,7 @@ impl Engine for VlcEngine {
         VlcEngine::browse(self, url, timeout_ms)
     }
 
-    fn discovery_start(&self) {
+    fn discovery_start(&self) -> bool {
         VlcEngine::discovery_start(self)
     }
 

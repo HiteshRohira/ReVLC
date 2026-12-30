@@ -149,7 +149,7 @@ impl Plan {
 
 /// This computer's address on the network, or `None` without one. Nothing
 /// is sent: connecting a UDP socket only picks the way out.
-fn lan_address() -> Option<IpAddr> {
+pub fn lan_address() -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     // An address kept for documentation, so no one's.
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;

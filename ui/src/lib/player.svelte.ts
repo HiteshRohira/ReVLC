@@ -310,6 +310,8 @@ export interface Places {
   servers: Server[];
   /** Servers and streams found on the local network so far. */
   found: { uri: string; name: string; dir: boolean; source: string }[];
+  /** Why nothing is being looked for, if that couldn't start. */
+  problem: string | null;
 }
 
 /** A radio station from the directory. */

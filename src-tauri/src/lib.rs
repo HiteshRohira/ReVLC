@@ -5017,18 +5017,28 @@ struct Places {
     servers: Vec<Server>,
     /// Servers found on the local network so far.
     found: Vec<Found>,
+    /// Why nothing is being looked for, if that couldn't start.
+    problem: Option<&'static str>,
 }
 
 /// Lists network places, and starts looking for servers on the local
 /// network if that isn't running. The UI asks again every few seconds
-/// while it shows them.
+/// while it shows them. `again`: starts over.
 #[tauri::command]
-async fn network_places(player: Player) -> Result<Places, String> {
-    off_main(player, |core| {
+async fn network_places(player: Player, again: Option<bool>) -> Result<Places, String> {
+    off_main(player, move |core| {
         // Discovery is shared by every window: it runs while any shows the network view.
         core.network_users.lock().unwrap_or_else(|e| e.into_inner()).insert(core.label.clone());
-        core.shared.engine.discovery_start();
-        Places { mounted: network::mounted(), servers: core.servers().list.clone(), found: core.shared.engine.discovered() }
+        if again == Some(true) {
+            core.shared.engine.discovery_stop();
+        }
+        let looking = core.shared.engine.discovery_start();
+        let problem = if stream::lan_address().is_none() {
+            Some("This computer isn't connected to a network.")
+        } else {
+            (!looking).then_some("ReVLC couldn't start looking for servers and shared folders.")
+        };
+        Places { mounted: network::mounted(), servers: core.servers().list.clone(), found: core.shared.engine.discovered(), problem }
     })
     .await
 }

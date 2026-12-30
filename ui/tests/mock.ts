@@ -328,6 +328,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
       { uri: "smb://attic.local", name: "Attic", dir: true, source: "Bonjour Network Discovery" },
       { uri: "rtp://239.0.0.1:5004", name: "Lobby camera", dir: false, source: "Network streams (SAP)" },
     ],
+    problem: null,
   }),
   network_browse: (a) => {
     const location = String(a.location);

@@ -478,7 +478,8 @@ pub trait Engine: Send + Sync {
     fn thumbnail(&self, path: &str, out: &Path, fraction: f64, width: u32) -> Result<(), String>;
     fn thumbnail_at(&self, path: &str, out: &Path, start: i64, width: u32, precise: bool) -> Result<(), String>;
     fn browse(&self, url: &str, timeout_ms: i32) -> Result<Vec<BrowseEntry>, String>;
-    fn discovery_start(&self);
+    /// Whether it's looking now.
+    fn discovery_start(&self) -> bool;
     fn discovery_stop(&self);
     fn discovered(&self) -> Vec<Found>;
 }
@@ -1061,8 +1062,8 @@ impl Engine for LazyEngine {
     fn browse(&self, url: &str, timeout_ms: i32) -> Result<Vec<BrowseEntry>, String> {
         self.shared.browse(url, timeout_ms)
     }
-    fn discovery_start(&self) {
-        self.shared.discovery_start();
+    fn discovery_start(&self) -> bool {
+        self.shared.discovery_start()
     }
     fn discovery_stop(&self) {
         self.shared.discovery_stop();
@@ -1438,7 +1439,9 @@ pub mod mock {
         fn browse(&self, _url: &str, _timeout_ms: i32) -> Result<Vec<BrowseEntry>, String> {
             Ok(Vec::new())
         }
-        fn discovery_start(&self) {}
+        fn discovery_start(&self) -> bool {
+            true
+        }
         fn discovery_stop(&self) {
             self.discovery_stops.fetch_add(1, Ordering::AcqRel);
         }
