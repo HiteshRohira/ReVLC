@@ -92,6 +92,36 @@ test("Windows and Linux show the title-bar menus on Home", async ({ page }, info
   }
 });
 
+test("a tap of Alt or F10 opens and closes the menus on Home, and Windows' own never", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
+  await open(page, "home");
+  const menu = page.getByRole("menu", { name: "Media" });
+  for (const key of ["Alt", "F10"]) {
+    await page.keyboard.press(key);
+    await expect(menu).toBeVisible();
+    await page.keyboard.press(key);
+    await expect(menu).toHaveCount(0);
+  }
+  // Not a shortcut with Alt, nor Alt let go on coming back with Alt+Tab.
+  await page.keyboard.press("Alt+ArrowRight");
+  await page.keyboard.down("Alt");
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.keyboard.up("Alt");
+  await expect(menu).toHaveCount(0);
+
+  // With no menus on show, the page keeps the tap from Windows, but not a right-click by key.
+  await open(page, "playing");
+  await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    const kept: string[] = [];
+    Object.assign(window, { kept });
+    addEventListener("keyup", (e) => e.defaultPrevented && kept.push(e.key));
+  });
+  for (const key of ["Alt", "F10", "Alt+ArrowRight", "Shift+F10"]) await page.keyboard.press(key);
+  expect(await page.evaluate(() => (window as unknown as { kept: string[] }).kept)).toEqual(["Alt", "F10", "Alt"]);
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
 test("the Help menu on Windows and Linux has About and the licences", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "macOS has them in the app menu");
   await open(page, "home");
@@ -362,6 +392,14 @@ test("a video's menu opens with the mouse or the keyboard", async ({ page }) => 
   await page.keyboard.press("Enter");
   expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Movies/Clip 1.mp4"], play: false });
   await expect(page.getByText("Added to the queue")).toBeVisible();
+
+  // Something opened from outside meanwhile: it isn't there on coming back.
+  await tile.click({ button: "right" });
+  await expect(menu).toBeVisible();
+  await page.evaluate(() => window.__mock.setState({ state: "playing" }));
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(tile).toBeVisible();
+  await expect(menu).toHaveCount(0);
 });
 
 test("something half watched can be added to the queue from its menu, and started from there", async ({ page }) => {

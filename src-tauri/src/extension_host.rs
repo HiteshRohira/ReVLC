@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -225,6 +226,12 @@ impl Extensions {
         let dialogs = Arc::new(Shown::default());
         let shown = Arc::new(Mutex::new(ShownState::default()));
         let torrents = Arc::new(TorrentManager::new(folder(data_dir).join("data").join("torrents")));
+        let (of, seen) = (shared.clone(), Arc::new(Mutex::new(HashMap::new())));
+        torrents.on_dry(move |hash, file_idx| {
+            let (of, seen, hash) = (of.clone(), seen.clone(), hash.to_string());
+            // Not where the streams come from: asking a player can take a moment.
+            tauri::async_runtime::spawn_blocking(move || fail_dry(&of, &seen, &hash, file_idx));
+        });
         let acts_on = Arc::new(ActsOn::default());
         let host = Arc::new(AppHost {
             acts_on: acts_on.clone(),
@@ -811,8 +818,32 @@ impl Host for AppHost {
         Ok(())
     }
 
+    fn forget_links(&self, extension: &str) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.links.forget_all_of(extension);
+        }
+    }
+
     fn torrent_manager(&self) -> Option<Arc<TorrentManager>> {
         Some(self.torrents.clone())
+    }
+}
+
+/// Has the players fail that are at the end of what's there of a download
+/// that isn't going on. libVLC would wait for ever, or look for something it
+/// can play anywhere else in the file. One that isn't there yet plays on:
+/// `seen` is where each player was the last time.
+fn fail_dry(shared: &Weak<Shared>, seen: &Mutex<HashMap<String, (u64, i64)>>, hash: &str, file_idx: usize) {
+    let Some(shared) = shared.upgrade() else { return };
+    for session in shared.sessions() {
+        if !session.current_uri().is_some_and(|uri| crate::extensions::torrent::is_stream_of(&uri, hash, file_idx)) || session.engine.state() == State::Paused {
+            continue;
+        }
+        let now = (session.engine.generation(), session.engine.time());
+        let before = seen.lock().unwrap_or_else(|e| e.into_inner()).insert(session.label.clone(), now);
+        if (now.1 <= 0 || before == Some(now)) && session.active_playback.load(Ordering::Acquire) {
+            session.engine.fail();
+        }
     }
 }
 
@@ -896,9 +927,7 @@ pub async fn link_extensions(player: Player, uris: Vec<String>) -> Result<Vec<Op
         if found.iter().all(Option::is_none) {
             return vec![None; found.len()];
         }
-        let names = core.extensions.manager.titles();
-        let title = |link: links::Link| names.get(&link.extension).cloned().unwrap_or_else(|| link.extension.trim_end_matches(".lua").to_string());
-        found.into_iter().map(|link| link.map(title)).collect()
+        found.into_iter().map(|link| link.map(|link| core.extensions.manager.title_of(&link.extension))).collect()
     })
     .await
 }

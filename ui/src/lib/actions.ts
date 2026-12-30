@@ -190,7 +190,7 @@ export function effectiveBindings(overrides: Record<string, string>): Record<str
  * so bindings carry over between platforms.
  */
 export function eventBinding(e: KeyboardEvent): string | null {
-  if (["Meta", "Shift", "Alt", "Control", "CapsLock"].includes(e.key)) return null;
+  if (["Meta", "Shift", "Alt", "AltGraph", "Control", "CapsLock"].includes(e.key)) return null;
   // The system sends these to the app itself (see now_playing in the
   // core), in the background too. Acting on them here would undo that.
   if ((isMac || isWindows) && e.key.startsWith("Media")) return null;

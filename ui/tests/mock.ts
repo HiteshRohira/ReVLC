@@ -510,8 +510,8 @@ const handlers: Record<string, (args: Json) => unknown> = {
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
   "plugin:window|is_fullscreen": () => fullscreen,
   "plugin:window|set_fullscreen": (a) => {
+    // Without a resize, as on Windows when it was maximised and the taskbar hides itself.
     fullscreen = a.value as boolean;
-    void push("tauri://resize", { width: innerWidth, height: innerHeight });
   },
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null, failure: null }),
   extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "“broken.lua” has a mistake in its code, so ReVLC can't use it. Download it again, or ask its author for a working version. The details are under Messages." }] }),

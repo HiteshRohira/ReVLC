@@ -330,6 +330,11 @@ impl Streams {
         while !self.stopping(id, Duration::from_millis(200)) {
             match engine.state() {
                 State::Error => return Err(why_failed(item, running)),
+                // Over with nothing of it sent, such as a link that isn't there any more.
+                State::Ended | State::Stopped if !running && engine.length() <= 0 => {
+                    let case = failure::Case { item: item.clone(), played: false, streams: None, formats: Vec::new() };
+                    return Err(tauri::async_runtime::block_on(failure::reason(&case)).text);
+                }
                 State::Ended | State::Stopped => return Ok(()),
                 State::Playing if !running && engine.time() > 0 => {
                     running = true;
@@ -625,6 +630,18 @@ mod tests {
         *player(1).unwrap().state.lock().unwrap() = State::Error;
         wait_for(&|| streams.active() == 0);
         assert_eq!(again(2, second), None);
+        // Over before any of it was sent: why opening it wouldn't play it either.
+        *player(2).unwrap().state.lock().unwrap() = State::Error;
+        wait_for(&|| streams.active() == 0);
+        let third = streams.views()[0].id;
+        std::thread::scope(|scope| {
+            scope.spawn(|| retry(&shared, &streams, third).unwrap());
+            wait_for(&|| player(3).is_some_and(|p| p.state() == State::Playing));
+            player(3).unwrap().length.store(0, Ordering::Release);
+            *player(3).unwrap().state.lock().unwrap() = State::Ended;
+        });
+        wait_for(&|| streams.active() == 0);
+        assert!(streams.views()[0].error.as_deref().is_some_and(|why| why.contains("isn't there")));
         streams.end();
         let _ = std::fs::remove_dir_all(&dir);
     }

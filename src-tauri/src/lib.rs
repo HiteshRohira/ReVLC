@@ -1517,18 +1517,21 @@ impl Session {
     fn explain(self: &Arc<Self>, case: failure::Case, watch: Option<refused::Watch>, stays: bool) {
         let core = self.clone();
         tauri::async_runtime::spawn(async move {
-            let refused = match watch {
-                Some(watch) => watch.reason().await,
-                None => None,
-            };
-            let mut reason = match refused {
-                Some(reason) => reason,
-                None => failure::reason(&case).await,
-            };
             // A format ReVLC can't play is one however much of the file is there.
-            if case.streams != Some(false) && let Some(why) = core.extensions.download_trouble(&case.item.uri) {
-                reason.text = why.into();
-            }
+            let download = || core.extensions.download_trouble(&case.item.uri, core.links.of(&case.item.uri).map(|link| link.extension));
+            let reason = match case.streams.filter(|used| !used).map_or_else(download, |_| None) {
+                Some(why) => failure::Reason { text: why, missing: false },
+                None => {
+                    let refused = match watch {
+                        Some(watch) => watch.reason().await,
+                        None => None,
+                    };
+                    match refused {
+                        Some(reason) => reason,
+                        None => failure::reason(&case).await,
+                    }
+                }
+            };
             messages::own(messages::Level::Error, &format!("{}: {}", case.item.title, reason.text));
             if !stays {
                 return core.send_notice(Notice { kind: "skipped", text: reason.text, title: Some(case.item.title) });
@@ -1745,7 +1748,7 @@ impl Session {
         self.scrub_cancel();
         self.save_progress(true);
         let known = self.playlist().items.get(index).ok_or("no such playlist item")?.uri.clone();
-        let better = extensions::torrent::better_source(&known);
+        let better = self.extensions.torrents().and_then(|torrents| torrents.better_source(&known));
         let moved = better.is_some();
         let (item, delta) = {
             let mut playlist = self.playlist();
@@ -1778,16 +1781,16 @@ impl Session {
                 let played = self.history().uris();
                 let others = self.links.same(uri, &played);
                 if !others.is_empty() {
-                    self.history().take_over(uri, &others);
+                    self.history().take_over(known_as, &others);
                 }
             }
             if let Some(place) = self.links.place(uri) {
-                self.history().played_elsewhere(uri, &place);
+                self.history().played_elsewhere(known_as, &place);
             }
             // A start time it's opened with says where to start. One remembered
             // for it is for when there's nowhere to resume.
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
-                self.set_resume(known_as);
+                self.set_resume(uri);
             }
             let mut history = self.history();
             let before = history.entries().iter().find(|e| e.uri == *known_as).map(|e| (known_as.clone(), e.updated));
@@ -1836,9 +1839,10 @@ impl Session {
 
     /// What to do about `uri`'s resume point once it starts playing.
     fn set_resume(&self, uri: &str) {
+        let known_as = self.in_history_as(uri);
         let (played, mut point) = {
             let history = self.history();
-            (history.has_played(uri), history.resume_point(uri))
+            (history.has_played(&known_as), history.resume_point(&known_as))
         };
         if !played {
             point = self.links.place(uri).and_then(|place| place.resume_point());
@@ -1952,20 +1956,23 @@ impl Session {
     /// [`Core::add`], giving each new item the libVLC `options` the user gave
     /// (on the command line or under More options, like ":start-time=30").
     fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
-        let Opened { mut items, subtitles, folders, failed } = opened(uris);
+        let Opened { mut items, subtitles, mut folders, failed } = opened(uris);
         let mut empty = items.is_empty() && subtitles.is_empty() && failed.is_empty();
-        for folder in &folders {
-            if let Some(why) = unreadable(Path::new(folder)) {
+        folders.retain(|folder| {
+            let why = unreadable(Path::new(folder));
+            let readable = why.is_none();
+            if let Some(why) = why {
                 self.notice("error", why);
                 empty = false;
             }
-        }
+            readable
+        });
         match folders.len() {
             1 if empty => self.notice("info", "No videos or music in this folder."),
             2.. if empty => self.notice("info", "No videos or music in these folders."),
             _ => {}
         }
-        // A folder joins the library even if nothing in it, or in the rest, can play.
+        // A folder that can be read joins the library even if nothing in it, or in the rest, can play.
         let mut added_folders = false;
         for folder in folders {
             if let Err(e) = self.library().add(&folder) {
@@ -3295,7 +3302,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 // Its media is new to libVLC: the delays start over.
                 core.kept_reopened();
                 if let Some(uri) = core.current_uri() {
-                    core.set_resume(&core.in_history_as(&uri));
+                    core.set_resume(&uri);
                 }
             }
             SubitemExpansion::Replace(subitems) => {
@@ -3342,7 +3349,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     }
                 } else {
                     // An error part-way keeps its place in the history, to resume from.
-                    let at = if did_play { reached.filter(|r| r.0 == generation).map(|r| r.1) } else { core.place() };
+                    let dry = core.current_uri().is_some_and(|uri| extensions::torrent::is_torrent_url(&uri));
+                    let there = reached.filter(|r| r.0 == generation).map(|r| r.1);
+                    let at = if dry { core.place().or(there) } else if did_play { there } else { core.place() };
                     // Its extension may have other links to the same thing, so the
                     // player stays for one to be picked, and says so itself.
                     let link = core.current_uri().filter(|uri| !core.play_and_exit && extension_host::minds(&core, uri));
@@ -3399,6 +3408,10 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     // With nothing to go on to, the player stays on it to say why.
                     let stays = sleep_now || stop_after_each || next.is_none();
                     if stays {
+                        // libVLC may still wait for more of a download.
+                        if extensions::torrent::is_torrent_url(&case.item.uri) {
+                            core.engine.stop();
+                        }
                         let (uri, played) = (case.item.uri.clone(), case.played);
                         *core.failed_link() = Some(FailedLink { uri, at, why: None, link: false, played, missing: false });
                         core.emit_state();
@@ -7314,8 +7327,21 @@ fn fail_to_start(error: &dyn std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+/// Has a panic on any thread end the app, once it's been reported. Going on
+/// would leave a thread missing or something half done, and libVLC and the
+/// system can't be unwound through. (Not `panic = "abort"`, which would end
+/// it for errors in add-ons too: see Cargo.toml.)
+fn end_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        std::process::abort();
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    end_on_panic();
     perf::init();
     now_playing::name_app();
     #[cfg(target_os = "linux")]
@@ -7390,8 +7416,7 @@ pub fn run() {
             }
             perf::mark("page_load", None, serde_json::json!({ "label": webview.label(), "event": format!("{:?}", payload.event()), "url": payload.url().as_str() }));
         })
-        // Tauri panics on a setup error, which with panic = "abort" closes
-        // the app without a word.
+        // Tauri panics on a setup error, which closes the app without a word.
         .setup(move |app| {
             let preload = preload_for_setup.lock().unwrap_or_else(|e| e.into_inner()).take();
             let direct_script = direct_overlay_for_setup.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -9074,13 +9099,19 @@ mod tests {
     /// becomes: the address it's streamed from is nobody's after a restart.
     #[test]
     fn a_download_goes_on_from_its_file() {
+        use std::io::{Read, Write};
         let (core, mock, _ui, dir) = test_core("download");
-        let torrents = extensions::TorrentManager::new(dir.join("torrents"));
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let torrents = core.extensions.torrents().unwrap();
         std::fs::create_dir_all(dir.join("made")).unwrap();
-        std::fs::write(dir.join("made/film.mkv"), vec![0; 40_000]).unwrap();
+        let content: Vec<u8> = (1..=40_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("made/film.mkv"), &content).unwrap();
         let source = dir.join("film.torrent");
         tauri::async_runtime::block_on(async {
-            let options = librqbit::CreateTorrentOptions { name: Some("Film"), ..Default::default() };
+            let options = librqbit::CreateTorrentOptions { name: Some("Film"), piece_length: Some(16_384), ..Default::default() };
             let made = librqbit::create_torrent(&dir.join("made"), options, &librqbit::spawn_utils::BlockingSpawner::new(1)).await.unwrap();
             std::fs::write(&source, made.as_bytes().unwrap()).unwrap();
         });
@@ -9089,11 +9120,25 @@ mod tests {
             let info = torrents.add(source.to_string_lossy().into_owned(), dir.join("downloads").to_string_lossy().into_owned(), false, owner);
             tauri::async_runtime::block_on(info).unwrap()
         };
-        let film = add().files[0].clone();
-        let stream = film.stream_url.unwrap();
+        let (hash, film) = { let info = add(); (info.info_hash, info.files[0].clone()) };
+        let stream = film.stream_url.clone().unwrap();
         let known = || core.history().uris();
         core.add(vec![stream.clone()], true).unwrap();
         assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
+
+        // Another link to it, from an earlier start, was played further: the
+        // file goes on from there, and only that is in the history.
+        let old = "http://127.0.0.1:1/torrent/a1/0/0/film.mkv";
+        for link in [old, &stream] {
+            let mut kept = links::Link::to(link, "t.lua");
+            kept.id = "film".into();
+            core.links.remember(kept);
+        }
+        core.history().touch(old, "Film");
+        core.history().update(old, 200_000, 600_000);
+        core.add(vec![stream.clone()], true).unwrap();
+        assert_eq!(known(), std::slice::from_ref(&film.path));
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 200_000, .. })));
 
         // Picked from the history, it goes on, and still waits for what isn't there.
         core.history().update(&film.path, 120_000, 600_000);
@@ -9101,18 +9146,68 @@ mod tests {
         assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
         assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 120_000, .. })));
 
-        // Once it's all there, or isn't running, the file itself plays.
+        // Turned off, only the part that's there plays. Then it says why.
         assert!(wait_until(Duration::from_secs(5), || std::fs::metadata(&film.path).is_ok_and(|m| m.len() == 40_000)));
         torrents.stopped("t.lua");
+        let half = content.iter().enumerate().map(|(i, b)| if i < 20_000 { *b } else { 0 }).collect::<Vec<_>>();
+        std::fs::write(&film.path, half).unwrap();
+        add();
+        let get = |stream: String| {
+            thread::spawn(move || {
+                let (host, path) = stream.strip_prefix("http://").unwrap().split_once('/').unwrap();
+                let mut server = std::net::TcpStream::connect(host).unwrap();
+                server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                write!(server, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes=0-\r\n\r\n").unwrap();
+                let mut answer = Vec::new();
+                server.read_to_end(&mut answer).unwrap();
+                let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                (String::from_utf8_lossy(&answer[9..12]).into_owned(), answer[head..].to_vec())
+            })
+        };
+        core.play_index(0).unwrap();
+        mock.length.store(600_000, Ordering::Release);
+        mock.time.store(300_000, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 0.0, 300_000);
+        let (host, path) = stream.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut player = std::net::TcpStream::connect(host).unwrap();
+        write!(player, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        assert!(wait_until(Duration::from_secs(5), || extensions::torrent::kept(&stream, 1).is_some_and(|k| k.waiting)));
+        thread::sleep(Duration::from_secs(1));
+        assert!(core.failed_link().is_none());
+        torrents.stopped("t.lua");
+        let why = || core.state().failure.and_then(|f| f.why);
+        assert!(wait_until(Duration::from_secs(10), || why().is_some_and(|why| why.starts_with("It came from “T”, which isn't installed, and it isn't downloaded"))), "{:?}", why());
+        assert_eq!(core.failed_link().as_ref().and_then(|f| f.at), Some(300_000));
+        drop(player);
+
+        // Not running at all, it isn't played from the disk either, as what's
+        // missing could be anything. It waits for its torrent.
+        add();
+        torrents.stopped("t.lua");
+        assert_eq!(core.extensions.torrents().unwrap().list().len(), 0);
         core.add(vec![film.path.clone()], true).unwrap();
+        assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
+        assert_eq!(get(stream.clone()).join().unwrap().0, "503");
+        let watching = get(stream.clone());
+        std::fs::write(&film.path, &content).unwrap();
+        add();
+        assert!(watching.join().unwrap() == ("206".into(), content));
+
+        // Once it's all there, the file itself plays, running or not.
+        assert!(wait_until(Duration::from_secs(5), || torrents.get(&hash).is_some_and(|t| t.finished)));
+        core.add(vec![stream.clone()], true).unwrap();
+        assert_eq!((core.current_uri(), known()), (Some(film.path.clone()), vec![film.path.clone()]));
+        torrents.stopped("t.lua");
+        core.add(vec![stream], true).unwrap();
         assert_eq!(mock.opened_uris.lock().unwrap().last(), Some(&film.path));
-        assert!(torrents.trouble(&film.path).is_some() && torrents.trouble(&stream).unwrap().starts_with("It was played while"));
-        assert_eq!(torrents.trouble(&source.to_string_lossy()), None);
-        let whole = add();
-        assert!(wait_until(Duration::from_secs(5), || torrents.get(&whole.info_hash).is_some_and(|t| t.finished)));
-        core.add(vec![whole.files[0].stream_url.clone().unwrap()], true).unwrap();
-        assert_eq!((core.current_uri(), known()), (Some(film.path.clone()), vec![film.path]));
+        let trouble = |uri: &str| core.extensions.download_trouble(uri, Some("some-loader.lua".into()));
+        assert!(trouble(&film.path).unwrap().starts_with("It may not be downloaded"));
+        assert_eq!(trouble(&source.to_string_lossy()), None);
         torrents.shutdown();
+        assert!(trouble(&film.stream_url.unwrap()).unwrap().starts_with("It came from “T”, which isn't installed."));
+        assert!(trouble("http://127.0.0.1:1/torrent/a1/0/1/old.mkv").unwrap().starts_with("It came from “Some Loader”, which isn't installed."));
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9269,7 +9364,8 @@ mod tests {
             std::fs::create_dir_all(dir.join(name)).unwrap();
             std::fs::write(dir.join(name).join("poster.jpg"), b"x").unwrap();
             std::fs::write(dir.join(name).join("1.mkv"), b"x").unwrap();
-            dir.join(name).to_string_lossy().into_owned()
+            // As the system writes it, which the library does too.
+            dir.join(name).components().collect::<PathBuf>().to_string_lossy().into_owned()
         };
         let (a, b, inner) = (folder("a"), folder("b"), folder("a/inner"));
         let listed = || shared.library_list().items.iter().map(|i| (Path::new(&i.uri).strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), i.root.clone())).collect::<Vec<_>>();
@@ -9370,6 +9466,7 @@ mod tests {
             let refused = std::fs::read_dir(&locked).is_err();
             session.add(vec![locked.to_string_lossy().into_owned()], true).unwrap();
             assert_eq!(told("You don't have permission to open the folder “Locked”."), refused);
+            assert_eq!(session.library().folders.iter().any(|f| f.ends_with("Locked")), !refused);
         }
         assert_eq!(session.current_uri(), Some(film));
         let _ = std::fs::remove_dir_all(&dir);

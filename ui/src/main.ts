@@ -2,7 +2,7 @@ import { mount } from "svelte";
 import App from "./App.svelte";
 import "./app.css";
 import "./forced-colors.css";
-import { isMac } from "./lib/platform";
+import { isMac, isWindows } from "./lib/platform";
 import { installTooltips } from "./lib/tooltip";
 import { getBootData, perfEnabled, perfMark } from "./lib/boot";
 
@@ -17,6 +17,15 @@ document.addEventListener("contextmenu", (e) => {
   const t = e.target as HTMLElement | null;
   if (!t?.closest("input, textarea, [contenteditable]")) e.preventDefault();
 });
+
+// Nor is the window's menu, which a tap of Alt or F10 asks Windows for: there
+// is none, and Windows would wait for a key in it (see surface_windows in the
+// core, which has the last word). Shift+F10 is a right-click.
+if (isWindows) {
+  addEventListener("keyup", (e) => {
+    if (e.key === "Alt" || (e.key === "F10" && !e.shiftKey)) e.preventDefault();
+  });
+}
 
 installTooltips();
 
