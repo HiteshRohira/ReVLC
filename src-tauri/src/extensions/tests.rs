@@ -1644,7 +1644,7 @@ fn what_cannot_be_installed_is_said_plainly_with_the_details_in_messages() {
         ("page.lua", b"\n<!DOCTYPE html><html>", "is a web page", "web page"),
         ("zip.lua", b"PK\x03\x04\0\0", "isn't a Lua file", "syntax error"),
         ("made.lua", b"\x1bLuaQ", "is compiled Lua", "compiled"),
-        ("other.lua", b"return 1", "not an add-on for ReVLC or VLC", "descriptor() not found"),
+        ("other.lua", b"return 1", "not an add-on for ReVLC", "descriptor() not found"),
         ("later.lua", b"function descriptor() return { title = 'L', revlc = 99 } end", "newer version of ReVLC", "revlc.version 99"),
         ("large.lua", &large, "larger than 2 MB", "bytes"),
     ];
