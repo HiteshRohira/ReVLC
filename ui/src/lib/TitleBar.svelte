@@ -17,8 +17,9 @@
   let open = $state<number | null>(null);
   let active = $state(-1);
   let bar: HTMLElement;
-  // Alt pressed and released on its own opens the menus, as in Windows.
-  let altAlone = false;
+  // Alt or F10 pressed and released on its own opens the menus, as in Windows.
+  // Which of them is down, with nothing else since.
+  let tapped: string | null = null;
   // What had the focus before a menu took it.
   let before: HTMLElement | null = null;
 
@@ -67,12 +68,15 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    altAlone = e.key === "Alt" && !e.repeat;
+    const menuKey = e.key === "Alt" || (e.key === "F10" && !e.altKey && !Object.values(bindings).includes("F10"));
+    const alone = !e.repeat && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+    // One that closes them here doesn't open them again when it's let go.
+    tapped = open === null && menuKey && alone ? e.key : null;
     if (open === null) return;
     // While a menu is open it gets every key.
     e.preventDefault();
     e.stopImmediatePropagation();
-    if (e.key === "Escape" || e.key === "Alt") show(null);
+    if (e.key === "Escape" || menuKey) show(null);
     else if (e.key === "ArrowDown") void go(next(active, 1));
     else if (e.key === "ArrowUp") void go(next(active < 0 ? 0 : active, -1));
     else if (e.key === "ArrowRight") show((open + 1) % MENUS.length, true);
@@ -81,13 +85,14 @@
   }
 
   function onKeyUp(e: KeyboardEvent) {
-    if (e.key !== "Alt" || !altAlone) return;
-    altAlone = false;
+    if (e.key !== tapped) return;
+    tapped = null;
     e.preventDefault();
-    if (!blocked) show(open === null ? 0 : null, true);
+    if (!blocked) show(0, true);
   }
 
   function onPointerDown(e: PointerEvent) {
+    tapped = null;
     if (open !== null && !bar.contains(e.target as Node)) show(null);
   }
 
@@ -95,6 +100,8 @@
   // Invoke, used by Voice Access) blur the window for a moment before they
   // click an item, so only close if focus hasn't come back.
   function onBlur() {
+    // Alt+Tab: Alt can be let go once back here.
+    tapped = null;
     setTimeout(() => {
       if (!document.hasFocus()) show(null);
     }, 150);
