@@ -30,6 +30,9 @@ pub mod options;
 #[path = "vlc_log.rs"]
 mod log;
 
+#[path = "vlc_delay.rs"]
+mod delay;
+
 #[path = "vlc_warm.rs"]
 mod warm;
 
@@ -429,8 +432,14 @@ struct CoreApi {
     reread: Option<(DemuxControl, unsafe extern "C" fn(*mut c_void) -> *mut c_char)>,
     /// Finds a plugin's module by name; null without it.
     module_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    input_control: Option<delay::InputControl>,
+    /// var_Change, for a number.
+    var_change: Option<unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64, *mut i64) -> c_int>,
     /// libVLC's clock, in µs.
     mdate: Option<unsafe extern "C" fn() -> i64>,
+    input_stop: Option<unsafe extern "C" fn(*mut c_void)>,
+    /// block_Alloc and input_DecoderDecode.
+    blocks: Option<(unsafe extern "C" fn(usize) -> *mut Block, unsafe extern "C" fn(*mut c_void, *mut Block, bool))>,
     /// For the list of every option, if this libVLC can give it.
     options: Option<options::OptionsApi>,
 }
@@ -444,6 +453,29 @@ struct VlcList {
     kind: c_int,
     count: c_int,
     values: *mut *mut c_void,
+}
+
+/// The start of a block_t, the same in every libVLC 3.0.
+#[repr(C)]
+struct Block {
+    next: *mut Block,
+    buffer: *mut u8,
+    len: usize,
+    start: *mut u8,
+    size: usize,
+    flags: u32,
+    samples: c_uint,
+    pts: i64,
+    dts: i64,
+}
+
+/// The start of a decoder_t, the same in every libVLC 3.0: the object
+/// (VLC_COMMON_MEMBERS), its plugin and that one's data, and what it's for.
+#[repr(C)]
+struct Decoder {
+    object: [*const c_void; 5],
+    module: [*const c_void; 2],
+    category: c_int,
 }
 
 /// VLC variable types (VLC_VAR_*).
@@ -465,8 +497,49 @@ enum Var<'a> {
 
 /// What the recording callback reads; freed after the player (see [`Drop`]).
 struct RecordSlot {
-    var_get: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int,
+    instance: Arc<Instance>,
     recording: Mutex<Option<Arc<Recording>>>,
+    /// What writes the subtitles that have been begun (see [`Self::begin_subtitles`]).
+    begun: Mutex<Vec<usize>>,
+}
+
+impl RecordSlot {
+    /// libVLC holds back a recording's first 30 s or 20 MB, or all of a
+    /// shorter one, then has it start where the last of its tracks does. For
+    /// subtitles that's their next line, so everything before it would be
+    /// lost. With something blank from long before, they've started already.
+    /// Blank ones aren't written: they're from before the recording.
+    ///
+    /// Only for the thread that reads the file, which adds and removes tracks.
+    fn begin_subtitles(&self, input: *mut c_void) {
+        const SUBTITLES: c_int = 3; // SPU_ES
+        const KEY: u32 = 2; // BLOCK_FLAG_TYPE_I: a track starts at its first one.
+        let core = &self.instance.core;
+        let Some(((alloc, decode), (_, name))) = core.blocks.zip(core.reread) else { return };
+        let mut begun = self.begun.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::cell::RefCell::new(Vec::new());
+        self.instance.each_child_of(input, "decoder", |decoder| unsafe {
+            // Subtitles are only shown by one, and written by the other.
+            let kind = name(decoder);
+            let writes = !kind.is_null() && CStr::from_ptr(kind).to_bytes() == b"copy";
+            (self.instance.api.libvlc_free)(kind.cast());
+            if !writes || (*(decoder as *const Decoder)).category != SUBTITLES {
+                return;
+            }
+            now.borrow_mut().push(decoder as usize);
+            if !begun.contains(&(decoder as usize)) {
+                let block = alloc(1);
+                if !block.is_null() {
+                    *(*block).buffer = 0;
+                    (*block).flags |= KEY;
+                    (*block).pts = 1;
+                    (*block).dts = 1;
+                    decode(decoder, block, false);
+                }
+            }
+        });
+        *begun = now.into_inner();
+    }
 }
 
 /// A value for `VlcEngine::set_config`.
@@ -641,6 +714,9 @@ pub struct VlcEngine {
     record_slot: std::sync::OnceLock<usize>,
     /// The media generation that callback was last added for.
     record_input: Mutex<Option<u64>>,
+    /// What follows the delays, once one was set.
+    delays: std::sync::OnceLock<Box<delay::Delays>>,
+    clock: Arc<delay::Clock>,
     /// Set from asking for a recording until asking for its end.
     recording: AtomicBool,
     /// The volume each new media is set to between libVLC getting it and
@@ -688,6 +764,7 @@ struct Subscription {
     mp: *mut Player,
     tx: Mutex<Option<Sender<EngineEvent>>>,
     buffering: Arc<AtomicU32>,
+    clock: Arc<delay::Clock>,
     generation: Arc<AtomicU64>,
     /// The subtitle tracks chosen again, and the media generation they're of
     /// (see [`Instance::reread_subtitle_files`]).
@@ -817,6 +894,8 @@ impl VlcEngine {
                 subscription: AtomicPtr::new(std::ptr::null_mut()),
                 record_slot: std::sync::OnceLock::new(),
                 record_input: Mutex::default(),
+                delays: std::sync::OnceLock::new(),
+                clock: Arc::default(),
                 recording: AtomicBool::new(false),
                 start_volume: AtomicI32::new(-1),
                 teletext_page: Mutex::default(),
@@ -948,7 +1027,11 @@ impl Instance {
                 list_release: *core_lib.get(b"vlc_list_release\0").map_err(missing)?,
                 reread: core_lib.get(b"demux_vaControl\0").ok().zip(core_lib.get(b"vlc_object_get_name\0").ok()).map(|(c, n)| (*c, *n)),
                 module_find: core_lib.get(b"module_find\0").ok().map(|f| *f),
+                input_control: core_lib.get(b"input_Control\0").ok().map(|f| *f),
+                var_change: core_lib.get(b"var_Change\0").ok().map(|f| *f),
                 mdate: core_lib.get(b"mdate\0").ok().map(|f| *f),
+                input_stop: core_lib.get(b"input_Stop\0").ok().map(|f| *f),
+                blocks: core_lib.get(b"block_Alloc\0").ok().zip(core_lib.get(b"input_DecoderDecode\0").ok()).map(|(a, d)| (*a, *d)),
                 options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
@@ -1179,7 +1262,7 @@ impl VlcEngine {
                         generation: sub.generation.load(Ordering::Acquire),
                         at: Instant::now(),
                         cache: f32::from_bits(sub.buffering.load(Ordering::Relaxed)),
-                        time: if ty == event::TIME_CHANGED { *(union as *const i64) } else { -1 },
+                        time: if ty == event::TIME_CHANGED { (*(union as *const i64) - sub.clock.ahead() / 1000).max(0) } else { -1 },
                         plays: ty == event::ES_SELECTED && {
                             let [track, id] = *(union as *const [c_int; 2]);
                             matches!(track, 0 | 1) && id >= 0
@@ -1193,6 +1276,7 @@ impl VlcEngine {
             mp: self.mp,
             tx: Mutex::new(Some(tx)),
             buffering: self.buffering.clone(),
+            clock: self.clock.clone(),
             generation: self.generation.clone(),
             rechosen: Mutex::default(),
         }));
@@ -1629,7 +1713,10 @@ impl VlcEngine {
             for i in 0..count as usize {
                 let slave = &**slaves.add(i);
                 if slave.kind == 0 && !slave.uri.is_null() {
-                    files.push(CStr::from_ptr(slave.uri).to_string_lossy().into_owned());
+                    let uri = CStr::from_ptr(slave.uri).to_string_lossy();
+                    if !delay::is_empty_file(&uri) {
+                        files.push(uri.into_owned());
+                    }
                 }
             }
             if count > 0 {
@@ -1640,12 +1727,19 @@ impl VlcEngine {
         files
     }
 
+    /// Has the picture play on when a delay is set (see `vlc_delay.rs`).
+    fn follow_delays(&self) {
+        let delays = self.delays.get_or_init(|| Box::new(delay::Delays::new(self.instance.clone(), self.clock.clone())));
+        self.each_child("input", |input| delays.follow(input, self.generation()));
+    }
+
     /// Audio delay in milliseconds.
     pub fn audio_delay(&self) -> i64 {
         (unsafe { (self.api.libvlc_audio_get_delay)(self.mp) }) / 1000
     }
 
     pub fn set_audio_delay(&self, ms: i64) {
+        self.follow_delays();
         unsafe { (self.api.libvlc_audio_set_delay)(self.mp, ms.saturating_mul(1000)) };
     }
 
@@ -1655,6 +1749,7 @@ impl VlcEngine {
     }
 
     pub fn set_subtitle_delay(&self, ms: i64) {
+        self.follow_delays();
         unsafe { (self.api.libvlc_video_set_spu_delay)(self.mp, ms.saturating_mul(1000)) };
     }
 
@@ -2518,7 +2613,9 @@ impl Instance {
                         self.set_var(input, "spu-es", &Var::Int(id as i64));
                     }
                 } else if matches!(CStr::from_ptr(kind).to_bytes(), b"subtitle" | b"webvtt" | b"ttml") {
-                    set_demux_time(control, demux, (now - 7_000_000).max(0));
+                    // The time in µs, precisely.
+                    const SET_TIME: c_int = 0x304;
+                    demux_control(control, demux, SET_TIME, [(now - 7_000_000).max(0), 1]);
                 }
                 (self.api.libvlc_free)(kind.cast());
             };
@@ -2529,17 +2626,15 @@ impl Instance {
 
 type DemuxControl = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int;
 
-/// demux_vaControl(demux, DEMUX_SET_TIME, time in µs, precisely). Rust can't
-/// make a va_list, so this is one as each platform's calling convention has
-/// it: a pointer to the arguments, or a struct that says they're all on the
-/// stack, which C updates as it takes them.
-unsafe fn set_demux_time(control: DemuxControl, demux: *mut c_void, time: i64) {
-    const SET_TIME: c_int = 0x304;
-    let mut args = [time, 1];
+/// demux_vaControl(demux, `what`, up to two arguments). Rust can't make a
+/// va_list, so this is one as each platform's calling convention has it: a
+/// pointer to the arguments, or a struct that says they're all on the stack,
+/// which C updates as it takes them.
+unsafe fn demux_control(control: DemuxControl, demux: *mut c_void, what: c_int, mut args: [i64; 2]) -> c_int {
     let at = args.as_mut_ptr() as u64;
     let mut list: [u64; 4] = if cfg!(target_arch = "x86_64") { [48 | 176 << 32, at, 0, 0] } else { [at, 0, 0, 0] };
     let plain = cfg!(any(windows, all(target_vendor = "apple", target_arch = "aarch64")));
-    unsafe { control(demux, SET_TIME, if plain { args.as_mut_ptr().cast() } else { list.as_mut_ptr().cast() }) };
+    unsafe { control(demux, what, if plain { args.as_mut_ptr().cast() } else { list.as_mut_ptr().cast() }) }
 }
 
 impl Vlc {
@@ -2559,18 +2654,25 @@ impl Vlc {
 
     /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
     pub fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
-        // INPUT_EVENT_DEAD and INPUT_EVENT_RECORD, sent as "intf-event".
+        // INPUT_EVENT_DEAD, _ES and _RECORD, sent as "intf-event".
         const DEAD: i64 = 1;
+        const TRACK: i64 = 8;
         const RECORD: i64 = 10;
         unsafe extern "C" fn on_input(input: *mut c_void, _: *const c_char, _: i64, event: i64, data: *mut c_void) -> c_int {
             // vlc_value_t is a union, and only its int is set.
             let event = event as i32 as i64;
-            if event == DEAD || event == RECORD {
+            if event == DEAD || event == RECORD || event == TRACK {
                 // SAFETY: the slot outlives the player, and so its inputs.
                 let slot = unsafe { &*(data as *const RecordSlot) };
                 let mut on = 0;
-                if event == RECORD {
-                    unsafe { (slot.var_get)(input, c"record".as_ptr(), VAR_BOOL, &mut on) };
+                if event != DEAD {
+                    unsafe { (slot.instance.core.var_get)(input, c"record".as_ptr(), VAR_BOOL, &mut on) };
+                }
+                if on & 0xff != 0 {
+                    slot.begin_subtitles(input);
+                }
+                if event == TRACK {
+                    return 0;
                 }
                 if let Some(recording) = slot.recording.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     recording.report(on & 0xff != 0);
@@ -2582,7 +2684,7 @@ impl Vlc {
             return Err(NO_RECORDER.into());
         }
         let slot = *self.record_slot.get_or_init(|| {
-            Box::into_raw(Box::new(RecordSlot { var_get: self.core.var_get, recording: Mutex::default() })) as usize
+            Box::into_raw(Box::new(RecordSlot { instance: self.instance.clone(), recording: Mutex::default(), begun: Mutex::default() })) as usize
         }) as *mut RecordSlot;
         let recording = Arc::<Recording>::default();
         let path = cstr(&dir.to_string_lossy());
@@ -3304,6 +3406,14 @@ impl Engine for VlcEngine {
 
     fn stop(&self) {
         VlcEngine::stop(self)
+    }
+
+    /// As closing it begins, which ends all waiting for a server. It isn't
+    /// closed yet, so libVLC says that it failed.
+    fn give_up(&self) {
+        if let Some(stop) = self.core.input_stop {
+            self.each_child("input", |input| unsafe { stop(input) });
+        }
     }
 
     fn hold(&self) -> Option<Hold<'_>> {
