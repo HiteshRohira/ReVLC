@@ -35,10 +35,10 @@ local MAX_DISCORD_TEXT_BYTES = 128
 function descriptor()
   return {
     title = "Discord Rich Presence",
-    version = "1.0.0",
+    version = "1.0.1",
     author = "ReVLC",
     shortdesc = "Show what you are watching or listening to on Discord",
-    description = "Connects to Discord over local IPC to display live Rich Presence for videos, TV episodes, music, and streams playing in ReVLC, with privacy controls and a sidebar status page.",
+    description = "Shows what you're watching or listening to as your Discord status, with privacy controls.",
     capabilities = { "input-listener", "playing-listener", "meta-listener" },
   }
 end
@@ -141,13 +141,14 @@ local function utf8_truncate(str, max_bytes)
   return string.sub(str, 1, cut)
 end
 
--- Discord rejects activity text shorter than 2 bytes or longer than 128 bytes.
+-- Discord rejects activity text shorter than 2 characters or longer than 128 bytes.
 local function clamp_discord_text(str)
   local cleaned = trim(str)
   if cleaned == "" then
     return nil
   end
-  if #cleaned == 1 then
+  -- One character can be several bytes: only the first of them is outside 128..191.
+  if #string.gsub(cleaned, "[\128-\191]", "") == 1 then
     return cleaned .. " "
   end
   if #cleaned > MAX_DISCORD_TEXT_BYTES then
@@ -889,7 +890,7 @@ local function drain_response(conn, timeout_ms)
       local msg = revlc.json_decode(payload or "")
       if type(msg) == "table" and msg.evt == "ERROR" then
         local err_msg = type(msg.data) == "table" and msg.data.message or "Discord rejected activity update"
-        state.last_error = err_msg
+        state.last_error = "Discord didn't accept the status. Choose Reconnect to try again."
         log_warn("Discord IPC error: " .. tostring(err_msg))
       else
         state.last_error = nil
@@ -1004,8 +1005,8 @@ local function try_connect()
           local code = type(msg) == "table" and msg.code or nil
           pcall(function() conn:close() end)
           state.conn_status = "disconnected"
-          state.last_error = "Discord rejected Application ID" .. (reason and (": " .. tostring(reason)) or "")
-          log_warn(state.last_error .. (code and (" (code " .. tostring(code) .. ")") or ""))
+          state.last_error = "Discord doesn't know that Application ID. Copy it from the Developer Portal again."
+          log_warn("Discord rejected the Application ID: " .. tostring(reason) .. (code and (" (code " .. tostring(code) .. ")") or ""))
           -- Do not probe remaining sockets or spam retries when Discord rejected the Client ID.
           return false
         else
@@ -1313,7 +1314,7 @@ local function build_activity(media)
   local time_preview = nil
 
   if is_paused then
-    time_preview = "Paused (timestamps cleared)"
+    time_preview = "Paused"
   elseif settings.show_timestamps then
     local now = os.time()
     local elapsed = media.elapsed or 0
@@ -1353,7 +1354,7 @@ local function build_activity(media)
       time_preview = "Elapsed " .. format_duration(elapsed)
     end
   else
-    time_preview = "Timestamps hidden"
+    time_preview = "Time not shown"
   end
 
   local fingerprint = table.concat({
@@ -1488,7 +1489,7 @@ sync_presence = function(force)
 
   if state.manually_cleared then
     state.last_preview = {
-      suppressed_reason = "Presence was manually cleared. Play a new item or click Reconnect to resume.",
+      suppressed_reason = "You cleared your status. Play something else or choose Reconnect to show it again.",
     }
     if state.conn and state.last_has_activity then
       if send_activity_frame(nil) then
@@ -1567,7 +1568,7 @@ local function build_status_block()
   if state.conn_status == "unsupported" then
     icon = "warning"
     title = "Needs a newer version of ReVLC"
-    sub = "Update ReVLC to use local Discord IPC."
+    sub = "Update ReVLC to connect to the Discord app on this computer."
     badge = "Unsupported"
     bad = true
   elseif state.conn_status == "disabled" then
@@ -1589,13 +1590,12 @@ local function build_status_block()
     else
       title = "Connected to Discord"
     end
-    local sock_name = state.socket_path and (string.match(state.socket_path, "([^/\\]+)$") or state.socket_path) or "IPC"
-    sub = "Active over " .. sock_name
+    sub = "Sharing your status with the Discord app."
     badge = "Connected"
   elseif state.conn_status == "connecting" then
     icon = "activity"
-    title = "Connecting to Discord..."
-    sub = "Looking for a local Discord IPC socket."
+    title = "Connecting to Discord…"
+    sub = "Looking for the Discord app on this computer."
     badge = "Connecting"
   elseif state.conn_status == "waiting" then
     icon = "radio"
@@ -1603,18 +1603,18 @@ local function build_status_block()
     if state.next_retry_at then
       local left = state.next_retry_at - os.time()
       if left > 0 then
-        sub = "Discord desktop app was not found. Retrying in " .. tostring(left) .. "s."
+        sub = "The Discord app isn't open. ReVLC looks again in " .. tostring(left) .. (left == 1 and " second." or " seconds.")
       else
-        sub = "Discord desktop app was not found. Retrying shortly."
+        sub = "The Discord app isn't open. ReVLC looks again in a moment."
       end
     else
-      sub = "Open the Discord desktop app to connect automatically."
+      sub = "Open the Discord app and ReVLC connects by itself."
     end
     badge = "Waiting"
   else
     icon = "warning"
     title = "Disconnected"
-    sub = "Click Reconnect to try again."
+    sub = "Choose Reconnect to try again."
     badge = "Disconnected"
   end
 
@@ -1669,7 +1669,7 @@ local function build_preview_block()
   end
 
   local reason = (preview and preview.suppressed_reason)
-    or "Start playing a video, track, or stream in ReVLC to update your Discord status."
+    or "Play something in ReVLC to show it as your Discord status."
 
   return {
     id = "preview",
@@ -1712,7 +1712,7 @@ local function on_reconnect()
     revlc.notify("Connected to Discord" .. (state.username and (" as " .. state.username) or ""))
   elseif state.conn_status == "waiting" then
     schedule_reconnect(false)
-    revlc.notify("Discord is not running yet. Will keep checking automatically.")
+    revlc.notify("The Discord app isn't open yet. ReVLC keeps looking for it.")
   elseif state.last_error then
     revlc.notify(state.last_error, "error")
   end
@@ -1728,7 +1728,7 @@ local function on_clear_presence()
     end
   end
   state.last_preview = {
-    suppressed_reason = "Presence was manually cleared. Play a new item or click Reconnect to resume.",
+    suppressed_reason = "You cleared your status. Play something else or choose Reconnect to show it again.",
   }
   refresh_ui(true)
 end
@@ -1775,7 +1775,7 @@ local function build_view()
   else
     app_items[1] = {
       icon = "warning",
-      title = "No Application ID configured",
+      title = "No Application ID saved",
       sub = "Create a free app in the Discord Developer Portal and paste its Application ID below.",
       dim = true,
     }
@@ -1805,9 +1805,9 @@ local function build_view()
     blocks = {
       { id = "status_heading", kind = "heading", text = "Connection", small = true },
       build_status_block(),
-      { id = "preview_heading", kind = "heading", text = "Now Broadcasting", small = true },
+      { id = "preview_heading", kind = "heading", text = "Status preview", small = true },
       build_preview_block(),
-      { id = "settings_heading", kind = "heading", text = "Display & Behavior", small = true },
+      { id = "settings_heading", kind = "heading", text = "Display and behaviour", small = true },
       {
         id = "settings",
         kind = "list",
@@ -1855,11 +1855,11 @@ local function build_view()
           },
           {
             icon = "play",
-            title = "Show elapsed & remaining time",
-            sub = "Send playback timestamps so Discord shows a live progress bar",
+            title = "Show elapsed and remaining time",
+            sub = "Discord then shows how far you are",
             switch = {
               on = settings.show_timestamps,
-              tip = "Toggle playback timestamps",
+              tip = "Show elapsed and remaining time",
               changed = function(on)
                 settings.show_timestamps = on and true or false
                 save_settings()
@@ -1870,13 +1870,13 @@ local function build_view()
           },
         },
       },
-      { id = "privacy_heading", kind = "heading", text = "Privacy Mode", small = true },
+      { id = "privacy_heading", kind = "heading", text = "Privacy mode", small = true },
       {
         id = "privacy_choice",
         kind = "choice",
         label = "Privacy mode",
         options = {
-          "Show title & details",
+          "Show title and details",
           "Show media type only",
         },
         picked = privacy_picked,
@@ -1887,7 +1887,7 @@ local function build_view()
           refresh_ui(true)
         end,
       },
-      { id = "type_heading", kind = "heading", text = "Activity Type", small = true },
+      { id = "type_heading", kind = "heading", text = "Activity type", small = true },
       {
         id = "type_choice",
         kind = "choice",
@@ -1961,7 +1961,7 @@ local function build_view()
               revlc.notify("Saved Application ID and connected to Discord")
             elseif state.conn_status == "waiting" then
               schedule_reconnect(false)
-              revlc.notify("Application ID saved. Waiting for Discord desktop app.")
+              revlc.notify("Application ID saved. ReVLC connects once the Discord app is open.")
             else
               revlc.notify(state.last_error or "Application ID saved, but Discord rejected it.", "error")
             end
@@ -1977,7 +1977,7 @@ local function build_view()
       {
         id = "app_help",
         kind = "note",
-        text = "How to set up a Discord Application ID:\n1. Click Developer Portal above and choose New Application (name it ReVLC).\n2. Open General Information and copy the Application ID.\n3. Paste the numeric ID above and click Save ID.",
+        text = "How to set up a Discord Application ID:\n1. Choose Developer Portal above and click New Application (name it ReVLC).\n2. Open General Information and copy the Application ID.\n3. Paste the ID above and choose Save ID.",
       },
     },
   }

@@ -423,7 +423,8 @@ impl History {
                 .iter()
                 .position(|e| e.uri == remote.uri)
                 .or_else(|| {
-                    if remote.uri.contains("://") {
+                    // By name only from another computer: here it's another file.
+                    if remote.uri.contains("://") || Path::new(&remote.uri).exists() {
                         return None;
                     }
                     let base = file_basename(&remote.uri)?;
@@ -432,7 +433,8 @@ impl History {
                         if existing.uri.contains("://") {
                             continue;
                         }
-                        if file_basename(&existing.uri).is_some_and(|b| same_basename(b, base)) {
+                        let same_length = existing.length <= 0 || len_ms <= 0 || (existing.length - len_ms).abs() <= (len_ms / 50).max(5_000);
+                        if same_length && file_basename(&existing.uri).is_some_and(|b| same_basename(b, base)) {
                             if found.is_some() {
                                 // Ambiguous basename match: skip.
                                 return None;
@@ -728,6 +730,13 @@ mod tests {
         assert_eq!(h.entries[1].uri, "https://example.org/stream.m3u8");
         assert_eq!(h.entries[2].uri, "/local/Series/Episode01.mkv");
         assert_eq!(h.entries[2].position, 300_000);
+
+        // The same name elsewhere on this disk, or with another length, is another file.
+        let other = dir.join("Episode01.mkv");
+        std::fs::write(&other, b"ok").unwrap();
+        let entry = |uri: String, length| MergeEntry { uri, title: String::new(), position: 9.0, length, updated: 6_000, finished: false };
+        assert_eq!(h.merge_entries(&[entry(r"D:\Other\Episode01.mkv".into(), 2400.0), entry(other.to_string_lossy().into_owned(), 1800.0)]), 1);
+        assert_eq!(h.entries.iter().find(|e| e.uri.starts_with("/local/")).unwrap().position, 300_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -46,6 +46,8 @@ mlua = { version = "0.12", features = ["lua51", "vendored"] }
 sha2 = "0.10"
 # Minimal BitTorrent primitive for extensions (revlc.torrent).
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+# The error type librqbit's storage trait is written with.
+anyhow = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

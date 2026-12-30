@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +24,8 @@ use super::fault::{self, Fault, Kind};
 use super::revlc::saved_file;
 use super::site::{NoFile, Site};
 use super::{
-    describe, describe_source, scan, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Level,
-    Limits, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
+    describe, describe_source, scan, Change, Described, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host,
+    Level, Limits, Modes, NewItem, NewLink, NotStarted, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
     TorrentManager,
 };
 
@@ -35,6 +35,8 @@ const MENU_WAIT: Duration = Duration::from_secs(3);
 const DEACTIVATE_WAIT: Duration = Duration::from_secs(5);
 /// How long quitting waits for every extension's `deactivate()`.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// How long of that is for what they send as they end.
+const QUIT_SEND: Duration = Duration::from_secs(1);
 /// How many log lines are kept, for every extension together.
 const LOG_LINES: usize = 300;
 /// Whom Messages names when it's about the site's list of add-ons.
@@ -150,10 +152,15 @@ pub struct Manager {
     /// Tells the UI the list or a menu changed.
     changed: Box<dyn Fn() + Send + Sync>,
     me: Weak<Manager>,
-    /// Held while turning an extension on or off, so two changes to one
+    /// One for each extension, by its name in small letters: held while it's
+    /// installed, turned on or off or uninstalled, so two changes to one
     /// can't interleave. Never taken by anything an extension's thread
     /// does, so it can be held while waiting for one.
-    changes: Mutex<()>,
+    changes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// File names picked for add-ons that are being installed.
+    picked: Mutex<HashSet<String>>,
+    /// What the files in the folder were found to be.
+    known: Mutex<Described>,
     inner: Mutex<Inner>,
 }
 
@@ -216,7 +223,9 @@ impl Manager {
             site,
             changed: Box::new(changed),
             me: me.clone(),
-            changes: Mutex::new(()),
+            changes: Mutex::default(),
+            picked: Mutex::default(),
+            known: Mutex::default(),
             inner: Mutex::new(Inner { saved, ..Default::default() }),
         })
     }
@@ -227,6 +236,28 @@ impl Manager {
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lock for changes to extension `name`.
+    fn change(&self, name: &str) -> Arc<Mutex<()>> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_lowercase()).or_default().clone()
+    }
+
+    /// The name of the file that's meant by `name`, as it's in the folder:
+    /// on most disks another case is the same file.
+    fn in_folder(&self, name: &str) -> Result<String, String> {
+        let name = checked_name(name)?;
+        let mut same = None;
+        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let Ok(there) = entry.file_name().into_string() else { continue };
+            if there == name {
+                return Ok(there);
+            }
+            if there.to_lowercase() == name.to_lowercase() {
+                same = Some(there);
+            }
+        }
+        Ok(same.unwrap_or_else(|| name.to_string()))
     }
 
     fn save(&self, inner: &Inner) {
@@ -242,7 +273,7 @@ impl Manager {
 
     /// Reads the folder again.
     fn refresh(&self) {
-        let found = scan(&self.folder);
+        let found = scan(&self.folder, &mut self.known.lock().unwrap_or_else(|e| e.into_inner()));
         let mut inner = self.inner();
         inner.found = found.found.into_iter().map(|d| (d.name.clone(), d)).collect();
         // Once each: the folder is read again and again.
@@ -297,7 +328,7 @@ impl Manager {
     /// What the catalogue that extension `d` came from says about it, if it's
     /// one of the official files and not another by its name.
     fn official(&self, inner: &Inner, d: &super::Descriptor) -> Option<Official> {
-        let of = |specs: &[CatalogSpec]| specs.iter().find(|s| s.file == d.name && s.sha256 == d.hash).map(CatalogSpec::about);
+        let of = |specs: &[CatalogSpec]| specs.iter().find(|s| s.file.eq_ignore_ascii_case(&d.name) && s.sha256 == d.hash).map(CatalogSpec::about);
         let installed_as = || inner.saved.official.get(&d.name).filter(|o| o.hash == d.hash).cloned();
         of(catalog::built_in()).or_else(installed_as).or_else(|| of(&self.site.specs()))
     }
@@ -369,8 +400,8 @@ impl Manager {
 
     /// Validates `bytes` as a Lua source extension and installs it as `file_name`.
     pub fn install_bytes(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
-        let file_name = checked_name(file_name)?;
-        let descriptor = self.checked(file_name, bytes)?;
+        let file_name = self.in_folder(file_name)?;
+        let descriptor = self.checked(&file_name, bytes)?;
         self.put(descriptor)
     }
 
@@ -384,12 +415,42 @@ impl Manager {
 
     /// Installs a file the user chose, unless they have it.
     fn install_chosen(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
-        let descriptor = self.checked(checked_name(file_name)?, bytes)?;
+        let mut descriptor = self.checked(checked_name(file_name)?, bytes)?;
         self.refresh();
         if let Some(there) = self.inner().found.values().find(|d| d.hash == descriptor.hash) {
             return Err(format!("“{}” is already installed. It's in the list under Yours.", there.title));
         }
-        self.put(descriptor)
+        let name = self.pick_name(&descriptor);
+        descriptor.path = self.folder.join(&name);
+        descriptor.name = name.clone();
+        let installed = self.put(descriptor);
+        self.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&name.to_lowercase());
+        installed
+    }
+
+    /// The file name for an add-on the user chose. An earlier version of it,
+    /// which has the same title, is replaced, and so is a file that's no use.
+    /// Another add-on under its name stays: it gets a free one then.
+    fn pick_name(&self, new: &super::Descriptor) -> String {
+        let mut picked = self.picked.lock().unwrap_or_else(|e| e.into_inner());
+        let there: HashSet<String> = std::fs::read_dir(&self.folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+        let inner = self.inner();
+        let (stem, _) = new.name.rsplit_once('.').unwrap_or((&new.name, ""));
+        let names = || std::iter::once(new.name.clone()).chain((2..).map(|n| format!("{stem}-{n}.lua")));
+        let title = |t: &str| t.trim().to_lowercase();
+        let earlier = |name: &String| inner.found.values().find(|d| d.name.to_lowercase() == name.to_lowercase() && title(&d.title) == title(&new.title)).map(|d| d.name.clone());
+        let no_use = |name: &String| {
+            let useless = |fault: &Fault| matches!(fault.kind, Kind::Broken | Kind::Empty | Kind::WebPage | Kind::NotLua | Kind::Compiled);
+            inner.failed.iter().find(|(file, fault)| file.to_lowercase() == name.to_lowercase() && useless(fault)).map(|(file, _)| file.clone())
+        };
+        let free = |name: &String| (!there.contains(&name.to_lowercase())).then(|| name.clone());
+        let name = names()
+            .take(there.len() + 1)
+            .find_map(|name| earlier(&name))
+            .or_else(|| names().filter(|name| !picked.contains(&name.to_lowercase())).find_map(|name| free(&name).or_else(|| no_use(&name))))
+            .unwrap_or_else(|| new.name.clone());
+        picked.insert(name.to_lowercase());
+        name
     }
 
     /// Writes a checked file into the extensions folder.
@@ -401,7 +462,8 @@ impl Manager {
         let tmp_path = self.folder.join(tmp_name);
         std::fs::write(&tmp_path, bytes).map_err(|e| failed(&e))?;
 
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(file_name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
         let running = {
             let mut inner = self.inner();
             inner.running.remove(file_name)
@@ -417,6 +479,7 @@ impl Manager {
             written.map_err(|w| failed(&format!("{e} / {w}")))?;
         }
 
+        self.know(&descriptor);
         let info = {
             let mut inner = self.inner();
             inner.errors.remove(file_name);
@@ -465,9 +528,17 @@ impl Manager {
 
     /// Installs the file `spec` is about, and remembers what it says of it.
     fn install_official(&self, spec: &CatalogSpec, bytes: &[u8]) -> Result<Info, String> {
-        let mut info = self.install_bytes(&spec.file, bytes)?;
+        let file = self.in_folder(&spec.file)?;
+        self.refresh();
+        {
+            let inner = self.inner();
+            if let Some(other) = inner.found.get(&file).filter(|d| !inner.saved.official.contains_key(&file) && !d.title.trim().eq_ignore_ascii_case(spec.title.trim()) && self.official(&inner, d).is_none()) {
+                return Err(format!("Your add-on “{}” has the file name {} needs. Uninstall it first, then try again.", other.title, spec.title));
+            }
+        }
+        let mut info = self.install_bytes(&file, bytes)?;
         let mut inner = self.inner();
-        inner.saved.official.insert(spec.file.clone(), spec.about());
+        inner.saved.official.insert(file, spec.about());
         self.save(&inner);
         info.official = Some(spec.about());
         Ok(info)
@@ -517,8 +588,9 @@ impl Manager {
     /// and with `data` what it saved. That goes last, once nothing can save
     /// it again.
     pub fn uninstall(&self, name: &str, data: bool) -> Result<(), String> {
-        let name = checked_name(name)?;
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
+        let name = &*self.in_folder(name)?;
         let stopping = {
             let mut inner = self.inner();
             inner.saved.allowed.remove(name);
@@ -553,9 +625,15 @@ impl Manager {
         Self::erase(&self.saved_data(&inner, name))
     }
 
+    /// Has the list go by what the file was found to be just now.
+    fn know(&self, descriptor: &super::Descriptor) {
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).insert((descriptor.name.clone(), descriptor.hash.clone()), (Instant::now(), Ok(descriptor.clone())));
+    }
+
     /// The extension's descriptor, read from its file now.
     fn fresh(&self, name: &str) -> Result<super::Descriptor, String> {
         let descriptor = describe(&self.folder.join(checked_name(name)?)).map_err(|fault| self.unusable(name, &fault))?;
+        self.know(&descriptor);
         self.inner().found.insert(descriptor.name.clone(), descriptor.clone());
         Ok(descriptor)
     }
@@ -564,7 +642,9 @@ impl Manager {
     /// (turning it off). Allowing names the file's hash as the user was
     /// shown it (`Info::hash`): a file that changed since isn't allowed.
     pub fn allow(&self, name: &str, allowed: bool, hash: Option<&str>) -> Result<(), String> {
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
+        let name = &*self.in_folder(name)?;
         let descriptor = if allowed { Some(self.fresh(name)?) } else { None };
         let stopping = {
             let mut inner = self.inner();
@@ -600,7 +680,9 @@ impl Manager {
 
     /// Turns an allowed extension on or off.
     pub fn set_active(&self, name: &str, active: bool) -> Result<(), String> {
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
+        let name = &*self.in_folder(name)?;
         let result = if active { self.start(name) } else { self.stop(name) };
         (self.changed)();
         result
@@ -657,8 +739,14 @@ impl Manager {
                 Ok(())
             }
             Err(e) => {
-                self.inner().errors.insert(name.to_string(), e.clone());
-                Err(e)
+                let why = e.to_string();
+                let mut inner = self.inner();
+                inner.errors.insert(name.to_string(), why.clone());
+                // Not started again until it has ended.
+                if let NotStarted::Stuck(extension) = e {
+                    inner.stopping.insert(name.to_string(), Arc::new(extension));
+                }
+                Err(why)
             }
         }
     }
@@ -678,6 +766,7 @@ impl Manager {
 
     /// Runs a trigger-only extension once. Waits for it.
     pub fn trigger(&self, name: &str) -> Result<(), String> {
+        let name = &*self.in_folder(name)?;
         let descriptor = self.fresh(name)?;
         if !Self::is_allowed(&self.inner(), &descriptor) {
             return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
@@ -828,7 +917,7 @@ impl Manager {
         }
         std::thread::scope(|scope| {
             for extension in &running {
-                scope.spawn(|| extension.deactivate_within(QUIT_WAIT));
+                scope.spawn(|| extension.quit_within(QUIT_WAIT, QUIT_SEND));
             }
         });
     }

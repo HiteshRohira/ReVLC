@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod addons;
+
 /// Records what scripts ask for.
 #[derive(Default)]
 pub(super) struct Recorder {
@@ -218,7 +220,7 @@ pub(super) fn script(dir: &Path, name: &str, source: &str) -> PathBuf {
 }
 
 pub(super) fn quick() -> Limits {
-    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), memory: 8 << 20 }
+    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), grace: Duration::from_millis(500), memory: 8 << 20 }
 }
 
 const HELLO: &str = r#"
@@ -271,7 +273,7 @@ fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
     script(&dir, "old.luac", "function descriptor() return { title = 'no' } end");
     std::fs::create_dir(dir.join("folder.lua")).unwrap();
 
-    let scan = scan(&dir);
+    let scan = scan(&dir, &mut Default::default());
     assert_eq!(scan.found.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(), ["A", "Hello"]);
     let failed: Vec<&str> = scan.failed.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(failed, ["broken.lua", "compiled.lua", "none.lua", "wrong.lua"]);
@@ -279,7 +281,45 @@ fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
     assert!(scan.failed[2].1.detail.contains("descriptor() not found"), "{}", scan.failed[2].1);
     assert!(scan.failed[3].1.detail.contains("did not return a table"), "{}", scan.failed[3].1);
 
-    assert!(super::scan(&dir.join("missing")).found.is_empty());
+    assert!(super::scan(&dir.join("missing"), &mut Default::default()).found.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Anyone's file can be in the folder: it can't end the app or hold up the
+/// list, whatever it does with what a script has while it's only looked at.
+#[test]
+fn a_file_that_would_crash_or_hang_is_listed_as_failed() {
+    let dir = folder("scan-hostile");
+    let ok = "function descriptor() return { title = 'T' } end\n";
+    let hostile = [
+        "string.find(string.rep('a', 400000), string.rep('a?', 400000))",
+        "string.find(string.rep('a', 400000), string.rep('(a', 30) .. string.rep('.-', 400000))",
+        "string.find(string.rep('a', 20000), '.-.-.-.-.-b')",
+        "('x'):gsub('x', string.rep('%0', 1e6)):rep(1e9)",
+        "string.rep('', 2e9) error('done')",
+        "for _, at in ipairs({ -2e9, 2^31, 1e300, 0/0 }) do pcall(table.insert, { 1 }, at, 1) end error('done')",
+        "local function f() return coroutine.wrap(f)() end f()",
+        "local function f() local co = coroutine.create(f) return assert(coroutine.resume(co)) end f()",
+        "local function f() return (string.gsub('a', 'a', f)) end f()",
+        "local function f() return coroutine.wrap(function() return (string.gsub('a', 'a', f)) end)() end f()",
+        "local t = setmetatable({}, { __index = function(t, k) return t[k .. 'a'] end }) return t.a",
+        "getmetatable(newproxy(true)).__gc = function() while true do end end collectgarbage()",
+        "while true do end",
+    ];
+    for (i, code) in hostile.iter().enumerate() {
+        script(&dir, &format!("bad{i:02}.lua"), &format!("{ok}{code}"));
+    }
+    script(&dir, "good.lua", ok);
+    let mut known = Default::default();
+    let first = scan(&dir, &mut known);
+    let failed: Vec<&str> = first.failed.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(failed.len(), hostile.len(), "{failed:?}");
+    assert_eq!(first.found.len(), 1);
+
+    // What's known of a file isn't found out again.
+    let started = std::time::Instant::now();
+    assert_eq!(scan(&dir, &mut known).failed, first.failed);
+    assert!(started.elapsed() < Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -369,10 +409,10 @@ fn an_extension_that_cannot_activate_is_not_started() {
     let dir = folder("no-activate");
     let host = Arc::new(Recorder::default());
     let d = describe(&script(&dir, "none.lua", "function descriptor() return { title = 'N' } end")).unwrap();
-    let e = Extension::activate(&d, host.clone()).err().unwrap();
+    let e = Extension::activate(&d, host.clone()).err().unwrap().to_string();
     assert!(e.contains("activate() not found"), "{e}");
     let d = describe(&script(&dir, "fails.lua", "function descriptor() return { title = 'F' } end\nfunction activate() error('no luck') end")).unwrap();
-    let e = Extension::activate(&d, host.clone()).err().unwrap();
+    let e = Extension::activate(&d, host.clone()).err().unwrap().to_string();
     assert!(e.contains("no luck"), "{e}");
     assert_eq!(host.calls(), ["stopped none.lua", "stopped fails.lua"]);
     let _ = std::fs::remove_dir_all(dir);
@@ -630,7 +670,7 @@ fn a_script_that_uses_too_much_memory_fails_its_hook() {
     let d = describe(&script(&dir, "m.lua", source)).unwrap();
     let host = Arc::new(Recorder::default());
     let limits = Limits { call: Duration::from_secs(30), ..quick() };
-    let e = Extension::activate_within(&d, host.clone(), limits).err().unwrap();
+    let e = Extension::activate_within(&d, host.clone(), limits).err().unwrap().to_string();
     assert!(e.contains("memory"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1085,7 +1125,7 @@ fn playing_episode(data: &Path) -> Arc<Recorder> {
 
 #[test]
 fn every_fixture_extension_is_read() {
-    let scan = scan(&fixtures());
+    let scan = scan(&fixtures(), &mut Default::default());
     assert!(scan.failed.is_empty(), "{:?}", scan.failed);
     let titles: Vec<&str> = scan.found.iter().map(|d| d.title.as_str()).collect();
     assert_eq!(titles, ["Note Timestamp", "Now Playing", "Queue Tools", "Skip Intro", "Speed Presets", "Wikipedia Lookup"]);
@@ -1813,10 +1853,10 @@ fn an_extension_says_what_is_left_to_set_up_until_it_is_done() {
 
 #[test]
 fn torrent_urls_bypass_webcache_and_kept_handles_unknown_urls() {
-    let url = "http://127.0.0.1:45678/torrent/0/1/Sample%20Movie.mkv";
+    let url = "http://127.0.0.1:45678/torrent/a1/0/1/Sample%20Movie.mkv";
     assert!(torrent::is_torrent_url(url));
     assert_eq!(crate::webcache::wrap(url), None);
-    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/0/2/Track.mp3"), None);
+    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/a1/0/2/Track.mp3"), None);
     assert_eq!(torrent::kept(url, 120_000), None);
     assert_eq!(torrent::kept("https://example.org/movie.mkv", 120_000), None);
 }
@@ -2128,5 +2168,45 @@ fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
     thread::sleep(Duration::from_millis(300));
     extension.deactivate();
     assert_eq!(said().len(), 5, "{:?}", said());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What an add-on tells a server as it's turned off, or as ReVLC quits,
+/// arrives, though a server that never answers holds up neither.
+#[test]
+fn what_an_add_on_sends_as_it_ends_goes_out() {
+    use std::io::Read;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (told, came) = std::sync::mpsc::channel();
+    // It reads what it's asked, and never answers.
+    thread::spawn(move || {
+        for mut socket in server.incoming().flatten() {
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut asked = [0u8; 1024];
+                let n = socket.read(&mut asked).unwrap_or(0);
+                let _ = told.send(String::from_utf8_lossy(&asked[..n]).split(' ').nth(1).unwrap_or_default().to_string());
+                thread::sleep(Duration::from_secs(20));
+            });
+        }
+    });
+    let (manager, _, dir, _) = manager("last-words");
+    let source = format!(
+        "function descriptor() return {{ title = 'T' }} end
+        local function ask(path) revlc.fetch({{ url = 'http://127.0.0.1:{port}/' .. path, method = 'POST', body = 'x' }}, function() end) end
+        function activate() for i = 1, 40 do ask('wait') end end
+        function deactivate() for i = 1, 10 do ask('bye') end end"
+    );
+    let info = manager.install_bytes("t.lua", source.as_bytes()).unwrap();
+    manager.allow("t.lua", true, Some(&info.hash)).unwrap();
+    let byes = || std::iter::from_fn(|| came.recv_timeout(Duration::from_secs(4)).ok()).filter(|path| path == "/bye").take(10).count();
+    for quit in [false, true] {
+        manager.set_active("t.lua", true).unwrap();
+        let started = std::time::Instant::now();
+        if quit { manager.shutdown() } else { manager.set_active("t.lua", false).unwrap() }
+        assert!(started.elapsed() < Duration::from_millis(if quit { 1800 } else { 700 }), "{:?}", started.elapsed());
+        assert_eq!(byes(), 10);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

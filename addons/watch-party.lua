@@ -5,7 +5,7 @@
 function descriptor()
   return {
     title = "Watch Party",
-    version = "1.1.0",
+    version = "1.2.0",
     author = "ReVLC",
     shortdesc = "Watch the same film in time with friends",
     description = "Watch the same film in time with friends, on your own server, with a chat beside the video.",
@@ -33,12 +33,12 @@ local C = {
   MAX_CHAT_LEN = 500,
   WORDS_A = {
     "amber", "cedar", "cinema", "cobalt", "comet", "coral", "crimson", "dusk",
-    "ember", "frost", "harbor", "indigo", "lantern", "lunar", "maple", "midnight",
+    "ember", "frost", "harbour", "indigo", "lantern", "lunar", "maple", "midnight",
     "nebula", "nova", "onyx", "orchid", "prism", "quartz", "silver", "velvet",
   },
   WORDS_B = {
     "beacon", "fox", "frame", "horizon", "lounge", "meadow", "owl", "reel",
-    "river", "screen", "signal", "spark", "stage", "star", "studio", "theater",
+    "river", "screen", "signal", "spark", "stage", "star", "studio", "theatre",
     "tiger", "trail", "wave", "wolf",
   },
 }
@@ -87,6 +87,7 @@ local S = {
   last_obs_playing = false,
   last_obs_rate = 1.0,
   last_obs_has_media = false,
+  last_obs_uri = "",
   last_reported_file = "",
   last_reported_duration = 0,
 
@@ -95,6 +96,8 @@ local S = {
   room_error = "",
   name_error = "",
   chat_error = "",
+  chat_busy = false,
+  saved_forms = {}, -- settings form id -> how often it was saved
   test_busy = false,
   test_banner = nil, -- { text = "...", is_error = bool }
 }
@@ -108,6 +111,19 @@ local function trim(s)
   local out = string.gsub(s, "^%s+", "")
   out = string.gsub(out, "%s+$", "")
   return out
+end
+
+-- The first `max` characters of UTF-8 text.
+local function shorten(s, max)
+  local count = 0
+  for i = 1, #s do
+    local b = string.byte(s, i)
+    if b < 128 or b > 191 then
+      count = count + 1
+      if count > max then return string.sub(s, 1, i - 1) end
+    end
+  end
+  return s
 end
 
 local function round2(n)
@@ -252,10 +268,7 @@ local function extract_filename(uri, fallback_name)
     clean = string.match(clean, "([^/]+)$") or clean
     candidate = trim(clean)
   end
-  if #candidate > 200 then
-    candidate = string.sub(candidate, 1, 200)
-  end
-  return candidate
+  return shorten(candidate, 200)
 end
 
 local function format_duration(seconds)
@@ -371,10 +384,7 @@ local function default_display_name()
     elseif p == "linux" then name = "Linux Viewer"
     else name = "Viewer" end
   end
-  if #name > C.MAX_NAME_LEN then
-    name = string.sub(name, 1, C.MAX_NAME_LEN)
-  end
-  return name
+  return shorten(name, C.MAX_NAME_LEN)
 end
 
 --------------------------------------------------------------------------------
@@ -413,7 +423,7 @@ local function load_config()
   if parsed then out.server_url = parsed.base_url end
   out.name = trim(tostring(out.name or ""))
   if out.name == "" then out.name = default_display_name() end
-  if #out.name > C.MAX_NAME_LEN then out.name = string.sub(out.name, 1, C.MAX_NAME_LEN) end
+  out.name = shorten(out.name, C.MAX_NAME_LEN)
   out.room = normalize_room_code(tostring(out.room or ""))
   out.token = tostring(out.token or "")
   out.client_id = trim(tostring(out.client_id or ""))
@@ -529,6 +539,7 @@ local function read_local_playback()
   local has_media = (status ~= "stopped") and (item ~= nil or filename ~= "")
   return {
     has_media = has_media,
+    uri = uri,
     status = status,
     playing = (status == "playing"),
     time = round2(time_sec),
@@ -545,6 +556,7 @@ local function record_local_observation(pb)
   S.last_obs_playing = pb.playing
   S.last_obs_rate = pb.rate
   S.last_obs_has_media = pb.has_media
+  S.last_obs_uri = pb.uri
 end
 
 local function compute_room_position(st)
@@ -631,6 +643,7 @@ local function apply_remote_playback(st, seek_threshold, apply_play_state)
   end
   S.last_obs_rate = target_rate
   S.last_obs_has_media = true
+  S.last_obs_uri = pb.uri
   return changed
 end
 
@@ -797,8 +810,10 @@ local function friendly_http_error(why, status)
     S.last_detail = detail
     log_msg("warn", detail)
   end
-  if status == 401 or status == 403 then
+  if status == 401 then
     return "The server wants a password, or another one. Set it in Settings."
+  elseif status == 403 then
+    return "The server didn't let you in. The room may be full, or the password may be wrong."
   elseif status == 404 then
     return "There's no Watch Party server at that address. Check it in Settings."
   elseif status == 429 then
@@ -820,6 +835,7 @@ test_server_connection = function()
   end
   S.test_busy = true
   S.test_banner = nil
+  local token = S.cfg.token
   refresh_ui(true)
 
   api_request({
@@ -829,8 +845,8 @@ test_server_connection = function()
   }, function(data, why, status)
     if not S.active then return end
     S.test_busy = false
-    -- Another address was saved meanwhile.
-    if S.cfg.server_url ~= parsed.base_url then return test_server_connection() end
+    -- Another address or password was saved meanwhile.
+    if S.cfg.server_url ~= parsed.base_url or S.cfg.token ~= token then return test_server_connection() end
     if data then
       S.test_banner = { text = "", is_error = false }
     else
@@ -967,6 +983,13 @@ send_event = function(payload, done)
     return
   end
   payload.clientId = S.client_id
+  -- A server that dropped you while you were away takes you back with these.
+  payload.name = S.cfg.name
+  if payload.file == nil then
+    payload.file = S.last_reported_file
+    payload.duration = S.last_reported_duration
+  end
+  if payload.ready == nil then payload.ready = S.is_ready end
   local my_gen = S.poll_gen
 
   api_request({
@@ -992,11 +1015,23 @@ send_event = function(payload, done)
   end)
 end
 
-local function rejoin_room_silent(my_gen)
+-- The server refused you: trying again wouldn't help until something changes.
+local function turned_away(why, status)
+  S.connection_state = "error"
+  S.last_error = friendly_http_error(why, status)
+  append_room_log("error", "The server turned you away", S.last_error)
+  notify_user(S.last_error, true)
+  refresh_ui(true)
+end
+
+-- `room_gone`: the server didn't know the room any more, so this makes it anew.
+local function rejoin_room_silent(my_gen, room_gone)
   if not S.active or not S.in_room or my_gen ~= S.poll_gen then return end
   local url = room_endpoint(S.active_room, "/join")
   if not url then return end
   local pb = read_local_playback()
+  S.last_reported_file = pb.file
+  S.last_reported_duration = pb.duration
   api_request({
     url = url,
     method = "POST",
@@ -1014,9 +1049,17 @@ local function rejoin_room_silent(my_gen)
       S.reconnect_attempts = 0
       S.connection_state = "connected"
       S.last_error = ""
-      S.room_seq = tonumber(data.seq) or 0
+      local seq = tonumber(data.seq) or 0
+      -- A new room counts its messages from the start again.
+      if room_gone or seq < S.room_seq then S.chat_seen = {} end
+      S.room_seq = seq
       if type(data.state) == "table" then S.room_state = data.state end
       if type(data.members) == "table" then S.room_members = data.members end
+      if type(data.messages) == "table" then
+        for i = 1, #data.messages do
+          add_chat_message(data.messages[i])
+        end
+      end
       if S.cfg.auto_sync and type(S.room_state) == "table" and (tonumber(S.room_state.updatedAt) or 0) > 0 then
         local cur_pb = read_local_playback()
         if cur_pb.has_media then
@@ -1026,6 +1069,8 @@ local function rejoin_room_silent(my_gen)
       append_room_log("info", "Reconnected", "")
       refresh_ui(true)
       start_long_poll(my_gen)
+    elseif status == 401 or status == 403 then
+      turned_away(why, status)
     else
       S.reconnect_attempts = S.reconnect_attempts + 1
       S.connection_state = "reconnecting"
@@ -1033,10 +1078,17 @@ local function rejoin_room_silent(my_gen)
       refresh_ui(true)
       local delay = clamp(2 + S.reconnect_attempts * 2, 2, 15)
       if revlc and revlc.later then
-        revlc.later(delay, function() rejoin_room_silent(my_gen) end)
+        revlc.later(delay, function() rejoin_room_silent(my_gen, room_gone) end)
       end
     end
   end)
+end
+
+local function is_member(members)
+  for i = 1, #members do
+    if type(members[i]) == "table" and tostring(members[i].clientId or "") == S.client_id then return true end
+  end
+  return false
 end
 
 local function members_equal(a, b)
@@ -1105,18 +1157,18 @@ start_long_poll = function(my_gen)
       end
 
       if revlc and revlc.later then
-        revlc.later(0.05, function() start_long_poll(my_gen) end)
+        -- The server drops whoever it hasn't heard from for a while.
+        local dropped = type(data.members) == "table" and not is_member(data.members)
+        revlc.later(0.05, function()
+          if dropped then rejoin_room_silent(my_gen) else start_long_poll(my_gen) end
+        end)
       end
       return
     end
 
     -- Handle errors cleanly.
     if status == 401 or status == 403 then
-      S.connection_state = "error"
-      S.last_error = friendly_http_error(why, status)
-      append_room_log("error", "The server turned you away", S.last_error)
-      notify_user(S.last_error, true)
-      refresh_ui(true)
+      turned_away(why, status)
       return
     end
 
@@ -1125,7 +1177,7 @@ start_long_poll = function(my_gen)
       S.last_error = "The room was closed, so you're joining it again."
       refresh_ui(true)
       if revlc and revlc.later then
-        revlc.later(1.5, function() rejoin_room_silent(my_gen) end)
+        revlc.later(1.5, function() rejoin_room_silent(my_gen, true) end)
       end
       return
     end
@@ -1172,6 +1224,7 @@ join_room = function(optional_room)
   S.url_error = ""
   S.room_error = ""
   S.chat_error = ""
+  S.chat_busy = false
   S.joining = true
   S.connection_state = "connecting"
   S.last_error = ""
@@ -1282,6 +1335,7 @@ leave_room = function(silent)
   S.room_members = {}
   S.chat = {}
   S.chat_seen = {}
+  S.chat_busy = false
   S.is_ready = false
 
   if S.panel then
@@ -1299,7 +1353,7 @@ leave_room = function(silent)
       }, function() end)
     end
     if not silent then
-      notify_user("You left " .. prev_room)
+      notify_user("You left " .. prev_room .. ".")
     end
   end
 
@@ -1378,14 +1432,16 @@ local function send_chat_message(raw_text)
     refresh_ui(true)
     return
   end
-  if #text > C.MAX_CHAT_LEN then
-    text = string.sub(text, 1, C.MAX_CHAT_LEN)
-  end
+  text = shorten(text, C.MAX_CHAT_LEN)
   S.chat_error = ""
+  -- The form empties once this is over.
+  S.chat_busy = true
+  refresh_ui(true)
   send_event({
     type = "chat",
     text = text,
   }, function(data, err)
+    S.chat_busy = false
     if data then
       add_chat_message({
         seq = data.seq,
@@ -1395,8 +1451,8 @@ local function send_chat_message(raw_text)
         at = (os and os.time) and os.time() or 0,
       })
       refresh_ui(true)
-    elseif err then
-      S.chat_error = "That wasn't sent. " .. err
+    else
+      S.chat_error = "That wasn't sent. " .. tostring(err)
       refresh_ui(true)
     end
   end)
@@ -1437,7 +1493,8 @@ local function heartbeat_tick(my_gen)
     local dt = now - S.last_obs_mono
     if dt < 0 then dt = 0 end
 
-    if S.last_obs_has_media then
+    -- Another file, or another window's, is somewhere else without anyone having jumped.
+    if S.last_obs_has_media and pb.uri == S.last_obs_uri then
       -- 1. Detect local playback rate change.
       if math.abs(pb.rate - S.last_obs_rate) > 0.04 then
         local r_str = string.format("%.2gx", pb.rate)
@@ -1603,7 +1660,7 @@ local function build_server_item(button)
   if S.test_busy then
     sub = "Checking that it answers…"
   elseif open then
-    sub = "Its address starts with http, so others could read what you send. Ask for an https one."
+    sub = "Its address isn't encrypted (http://), so others on your network could read what you send. Ask for an https:// address."
   elseif S.test_banner and not failed then
     sub = "It answers"
   end
@@ -1642,6 +1699,24 @@ local function build_preferences_items()
   }
 end
 
+-- A form keeps what was typed for as long as it has the same id.
+local function form_id(id)
+  return id .. "_" .. tostring(S.saved_forms[id] or 0)
+end
+
+local function empty_form(id)
+  S.saved_forms[id] = (S.saved_forms[id] or 0) + 1
+end
+
+-- What was wrong with the server before its address or password changed is no longer known.
+local function check_changed_server()
+  if not S.in_room then S.last_error = "" end
+  S.test_banner = nil
+  save_config()
+  refresh_ui(true)
+  test_server_connection()
+end
+
 local function on_save_server_url(raw)
   local parsed, perr = parse_server_url(raw)
   if not parsed then
@@ -1651,9 +1726,8 @@ local function on_save_server_url(raw)
   end
   S.cfg.server_url = parsed.base_url
   S.url_error = ""
-  S.test_banner = nil
-  save_config()
-  test_server_connection()
+  empty_form("settings_url_form")
+  check_changed_server()
 end
 
 local function on_save_name(raw)
@@ -1663,22 +1737,21 @@ local function on_save_name(raw)
     refresh_ui(true)
     return
   end
-  if #clean > C.MAX_NAME_LEN then
-    clean = string.sub(clean, 1, C.MAX_NAME_LEN)
-  end
+  clean = shorten(clean, C.MAX_NAME_LEN)
   S.cfg.name = clean
   S.name_error = ""
+  empty_form("settings_name_form")
   save_config()
-  notify_user("The others now see you as " .. clean)
+  notify_user("The others now see you as " .. clean .. ".")
   refresh_ui(true)
 end
 
 local function on_save_token(raw)
   local clean = trim(raw)
   S.cfg.token = clean
-  save_config()
+  empty_form("settings_token_form")
   notify_user(clean == "" and "Password forgotten" or "Password saved")
-  refresh_ui(true)
+  check_changed_server()
 end
 
 -- A new room with a code of its own, for others to join.
@@ -1700,7 +1773,7 @@ local function open_settings_view()
       items = { build_server_item({ title = S.test_busy and "Checking…" or "Check it", disabled = S.test_busy, pressed = test_server_connection }) },
     }
     blocks[#blocks + 1] = {
-      id = "settings_url_form",
+      id = form_id("settings_url_form"),
       kind = "form",
       label = "Use another server",
       placeholder = "https://party.example.com",
@@ -1709,7 +1782,7 @@ local function open_settings_view()
       submit = on_save_server_url,
     }
     blocks[#blocks + 1] = {
-      id = "settings_token_form",
+      id = form_id("settings_token_form"),
       kind = "form",
       label = (S.cfg.token ~= "") and "Change its password" or "Its password, if it has one",
       placeholder = "Password",
@@ -1728,7 +1801,7 @@ local function open_settings_view()
 
     blocks[#blocks + 1] = { id = "settings_you_heading", kind = "heading", text = "You", small = true }
     blocks[#blocks + 1] = {
-      id = "settings_name_form",
+      id = form_id("settings_name_form"),
       kind = "form",
       label = "Your name, as the others see it",
       placeholder = S.cfg.name,
@@ -1944,6 +2017,7 @@ local function build_room_view()
     kind = "form",
     placeholder = "Message everyone",
     button = "Send",
+    busy = S.chat_busy,
     error = S.chat_error,
     submit = send_chat_message,
   }
@@ -2051,6 +2125,7 @@ local function build_panel_view()
     kind = "form",
     placeholder = "Message everyone",
     button = "Send",
+    busy = S.chat_busy,
     error = S.chat_error,
     submit = send_chat_message,
   }
@@ -2251,6 +2326,11 @@ function playing_changed()
     report_file_if_changed(pb)
     refresh_ui(true)
     return
+  end
+
+  -- Another window came to the front, and this got here before input_changed().
+  if S.last_obs_has_media and pb.uri ~= S.last_obs_uri then
+    return input_changed()
   end
 
   if pb.playing ~= S.last_obs_playing then

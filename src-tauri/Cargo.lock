@@ -4349,6 +4349,7 @@ dependencies = [
 name = "revlc"
 version = "1.0.0"
 dependencies = [
+ "anyhow",
  "block2",
  "dunce",
  "encoding_rs",

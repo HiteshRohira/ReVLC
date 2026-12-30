@@ -225,7 +225,7 @@ fn request(lua: &Lua, t: &Table) -> mlua::Result<web::Request> {
 /// is called when it's time.
 fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
-    let turns = cx.waiting.borrow().turns.clone();
+    let requests = cx.waiting.borrow().requests.clone();
     revlc.set("fetch", lua.create_function(move |lua, (what, callback): (Value, Function)| {
         let (request, json) = match what {
             Value::Table(t) => (request(lua, &t)?, t.get::<Option<bool>>("json")?.unwrap_or(false)),
@@ -233,11 +233,8 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             _ => return Err(err("revlc.fetch: an address was expected")),
         };
         let answer = wait_for(lua, &waiting, &commands, callback)?;
-        let turns = turns.clone();
-        tauri::async_runtime::spawn(async move {
-            // Closed once the extension has ended: nobody waits for it then.
-            let Ok(_turn) = turns.acquire_owned().await else { return };
-            answer(match web::ask(request, MAX_ANSWER).await {
+        requests.clone().send(request, MAX_ANSWER, move |came| {
+            answer(match came {
                 Err(failure) => Answer::Failed(failure),
                 Ok(body) if json => serde_json::from_slice(&body).map_or_else(|_| Answer::Failed("sent something unexpected".into()), Answer::Json),
                 Ok(body) => Answer::Bytes(body),
@@ -588,6 +585,14 @@ fn torrent_id_arg(lua: &Lua, val: Value) -> mlua::Result<String> {
     }
 }
 
+/// What to tell the script, and the user. The rest is for Messages.
+fn torrent_failed(host: &dyn super::Host, name: &str, failed: super::torrent::Failed) -> Answer {
+    if let Some(detail) = failed.detail {
+        host.log(name, super::Level::Warning, &detail);
+    }
+    Answer::Failed(failed.say.as_str().into())
+}
+
 fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let table = lua.create_table()?;
 
@@ -601,14 +606,14 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             answer(Answer::Failed("torrent engine is not available".into()));
             return Ok(());
         };
-        let owner = ext_name.clone();
+        let (owner, h, name) = (manager.owner(&ext_name), h.clone(), ext_name.clone());
         tauri::async_runtime::spawn(async move {
-            match manager.add(source, folder, sequential, Some(owner)).await {
+            match manager.add(source, folder, sequential, owner).await {
                 Ok(info) => match serde_json::to_value(info) {
                     Ok(v) => answer(Answer::Json(v)),
                     Err(e) => answer(Answer::Failed(e.to_string().as_str().into())),
                 },
-                Err(e) => answer(Answer::Failed(e.as_str().into())),
+                Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
             }
         });
         Ok(())
@@ -632,7 +637,7 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)?;
 
     for (name, is_pause) in [("pause", true), ("resume", false)] {
-        let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+        let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
         table.set(name, lua.create_function(move |lua, (id, callback): (Value, Function)| {
             let id = torrent_id_arg(lua, id)?;
             let answer = wait_for(lua, &waiting, &commands, callback)?;
@@ -640,18 +645,19 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
                 answer(Answer::Failed("torrent engine is not available".into()));
                 return Ok(());
             };
+            let (owner, h, name) = (manager.owner(&ext_name), h.clone(), ext_name.clone());
             tauri::async_runtime::spawn(async move {
-                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id).await };
+                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id, owner).await };
                 match res {
                     Ok(()) => answer(Answer::Json(Json::Bool(true))),
-                    Err(e) => answer(Answer::Failed(e.as_str().into())),
+                    Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
                 }
             });
             Ok(())
         })?)?;
     }
 
-    let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+    let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
     table.set("remove", lua.create_function(move |lua, (id, delete_or_done, maybe_done): (Value, Value, Option<Function>)| {
         let id = torrent_id_arg(lua, id)?;
         let (delete_files, callback) = match (delete_or_done, maybe_done) {
@@ -665,10 +671,11 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             answer(Answer::Failed("torrent engine is not available".into()));
             return Ok(());
         };
+        let (h, name) = (h.clone(), ext_name.clone());
         tauri::async_runtime::spawn(async move {
             match manager.remove(&id, delete_files).await {
                 Ok(()) => answer(Answer::Json(Json::Bool(true))),
-                Err(e) => answer(Answer::Failed(e.as_str().into())),
+                Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
             }
         });
         Ok(())
