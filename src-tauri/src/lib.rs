@@ -327,8 +327,6 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
-    /// The queue as it was each time it was cleared lately, to put back.
-    cleared: Mutex<VecDeque<(u64, Playlist)>>,
     /// Monotonic revision bumped under `playlist` on every full or delta emit.
     playlist_rev: AtomicU64,
     /// Playback is being stopped, which can take libVLC seconds with a
@@ -355,9 +353,8 @@ struct Session {
     menu_queued: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
-    /// Where it was sent as it started playing, and until when it may still
-    /// be on its way there.
-    going_back: Mutex<Option<(i64, Instant)>>,
+    /// Where it was sent, while it may still be on its way there.
+    sent: Mutex<Option<Sent>>,
     /// The media that has said what time it's at, or was sent somewhere by the
     /// user. Until then its time is 0, wherever it is to start.
     timed: AtomicU64,
@@ -602,6 +599,22 @@ struct PendingSeek {
     ms: i64,
     announce: bool,
     opened_there: bool,
+    /// The user picked it, so that's its place already.
+    asked: bool,
+}
+
+/// How long what's open may take to get where it was sent. A slow server can
+/// take a while.
+const SEEK_WITHIN: Duration = Duration::from_secs(10);
+
+/// See [`Session::sent`].
+#[derive(Clone, Copy)]
+struct Sent {
+    ms: i64,
+    /// When to stop waiting: one that can't go there never does.
+    until: Instant,
+    /// By the user, rather than back to where it was left.
+    asked: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -985,7 +998,7 @@ impl Session {
                 return;
             }
             *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PendingSeek { ms: self.engine.time(), announce: false, opened_there: false });
+                Some(PendingSeek { ms: self.time_or_target(), announce: false, opened_there: false, asked: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
             advanced::opened(&self.label);
@@ -1216,19 +1229,46 @@ impl Session {
 
     /// Tells the quality measurements about a seek the user asked for.
     fn seeking(&self, target: i64, kind: &'static str) {
-        self.sent_elsewhere();
+        self.sent_to(target.max(0));
         self.quality().seek_requested(&*self.engine, self.engine.time(), target, kind);
     }
 
     /// The user picked where what's open goes: that's its place from now on.
-    fn sent_elsewhere(&self) {
-        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Before it plays, it's sent there once it does, not to where it was left.
+    fn sent_to(&self, ms: i64) {
+        // Held for both, as by the event thread when it starts playing.
+        let mut resume = self.resume.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = resume.as_mut() {
+            *pending = PendingSeek { ms, announce: false, opened_there: false, asked: true };
+        }
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sent { ms, until: Instant::now() + SEEK_WITHIN, asked: true });
         self.timed.store(self.engine.generation(), Ordering::Release);
     }
 
-    /// Queues a "continue watching" thumbnail at the current position.
-    fn queue_resume_thumbnail(&self, uri: &str) {
-        let (time, length) = (self.engine.time(), self.engine.length());
+    /// Where what's open is on its way to, and whether the user sent it there.
+    fn target(&self) -> Option<(i64, bool)> {
+        if let Some(pending) = self.pending_seek() {
+            return Some((pending.ms, pending.asked));
+        }
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let time = self.engine.time();
+        // At 0 it hasn't said where it is yet, however long that takes.
+        *sent = sent.filter(|s| {
+            let on_its_way = if s.asked { (time - s.ms).abs() } else { s.ms - time } > 3_000;
+            let can_go = !s.asked || self.engine.seekable();
+            on_its_way && (time <= 0 || can_go && Instant::now() < s.until)
+        });
+        sent.map(|s| (s.ms, s.asked))
+    }
+
+    /// Where it's on its way to, else where it is: what to skip from.
+    fn time_or_target(&self) -> i64 {
+        self.target().map_or_else(|| self.engine.time(), |(ms, _)| ms)
+    }
+
+    /// Queues a "continue watching" thumbnail at `time`.
+    fn queue_resume_thumbnail(&self, uri: &str, time: i64) {
+        let length = self.engine.length();
         if length > 0 && self.engine.has_video() {
             let out = self.history().thumb_path(uri);
             let kind = JobKind::Frame(time as f64 / length as f64);
@@ -1270,45 +1310,35 @@ impl Session {
     fn save_progress(&self, thumbnail: bool) {
         self.kept_save();
         let Some(uri) = self.current_in_history() else { return };
-        if !self.knows_place() {
-            return;
-        }
-        let started = match self.engine.state() {
-            State::Playing | State::Paused => true,
-            // Still loading, or buffering after a seek: only once it has a position.
-            State::Opening | State::Buffering => self.engine.time() > 0,
+        let Some(time) = self.place_to_save() else { return };
+        let open = match self.engine.state() {
+            State::Playing | State::Paused | State::Opening | State::Buffering => true,
+            // For a moment after it's opened.
+            State::Idle => self.pending_seek().is_some(),
             _ => false,
         };
-        if !started {
+        if !open {
             return;
         }
         if thumbnail {
-            self.queue_resume_thumbnail(&uri);
+            self.queue_resume_thumbnail(&uri, time);
         }
         // Paused since: it may have been played on elsewhere, which is later.
-        let place = Some((uri, self.engine.time()));
+        let place = Some((uri, time));
         if self.engine.state() == State::Paused && *self.saved_place() == place {
             return;
         }
-        self.save_place();
+        self.save_place(time);
     }
 
-    /// Whether the time libVLC gives is where what's open has got to. Left
-    /// before it got back to where it was, that's still its place.
-    fn knows_place(&self) -> bool {
-        let timed = self.engine.time() > 0 || self.timed.load(Ordering::Acquire) == self.engine.generation();
-        timed && self.pending_seek().is_none() && !self.still_going_back()
-    }
-
-    /// Whether libVLC hasn't got to the resume point it was sent to yet. A
-    /// slow server can take a while, and one that can't go there never does.
-    fn still_going_back(&self) -> bool {
-        let mut back = self.going_back.lock().unwrap_or_else(|e| e.into_inner());
-        let still = back.is_some_and(|(ms, until)| self.engine.time() + 3_000 < ms && Instant::now() < until);
-        if !still {
-            *back = None;
+    /// Where what's open has got to, or was sent by the user. `None` before
+    /// it's back where it was left, or says where it is: its place is as it was.
+    fn place_to_save(&self) -> Option<i64> {
+        if let Some((ms, asked)) = self.target() {
+            return asked.then_some(ms);
         }
-        still
+        let time = self.engine.time();
+        (time > 0 || self.timed.load(Ordering::Acquire) == self.engine.generation()).then_some(time)
     }
 
     /// The address and time last written to the history.
@@ -1316,9 +1346,8 @@ impl Session {
         self.saved_place.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save_place(&self) {
+    fn save_place(&self, time: i64) {
         let Some(uri) = self.current_in_history() else { return };
-        let time = self.engine.time();
         self.history().update(&uri, time, self.engine.length());
         *self.saved_place() = Some((uri, time));
         self.save_history();
@@ -1694,10 +1723,10 @@ impl Session {
         // Tried again: from where it was.
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
-        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.saved_place() = None;
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-            from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false });
+            from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false, asked: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.picture_gone();
         let user_options = self.kept_open(&item);
@@ -1770,7 +1799,7 @@ impl Session {
             point = self.links.place(uri).and_then(|place| place.resume_point());
         }
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-            point.map(|ms| PendingSeek { ms, announce: true, opened_there: false });
+            point.map(|ms| PendingSeek { ms, announce: true, opened_there: false, asked: false });
     }
 
     /// Where what's open is to go once it plays, until it does.
@@ -1809,27 +1838,16 @@ impl Session {
 
     /// Takes everything but what's open out of the queue.
     fn clear_queue(&self) -> Cleared {
-        // Far more than have their Undo on show at once.
-        const KEPT: usize = 20;
         static IDS: AtomicU64 = AtomicU64::new(1);
         let _transition = self.transition();
         let open = self.has_open() || self.failed_link().is_some();
-        let (was, removed) = self.change_playlist(|p| {
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
+        let removed = self.change_playlist(|p| {
             if !open {
                 p.current = None;
             }
-            let was = p.clear_others();
-            let removed = was.items.len() - p.items.len();
-            (was, removed)
+            p.clear_others(id)
         });
-        let id = IDS.fetch_add(1, Ordering::Relaxed);
-        if removed > 0 {
-            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
-            cleared.push_back((id, was));
-            if cleared.len() > KEPT {
-                cleared.pop_front();
-            }
-        }
         self.emit_playlist();
         Cleared { id, removed }
     }
@@ -1837,15 +1855,7 @@ impl Session {
     /// Puts back what [`Session::clear_queue`] took out that time.
     fn restore_queue(&self, id: u64) {
         let _transition = self.transition();
-        let was = {
-            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
-            let was = cleared.iter().position(|c| c.0 == id).and_then(|i| cleared.remove(i));
-            let Some((_, was)) = was else { return };
-            // Undoing a later one then puts these where they belong too.
-            cleared.iter_mut().filter(|c| c.0 > id).for_each(|(_, later)| later.restore(was.clone()));
-            was
-        };
-        self.change_playlist(|p| p.restore(was));
+        self.change_playlist(|p| p.restore(id));
         self.emit_playlist();
     }
 
@@ -2104,7 +2114,7 @@ impl Session {
         if self.engine.length() > 0 && time > 0 {
             return Some(time);
         }
-        self.pending_seek().map(|seek| seek.ms)
+        self.target().map(|(ms, _)| ms)
     }
 
     /// Plays `item`, another link to what the extension's link `from` plays (or
@@ -3121,6 +3131,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
             played = Some(generation);
             core.timed.store(generation, Ordering::Release);
+            // Once it's where it was sent, it goes on from there.
+            core.target();
         }
         for e in batch.iter().filter(|e| e.generation == generation) {
             match e.kind {
@@ -3177,17 +3189,18 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 over = Some(generation);
                 advanced::closed(&core.label);
                 let mut trouble = None;
-                let did_play = match streams.filter(|s| s.0 == generation) {
-                    Some((_, false)) => false,
-                    // Over before a time update, as short as it is.
-                    Some(_) if (1..500).contains(&core.engine.length()) => true,
-                    _ => played == Some(generation),
-                };
                 let length = core.engine.length();
                 let from = core.pending_seek().map(|seek| seek.ms).or(resumed.filter(|r: &(u64, i64)| r.0 == generation).map(|r| r.1));
                 // A shorter file has taken its place, with nothing where it was
                 // left: it plays from its start, which has no place to go to.
-                let start_over = !did_play && !current(EventKind::Error) && length > 0 && from.is_some_and(|ms| ms >= length);
+                let start_over = played != Some(generation) && !current(EventKind::Error) && length > 0 && from.is_some_and(|ms| ms >= length);
+                let did_play = match streams.filter(|s| s.0 == generation) {
+                    _ if start_over => false,
+                    Some((_, false)) => false,
+                    // Over before a time update, as short as it is.
+                    Some(_) if (1..500).contains(&length) => true,
+                    _ => played == Some(generation),
+                };
                 if start_over {
                     if let Some(uri) = core.current_in_history() {
                         core.history().update(&uri, 0, length);
@@ -3306,18 +3319,19 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // The resume point belongs to what's open now: only its own start
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
-            let pending = core.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(PendingSeek { ms, announce, opened_there }) = pending {
+            // Held until it's sent there, so that where the user sends it comes after.
+            let mut resume = core.resume.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = resume.take();
+            if let Some(PendingSeek { ms, opened_there, asked, .. }) = pending {
                 resumed = Some((generation, ms));
+                *core.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sent { ms, until: Instant::now() + SEEK_WITHIN, asked });
                 if !opened_there {
-                    *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = Some((ms, Instant::now() + Duration::from_secs(10)));
                     core.engine.set_time(ms);
-                    // It's at the start until that's done: not a place to save.
-                    last_progress = Instant::now();
                 }
-                if announce {
-                    core.notice("osd", format!("Resuming from {}", format_time(ms)));
-                }
+            }
+            drop(resume);
+            if let Some(PendingSeek { ms, announce: true, .. }) = pending {
+                core.notice("osd", format!("Resuming from {}", format_time(ms)));
             }
         }
         drop(transition);
@@ -3412,8 +3426,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 core.watch_output();
             }
             core.kept_save();
-            if core.knows_place() {
-                core.save_place();
+            if let Some(time) = core.place_to_save() {
+                core.save_place(time);
             }
         }
         if [EventKind::Playing, EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged].iter().any(|&e| has(e)) {
@@ -4646,7 +4660,7 @@ fn seek_now(core: &Session, ms: i64) {
 #[tauri::command]
 fn seek_by(player: Player, delta_ms: i64) -> Res {
     player.core()?.once_open_here(move |core| {
-        let target = core.engine.time() + delta_ms;
+        let target = core.time_or_target() + delta_ms;
         let length = core.engine.length();
         let target = if length > 0 { target.min(length - 500) } else { target };
         core.seeking(target, "skip");
@@ -4669,7 +4683,7 @@ async fn previous(player: Player) -> Res {
 fn previous_now(core: &Session) -> Res {
     // Like most players: restart the current item unless we're near its start.
     if core.engine.time() > 3000 {
-        core.sent_elsewhere();
+        core.sent_to(0);
         core.engine.set_time(0);
         return Ok(());
     }
@@ -5572,7 +5586,6 @@ impl Session {
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
-            cleared: Mutex::default(),
             playlist_rev: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -5584,7 +5597,7 @@ impl Session {
             menu_failed: AtomicBool::new(false),
             menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
-            going_back: Mutex::default(),
+            sent: Mutex::default(),
             timed: AtomicU64::new(0),
             episode: Mutex::default(),
             scrub_lock: Mutex::default(),
@@ -7947,6 +7960,34 @@ mod tests {
         core.engine.set_pause(true);
         core.save_progress(false);
         assert_eq!(place(), None);
+        // Or while it's still loading there.
+        resumes();
+        seek_now(&core, 0);
+        *mock.state.lock().unwrap() = State::Buffering;
+        core.stop();
+        assert_eq!(place(), None);
+
+        // Before it plays at all: it goes there, not back to where it was.
+        for (to, left_at) in [(0, None), (1_800_000, Some(1_800_000))] {
+            let opens = || {
+                core.history().update(&film, 3_600_000, 7_200_000);
+                mock.time.store(0, Ordering::Release);
+                core.play_index(1).unwrap();
+                *mock.state.lock().unwrap() = State::Opening;
+                seek_now(&core, to);
+                mock.time.store(0, Ordering::Release);
+            };
+            opens();
+            core.stop();
+            assert_eq!(place(), left_at, "left before it played");
+            opens();
+            mock.seeks.lock().unwrap().clear();
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || core.pending_seek().is_none()));
+            assert_eq!(mock.seeks.lock().unwrap().as_slice(), [to]);
+            core.stop();
+            assert_eq!(place(), left_at);
+        }
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
@@ -8650,6 +8691,18 @@ mod tests {
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
         assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped"));
 
+        // One that's over before it says what time it's at, too.
+        core.stop();
+        core.history().update(&file, 600_000, 1_200_000);
+        mock.length.store(300, Ordering::Release);
+        core.play_index(0).unwrap();
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().len() == 4));
+        assert!(mock.user_options.lock().unwrap().is_empty());
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || core.history().list().iter().any(|e| e.entry.finished)));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 4, "once");
+
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);
@@ -9006,6 +9059,16 @@ mod tests {
             assert_eq!(session.current_uri(), Some(uri("a.mp4")), "still what plays");
             session.change_playlist(|p| p.remove(3));
         }
+        // What was taken out by hand since stays out.
+        let first = session.clear_queue();
+        session.add(vec![uri("c.mp4")], false).unwrap();
+        let second = session.clear_queue();
+        session.restore_queue(first.id);
+        session.change_playlist(|p| p.remove(2));
+        session.restore_queue(second.id);
+        assert_eq!(queue(), [film.clone(), uri("a.mp4"), uri("c.mp4")]);
+        session.change_playlist(|p| p.remove(2));
+        session.add(vec![uri("b.mp4")], false).unwrap();
         // Opening one that's there plays it where it is.
         session.add(vec![film.clone()], true).unwrap();
         assert_eq!((queue().len(), session.playlist().current), (3, Some(0)));

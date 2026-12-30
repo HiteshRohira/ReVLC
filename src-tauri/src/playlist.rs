@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,49 @@ pub struct Playlist {
     /// What has played since shuffle was turned on, and in what order.
     #[serde(skip)]
     round: Round,
+    /// What was cleared from it lately, to put back.
+    #[serde(skip)]
+    cleared: Vec<Cleared>,
+}
+
+/// What [`Playlist::clear_others`] took out.
+#[derive(Clone, Debug)]
+struct Cleared {
+    id: u64,
+    /// The queue as it was, with its round. Shared, as the queue is copied
+    /// whenever the UI is told of it.
+    was: Arc<(Vec<Item>, Round)>,
+    /// Which of those stayed.
+    stayed: Option<usize>,
+    /// Shuffle hasn't been turned on or off since, so that round still counts.
+    same_shuffle: bool,
+    place: Place,
+    /// The places of what was cleared before that, in the queue as it was:
+    /// their neighbours may be among what went.
+    earlier: Vec<(u64, Place)>,
+}
+
+/// Where in the queue what was cleared goes, as that changes.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    /// The item that stayed, while it's there.
+    kept: Option<usize>,
+    /// What was ahead of it goes before this one, or at the end.
+    before: Option<usize>,
+    /// The rest follows this one, or goes at the start.
+    after: Option<usize>,
+}
+
+impl Place {
+    /// The queue, of `len`, changed: `to` gives each item's new place, or
+    /// `None` if it's gone. Its neighbour stands in for one that is.
+    fn moved(self, len: usize, to: impl Fn(usize) -> Option<usize>) -> Self {
+        Self {
+            kept: self.kept.and_then(&to),
+            before: self.before.and_then(|i| (i..len).find_map(&to)),
+            after: self.after.and_then(|i| (0..=i).rev().find_map(&to)),
+        }
+    }
 }
 
 /// A readable title for a path or URL until the media reports its own. Never
@@ -127,6 +171,7 @@ impl Playlist {
     /// Turns shuffle on or off. What's playing counts as the first of the round.
     pub fn set_shuffle(&mut self, on: bool) {
         self.shuffle = on;
+        self.cleared.iter_mut().for_each(|c| c.same_shuffle = false);
         self.round = Round::start(self.current);
     }
 
@@ -187,7 +232,7 @@ impl Playlist {
             let key = self.items.get(c)?.key();
             places[c].or_else(|| items.iter().position(|item| item.key() == key).map(|i| first + i))
         });
-        self.round.moved(|i| places.get(i).copied().flatten());
+        self.moved(self.items.len(), |i| places.get(i).copied().flatten());
         let mut stays = places.iter().map(Option::is_some);
         self.items.retain(|_| stays.next() == Some(true));
         self.items.extend(items);
@@ -207,7 +252,7 @@ impl Playlist {
             places[*was] = place;
         }
         self.current = self.current.and_then(|c| places.get(c).copied());
-        self.round.moved(|i| places.get(i).copied());
+        self.moved(places.len(), |i| places.get(i).copied());
         self.items = items.into_iter().map(|(_, item)| item).collect();
     }
 
@@ -222,8 +267,15 @@ impl Playlist {
             Some(c) if c > index => Some(c - 1),
             c => c,
         };
-        self.round.moved(|i| if i == index { None } else { Some(i - (i > index) as usize) });
+        self.moved(self.items.len() + 1, |i| if i == index { None } else { Some(i - (i > index) as usize) });
         removed_current
+    }
+
+    /// The queue, of `len`, changed: `to` gives each item's new place, or
+    /// `None` if it's gone.
+    fn moved(&mut self, len: usize, to: impl Fn(usize) -> Option<usize>) {
+        self.round.moved(&to);
+        self.cleared.iter_mut().for_each(|c| c.place = c.place.moved(len, &to));
     }
 
     /// Puts `items` in place of the item at `index` (a playlist URL, by
@@ -238,6 +290,12 @@ impl Playlist {
             self.current = Some(c + added - 1);
         }
         self.round.moved(|i| if i == index { None } else { Some(if i > index { i + added - 1 } else { i }) });
+        // What takes its place stands in for it.
+        for Cleared { place, .. } in &mut self.cleared {
+            let first = |i: usize| if i > index { i + added - 1 } else { i };
+            let last = |i: usize| if i >= index { i + added - 1 } else { i };
+            *place = Place { kept: place.kept.map(first), before: place.before.map(first), after: place.after.map(last) };
+        }
     }
 
     pub fn move_item(&mut self, from: usize, to: usize) {
@@ -258,57 +316,102 @@ impl Playlist {
             }
         };
         self.current = self.current.map(place);
-        self.round.moved(|i| Some(place(i)));
+        self.moved(self.items.len(), |i| Some(place(i)));
     }
 
     pub fn clear(&mut self) {
+        self.moved(self.items.len(), |_| None);
         self.items.clear();
         self.current = None;
         self.round = Round::default();
     }
 
-    /// Takes out all but the current item, and returns the queue as it was,
-    /// for [`Playlist::restore`].
-    pub fn clear_others(&mut self) -> Self {
-        let was = self.clone();
-        self.items = self.current.and_then(|c| was.items.get(c)).cloned().into_iter().collect();
-        self.current = (!self.items.is_empty()).then_some(0);
-        self.round = Round::start(self.current);
-        was
+    /// Takes out all but the current item, for [`Playlist::restore`] to put
+    /// back by this `id`. Returns how many went.
+    pub fn clear_others(&mut self, id: u64) -> usize {
+        // Far more than have their Undo on show at once.
+        const KEPT: usize = 20;
+        let stayed = self.current.filter(|&c| c < self.items.len());
+        let removed = self.items.len() - stayed.iter().len();
+        if removed == 0 {
+            return 0;
+        }
+        let earlier = self.cleared.iter().map(|c| (c.id, c.place)).collect();
+        let round = std::mem::replace(&mut self.round, Round::start(stayed));
+        let len = self.items.len();
+        self.moved(len, |i| (Some(i) == stayed).then_some(0));
+        let kept = stayed.map(|c| self.items[c].clone());
+        let items = std::mem::replace(&mut self.items, kept.into_iter().collect());
+        self.current = stayed.map(|_| 0);
+        if self.cleared.len() == KEPT {
+            self.cleared.remove(0);
+        }
+        let place = Place { kept: self.current, before: self.current, after: self.current };
+        self.cleared.push(Cleared { id, was: Arc::new((items, round)), stayed, same_shuffle: true, place, earlier });
+        removed
     }
 
-    /// Puts back the queue as it `was`, in the same order. What was added
-    /// since follows it, and what plays now stays current.
-    pub fn restore(&mut self, was: Self) {
+    /// Puts back what the [`Playlist::clear_others`] with this `id` took out,
+    /// around the item that stayed. All else is left as it is now, and what
+    /// has been added again by itself isn't there twice.
+    pub fn restore(&mut self, id: u64) {
+        let Some(at) = self.cleared.iter().position(|c| c.id == id) else { return };
+        let Cleared { was, stayed, same_shuffle, place, earlier, .. } = self.cleared.remove(at);
+        let (was_items, was_round) = &*was;
         let now = std::mem::take(&mut self.items);
-        let mut there: HashMap<_, VecDeque<usize>> = HashMap::new();
-        for (i, item) in was.items.iter().enumerate() {
-            let same = there.entry(item.key()).or_default();
-            // The one that stayed, should there be several.
-            if was.current == Some(i) { same.push_front(i) } else { same.push_back(i) }
+        let mut there: HashMap<_, usize> = HashMap::new();
+        for (_, item) in now.iter().enumerate().filter(|(i, _)| place.kept != Some(*i)) {
+            *there.entry(item.key()).or_default() += 1;
         }
-        let mut len = was.items.len();
+        let mut back: Vec<bool> = Vec::with_capacity(was_items.len());
+        for (i, item) in was_items.iter().enumerate() {
+            let again = Some(i) != stayed && there.get_mut(&item.key()).is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0);
+            back.push(Some(i) != stayed && !again);
+        }
+        // On either side of what stayed, or together once that's gone.
+        let split = stayed.filter(|_| place.kept.is_some()).unwrap_or(0);
+        let after = place.after.map_or(0, |i| i + 1).max(place.kept.map_or(0, |i| i + 1));
+        let before = place.kept.map_or(after, |kept| place.before.map_or(kept, |i| i.min(kept)));
+
+        let mut were: Vec<Option<usize>> = vec![None; was_items.len()];
         let mut places: Vec<usize> = Vec::with_capacity(now.len());
-        for item in &now {
-            places.push(there.get_mut(&item.key()).and_then(VecDeque::pop_front).unwrap_or(len));
-            len = len.max(places[places.len() - 1] + 1);
-        }
-        self.current = if now.is_empty() { was.current } else { self.current.and_then(|c| places.get(c).copied()) };
-        self.items = was.items;
-        for (item, &at) in now.into_iter().zip(&places) {
-            match self.items.get_mut(at) {
-                // It may have learned its title since.
-                Some(old) => *old = item,
-                None => self.items.push(item),
+        let mut now = now.into_iter();
+        for gap in 0..=now.len() {
+            for (at, group) in [(before, 0..split), (after, split..was_items.len())] {
+                for i in group.filter(|&i| at == gap && back[i]) {
+                    were[i] = Some(self.items.len());
+                    self.items.push(was_items[i].clone());
+                }
+            }
+            if let Some(item) = now.next() {
+                places.push(self.items.len());
+                self.items.push(item);
             }
         }
-        if self.shuffle != was.shuffle {
-            self.round = Round::start(self.current);
-            return;
+        // What was cleared later was further from what stayed than this.
+        let first = were[..split].iter().flatten().next().copied();
+        let last = were[split..].iter().flatten().next_back().copied();
+        let closer: Vec<(bool, bool)> =
+            self.cleared.iter().map(|c| (c.id > id && c.place.before == place.before, c.id > id && c.place.after == place.after)).collect();
+        self.current = self.current.and_then(|c| places.get(c).copied());
+        self.moved(places.len(), |i| places.get(i).copied());
+        for (c, (is_before, is_after)) in self.cleared.iter_mut().zip(closer) {
+            c.place.before = first.filter(|_| is_before).or(c.place.before);
+            c.place.after = last.filter(|_| is_after).or(c.place.after);
         }
-        self.round = was.round;
-        if let Some(current) = self.current.filter(|_| self.shuffle && self.current != was.current) {
-            self.round.play(current, was.current, self.items.len());
+
+        if let Some(stayed) = stayed {
+            were[stayed] = place.kept.and_then(|i| places.get(i).copied());
+        }
+        if same_shuffle {
+            let same = place.kept.is_some() && stayed.and_then(|i| were[i]) == self.current;
+            self.round.rejoin(was_round, |i| were.get(i).copied().flatten(), same);
+        }
+        // What was cleared before, beside something that's only back now.
+        for (id, place) in earlier {
+            if let Some(c) = self.cleared.iter_mut().find(|c| c.id == id && c.place.kept.is_none()) {
+                c.place = place.moved(were.len(), |i| were[i]);
+            }
         }
     }
 
@@ -464,25 +567,60 @@ mod tests {
         let mut p = Playlist::default();
         p.add(items(&["/1", "/2", "/1", "/3"]));
         p.play(2);
-        let was = p.clear_others();
+        assert_eq!(p.clear_others(1), 3);
         assert_eq!((uris(&p), p.current), (vec!["/1"], Some(0)));
         p.items[0].title = "One".into();
-        p.restore(was.clone());
+        p.restore(1);
         assert_eq!((uris(&p), p.current), (vec!["/1", "/2", "/1", "/3"], Some(2)));
         assert_eq!(p.items[2].title, "One");
         // Others opened since: one that was there, and a new one that plays.
-        p.clear_others();
+        p.clear_others(2);
         p.open(items(&["/3"]));
         let first = p.open(items(&["/4"]));
         p.play(first);
-        p.restore(was);
+        p.restore(2);
         assert_eq!((uris(&p), p.current), (vec!["/1", "/2", "/1", "/3", "/4"], Some(4)));
         // With nothing playing all of it goes, and comes back.
         p.current = None;
-        let was = p.clear_others();
+        p.clear_others(3);
         assert!(p.items.is_empty());
-        p.restore(was);
-        assert_eq!((p.items.len(), p.current), (5, None));
+        p.add(items(&["/5"]));
+        p.restore(3);
+        assert_eq!((uris(&p), p.current), (vec!["/1", "/2", "/1", "/3", "/4", "/5"], None));
+        p.restore(3);
+        assert_eq!(p.items.len(), 6);
+    }
+
+    #[test]
+    fn each_undo_puts_its_own_back_where_it_was() {
+        // Whichever is undone first, and whether or not what stayed is still there.
+        for (order, stays) in [([1, 2], true), ([2, 1], true), ([1, 2], false), ([2, 1], false)] {
+            let mut p = Playlist::default();
+            p.add(items(&["/1", "/2", "/3", "/4"]));
+            p.play(1);
+            p.clear_others(1);
+            p.add(items(&["/5"]));
+            p.clear_others(2);
+            p.add(items(&["/6"]));
+            if !stays {
+                p.remove(0);
+            }
+            order.iter().for_each(|&id| p.restore(id));
+            let mut expected = vec!["/1", "/2", "/3", "/4", "/5", "/6"];
+            expected.retain(|uri| stays || *uri != "/2");
+            assert_eq!(uris(&p), expected, "{order:?}");
+        }
+        // What stayed the first time went the second, and is back.
+        let mut p = Playlist::default();
+        p.add(items(&["/1", "/2", "/3"]));
+        p.play(1);
+        p.clear_others(1);
+        p.add(items(&["/4"]));
+        p.play(1);
+        p.clear_others(2);
+        p.restore(2);
+        p.restore(1);
+        assert_eq!((uris(&p), p.current), (vec!["/1", "/2", "/3", "/4"], Some(3)));
     }
 
     #[test]
@@ -490,11 +628,30 @@ mod tests {
         let mut p = list(6);
         p.set_shuffle(true);
         let played = play_on(&mut p, 3);
-        let was = p.clear_others();
+        p.clear_others(1);
         assert_eq!(p.next_index(true), None);
-        p.restore(was);
+        p.restore(1);
         assert_eq!(p.current, played.last().copied());
         assert_eq!(play_on(&mut p, 10).len(), 3);
+
+        // What was added and played since has had its turn too, and
+        // "previous" goes back through it all.
+        let mut p = list(6);
+        p.set_shuffle(true);
+        let mut played: Vec<String> = play_on(&mut p, 2).into_iter().map(|i| p.items[i].uri.clone()).collect();
+        p.clear_others(1);
+        p.add(items(&["/m/7.mkv", "/m/8.mkv", "/m/9.mkv"]));
+        played.extend(play_on(&mut p, 2).into_iter().map(|i| p.items[i].uri.clone()));
+        p.restore(1);
+        assert_eq!(p.items.len(), 9);
+        let next = play_on(&mut p, 20);
+        assert_eq!(next.len(), 5);
+        assert!(next.iter().all(|&i| !played.contains(&p.items[i].uri)));
+        for uri in next.iter().rev().skip(1).map(|&i| p.items[i].uri.clone()).chain(played.into_iter().rev()).collect::<Vec<_>>() {
+            let back = p.prev_index().unwrap();
+            p.play(back);
+            assert_eq!(p.items[back].uri, uri);
+        }
     }
 
     #[test]
