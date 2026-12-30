@@ -3177,17 +3177,18 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 over = Some(generation);
                 advanced::closed(&core.label);
                 let mut trouble = None;
-                let did_play = match streams.filter(|s| s.0 == generation) {
-                    Some((_, false)) => false,
-                    // Over before a time update, as short as it is.
-                    Some(_) if (1..500).contains(&core.engine.length()) => true,
-                    _ => played == Some(generation),
-                };
                 let length = core.engine.length();
                 let from = core.pending_seek().map(|seek| seek.ms).or(resumed.filter(|r: &(u64, i64)| r.0 == generation).map(|r| r.1));
                 // A shorter file has taken its place, with nothing where it was
                 // left: it plays from its start, which has no place to go to.
-                let start_over = !did_play && !current(EventKind::Error) && length > 0 && from.is_some_and(|ms| ms >= length);
+                let start_over = played != Some(generation) && !current(EventKind::Error) && length > 0 && from.is_some_and(|ms| ms >= length);
+                let did_play = match streams.filter(|s| s.0 == generation) {
+                    _ if start_over => false,
+                    Some((_, false)) => false,
+                    // Over before a time update, as short as it is.
+                    Some(_) if (1..500).contains(&length) => true,
+                    _ => played == Some(generation),
+                };
                 if start_over {
                     if let Some(uri) = core.current_in_history() {
                         core.history().update(&uri, 0, length);
@@ -8649,6 +8650,18 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some()));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
         assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped"));
+
+        // One that's over before it says what time it's at, too.
+        core.stop();
+        core.history().update(&file, 600_000, 1_200_000);
+        mock.length.store(300, Ordering::Release);
+        core.play_index(0).unwrap();
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().len() == 4));
+        assert!(mock.user_options.lock().unwrap().is_empty());
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || core.history().list().iter().any(|e| e.entry.finished)));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 4, "once");
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
