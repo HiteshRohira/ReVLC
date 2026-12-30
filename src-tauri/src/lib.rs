@@ -2224,7 +2224,10 @@ impl Session {
         match next {
             Some(i) => self.play_index_locked(i, beside),
             None if auto => Ok(()),
-            None => Err("end of playlist".into()),
+            None => {
+                self.notice("osd", "That was the last one in the queue.");
+                Ok(())
+            }
         }
     }
 }
@@ -9194,6 +9197,9 @@ mod tests {
         assert_eq!((session.current_uri(), mock.opened_uris.lock().unwrap().len()), (Some(film), 1), "still what plays");
         play_saved(&session, &id, Some(1), false).unwrap();
         assert_eq!((queue(), session.playlist().current), (vec!["a.mp4".into(), "b.mp4".into()], Some(1)));
+        // Nothing comes after the last one, which is no error.
+        session.advance(false).unwrap();
+        assert_eq!(session.playlist().current, Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
