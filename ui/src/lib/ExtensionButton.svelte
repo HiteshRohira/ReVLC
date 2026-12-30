@@ -18,6 +18,6 @@
   }
 </script>
 
-<button class={cls} disabled={button.disabled} aria-label={icon ? button.tip || button.title : undefined} data-tip={button.tip || undefined} onclick={press}>
+<button class={cls} disabled={button.disabled} aria-label={icon ? button.tip || button.title : undefined} data-tip={button.tip || (icon && button.title) || undefined} onclick={press}>
   {#if button.icon}<ExtensionIcon name={button.icon} size={icon ? 16 : 15} />{/if}{#if !icon}{button.title}{/if}
 </button>

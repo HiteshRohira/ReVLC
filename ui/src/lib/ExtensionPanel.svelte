@@ -86,6 +86,11 @@
     font-weight: 600;
     color: var(--muted);
   }
+  .scroll :global(.btn.small) {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
   .scroll :global(.label:first-child) {
     margin-top: 0;
   }
