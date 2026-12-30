@@ -481,12 +481,14 @@ pub(crate) enum ConfigValue {
 pub(crate) fn vlc_config(settings: &Settings, system_languages: &[String]) -> Vec<(&'static str, ConfigValue)> {
     use ConfigValue::*;
     let sub_language = settings.subtitle_language.clone().unwrap_or_else(|| system_languages.join(","));
+    // Left empty, libVLC would use its own, which names another app.
+    let snapshot_prefix = if settings.snapshot_prefix.is_empty() { crate::settings::SNAPSHOT_PREFIX } else { &settings.snapshot_prefix };
     vec![
         ("play-and-stop", Bool(settings.stop_after_each)),
         ("video", Bool(settings.video)),
         ("deinterlace", Int(settings.deinterlace)),
         ("deinterlace-mode", Str(settings.deinterlace_mode.clone())),
-        ("snapshot-prefix", Str(settings.snapshot_prefix.clone())),
+        ("snapshot-prefix", Str(snapshot_prefix.into())),
         ("snapshot-format", Str(settings.snapshot_format.clone())),
         ("snapshot-sequential", Bool(settings.snapshot_sequential)),
         ("audio", Bool(settings.audio)),

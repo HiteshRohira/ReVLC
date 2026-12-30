@@ -305,7 +305,7 @@
           <span class="path" data-tip={v.snapshotPath || SNAPSHOT_DEFAULT}>{v.snapshotPath ? v.snapshotPath.split(/[\\/]/).pop() : SNAPSHOT_DEFAULT}</span>
           <button class="btn" onclick={chooseSnapshotFolder}>Choose…</button>
         </Row>
-        <Row label="File name prefix">{@render text("snapshotPrefix", "vlcsnap-")}</Row>
+        <Row label="File name prefix">{@render text("snapshotPrefix", "revlc-")}</Row>
         <Row label="Format">{@render choice("snapshotFormat", [["png", "PNG"], ["jpg", "JPEG"], ["tiff", "TIFF"]])}</Row>
         <Row label="Number files sequentially" help="Instead of using timestamps.">{@render toggle("snapshotSequential")}</Row>
       </div>
