@@ -2,15 +2,15 @@
 //! anyone can make one, so a name must lead to a file in the torrent's own folder, whatever
 //! the system. The torrent engine checks names too, but before decoding them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::Metadata;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IoSlice};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use librqbit::file_info::FileInfo;
-use librqbit::storage::filesystem::{FilesystemStorage, FilesystemStorageFactory};
-use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt};
+use librqbit::storage::filesystem::FilesystemStorageFactory;
+use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage};
 use librqbit::{ManagedTorrentShared, TorrentMetadata, ValidatedTorrentMetaV1Info};
 use serde::{Deserialize, Serialize};
 
@@ -42,15 +42,67 @@ fn is_safe_path(path: &Path) -> bool {
     parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(is_safe_name)))
 }
 
-/// The first file of a torrent that's being added whose name isn't safe.
-/// Each part is looked at by itself, before they are put together.
-pub(super) fn unsafe_name<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> Option<String> {
-    info.iter_file_details().map(|file| file.filename).find(|name| !name.iter_components().all(|part| is_safe_name(&part)) || !is_safe_path(&name.to_pathbuf())).map(|name| format!("{:?}", name.to_vec()))
+/// What Windows can't have in a name, besides what splits a path.
+fn is_unusual(c: char) -> bool {
+    c.is_control() || r#":*?"<>|"#.contains(c)
 }
 
-/// The same for the files of a torrent the engine has.
-pub(super) fn unsafe_file(files: &[FileInfo]) -> Option<String> {
-    files.iter().map(|file| &file.relative_filename).find(|path| !is_safe_path(path)).map(|path| format!("{path:?}"))
+/// What a file or folder a torrent names `part` is called on the disk: the
+/// same on every system. None if the name could lead somewhere else.
+fn name_on_disk(part: &str) -> Option<String> {
+    if part.trim_end_matches(['.', ' ']).is_empty() || part.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let mut name: String = part.chars().map(|c| if is_unusual(c) { '_' } else { c }).collect();
+    if name.ends_with(['.', ' ']) {
+        name.pop();
+        name.push('_');
+    }
+    if is_device(&name) {
+        name.insert(0, '_');
+    }
+    is_safe_name(&name).then_some(name)
+}
+
+/// Where each of a torrent's files goes in its folder, always the same for
+/// the same torrent. Files whose names differ only in capitals would be one
+/// file on many disks, so the later ones get a number. If a name isn't safe
+/// at all, that one instead.
+pub(super) fn on_disk<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> Result<Vec<PathBuf>, String> {
+    // Each part is looked at by itself, before they are put together.
+    let named = |file: &librqbit::FileDetails<'_, B>| {
+        let parts: Option<Vec<String>> = file.filename.iter_components().map(|part| name_on_disk(&part)).collect();
+        parts.filter(|parts| !parts.is_empty()).ok_or_else(|| format!("{:?}", file.filename.to_vec()))
+    };
+    let files = info.iter_file_details().map(|file| named(&file)).collect::<Result<Vec<_>, _>>()?;
+    let key = |parts: &[String]| parts.join("/").to_lowercase();
+    // How often each path was wanted. A folder's can't be a file's.
+    let mut wanted: HashMap<String, usize> = files.iter().flat_map(|parts| (1..parts.len()).map(|n| (key(&parts[..n]), 1))).collect();
+    let place = |mut parts: Vec<String>| {
+        let first = key(&parts);
+        let name = parts.last().cloned().unwrap_or_default();
+        let (stem, extension) = match name.rfind('.') {
+            Some(dot) if dot > 0 => name.split_at(dot),
+            _ => (name.as_str(), ""),
+        };
+        let mut number = wanted.get(&first).copied().unwrap_or(0);
+        let path = loop {
+            number += 1;
+            if number > 1
+                && let Some(last) = parts.last_mut()
+            {
+                *last = format!("{stem} ({number}){extension}");
+            }
+            let path = key(&parts);
+            if number == 1 || !wanted.contains_key(&path) {
+                break path;
+            }
+        };
+        wanted.insert(path, 1);
+        wanted.insert(first, number);
+        parts.iter().collect()
+    };
+    Ok(files.into_iter().map(place).collect())
 }
 
 /// The first link (a junction too, on Windows) on the way to one of the
@@ -70,37 +122,77 @@ fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|about| about.file_type().is_symlink())
 }
 
-/// Keeps torrents in files as the engine does, but only once their names and
-/// the folder they go in are checked: whatever way a torrent came in, this
-/// comes before its files are made, opened again or deleted.
+/// Keeps torrents in files as the engine does, but under names every system
+/// can keep, and only once those and the folder they go in are checked:
+/// whatever way a torrent came in, this comes before its files are made or
+/// opened again. The engine deletes none of them: [`Folders`] does.
 #[derive(Clone, Default)]
 pub(super) struct CheckedFiles {
     /// The torrent's folder, if it was given one.
-    pub folder: Option<PathBuf>,
-    files: FilesystemStorageFactory,
+    folder: Option<PathBuf>,
 }
 
 impl CheckedFiles {
     pub fn within(folder: &Path) -> Self {
-        Self { folder: Some(folder.into()), ..Default::default() }
+        Self { folder: Some(folder.into()) }
     }
 }
 
 impl StorageFactory for CheckedFiles {
-    type Storage = FilesystemStorage;
+    type Storage = OnDisk;
 
-    fn create(&self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> anyhow::Result<FilesystemStorage> {
-        if let Some(file) = unsafe_file(&metadata.file_infos) {
-            anyhow::bail!("a file name isn't safe: {file}");
-        }
-        if let Some(link) = self.folder.as_ref().and_then(|folder| if is_link(folder) { Some(folder.clone()) } else { link_inside(folder, metadata.file_infos.iter().map(|file| &file.relative_filename)) }) {
+    fn create(&self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> anyhow::Result<OnDisk> {
+        let names = on_disk(&metadata.info).map_err(|file| anyhow::anyhow!("a file name isn't safe: {file}"))?;
+        if let Some(link) = self.folder.as_ref().and_then(|folder| if is_link(folder) { Some(folder.clone()) } else { link_inside(folder, &names) }) {
             anyhow::bail!("there's a link in its folder: {}", link.display());
         }
-        self.files.create(shared, metadata)
+        Ok(OnDisk { files: Box::new(FilesystemStorageFactory::default().create(shared, metadata)?), names })
     }
 
     fn clone_box(&self) -> BoxStorageFactory {
         self.clone().boxed()
+    }
+}
+
+/// A torrent's files under their names on the disk.
+pub(super) struct OnDisk {
+    files: Box<dyn TorrentStorage>,
+    names: Vec<PathBuf>,
+}
+
+impl TorrentStorage for OnDisk {
+    fn init(&mut self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> anyhow::Result<()> {
+        let file_infos = metadata.file_infos.iter().zip(&self.names).map(|(file, name)| FileInfo { relative_filename: name.clone(), ..file.clone() }).collect();
+        let renamed = TorrentMetadata { info: metadata.info.clone(), torrent_bytes: metadata.torrent_bytes.clone(), info_bytes: metadata.info_bytes.clone(), file_infos };
+        self.files.init(shared, &renamed)
+    }
+
+    fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        self.files.pread_exact(file_id, offset, buf)
+    }
+
+    fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        self.files.pwrite_all(file_id, offset, buf)
+    }
+
+    fn pwrite_all_vectored(&self, file_id: usize, offset: u64, bufs: [IoSlice<'_>; 2]) -> anyhow::Result<usize> {
+        self.files.pwrite_all_vectored(file_id, offset, bufs)
+    }
+
+    fn remove_file(&self, _: usize, _: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("the torrent engine doesn't delete files")
+    }
+
+    fn remove_directory_if_empty(&self, _: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("the torrent engine doesn't delete folders")
+    }
+
+    fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.files.ensure_file_length(file_id, length)
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        Ok(Box::new(Self { files: self.files.take()?, names: self.names.clone() }))
     }
 }
 
@@ -119,6 +211,9 @@ struct Made {
     /// took its place since is the user's.
     at: Option<u64>,
     number: Option<u64>,
+    /// Where the torrent's files go in it. Anything else there is the user's.
+    #[serde(default)]
+    files: Vec<PathBuf>,
 }
 
 impl Made {
@@ -130,7 +225,7 @@ impl Made {
         let number = Some(std::os::unix::fs::MetadataExt::ino(&about));
         #[cfg(not(unix))]
         let number = None;
-        Some(Self { torrent: torrent.into(), at, number })
+        Some(Self { torrent: torrent.into(), at, number, files: Vec::new() })
     }
 
     fn is(&self, now: &Self) -> bool {
@@ -154,31 +249,69 @@ impl Folders {
         store::read_json(&self.0).ok().flatten().unwrap_or_default()
     }
 
-    /// The folder in `base` for torrent `hash`, there for it alone: the one
-    /// it had before, or a new one.
-    pub fn take(&self, base: &Path, name: &str, hash: &str) -> Result<PathBuf, String> {
+    /// The folder in `base` for torrent `hash` and its `files`, there for it
+    /// alone: the one it had before, or a new one.
+    pub fn take(&self, base: &Path, name: &str, hash: &str, files: &[PathBuf]) -> Result<PathBuf, String> {
         let name = folder_name(name, hash);
         let short: String = hash.chars().take(8).collect();
         let others = (1..100).map(|n| if n == 1 { format!("{name}-{short}") } else { format!("{name}-{short}-{n}") });
         for folder in std::iter::once(name.clone()).chain(others).map(|name| base.join(name)) {
             match std::fs::create_dir(&folder) {
-                Ok(()) => return self.add(&folder, hash).map(|()| folder.clone()).inspect_err(|_| drop(std::fs::remove_dir(&folder))),
+                Ok(()) => return self.add(&folder, hash, files).map(|()| folder.clone()).inspect_err(|_| drop(std::fs::remove_dir(&folder))),
                 Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(format!("{}: {e}", folder.display())),
-                Err(_) if self.has(&folder, hash) => return Ok(folder),
+                Err(_) if self.made(&folder, hash).is_some() => return self.add(&folder, hash, files).map(|()| folder),
                 Err(_) => {}
             }
         }
         Err(format!("every folder for {name} is taken"))
     }
 
-    /// Whether `folder` is still the one that was made for torrent `hash`.
-    pub fn has(&self, folder: &Path, hash: &str) -> bool {
-        let made = key(folder).ok().and_then(|key| self.read().remove(&key));
-        made.zip(Made::now(folder, hash)).is_some_and(|(made, now)| made.is(&now))
+    /// What's known of `folder`, if it's still the one that was made for
+    /// torrent `hash`.
+    fn made(&self, folder: &Path, hash: &str) -> Option<Made> {
+        let made = self.read().remove(&key(folder).ok()?)?;
+        made.is(&Made::now(folder, hash)?).then_some(made)
     }
 
-    fn add(&self, folder: &Path, hash: &str) -> Result<(), String> {
-        let made = Made::now(folder, hash).ok_or("it went away again")?;
+    /// The torrent's files, by where they go in `folder`. Why not, if that
+    /// isn't its folder any more or a link in it leads somewhere else.
+    pub fn files(&self, folder: &Path, hash: &str) -> Result<Vec<PathBuf>, String> {
+        let files = self.made(folder, hash).ok_or_else(|| format!("{} isn't the folder ReVLC made for it", folder.display()))?.files;
+        if let Some(file) = files.iter().find(|file| !is_safe_path(file)) {
+            return Err(format!("the file name {} isn't safe", file.display()));
+        }
+        match link_inside(folder, &files) {
+            Some(link) => Err(format!("{} is a link", link.display())),
+            None => Ok(files),
+        }
+    }
+
+    /// Deletes these of its files, then the folders that are empty without
+    /// them. What else is in there is the user's, and so is the folder then.
+    pub fn delete(&self, folder: &Path, files: &[PathBuf]) -> Result<(), String> {
+        let mut kept = None;
+        for file in files {
+            if let Err(e) = std::fs::remove_file(folder.join(file))
+                && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            {
+                kept.get_or_insert_with(|| format!("{}: {e}", file.display()));
+            }
+        }
+        if let Some(why) = kept {
+            return Err(why);
+        }
+        // A folder sorts before what's in it.
+        let inside: BTreeSet<&Path> = files.iter().flat_map(|file| file.ancestors().skip(1)).filter(|path| path.parent().is_some()).collect();
+        for path in inside.into_iter().rev() {
+            let _ = std::fs::remove_dir(folder.join(path));
+        }
+        let _ = std::fs::remove_dir(folder);
+        self.give_back(folder);
+        Ok(())
+    }
+
+    fn add(&self, folder: &Path, hash: &str, files: &[PathBuf]) -> Result<(), String> {
+        let made = Made { files: files.to_vec(), ..Made::now(folder, hash).ok_or("it went away again")? };
         let mut folders = self.read();
         if folders.len() >= MANY {
             folders.retain(|folder, _| Path::new(folder).exists());
@@ -189,7 +322,7 @@ impl Folders {
 
     /// The folder's torrent is gone with its files. What may still be in it
     /// is the user's.
-    pub fn give_back(&self, folder: &Path) {
+    fn give_back(&self, folder: &Path) {
         let mut folders = self.read();
         if key(folder).is_ok_and(|key| folders.remove(&key).is_some())
             && let Err(e) = store::write_json_private(&self.0, &folders, false)
@@ -207,7 +340,7 @@ fn key(folder: &Path) -> std::io::Result<String> {
 
 fn folder_name(name: &str, hash: &str) -> String {
     let edge = |c: char| c == '.' || c.is_whitespace();
-    let cleaned: String = name.chars().map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let cleaned: String = name.chars().map(|c| if is_unusual(c) || matches!(c, '/' | '\\') { '_' } else { c }).collect();
     let short: String = cleaned.trim_matches(edge).chars().take(80).collect();
     let short = short.trim_matches(edge);
     if is_safe_name(short) { short.into() } else { format!("torrent-{}", hash.chars().take(12).collect::<String>()) }
