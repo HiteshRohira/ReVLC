@@ -2192,15 +2192,18 @@ mod tests {
     fn the_files_of_a_torrent_that_isnt_running_can_be_deleted() {
         let dir = Dir::new();
         let manager = TorrentManager::new(dir.0.join("data"));
-        let source = dir.torrent("Show", &[(&[b"one.mkv"], 20_000), (&[b"more", b"two.mkv"], 30_000)]);
+        let source = dir.torrent("Show", &[(&[b"one.mkv"], 20_000), (&[b"more", b"two.mkv"], 30_000), (&[b"more", b"one.mkv"], 40_000)]);
         let add = |manager: &TorrentManager, source: &str| tauri::async_runtime::block_on(manager.add(source.into(), dir.downloads(), false, manager.owner("t.lua"))).unwrap();
         let delete = |manager: &TorrentManager, info: &TorrentInfo, folder: &str| tauri::async_runtime::block_on(manager.delete_files(&info.info_hash, folder));
         let show = add(&manager, &source);
         let there = |manager: &TorrentManager| manager.files(&show.info_hash, &show.folder).map(|files| files.into_iter().map(|file| (file.name, file.size)).collect::<Vec<_>>());
-        let all = Some(vec![("one.mkv".to_string(), 20_000), (Path::new("more").join("two.mkv").to_string_lossy().into_owned(), 30_000)]);
+        let more = |name: &str| Path::new("more").join(name).to_string_lossy().into_owned();
+        let all = Some(vec![("one.mkv".to_string(), 20_000), (more("two.mkv"), 30_000), (more("one.mkv"), 40_000)]);
         assert!((0..500).any(|_| there(&manager) == all || { std::thread::sleep(Duration::from_millis(10)); false }));
         // Not while it's running.
         assert!(delete(&manager, &show, &show.folder).is_err());
+        let half = |name: &str| manager.folders.unfinished(&Path::new(&show.folder).join(name)).map(|(_, idx)| idx);
+        assert_eq!((half("one.mkv"), half("more/two.mkv"), half("more/one.mkv")), (Some(0), Some(1), Some(2)));
         manager.shutdown();
 
         let manager = TorrentManager::new(dir.0.join("data"));
