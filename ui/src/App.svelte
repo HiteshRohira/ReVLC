@@ -275,7 +275,7 @@
       else if (ui.helpOpen) ui.helpOpen = false;
       else exitFullscreen();
     } else if (!action && /^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
-      player.seek((Number(e.key) / 10) * player.state.length);
+      player.seekTo((Number(e.key) / 10) * player.state.length);
     } else {
       // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself
       // (except ⌘ and a + key, which it doesn't take for ⌘=).

@@ -540,8 +540,8 @@ class Player {
   scrubShown = $state<string | null>(null);
   /** Closes the seek bar's zoomed strip and plays from its chosen spot, while it's open. */
   closeStrip: (() => void) | null = null;
-  /** Moves the strip's chosen spot, while it's open: jumps go there, and the video stays where it is. */
-  moveStrip: ((deltaMs: number) => void) | null = null;
+  /** Moves the strip's chosen spot from where it is, while it's open: jumps go there, and the video stays where it is. */
+  moveStrip: ((to: (from: number) => number) => void) | null = null;
   /** The spot being chosen on the seek bar or its strip, until the video goes there. */
   chosenTime = $state<number | null>(null);
   engine = $state("");
@@ -1049,7 +1049,7 @@ class Player {
   nextFrame = () => this.#call("next_frame");
 
   seek = (ms: number) => this.#call("seek", { ms: Math.round(ms) });
-  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip(deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
+  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip((from) => from + deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
 
   setVolume(volume: number) {
     volume = Math.max(0, Math.min(200, Math.round(volume)));
@@ -1059,6 +1059,8 @@ class Player {
   setMuted = (muted: boolean) => this.#call("set_muted", { muted });
 
   setRate(rate: number) {
+  /** Goes to `ms`, or has precise seeking choose it. */
+  seekTo = (ms: number) => (this.moveStrip ? this.moveStrip(() => ms) : this.seek(ms));
     rate = Math.max(0.25, Math.min(4, Math.round(rate * 100) / 100));
     this.notify("osd", `Speed ${rate}×`);
     return this.#call("set_rate", { rate });

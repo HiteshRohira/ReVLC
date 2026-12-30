@@ -504,6 +504,8 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
   expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek"))]).toEqual([]);
+  await page.keyboard.press("5");
+  await expect(spot).toHaveText("4:58");
 
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
