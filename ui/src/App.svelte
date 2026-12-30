@@ -189,12 +189,15 @@
     if (!idleTimer) idleTimer = setTimeout(scheduleIdle, IDLE_HIDE_MS);
   }
 
-  async function openFiles() {
-    const files = await openDialog({ multiple: true, title: "Open media" });
+  /** Asks for files and plays them, or adds them to the end of the queue. */
+  async function openFiles(add = false) {
+    const files = await openDialog({ multiple: true, title: add ? "Add to queue" : "Open media" });
     if (!files) return;
     const list = Array.isArray(files) ? files : [files];
     // Together, so subtitles go with the video opened along with them.
-    await player.open(list);
+    // Subtitles alone go to what's playing, not in the queue.
+    if (add && !list.every(isSubtitle)) await player.enqueue(list);
+    else await player.open(list, !add);
   }
 
   async function toggleFullscreen() {
@@ -422,11 +425,11 @@
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
     ></div>
     {#await playerViewPromise ?? import("./lib/PlayerView.svelte") then { default: PlayerView }}
-      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} />
+      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={() => openFiles(true)} />
     {/await}
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
-    <Home onopen={openFiles} onopenfolder={addFolder} />
+    <Home onopen={() => openFiles()} onopenfolder={addFolder} />
   {/if}
 
   {#if ui.side === "messages" && theme.onboarded}

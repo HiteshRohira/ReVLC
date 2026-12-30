@@ -307,6 +307,10 @@ test("Up next lists the queue and removes an item", async ({ page }) => {
   await expect(queue).toContainText("Sintel");
   await queue.getByRole("button", { name: "Remove Sintel.mkv" }).click();
   await expect.poll(() => calls(page, "playlist_remove")).toEqual([{ index: 1 }]);
+  // Added to the end, leaving what's playing alone.
+  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = ["/media/New.mp4"]));
+  await queue.getByRole("button", { name: "Add" }).click();
+  await expect.poll(() => calls(page, "open")).toEqual([{ uris: ["/media/New.mp4"], play: false }]);
 });
 
 test("clearing the queue keeps what's playing, and can be undone", async ({ page }) => {
@@ -500,12 +504,12 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
   await page.keyboard.press("ArrowLeft");
   await page.keyboard.press("ArrowLeft");
   await expect(spot).toHaveText("4:53");
+  await page.keyboard.press("5");
+  await expect(spot).toHaveText("4:58");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
   expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek"))]).toEqual([]);
-  await page.keyboard.press("5");
-  await expect(spot).toHaveText("4:58");
 
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
