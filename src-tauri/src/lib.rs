@@ -3018,6 +3018,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     let mut chained = None;
     // The media whose successor has been read ahead.
     let mut prepared = None;
+    // The media that started part-way, and where it was to start.
+    let mut resumed = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -3126,9 +3128,18 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     Some(_) if (1..500).contains(&core.engine.length()) => true,
                     _ => played == Some(generation),
                 };
-                if did_play && !current(EventKind::Error) {
+                let length = core.engine.length();
+                let from = core.pending_seek().map(|seek| seek.ms).or(resumed.filter(|r: &(u64, i64)| r.0 == generation).map(|r| r.1));
+                // A shorter file has taken its place, with nothing where it was
+                // left: it plays from its start, which has no place to go to.
+                let start_over = !did_play && !current(EventKind::Error) && length > 0 && from.is_some_and(|ms| ms >= length);
+                if start_over {
+                    if let Some(uri) = core.current_in_history() {
+                        core.history().update(&uri, 0, length);
+                        core.save_history();
+                    }
+                } else if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
-                    let length = core.engine.length();
                     if let Some(uri) = core.current_in_history()
                         && history::reached_the_end(reached, length)
                     {
@@ -3165,13 +3176,19 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 if did_play || chained != Some(generation) {
                     failed.clear();
                 }
-                if !did_play && let Some(index) = core.playlist().current {
+                if !did_play && !start_over && let Some(index) = core.playlist().current {
                     failed.push(index);
                 }
-                let stop_after_each = core.settings().stop_after_each;
-                let sleep_now = std::mem::take(&mut core.sleep().after_item);
+                let stop_after_each = !start_over && core.settings().stop_after_each;
+                let sleep_now = !start_over && std::mem::take(&mut core.sleep().after_item);
                 // Not what just failed again, and not round and round a queue where nothing plays.
-                let next = if core.failed_link().is_some() { None } else { core.playlist().next_after(&failed) };
+                let next = if start_over {
+                    core.playlist().current
+                } else if core.failed_link().is_some() {
+                    None
+                } else {
+                    core.playlist().next_after(&failed)
+                };
                 // Like VLC's --play-and-exit: quit once there's nothing left to play.
                 if core.play_and_exit && next.is_none() {
                     core.ui.exit(0);
@@ -3231,6 +3248,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         if current(EventKind::Playing) && !moved_on {
             let pending = core.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(PendingSeek { ms, announce, opened_there }) = pending {
+                resumed = Some((generation, ms));
                 if !opened_there {
                     *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = Some((ms, Instant::now() + Duration::from_secs(10)));
                     core.engine.set_time(ms);
@@ -8451,6 +8469,44 @@ mod tests {
         core.stop();
         assert!(mock.stops.load(Ordering::Acquire) >= 1);
         assert!(ui.events().iter().any(|(e, _)| e == "player://playlist"));
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shorter_file_under_the_same_name_starts_over() {
+        let (core, mock, ui, dir) = test_core("shorter");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let file = dir.join("export.mp4").to_string_lossy().into_owned();
+        std::fs::write(&file, b"x").unwrap();
+        core.history().touch(&file, "export.mp4");
+        core.history().update(&file, 600_000, 1_200_000);
+
+        mock.length.store(30_000, Ordering::Release);
+        core.add(vec![file.clone()], true).unwrap();
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=600.000"]);
+        let nothing_plays = || {
+            mock.send_event(EventKind::EsAdded, 100.0, -1);
+            mock.send_event(EventKind::EsSelected, 100.0, -1);
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            mock.send_event(EventKind::EndReached, 100.0, -1);
+        };
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().len() == 2));
+        assert!(mock.user_options.lock().unwrap().is_empty(), "from its start");
+        assert_eq!(core.history().resume_point(&file), None);
+        assert!(core.state().failure.is_none());
+
+        // Once: if it still doesn't play, that's said.
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some()));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
+        assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped"));
+
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);
