@@ -173,6 +173,21 @@ answer("/sync/history", {})
 answer("/sync/playback", { { type = "movie", progress = 50, paused_at = "2026-01-01T00:00:00.000Z", movie = { title = "Film", year = 2001 } } })
 expect(app.said[1]:find("couldn't be saved", 1, true) and not app.said[1]:find("disk full", 1, true), app.said[1])
 
+-- Half a Client ID is told apart at once, and a wrong one from being offline.
+start("trakt-sync.lua")
+app.open()
+block(app.main, "client_id").submit("abc")
+expect(block(app.main, "client_id").error:find("64 letters and digits", 1, true), "half a Client ID was taken")
+block(app.main, "client_id").submit(("a1"):rep(32))
+block(app.main, "client_secret").submit(("b2"):rep(32))
+for _, item in ipairs(block(app.main, "step_rows").items) do
+  for _, button in ipairs(item.buttons) do
+    if button.title == "Sign in" then button.pressed() end
+  end
+end
+answer("/oauth/device/code", nil, 401)
+expect(block(app.main, "auth_error").text:find("Trakt doesn't know that Client ID", 1, true), block(app.main, "auth_error").text)
+
 -- Watch Party -------------------------------------------------------------------
 
 local me = { clientId = "me", name = "Me" }
@@ -294,6 +309,36 @@ player.time, player.clock = 500, player.clock + 3
 tick()
 news({ { seq = 6, type = "file", clientId = "me", file = "mine.mkv" }, { seq = 7, type = "file", clientId = "other", file = "again.mkv" } })
 expect(sent("sync") and sent("sync").time == 500, "the first one didn't say where they are")
+
+-- A jump right after someone else did something is told all the same.
+env = opens(6000, 5, there)
+tick()
+news({ { seq = 6, type = "seek", clientId = "other", name = "Other", time = 100, playing = true, rate = 1, at = 1000 } })
+expect(player.time == 100, "it didn't follow the other one")
+player.time, player.clock = 403, player.clock + 0.3
+env.playing_changed(2)
+tick()
+player.clock = player.clock + 2
+player.time = 405
+tick()
+expect(sent("seek") and sent("seek").time == 405, "the jump was lost")
+
+-- A second window with another film: the room stays with the first one.
+env = opens(6000, 5, there)
+tick()
+player.uri, player.time, player.length = "file:///second.mkv", 0, 6010
+env.input_changed()
+env.playing_changed(2)
+asked = { asked[#asked - 1], asked[#asked] }
+news({ { seq = 6, type = "seek", clientId = "other", name = "Other", time = 100, playing = true, rate = 1, at = 1000 } })
+player.status, player.clock = "paused", player.clock + 3
+env.playing_changed(3)
+tick()
+expect(player.time == 0 and not sent("pause") and not sent("seek"), "the second window is in the room")
+player.uri, player.time, player.length, player.status = "file:///mine.mkv", 4003, 6000, "playing"
+env.input_changed()
+tick()
+expect(player.time == 103, "back in front, it didn't catch up")
 
 -- Another speed is told as soon as ReVLC says that something changed.
 env = party()

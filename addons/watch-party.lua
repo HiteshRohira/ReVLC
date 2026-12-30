@@ -97,6 +97,8 @@ local S = {
   last_obs_uri = "",
   last_reported_file = "",
   last_reported_duration = 0,
+  film = nil, -- the address of the film the room goes by, while you're in one
+  last_obs_duration = 0,
   opening = false, -- a film was just opened: where it starts isn't a jump
   told_apart = false,
 
@@ -552,6 +554,8 @@ local function read_local_playback()
   local has_media = (status ~= "stopped") and (item ~= nil or filename ~= "")
   return {
     has_media = has_media,
+    -- Another film than the one the room goes by, such as in a second window.
+    away = S.in_room and has_media and S.film ~= nil and uri ~= S.film,
     uri = uri,
     status = status,
     playing = (status == "playing"),
@@ -570,6 +574,15 @@ local function record_local_observation(pb)
   S.last_obs_rate = pb.rate
   S.last_obs_has_media = pb.has_media
   S.last_obs_uri = pb.uri
+  S.last_obs_duration = pb.duration
+end
+
+-- Whether the film watched last was as good as over: what's opened then is the next one.
+local function was_nearly_over()
+  if S.last_obs_duration <= 0 then return true end
+  local at = S.last_obs_time
+  if S.last_obs_playing then at = at + (now_mono() - S.last_obs_mono) * S.last_obs_rate end
+  return at >= S.last_obs_duration * 0.9
 end
 
 local function compute_room_position(st)
@@ -616,7 +629,7 @@ end
 -- Whether the film that's open can go where `st` says the room is: not when
 -- the room is in another film, or past the end of this one or `margin` before it.
 local function can_follow(st, pb, margin)
-  if S.connection_state ~= "connected" or not pb.has_media then return false end
+  if S.connection_state ~= "connected" or not pb.has_media or pb.away then return false end
   if type(st) ~= "table" or (tonumber(st.updatedAt) or 0) <= 0 then return false end
   if lengths_differ(st.length, pb.duration) or others_differ(pb) then return false end
   -- Until its length is known, a film that was just opened could be any.
@@ -665,7 +678,7 @@ local function apply_remote_playback(st, seek_threshold, apply_play_state)
   if apply_play_state ~= false then
     S.expected_remote_playing = target_playing
   else
-    S.expected_remote_playing = nil
+    S.expected_remote_playing = pb.playing
   end
 
   if math.abs(pb.time - target_time) > thresh then
@@ -977,7 +990,7 @@ local function handle_incoming_events(events)
           show_osd(actor .. " " .. verb)
           if S.cfg.pause_on_disconnect then
             local pb = read_local_playback()
-            if pb.has_media and pb.playing then
+            if pb.has_media and pb.playing and not pb.away then
               S.suppress_until = now_mono() + C.ECHO_SUPPRESS_SECONDS
               if vlc and vlc.playlist and vlc.playlist.pause then
                 pcall(vlc.playlist.pause)
@@ -1031,7 +1044,10 @@ local function handle_incoming_events(events)
           }
           S.room_state = target_state
           S.room_behind = false
-          local followed = not lengths_differ(target_state.length, read_local_playback().duration)
+          local pb = read_local_playback()
+          local followed = pb.away or not lengths_differ(target_state.length, pb.duration)
+          -- Not over another film than the room's.
+          local show_osd = pb.away and function() end or show_osd
           if followed then
             local seek_thresh = (ev_type == "seek" or ev_type == "sync") and 0.5 or C.REMOTE_SEEK_THRESHOLD
             apply_remote_playback(target_state, seek_thresh, true)
@@ -1108,6 +1124,9 @@ end
 -- Tells the room what you did in the film, but not those who have another one
 -- open, and not a server that turned you away.
 local function tell_room(kind, pb, done)
+  if pb.away then return end
+  -- What was about to catch up with the room no longer has to.
+  S.input_sync_gen = S.input_sync_gen + 1
   if S.connection_state == "error" or others_differ(pb) then
     S.room_behind = true
     if done then done(nil, S.last_error) end
@@ -1130,7 +1149,7 @@ end
 -- where they are once someone else has it too, if the server doesn't know.
 local function lead_the_others()
   local pb = read_local_playback()
-  if not pb.has_media or S.opening or not S.opened[S.client_id] then return end
+  if not pb.has_media or pb.away or S.opening or not S.opened[S.client_id] then return end
   if can_follow(S.room_state, pb, C.ENDING_SECONDS) and not S.room_behind then return end
   local mine = S.opened[S.client_id].seq
   local found = false
@@ -1166,6 +1185,7 @@ end
 
 -- Says so, once, when your film isn't the others'.
 local function tell_apart(pb)
+  if pb.away then return false end
   local apart = pb.has_media and others_differ(pb)
   if apart and not S.told_apart then
     append_room_log("info", "Your film and the others' differ in length, so they aren't kept in time", "")
@@ -1440,6 +1460,8 @@ join_room = function(optional_room, is_new)
     S.room_behind = false
     S.told_apart = false
     S.opened = {}
+    local film = read_local_playback()
+    S.film = film.has_media and film.uri or nil
     note_who_was_first(S.room_seq)
     take_state(data.state, true)
     S.chat = {}
@@ -1484,6 +1506,7 @@ leave_room = function(silent)
   S.in_room = false
   S.joining = false
   S.active_room = ""
+  S.film = nil
   S.connection_state = "idle"
   S.last_error = ""
   S.needs_password = false
@@ -1608,7 +1631,7 @@ local function send_chat_message(raw_text)
 end
 
 local function report_file_if_changed(pb)
-  if not S.in_room then return false end
+  if not S.in_room or pb.away then return false end
   local file_changed = (pb.file ~= S.last_reported_file)
   local dur_changed = (pb.file ~= "" and pb.duration > 0 and math.abs(pb.duration - S.last_reported_duration) > 2.0)
   if not file_changed and not dur_changed then
@@ -1635,11 +1658,29 @@ local function report_file_if_changed(pb)
   return true
 end
 
-local function tell_speed(pb)
-  tell_room("rate", pb)
-  append_room_log("rate", "You set the speed to " .. format_speed(pb.rate), "")
+-- Tells the room if you set another speed or jumped, which ReVLC doesn't say by itself.
+local function tell_changes(pb)
+  -- Another film is somewhere else without anyone having jumped, and one that
+  -- was just opened goes to where you stopped, at the speed you had.
+  if not pb.has_media or pb.away or S.opening then return false end
+  if not S.last_obs_has_media or pb.uri ~= S.last_obs_uri then return false end
+
+  local kind, what
+  local dt = math.max(0, now_mono() - S.last_obs_mono)
+  if math.abs(pb.rate - S.last_obs_rate) > 0.04 then
+    kind, what = "rate", "You set the speed to " .. format_speed(pb.rate)
+  elseif pb.playing == S.last_obs_playing and dt < 15.0 then
+    local expected = S.last_obs_time + (pb.playing and dt * S.last_obs_rate or 0)
+    if math.abs(pb.time - expected) > C.LOCAL_SEEK_THRESHOLD then
+      kind, what = "seek", "You jumped to " .. format_duration(pb.time)
+    end
+  end
+  if not kind then return false end
+  tell_room(kind, pb)
+  append_room_log(kind, what, "")
   record_local_observation(pb)
   refresh_ui(true)
+  return true
 end
 
 local function heartbeat_tick(my_gen)
@@ -1649,72 +1690,36 @@ local function heartbeat_tick(my_gen)
   local now = now_mono()
   local file_updated = report_file_if_changed(pb)
   if tell_apart(pb) then file_updated = true end
+  if file_updated then refresh_ui(true) end
 
-  -- A film that was just opened goes to where you stopped, at the speed you had.
-  local opening = S.opening
+  -- What someone else just did is still settling. What you do meanwhile is
+  -- told right after, so the last observation stays as it is.
+  if now < S.suppress_until and pb.uri == S.last_obs_uri and not S.opening then
+    return schedule_heartbeat(S.suppress_until - now + 0.1)
+  end
 
-  if pb.has_media and now >= S.suppress_until then
-    local dt = now - S.last_obs_mono
-    if dt < 0 then dt = 0 end
-
-    -- Another file, or another window's, is somewhere else without anyone having jumped.
-    if S.last_obs_has_media and pb.uri == S.last_obs_uri and not opening then
-      -- 1. Detect local playback rate change.
-      if math.abs(pb.rate - S.last_obs_rate) > 0.04 then
-        tell_speed(pb)
-        schedule_heartbeat()
-        return
-      end
-
-      -- 2. Detect local user seek (libVLC does not have a dedicated seek hook).
-      if pb.playing == S.last_obs_playing and dt < 15.0 then
-        local expected = S.last_obs_time
-        if pb.playing then
-          expected = expected + dt * S.last_obs_rate
-        end
-        if math.abs(pb.time - expected) > C.LOCAL_SEEK_THRESHOLD then
-          local t_str = format_duration(pb.time)
-          tell_room("seek", pb)
-          append_room_log("seek", "You jumped to " .. t_str, "")
-          record_local_observation(pb)
-          refresh_ui(true)
-          schedule_heartbeat()
-          return
-        end
-      end
-    end
-
-    -- 3. Periodic drift correction while playing.
-    if S.cfg.auto_sync and pb.playing and can_follow(S.room_state, pb, C.ENDING_SECONDS) and S.room_state.playing then
+  if not tell_changes(pb) then
+    if S.cfg.auto_sync and pb.playing and now >= S.suppress_until and can_follow(S.room_state, pb, C.ENDING_SECONDS) and S.room_state.playing then
       local target = compute_room_position(S.room_state)
       local drift = math.abs(pb.time - target)
       if drift > C.DRIFT_THRESHOLD then
         log_msg("dbg", string.format("Drift %.2fs detected (local=%.2f, room=%.2f); re-syncing", drift, pb.time, target))
         apply_remote_playback(S.room_state, C.DRIFT_THRESHOLD, false)
         append_room_log("sync", "Caught up " .. string.format("%.1f", drift) .. " seconds", "")
-        schedule_heartbeat()
-        return
+        return schedule_heartbeat()
       end
     end
-  end
-
-  local rate = S.last_obs_rate
-  local quiet = now < S.suppress_until and pb.uri == S.last_obs_uri and not opening
-  record_local_observation(pb)
-  -- A speed set just after someone else did something is told next time.
-  if quiet then S.last_obs_rate = rate end
-  if file_updated then
-    refresh_ui(true)
+    record_local_observation(pb)
   end
   schedule_heartbeat()
 end
 
-schedule_heartbeat = function()
+schedule_heartbeat = function(seconds)
   if not S.active or not S.in_room then return end
   S.heartbeat_gen = S.heartbeat_gen + 1
   local my_gen = S.heartbeat_gen
   if revlc and revlc.later then
-    revlc.later(C.HEARTBEAT_SECONDS, function()
+    revlc.later(seconds or C.HEARTBEAT_SECONDS, function()
       heartbeat_tick(my_gen)
     end)
   end
@@ -1733,7 +1738,7 @@ local function playback_summary()
   end
   if not open then return "Nothing is playing yet" end
   -- Your own film, where the room has nothing to say about it.
-  if pb.has_media and not can_follow(st, pb, 0) then st = pb end
+  if pb.has_media and not pb.away and not can_follow(st, pb, 0) then st = pb end
   if type(st) ~= "table" or (st ~= pb and (tonumber(st.updatedAt) or 0) <= 0) then
     return "Nothing is playing yet"
   end
@@ -2087,6 +2092,7 @@ local function build_lobby_view()
 end
 
 -- What's wrong with the connection, if anything, and that nobody else is here.
+local use_this_film
 local function connection_blocks(id)
   if S.connection_state == "reconnecting" then
     return { { id = id, kind = "note", text = "Reconnecting… " .. S.last_error, busy = true } }
@@ -2101,12 +2107,19 @@ local function connection_blocks(id)
   elseif S.alone and #S.room_members <= 1 then
     return { { id = id .. "_alone", kind = "note", text = "You're the only one here. Check the code if your friends are already in." } }
   end
+  if read_local_playback().away then
+    return { {
+      id = id .. "_away",
+      kind = "note",
+      text = "The room goes by " .. S.last_reported_file .. ", not by the film in front.",
+      button = { title = "Use the film in front", tip = "Watch the film that's in front with the room instead", pressed = function() use_this_film() end },
+    } }
+  end
   return {}
 end
 
 -- The room, the film and whether you're ready: the same on the page and in the panel.
 local function build_room_items(match)
-  local pb = read_local_playback()
   return {
     {
       icon = "sync",
@@ -2116,11 +2129,11 @@ local function build_room_items(match)
     },
     {
       icon = (match.status == "mismatch") and "warning" or "film",
-      title = pb.has_media and pb.file or "No film open",
+      title = S.last_reported_file ~= "" and S.last_reported_file or "No film open",
       sub = (match.status ~= "mismatch") and match.summary or "",
       status = (match.status == "mismatch") and match.summary or "",
       bad = (match.status == "mismatch"),
-      ["end"] = (pb.has_media and pb.duration > 0) and format_duration(pb.duration) or "",
+      ["end"] = (S.last_reported_file ~= "" and S.last_reported_duration > 0) and format_duration(S.last_reported_duration) or "",
     },
     {
       icon = "check",
@@ -2220,7 +2233,7 @@ local function build_room_view()
         title = "Sync everyone to me",
         icon = "sync",
         tip = "Takes everyone to where you are in the film",
-        disabled = not pb.has_media,
+        disabled = not pb.has_media or pb.away,
         pressed = broadcast_sync_to_me,
       },
       { title = "Settings", icon = "settings", tip = "Server, your name and more", pressed = open_settings_view },
@@ -2286,7 +2299,7 @@ local function build_panel_view()
         title = "Sync everyone to me",
         icon = "sync",
         tip = "Takes everyone to where you are in the film",
-        disabled = not pb.has_media,
+        disabled = not pb.has_media or pb.away,
         pressed = broadcast_sync_to_me,
       },
     },
@@ -2399,14 +2412,17 @@ function close()
 end
 
 -- Takes a film that was just opened to where the room is, once its length is known.
-local function catch_up(my_sync, tries)
+local function catch_up(tries)
   if not (revlc and revlc.later) then return end
+  tries = tries or 5
+  S.input_sync_gen = S.input_sync_gen + 1
+  local my_sync = S.input_sync_gen
   revlc.later(0.6, function()
     if not S.active or not S.in_room or my_sync ~= S.input_sync_gen then return end
     local pb = read_local_playback()
-    if not pb.has_media then return end
+    if not pb.has_media or pb.away then return end
     if report_file_if_changed(pb) then refresh_ui(true) end
-    if pb.duration <= 0 and tries > 1 then return catch_up(my_sync, tries - 1) end
+    if pb.duration <= 0 and tries > 1 then return catch_up(tries - 1) end
     if tell_apart(pb) then refresh_ui(true) end
     if not S.cfg.auto_sync or not can_follow(S.room_state, pb, C.ENDING_SECONDS) then return end
     apply_remote_playback(S.room_state, 0.6, true)
@@ -2428,13 +2444,29 @@ local function opened(uri)
   end)
 end
 
+use_this_film = function()
+  local pb = read_local_playback()
+  if not S.in_room or not pb.has_media then return end
+  S.film, pb.away = pb.uri, false
+  record_local_observation(pb)
+  report_file_if_changed(pb)
+  refresh_ui(true)
+  catch_up()
+end
+
 function input_changed()
   if not S.active then return end
   local pb = read_local_playback()
   local had_media = S.last_obs_has_media
-  if pb.uri ~= S.last_obs_uri or not had_media then
-    S.opening = pb.playing
+  local other = pb.uri ~= S.last_obs_uri
+  local was_away = S.in_room and had_media and S.film ~= nil and S.last_obs_uri ~= S.film
+  if S.in_room and pb.away and other and not was_away and (was_nearly_over() or S.told_apart) then
+    -- The next film, or the right one after a wrong one.
+    S.film, pb.away = pb.uri, false
+  elseif S.in_room and (S.film == nil or not pb.has_media) then
+    S.film = pb.has_media and pb.uri or nil
   end
+  if other or not had_media then S.opening = pb.playing end
   record_local_observation(pb)
 
   if not S.in_room then
@@ -2446,15 +2478,21 @@ function input_changed()
 
   report_file_if_changed(pb)
   refresh_ui(true)
-
   if S.opening then opened(pb.uri) end
-  if not had_media and pb.has_media then
+
+  if pb.away then
+    if other and not was_away then
+      show_osd("The room stays with " .. S.last_reported_file .. ". To watch this one together, open the Watch Party panel.")
+    end
+  elseif pb.has_media and not had_media then
     -- Nothing it does while it opens is the user's, so that 0:00 doesn't pull
     -- the room before this has caught up with it.
     S.suppress_until = now_mono() + C.OPENING_SECONDS
     S.expected_remote_playing = nil
-    S.input_sync_gen = S.input_sync_gen + 1
-    catch_up(S.input_sync_gen, 5)
+    catch_up()
+  elseif pb.has_media and was_away then
+    -- Back at the room's film, which the others may have moved on.
+    catch_up()
   end
 end
 
@@ -2476,18 +2514,18 @@ function playing_changed()
     return
   end
 
-  -- Said at once where ReVLC tells add-ons about the speed.
-  if pb.has_media and pb.uri == S.last_obs_uri and S.last_obs_has_media and not S.opening
-    and pb.playing == S.last_obs_playing and math.abs(pb.rate - S.last_obs_rate) > 0.04
-  then
-    return tell_speed(pb)
+  if pb.away and pb.uri == S.last_obs_uri then
+    return record_local_observation(pb)
   end
 
   if now < S.suppress_until then
     -- Only suppress the echo matching the remote state we just applied; if the user
     -- deliberately toggled to the opposite play state right after, let it broadcast.
-    if S.expected_remote_playing == nil or pb.playing == S.expected_remote_playing then
-      record_local_observation(pb)
+    if S.expected_remote_playing == nil then return record_local_observation(pb) end
+    if pb.playing == S.expected_remote_playing then
+      S.last_obs_playing = pb.playing
+      -- The speed can only be the user's: the one that was applied is known.
+      if pb.has_media and math.abs(pb.rate - S.last_obs_rate) > 0.04 then tell_changes(pb) end
       return
     end
     S.suppress_until = 0
@@ -2495,6 +2533,7 @@ function playing_changed()
   end
 
   if not pb.has_media then
+    S.film = nil
     record_local_observation(pb)
     report_file_if_changed(pb)
     refresh_ui(true)
@@ -2516,5 +2555,6 @@ function playing_changed()
     return
   end
 
-  record_local_observation(pb)
+  -- Such as another speed, said at once where ReVLC tells add-ons about it.
+  if not tell_changes(pb) then record_local_observation(pb) end
 end
