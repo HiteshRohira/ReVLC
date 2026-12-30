@@ -1166,6 +1166,40 @@ fn vlc_it_records_until_a_seek_and_the_end() {
     assert!(player.record_start(&dir).is_err());
 }
 
+/// Not just from the first line that comes up while recording, whether
+/// subtitles are on already or turned on meanwhile.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_records_from_the_start_with_subtitles() {
+    let (player, _frames) = video_player();
+    let source = media("record-lines.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-t", "30", "-c:v", "mpeg4", "-g", "12", "-q:v", "3"]);
+    let lines = work().join("record-lines.srt");
+    std::fs::write(&lines, "1\n00:00:05,000 --> 00:00:06,000\nONE\n\n2\n00:00:15,000 --> 00:00:16,000\nTWO\n").unwrap();
+    let dir = odd_folder("record-lines");
+    player.open(&source.to_string_lossy(), &[], true, &[format!(":sub-file={}", lines.display())]).unwrap();
+    wait("the subtitles", 10, || (player.time() > 0 && player.subtitle_track() >= 0).then_some(()));
+    let track = player.subtitle_track();
+    for (n, from) in [1_000, 11_000].into_iter().enumerate() {
+        player.set_time(from);
+        wait("the seek", 5, || (player.time() >= from + 200).then_some(()));
+        if n == 1 {
+            player.set_subtitle_track(-1);
+        }
+        let recording = player.record_start(&dir).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        player.set_subtitle_track(track);
+        wait("the line", 10, || (player.time() >= from + 5_000).then_some(()));
+        player.record_stop();
+        assert!(recording.over(Duration::from_secs(5)));
+        let mut made: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        made.sort();
+        assert_eq!(made.len(), n + 1, "{made:?}");
+        let (length, tracks) = kinds(&player, &made[n]);
+        assert!((3_500..=6_000).contains(&length) && tracks.len() == 2, "{length} ms, {tracks:?}");
+        decodes(&made[n]);
+    }
+}
+
 /// What's changed under Advanced is for watching: a job makes the same file.
 #[test]
 #[ignore = "needs libVLC and FFmpeg; see the module docs"]

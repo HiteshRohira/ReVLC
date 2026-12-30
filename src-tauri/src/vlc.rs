@@ -437,6 +437,8 @@ struct CoreApi {
     var_change: Option<unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64, *mut i64) -> c_int>,
     /// libVLC's clock, in µs.
     mdate: Option<unsafe extern "C" fn() -> i64>,
+    /// block_Alloc and input_DecoderDecode.
+    blocks: Option<(unsafe extern "C" fn(usize) -> *mut Block, unsafe extern "C" fn(*mut c_void, *mut Block, bool))>,
     /// For the list of every option, if this libVLC can give it.
     options: Option<options::OptionsApi>,
 }
@@ -450,6 +452,29 @@ struct VlcList {
     kind: c_int,
     count: c_int,
     values: *mut *mut c_void,
+}
+
+/// The start of a block_t, the same in every libVLC 3.0.
+#[repr(C)]
+struct Block {
+    next: *mut Block,
+    buffer: *mut u8,
+    len: usize,
+    start: *mut u8,
+    size: usize,
+    flags: u32,
+    samples: c_uint,
+    pts: i64,
+    dts: i64,
+}
+
+/// The start of a decoder_t, the same in every libVLC 3.0: the object
+/// (VLC_COMMON_MEMBERS), its plugin and that one's data, and what it's for.
+#[repr(C)]
+struct Decoder {
+    object: [*const c_void; 5],
+    module: [*const c_void; 2],
+    category: c_int,
 }
 
 /// VLC variable types (VLC_VAR_*).
@@ -471,8 +496,49 @@ enum Var<'a> {
 
 /// What the recording callback reads; freed after the player (see [`Drop`]).
 struct RecordSlot {
-    var_get: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int,
+    instance: Arc<Instance>,
     recording: Mutex<Option<Arc<Recording>>>,
+    /// What writes the subtitles that have been begun (see [`Self::begin_subtitles`]).
+    begun: Mutex<Vec<usize>>,
+}
+
+impl RecordSlot {
+    /// libVLC holds back a recording's first 30 s or 20 MB, or all of a
+    /// shorter one, then has it start where the last of its tracks does. For
+    /// subtitles that's their next line, so everything before it would be
+    /// lost. With something blank from long before, they've started already.
+    /// Blank ones aren't written: they're from before the recording.
+    ///
+    /// Only for the thread that reads the file, which adds and removes tracks.
+    fn begin_subtitles(&self, input: *mut c_void) {
+        const SUBTITLES: c_int = 3; // SPU_ES
+        const KEY: u32 = 2; // BLOCK_FLAG_TYPE_I: a track starts at its first one.
+        let core = &self.instance.core;
+        let Some(((alloc, decode), (_, name))) = core.blocks.zip(core.reread) else { return };
+        let mut begun = self.begun.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::cell::RefCell::new(Vec::new());
+        self.instance.each_child_of(input, "decoder", |decoder| unsafe {
+            // Subtitles are only shown by one, and written by the other.
+            let kind = name(decoder);
+            let writes = !kind.is_null() && CStr::from_ptr(kind).to_bytes() == b"copy";
+            (self.instance.api.libvlc_free)(kind.cast());
+            if !writes || (*(decoder as *const Decoder)).category != SUBTITLES {
+                return;
+            }
+            now.borrow_mut().push(decoder as usize);
+            if !begun.contains(&(decoder as usize)) {
+                let block = alloc(1);
+                if !block.is_null() {
+                    *(*block).buffer = 0;
+                    (*block).flags |= KEY;
+                    (*block).pts = 1;
+                    (*block).dts = 1;
+                    decode(decoder, block, false);
+                }
+            }
+        });
+        *begun = now.into_inner();
+    }
 }
 
 /// A value for `VlcEngine::set_config`.
@@ -963,6 +1029,7 @@ impl Instance {
                 input_control: core_lib.get(b"input_Control\0").ok().map(|f| *f),
                 var_change: core_lib.get(b"var_Change\0").ok().map(|f| *f),
                 mdate: core_lib.get(b"mdate\0").ok().map(|f| *f),
+                blocks: core_lib.get(b"block_Alloc\0").ok().zip(core_lib.get(b"input_DecoderDecode\0").ok()).map(|(a, d)| (*a, *d)),
                 options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
         };
@@ -2585,18 +2652,25 @@ impl Vlc {
 
     /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
     pub fn record_start(&self, dir: &Path) -> Result<Arc<Recording>, String> {
-        // INPUT_EVENT_DEAD and INPUT_EVENT_RECORD, sent as "intf-event".
+        // INPUT_EVENT_DEAD, _ES and _RECORD, sent as "intf-event".
         const DEAD: i64 = 1;
+        const TRACK: i64 = 8;
         const RECORD: i64 = 10;
         unsafe extern "C" fn on_input(input: *mut c_void, _: *const c_char, _: i64, event: i64, data: *mut c_void) -> c_int {
             // vlc_value_t is a union, and only its int is set.
             let event = event as i32 as i64;
-            if event == DEAD || event == RECORD {
+            if event == DEAD || event == RECORD || event == TRACK {
                 // SAFETY: the slot outlives the player, and so its inputs.
                 let slot = unsafe { &*(data as *const RecordSlot) };
                 let mut on = 0;
-                if event == RECORD {
-                    unsafe { (slot.var_get)(input, c"record".as_ptr(), VAR_BOOL, &mut on) };
+                if event != DEAD {
+                    unsafe { (slot.instance.core.var_get)(input, c"record".as_ptr(), VAR_BOOL, &mut on) };
+                }
+                if on & 0xff != 0 {
+                    slot.begin_subtitles(input);
+                }
+                if event == TRACK {
+                    return 0;
                 }
                 if let Some(recording) = slot.recording.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     recording.report(on & 0xff != 0);
@@ -2608,7 +2682,7 @@ impl Vlc {
             return Err(NO_RECORDER.into());
         }
         let slot = *self.record_slot.get_or_init(|| {
-            Box::into_raw(Box::new(RecordSlot { var_get: self.core.var_get, recording: Mutex::default() })) as usize
+            Box::into_raw(Box::new(RecordSlot { instance: self.instance.clone(), recording: Mutex::default(), begun: Mutex::default() })) as usize
         }) as *mut RecordSlot;
         let recording = Arc::<Recording>::default();
         let path = cstr(&dir.to_string_lossy());
