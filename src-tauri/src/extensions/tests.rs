@@ -1077,6 +1077,13 @@ fn an_extension_that_was_starting_when_the_app_ended_stays_off() {
     let ended = std::fs::read_to_string(dir.join("extensions.json.then")).unwrap();
     assert!(ended.contains("starting") && serde_json::from_str::<serde_json::Value>(&ended).unwrap()["starting"] == serde_json::json!(["b.lua"]), "{ended}");
     manager.shutdown();
+    // Two that were turned on by hand just then: off, once.
+    let new = both.replacen("\"active\": [", "\"active\": [], \"was\": [", 1);
+    let (manager, on) = launch(&new);
+    assert_eq!(on, [false, false], "{new}");
+    assert!(manager.list().extensions.iter().all(|e| e.error.as_ref().is_some_and(|why| why.contains("was starting when ReVLC closed"))));
+    let kept = std::fs::read_to_string(&state).unwrap();
+    assert!(!kept.contains("starting"), "{kept}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
