@@ -7,6 +7,7 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import Home from "./lib/Home.svelte";
   import NoticeAction from "./lib/NoticeAction.svelte";
+  import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
@@ -127,7 +128,7 @@
     }
     return map;
   });
-  const host: Host = { openFiles: () => openFiles(), openFolder: () => openFolder(), toggleFullscreen: () => toggleFullscreen() };
+  const host: Host = { openFiles: () => openFiles(), openFolder: addFolder, toggleFullscreen: () => toggleFullscreen() };
 
   // Defer menu bar sync and non-critical window setup until after first paint.
   let readyForChrome = $state(false);
@@ -203,14 +204,6 @@
     const list = Array.isArray(files) ? files : [files];
     // Together, so subtitles go with the video opened along with them.
     await player.open(list);
-  }
-
-  /** Plays a folder and adds it to the library. */
-  async function openFolder() {
-    const dir = await openDialog({ directory: true, title: "Add a folder" });
-    if (typeof dir !== "string") return;
-    // The backend says when the folder has joined the library, which refreshes it.
-    await player.open([dir]);
   }
 
   async function toggleFullscreen() {
@@ -458,7 +451,7 @@
     {#if playerMenus}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} overlay hidden={controlsHidden} bind:width={menusWidth} />{/await}{/if}
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
-    <Home onopen={openFiles} onopenfolder={openFolder} />
+    <Home onopen={openFiles} onopenfolder={addFolder} />
   {/if}
 
   {#if ui.messagesOpen && theme.onboarded}

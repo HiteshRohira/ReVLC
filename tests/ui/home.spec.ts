@@ -269,6 +269,71 @@ test("a link's hint says where it's from, never its address, which can hold a ke
   await expect(page.getByRole("button", { name: /^Play Big Buck Bunny/ })).toHaveAttribute("data-tip", /Big Buck Bunny/);
 });
 
+test("Videos are searched and sorted, and the order is kept", async ({ page }) => {
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  const search = page.getByRole("textbox", { name: "Search videos" });
+  await search.fill("clip 2023");
+  await expect(page.getByText("4 videos")).toBeVisible();
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toHaveCount(0);
+  // What's played goes on with the folder.
+  await search.fill("archive clip 3");
+  await page.getByRole("button", { name: /Archive Clip 3/ }).first().click();
+  expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Archive/Archive 3.mp4", "/Archive/Archive 4.mp4"] });
+
+  await search.fill("nosferatu");
+  await expect(page.getByText("Nothing matches “nosferatu”")).toBeVisible();
+  await search.press("Escape");
+  await expect(page.getByText("Movie Clip 1", { exact: true })).toBeVisible();
+
+  await page.getByLabel("Sort videos by").click();
+  await page.getByRole("option", { name: "Longest" }).click();
+  await page.reload();
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  await expect(page.getByLabel("Sort videos by")).toContainText("Longest");
+});
+
+test("a video's menu opens with the mouse or the keyboard", async ({ page }) => {
+  await open(page, "large-library");
+  await page.getByRole("button", { name: /^Videos/ }).click();
+  const tile = page.locator(".tile").first();
+  const menu = page.getByRole("menu", { name: "Movie Clip 1" });
+  await tile.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: /^Show in/ }).click();
+  expect(await calls(page, "show_in_folder")).toEqual([{ path: "/Movies/Clip 1.mp4" }]);
+  await expect(menu).toHaveCount(0);
+
+  const button = tile.getByRole("button").first();
+  await button.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(menu.getByRole("menuitem", { name: "Play" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(button).toBeFocused();
+  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Movies/Clip 1.mp4"], play: false });
+  await expect(page.getByText("Added to Up next")).toBeVisible();
+});
+
+test("Add folder shows the folder and plays nothing, and removing one can be undone", async ({ page }) => {
+  await open(page, "large-library");
+  await page.evaluate(() => (window.__mock.picked = "/Users/me/Holidays"));
+  await page.getByRole("button", { name: "Add folder" }).click();
+  await expect(page.getByRole("heading", { name: "Holidays" })).toBeInViewport();
+  expect(await calls(page, "library_add")).toEqual([{ path: "/Users/me/Holidays" }]);
+  expect(await calls(page, "open")).toEqual([]);
+
+  // From the keyboard, Undo is where the focus goes.
+  await page.getByRole("button", { name: "Remove /Movies from library" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Movies" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Undo" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(await calls(page, "library_restore")).toEqual([{ path: "/Movies" }]);
+  await expect(page.getByRole("heading", { name: "Movies" })).toHaveCount(1);
+});
+
 test("the sidebar's button says an update is ready and restarts", async ({ page }) => {
   await open(page, "home");
   await expect.poll(() => calls(page, "update_state")).not.toEqual([]);
