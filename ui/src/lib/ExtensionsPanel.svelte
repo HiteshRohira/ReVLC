@@ -68,9 +68,9 @@
             <div class="head">
               <span class="title">{g.title}</span>
               {#if g.trigger}
-                <button class="btn run" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={13} />Run</button>
+                <button class="btn run" aria-label="Run {g.title}" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={13} />Run</button>
               {:else}
-                <button class="switch" class:on={g.active} role="switch" aria-checked={g.active} aria-label="{g.title} on" disabled={busy !== null}
+                <button class="switch" class:on={g.active} role="switch" aria-checked={g.active} aria-label={g.title} disabled={busy !== null}
                   onclick={() => act(g.name, () => extensions.setActive(g.name, !g.active))}></button>
               {/if}
             </div>

@@ -62,6 +62,9 @@
   let { onopen, onopenfolder }: { onopen: () => void; onopenfolder: () => void } = $props();
 
   const view = $derived(ui.homeView);
+  const TITLES: Partial<Record<string, string>> = {
+    home: "Home", videos: "Videos", music: "Music", playlists: "Playlists", network: "Network shares", radio: "Internet radio", podcasts: "Podcasts", addons: "Add-ons",
+  };
   const extensionPage = $derived(shown.pages.find((p) => pageKey(p) === view));
   // Its extension was turned off.
   $effect(() => {
@@ -256,7 +259,7 @@
   <main>
     {#if player.engineError || view === "home" || view === "videos"}
     <div class="top" data-tauri-drag-region>
-      <h1 data-tauri-drag-region>{view === "home" ? "Home" : "Videos"}</h1>
+      <h1 data-tauri-drag-region>{TITLES[view] ?? extensionPage?.title ?? "Add-ons"}</h1>
       <span class="sp" data-tauri-drag-region></span>
       <button class="btn" onclick={() => (ui.dialog = "url")}><Link size={16} />Open URL</button>
       <button class="btn" onclick={onopenfolder}><FolderPlus size={16} />Add folder</button>

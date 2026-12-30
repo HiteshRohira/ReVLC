@@ -181,6 +181,7 @@
   <div class="scroller" bind:this={scrollEl}>
     <ol
       class:dragging={dragFrom !== null}
+      hidden={!totalCount}
       bind:this={listEl}
       style="--digits: {String(player.playlist.items.length).length}; --row: {ROW_HEIGHT}px"
       style:padding-top="{padTop + PADDING}px"
@@ -196,10 +197,8 @@
           <button class="rm" aria-label="Remove {item.title}" data-tip="Remove" onclick={() => player.remove(i)}><X size={14} /></button>
         </li>
       {/each}
-      {#if !totalCount}
-        <p class="empty">{query ? "Nothing matches your search." : "Drop files or playlists here, or click Add."}</p>
-      {/if}
     </ol>
+    {#if !totalCount}<p class="empty">{query ? "Nothing matches your search." : "Drop files or playlists here, or click Add."}</p>{/if}
   </div>
 </aside>
 
@@ -414,7 +413,7 @@
     opacity: 1;
   }
   .empty {
-    padding: 28px 16px;
+    padding: 36px 24px;
     text-align: center;
     color: var(--muted);
     font-size: 13px;

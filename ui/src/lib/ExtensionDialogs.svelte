@@ -50,6 +50,14 @@
     else fields[k] = [id];
   }
 
+  /** What a field is called: the label left of it, or else right above it. */
+  function nameOf(d: ShownDialog, w: Widget, otherwise: string): string {
+    const labels = d.dialog.widgets.filter((l) => l.kind === "label" && l.text.trim());
+    const left = labels.filter((l) => l.row <= w.row && w.row < l.row + l.rowSpan && l.col < w.col).sort((a, b) => b.col - a.col);
+    const above = labels.filter((l) => l.row + l.rowSpan === w.row && l.col <= w.col && w.col < l.col + l.colSpan);
+    return (left[0] ?? above[0])?.text.trim().replace(/:$/, "") ?? otherwise;
+  }
+
   const area = (w: Widget) => `grid-column: ${w.col} / span ${w.colSpan}; grid-row: ${w.row} / span ${w.rowSpan}`;
   const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
   const shown = $derived(Object.values(extensions.dialogs));
@@ -74,16 +82,16 @@
               {:else if w.kind === "button"}
                 <button class="btn" onclick={() => extensions.press(d, w.id, values(d))}>{w.text}</button>
               {:else if w.kind === "text" || w.kind === "password"}
-                <input type={w.kind} aria-label={w.text || "Text"} spellcheck="false" autocomplete="off" value={(fields[k] as string) ?? ""}
+                <input type={w.kind} aria-label={nameOf(d, w, w.kind === "password" ? "Password" : "Text")} spellcheck="false" autocomplete="off" value={(fields[k] as string) ?? ""}
                   oninput={(e) => (fields[k] = e.currentTarget.value)} onkeydown={(e) => e.stopPropagation()} />
               {:else if w.kind === "checkbox"}
                 <label><input type="checkbox" checked={!!fields[k]} onchange={(e) => (fields[k] = e.currentTarget.checked)} />{w.text}</label>
               {:else if w.kind === "dropdown"}
-                <select aria-label="Choice" value={String(((fields[k] as number[]) ?? [])[0] ?? "")} onchange={(e) => (fields[k] = [Number(e.currentTarget.value)])}>
+                <select aria-label={nameOf(d, w, "Choice")} value={String(((fields[k] as number[]) ?? [])[0] ?? "")} onchange={(e) => (fields[k] = [Number(e.currentTarget.value)])}>
                   {#each w.values as [id, text], i (i)}<option value={String(id)}>{text}</option>{/each}
                 </select>
               {:else if w.kind === "list"}
-                <div class="list" role="listbox" aria-multiselectable="true">
+                <div class="list" role="listbox" aria-label={nameOf(d, w, "List")} aria-multiselectable="true">
                   <!-- By position: a script may give rows the same id. -->
                   {#each w.values as [id, text], i (i)}
                     {@const on = ((fields[k] as number[]) ?? []).includes(id)}

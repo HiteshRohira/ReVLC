@@ -40,10 +40,10 @@ test.describe("the player's Add-ons panel", () => {
   });
 
   test("a switch turns an extension off, and its entries go", async ({ page }) => {
-    await page.getByRole("switch", { name: "Now Playing on" }).click();
+    await page.getByRole("switch", { name: "Now Playing" }).click();
     expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
     await expect(page.getByRole("button", { name: "Show details" })).toHaveCount(0);
-    await expect(page.getByRole("switch", { name: "Now Playing on" })).toHaveAttribute("aria-checked", "false");
+    await expect(page.getByRole("switch", { name: "Now Playing" })).toHaveAttribute("aria-checked", "false");
   });
 
   test("a run-once extension has a Run button", async ({ page }) => {

@@ -226,9 +226,9 @@
       <h3>Appearance</h3>
       <div class="group">
         <Row label="Accent colour">
-          <div class="accents">
+          <div class="accents" role="radiogroup" aria-label="Accent colour">
             {#each Object.entries(ACCENTS) as [id, a]}
-              <button class="accent" class:on={theme.accent === id} style="--c: {a.color}" onclick={() => theme.setAccent(id as AccentId)}>
+              <button class="accent" class:on={theme.accent === id} role="radio" aria-checked={theme.accent === id} style="--c: {a.color}" onclick={() => theme.setAccent(id as AccentId)}>
                 <span></span>{a.name}
               </button>
             {/each}

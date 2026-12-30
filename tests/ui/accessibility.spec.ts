@@ -31,6 +31,21 @@ for (const [name, { rule, bug }] of Object.entries(KNOWN)) {
   });
 }
 
+test("the player's menus and the effects panel: no accessibility problems", async ({ page }) => {
+  await SCREENS.player(page);
+  const problems = async () => summary((await axe(page).analyze()).violations);
+  for (const name of ["Settings", "Subtitles"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    expect(await problems(), name).toEqual([]);
+    await page.keyboard.press("Escape");
+  }
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  for (const name of ["Equaliser", "Colour", "Overlays"]) {
+    await page.getByRole("tab", { name }).click();
+    expect(await problems(), name).toEqual([]);
+  }
+});
+
 // With each accent: text on the accent (buttons, the selected item) changes.
 for (const accent of ["white", "orange"]) {
   test(`text has enough contrast everywhere, ${accent} accent`, async ({ page }) => {
