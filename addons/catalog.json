@@ -55,7 +55,7 @@
     "id": "discord-rpc",
     "file": "discord-rpc.lua",
     "title": "Discord Rich Presence",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "author": "ReVLC",
     "category": "Social",
     "icon": "activity",
