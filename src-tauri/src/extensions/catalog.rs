@@ -235,7 +235,7 @@ pub fn catalog_items(listing: &Listing, site: &[CatalogSpec]) -> Vec<CatalogItem
     offers(site)
         .into_iter()
         .map(|spec| {
-            let installed_info = listing.extensions.iter().find(|e| e.name == spec.file);
+            let installed_info = listing.extensions.iter().find(|e| e.name.eq_ignore_ascii_case(&spec.file));
             let update_available = spec.fits()
                 && installed_info.is_some_and(|info| match &info.version {
                     Some(version) => version_is_newer(&spec.version, Some(version)),

@@ -225,7 +225,7 @@ fn request(lua: &Lua, t: &Table) -> mlua::Result<web::Request> {
 /// is called when it's time.
 fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
-    let turns = cx.waiting.borrow().turns.clone();
+    let requests = cx.waiting.borrow().requests.clone();
     revlc.set("fetch", lua.create_function(move |lua, (what, callback): (Value, Function)| {
         let (request, json) = match what {
             Value::Table(t) => (request(lua, &t)?, t.get::<Option<bool>>("json")?.unwrap_or(false)),
@@ -233,11 +233,8 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             _ => return Err(err("revlc.fetch: an address was expected")),
         };
         let answer = wait_for(lua, &waiting, &commands, callback)?;
-        let turns = turns.clone();
-        tauri::async_runtime::spawn(async move {
-            // Closed once the extension has ended: nobody waits for it then.
-            let Ok(_turn) = turns.acquire_owned().await else { return };
-            answer(match web::ask(request, MAX_ANSWER).await {
+        requests.clone().send(request, MAX_ANSWER, move |came| {
+            answer(match came {
                 Err(failure) => Answer::Failed(failure),
                 Ok(body) if json => serde_json::from_slice(&body).map_or_else(|_| Answer::Failed("sent something unexpected".into()), Answer::Json),
                 Ok(body) => Answer::Bytes(body),
