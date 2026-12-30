@@ -162,8 +162,7 @@
 
   async function addToLibrary() {
     if (!at.listing) return;
-    await player.addFolder(at.listing.location);
-    player.notify("info", "Added to your library");
+    if ((await player.addFolder(at.listing.location)) !== null) player.notify("info", "Added to your library");
   }
 </script>
 

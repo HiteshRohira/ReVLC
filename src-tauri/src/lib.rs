@@ -2273,7 +2273,10 @@ impl Session {
         match next {
             Some(i) => self.play_index_locked(i, beside),
             None if auto => Ok(()),
-            None => Err("end of playlist".into()),
+            None => {
+                self.notice("osd", "That was the last one in the queue.");
+                Ok(())
+            }
         }
     }
 }
@@ -4740,6 +4743,9 @@ async fn library_rescan(player: Player) -> Result<LibraryList, String> {
 #[tauri::command]
 async fn library_add(player: Player, path: String) -> Result<LibraryList, String> {
     off_shared(player, move |core| {
+        if let Some(why) = unreadable(Path::new(&path)) {
+            return Err(why);
+        }
         core.library().add(&path)?;
         Ok(core.library_list())
     })
@@ -4881,6 +4887,7 @@ fn set_rate(player: Player, rate: f32) -> Res {
         core.engine.set_rate(rate);
         core.adjusted(|look| look.rate = rate);
         core.emit_state();
+        extension_host::rate_changed(core);
     });
     Ok(())
 }
@@ -9007,6 +9014,7 @@ mod tests {
             core.state().failure.is_some_and(|f| f.uri == bad_2 && f.missing && f.why.is_some())
         }));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
+        assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "2.mp4"));
         // Neither played, so neither stays in the history.
         assert!(wait_until(Duration::from_secs(2), || {
             core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)
@@ -9284,6 +9292,50 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_playlist_plays_or_goes_to_the_end_of_the_queue() {
+        let (shared, _, _, dir) = test_shared("saved-playlist");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
+        let id = shared.playlists().create("Trip", ["a.mp4", "b.mp4"].map(Item::new).to_vec()).unwrap();
+        play_saved(&session, &id, Some(1), true).unwrap();
+        assert_eq!(queue(), [film.as_str(), "b.mp4"]);
+        play_saved(&session, &id, None, true).unwrap();
+        assert_eq!(queue(), [film.as_str(), "a.mp4", "b.mp4"]);
+        assert_eq!((session.current_uri(), mock.opened_uris.lock().unwrap().len()), (Some(film), 1), "still what plays");
+        play_saved(&session, &id, Some(1), false).unwrap();
+        assert_eq!((queue(), session.playlist().current), (vec!["a.mp4".into(), "b.mp4".into()], Some(1)));
+        // Nothing comes after the last one, which is no error.
+        session.advance(false).unwrap();
+        assert_eq!(session.playlist().current, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_a_folder_with_nothing_to_play_says_so() {
+        let (shared, _, ui, dir) = test_shared("empty-folder");
+        let (session, _, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let folder = dir.join("Papers");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), "").unwrap();
+        session.add(vec![folder.to_string_lossy().into_owned()], true).unwrap();
+        let told = |text: &str| ui.events().into_iter().any(|(event, notice)| event == "player://notice" && notice["text"] == text);
+        assert!(told("No videos or music in this folder."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("Locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+            // Root may read it all the same.
+            let refused = std::fs::read_dir(&locked).is_err();
+            session.add(vec![locked.to_string_lossy().into_owned()], true).unwrap();
+            assert_eq!(told("You don't have permission to open the folder “Locked”."), refused);
+        }
+        assert_eq!(session.current_uri(), Some(film));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn removing_what_plays_goes_on_to_the_next() {
         let (shared, _, _, dir) = test_shared("remove-playing");
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
@@ -9320,47 +9372,6 @@ mod tests {
         session.restore_queue(cleared.id);
         assert_eq!(now(), (None, 1, 3));
         assert_eq!(session.playlist().items[0].uri, uri("c.mp4"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_saved_playlist_plays_or_goes_to_the_end_of_the_queue() {
-        let (shared, _, _, dir) = test_shared("saved-playlist");
-        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
-        let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
-        let id = shared.playlists().create("Trip", ["a.mp4", "b.mp4"].map(Item::new).to_vec()).unwrap();
-        play_saved(&session, &id, Some(1), true).unwrap();
-        assert_eq!(queue(), [film.as_str(), "b.mp4"]);
-        play_saved(&session, &id, None, true).unwrap();
-        assert_eq!(queue(), [film.as_str(), "a.mp4", "b.mp4"]);
-        assert_eq!((session.current_uri(), mock.opened_uris.lock().unwrap().len()), (Some(film), 1), "still what plays");
-        play_saved(&session, &id, Some(1), false).unwrap();
-        assert_eq!((queue(), session.playlist().current), (vec!["a.mp4".into(), "b.mp4".into()], Some(1)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn opening_a_folder_with_nothing_to_play_says_so() {
-        let (shared, _, ui, dir) = test_shared("empty-folder");
-        let (session, _, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
-        let folder = dir.join("Papers");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("notes.txt"), "").unwrap();
-        session.add(vec![folder.to_string_lossy().into_owned()], true).unwrap();
-        let told = |text: &str| ui.events().into_iter().any(|(event, notice)| event == "player://notice" && notice["text"] == text);
-        assert!(told("No videos or music in this folder."));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let locked = dir.join("Locked");
-            std::fs::create_dir_all(&locked).unwrap();
-            std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
-            // Root may read it all the same.
-            let refused = std::fs::read_dir(&locked).is_err();
-            session.add(vec![locked.to_string_lossy().into_owned()], true).unwrap();
-            assert_eq!(told("You don't have permission to open the folder “Locked”."), refused);
-        }
-        assert_eq!(session.current_uri(), Some(film));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

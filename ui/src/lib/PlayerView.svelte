@@ -226,10 +226,19 @@
     padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
-  /* With no window buttons before it, the back button is above the first
-     button of the row below. */
+  /* With no window buttons before it, the back arrow is above the start of
+     the seek bar. */
   :global(.fullscreen) .top {
     padding-left: var(--edge);
+  }
+  /* What's seen of the icon starts there, not its button: the arrow is 8/24
+     into its 22, itself 7 into the button's 36, and Previous 2/24 and 8. */
+  :global(.fullscreen) .back,
+  :global([data-platform="windows"]) .back {
+    margin-left: calc(-43 / 3 * var(--u));
+  }
+  .row {
+    margin-left: calc(-29 / 3 * var(--u));
   }
   :global([data-platform="windows"]) .top {
     padding: 0 132px 0 var(--edge);
@@ -240,7 +249,7 @@
   .bar {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
     height: var(--top);
   }
   /* As large as the buttons below the video, if the row has the room. */

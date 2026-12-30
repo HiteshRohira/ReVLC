@@ -601,6 +601,7 @@ local state = {
   last_has_activity = false,
   manually_cleared = false,
   last_media_uri = nil,
+  seen = nil,
   last_preview = nil,
   form_error = nil,
   page = nil,
@@ -2065,6 +2066,13 @@ end
 
 function playing_changed()
   if not state.active then
+    return
+  end
+  -- Another speed only changes the time left, which is looked at every few
+  -- seconds anyway: Discord takes few updates in a row.
+  local before, now = state.seen, inspect_playback()
+  state.seen = now
+  if before and now and before.uri == now.uri and before.status == now.status and before.rate ~= now.rate then
     return
   end
   sync_presence(false)

@@ -267,8 +267,9 @@ impl Manager {
     }
 
     /// The host scripts see: the app's, plus the bookkeeping here.
-    fn relay(&self) -> Arc<dyn Host> {
-        Arc::new(Relay { manager: self.me.clone(), host: self.host.clone() })
+    fn relay(&self, name: &str) -> Arc<dyn Host> {
+        let host = self.host.for_extension(name).unwrap_or_else(|| self.host.clone());
+        Arc::new(Relay { manager: self.me.clone(), host })
     }
 
     /// Reads the folder again.
@@ -725,7 +726,7 @@ impl Manager {
             }
         }
         // Not under the lock: activate() may call back into the host.
-        match Extension::activate(&descriptor, self.relay()) {
+        match Extension::activate(&descriptor, self.relay(name)) {
             Ok(extension) => {
                 let mut inner = self.inner();
                 // ReVLC began quitting while it started: shutdown() has
@@ -790,7 +791,7 @@ impl Manager {
         if !descriptor.capabilities.trigger {
             return Err(format!("{} is turned on and off rather than run once.", descriptor.title));
         }
-        let result = super::trigger(&descriptor, self.relay());
+        let result = super::trigger(&descriptor, self.relay(name));
         let mut inner = self.inner();
         let Err(detail) = result else {
             inner.errors.remove(name);
@@ -849,10 +850,6 @@ impl Manager {
         self.inner().running.get(name).cloned()
     }
 
-    fn every_running(&self) -> Vec<Arc<Extension>> {
-        self.inner().running.values().cloned().collect()
-    }
-
     pub fn trigger_menu(&self, name: &str, id: i64) -> Result<(), String> {
         self.running(name).ok_or_else(|| format!("{name} is not on"))?.trigger_menu(id);
         Ok(())
@@ -882,17 +879,9 @@ impl Manager {
         }
     }
 
-    /// Something else is playing now.
-    pub fn input_changed(&self) {
-        self.every_running().iter().for_each(|e| e.input_changed());
-    }
-
-    pub fn playing_changed(&self, status: i32) {
-        self.every_running().iter().for_each(|e| e.playing_changed(status));
-    }
-
-    pub fn meta_changed(&self) {
-        self.every_running().iter().for_each(|e| e.meta_changed());
+    /// The running extensions, by name, to tell of what happens in a window.
+    pub fn each_running(&self) -> Vec<(String, Arc<Extension>)> {
+        self.inner().running.iter().map(|(name, e)| (name.clone(), e.clone())).collect()
     }
 
     /// Turns on the extensions that were on when ReVLC last quit, if the
@@ -1063,6 +1052,9 @@ impl Host for Relay {
     }
     fn position(&self) -> Position {
         self.host.position()
+    }
+    fn stay(&self, on: bool) {
+        self.host.stay(on)
     }
     fn seek(&self, ms: i64) {
         self.host.seek(ms)
