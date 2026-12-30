@@ -44,11 +44,7 @@ type UnlockCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *const *mut c_voi
 type DisplayCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FormatCb = unsafe extern "C" fn(*mut *mut c_void, *mut c_char, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_uint;
 /// Copies made with an older set of VLC's files lack what records.
-const NO_RECORDER: &str = if cfg!(target_os = "linux") {
-    "Recording needs a part of VLC that isn't installed. Install VLC's plugins (vlc-plugin-base) and open ReVLC again."
-} else {
-    "This copy of ReVLC can't record: a part of VLC that it needs is missing. Install ReVLC again to get it."
-};
+const NO_RECORDER: &str = "Recording isn't available: a part of ReVLC is missing. Install ReVLC again to get it.";
 
 type LogCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *const c_char, *mut c_void);
 type CleanupCb = unsafe extern "C" fn(*mut c_void);
@@ -899,7 +895,7 @@ impl Instance {
             return Err(LoadError::new(
                 "not_found",
                 format!(
-                    "libVLC 3 was not found. Install VLC 3 from videolan.org or set REVLC_VLC_DIR. Looked in: {}",
+                    "libVLC 3 was not found. Looked in: {}",
                     dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
                 ),
             ));

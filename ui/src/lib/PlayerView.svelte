@@ -201,6 +201,9 @@
 
 <style>
   .player {
+    /* From the window's sides to the first and last buttons: more on a
+       large screen, away from its corners. */
+    --edge: calc(36 * var(--u) - 20px);
     position: absolute;
     inset: 0;
     transition: opacity 0.25s;
@@ -223,15 +226,16 @@
     padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
+  /* With no window buttons before it, the back button is above the first
+     button of the row below. */
   :global(.fullscreen) .top {
-    padding-left: 12px;
+    padding-left: var(--edge);
   }
-  /* As far from the left as the back button is from the top. */
   :global([data-platform="windows"]) .top {
-    padding: 0 132px 0 4px;
+    padding: 0 132px 0 var(--edge);
   }
   :global([data-platform="windows"] .fullscreen) .top {
-    padding: 0 12px 0 4px;
+    padding: 0 var(--edge);
   }
   .bar {
     display: flex;
@@ -276,8 +280,7 @@
     position: absolute;
     z-index: 2;
     inset: auto 0 0;
-    /* More at the sides on a large screen, away from its corners. */
-    padding: 40px calc(36 * var(--u) - 20px) calc(8 * var(--u));
+    padding: 40px var(--edge) calc(8 * var(--u));
     background: linear-gradient(transparent, rgb(0 0 0 / 0.5) 40%, rgb(0 0 0 / 0.78));
   }
   .row {

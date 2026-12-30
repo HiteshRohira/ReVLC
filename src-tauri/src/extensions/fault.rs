@@ -50,7 +50,7 @@ impl Fault {
             Kind::NotLua => format!("“{name}” isn't a Lua file. An add-on is one text file that ends in .lua."),
             Kind::Compiled => format!("“{name}” is compiled Lua, which ReVLC can't use. Ask its author for the original .lua file."),
             Kind::Broken => format!("“{name}” has a mistake in its code, so ReVLC can't use it. Download it again, or ask its author for a working version. The details are under Messages."),
-            Kind::NotAddon => format!("“{name}” is a Lua file, but not an add-on for ReVLC or VLC. Check that it's the right file."),
+            Kind::NotAddon => format!("“{name}” is a Lua file, but not an add-on for ReVLC. Check that it's the right file."),
             Kind::TooNew => format!("“{name}” needs a newer version of ReVLC. Update ReVLC to use it."),
         }
     }

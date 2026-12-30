@@ -92,7 +92,7 @@ test.describe("advanced", () => {
     await page.getByRole("button", { name: /^Only changed/ }).click();
     await expect(page.locator(".option")).toHaveCount(1);
     await page.getByRole("button", { name: "Reset Ratio" }).click();
-    await expect(page.getByText("Nothing is changed from VLC's defaults.")).toBeVisible();
+    await expect(page.getByText("Everything is at its default.")).toBeVisible();
   });
 
   test("reopening and resetting: what is still to do stays offered", async ({ page }) => {

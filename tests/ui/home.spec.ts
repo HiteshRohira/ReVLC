@@ -50,6 +50,8 @@ test("removing a history entry asks the backend", async ({ page }) => {
 test("the welcome screen shows on first launch, and Get started leads Home", async ({ page }) => {
   await open(page, "home", { onboarded: false });
   await expect(page.getByRole("heading", { name: "Welcome to ReVLC" })).toBeVisible();
+  // Not said when they're off.
+  await expect(page.getByText("ReVLC sends usage statistics")).toHaveCount(0);
   await page.getByRole("button", { name: "Get started" }).click();
   await expect(page.getByRole("heading", { name: "Home", exact: true })).toBeVisible();
 });
@@ -58,7 +60,7 @@ test("the welcome screen fits a minimum-size window", async ({ page }, info) => 
   const host = layoutHost(info.project.name);
   test.skip(!host, "this machine's fonts don't match the project's OS");
   await page.setViewportSize({ width: 720, height: 450 });
-  await open(page, "home", { onboarded: false });
+  await open(page, "home", { onboarded: false, analytics: true });
   const note = page.getByText("ReVLC sends usage statistics");
   await expect(note).toBeVisible();
   const box = await note.boundingBox();
@@ -68,6 +70,8 @@ test("the welcome screen fits a minimum-size window", async ({ page }, info) => 
 test("an engine failure is explained on Home", async ({ page }) => {
   await open(page, "engine-error");
   await expect(page.getByRole("heading", { name: "The playback engine couldn't start" })).toBeVisible();
+  await expect(page.getByText("LoadLibraryExW failed")).toBeHidden();
+  await page.getByText("Technical details").click();
   await expect(page.getByText("LoadLibraryExW failed")).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy details" })).toBeEnabled();
   await page.getByRole("button", { name: "Try again" }).click();
@@ -277,11 +281,11 @@ test("a stream opens with options, which are checked first", async ({ page }) =>
   await expect(dialog.getByRole("alert")).toContainText("after the start time");
   await dialog.getByLabel("Stop at").fill("1:02:00");
   await dialog.getByLabel("Caching (ms)").fill("3000");
-  await dialog.getByLabel("libVLC options").fill(":sout=#x");
+  await dialog.getByLabel("Advanced options").fill(":sout=#x");
   await play.click();
   // Refused by the app: still there to correct.
   await expect(page.locator(".notice.error")).toContainText("can't be used");
-  await dialog.getByLabel("libVLC options").fill(":no-audio");
+  await dialog.getByLabel("Advanced options").fill(":no-audio");
   await dialog.getByLabel("Address or file").fill('"C:\\Videos\\a b.mkv"');
   await dialog.getByLabel(/^Play another file along/).fill("/Music/a --b :c.mp3");
   await play.click();

@@ -66,7 +66,7 @@
     <span class="lab">The volume too</span><span class="tog" class:on={kept.volume}></span>
   </button>
   <div class="opts">
-    <label for="keep-options">libVLC options</label>
+    <label for="keep-options">Advanced options</label>
     <input id="keep-options" type="text" placeholder=":start-time=30 :network-caching=3000" bind:value={options} spellcheck="false" autocomplete="off"
       onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") saveOptions(); }} onblur={saveOptions} />
   </div>

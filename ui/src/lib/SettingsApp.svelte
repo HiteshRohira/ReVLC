@@ -346,7 +346,7 @@
       </div>
       <h3>Language</h3>
       <div class="group">
-        <Row label="Preferred language" help="Subtitles in these languages turn on automatically. VLC's default is none.">
+        <Row label="Preferred language" help="Subtitles in these languages turn on automatically.">
           <Select value={v.subtitleLanguage === null ? "system" : "custom"}
             options={[["system", `System languages (${info.systemLanguages.join(", ") || "none"})`], ["custom", "Custom…"]]}
             onchange={(val) => settings.set({ subtitleLanguage: val === "system" ? null : info.systemLanguages.join(",") })} />

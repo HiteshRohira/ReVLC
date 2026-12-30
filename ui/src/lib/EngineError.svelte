@@ -2,7 +2,6 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { Check, Copy, RefreshCw } from "@lucide/svelte";
-  import { isMac, isWindows } from "./platform";
   import { player } from "./player.svelte";
 
   // Shown in place of the library when libVLC can't start.
@@ -38,13 +37,16 @@
   <h2>The playback engine couldn't start</h2>
   <p>
     Nothing can play until it does. Trying again restarts ReVLC.
-    {isMac || isWindows ? "If that doesn't help, install ReVLC again: one of its files may be missing or damaged." : "If that doesn't help, install or update VLC 3, which ReVLC plays with."}
+    If that doesn't help, install ReVLC again: one of its files may be missing or damaged.
   </p>
-  <pre>{player.engineError}</pre>
   <div class="acts">
     <button class="btn pri" disabled={restarting} onclick={retry}><RefreshCw size={15} />{restarting ? "Restarting…" : "Try again"}</button>
     <button class="btn" disabled={!details} onclick={copy}>{#if copied}<Check size={15} />Copied{:else}<Copy size={15} />Copy details{/if}</button>
   </div>
+  <details>
+    <summary>Technical details</summary>
+    <pre>{player.engineError}</pre>
+  </details>
 </div>
 
 <style>
@@ -73,11 +75,18 @@
     line-height: 1.5;
     color: var(--muted);
   }
+  details {
+    max-width: min(560px, 100%);
+    font-size: 13px;
+    color: var(--muted);
+  }
+  summary {
+    cursor: pointer;
+  }
   pre {
     box-sizing: border-box;
-    max-width: min(560px, 100%);
     max-height: 120px;
-    margin: 0;
+    margin: 10px 0 0;
     padding: 9px 12px;
     overflow-y: auto;
     border-radius: 9px;

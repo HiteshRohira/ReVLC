@@ -114,7 +114,7 @@
       else out.push(`ReVLC has its own setting for this, in ${PLACES[o.rule.why]}.`);
     }
     if (o.commandLine) out.push("ReVLC was started with this option on its command line, which wins this time.");
-    if (o.kind === "password") out.push("Saved unencrypted on this computer, as VLC does.");
+    if (o.kind === "password") out.push("Saved unencrypted on this computer.");
     if (o.name === "video-filter" || o.name === "audio-filter") out.push("These come before the ones turned on in Effects and filters.");
     return out;
   }
@@ -155,7 +155,7 @@
 {:else}
   <div class="top">
     <div class="bar">
-      <label class="search"><Search size={15} /><input type="search" placeholder="Search all of libVLC's settings" aria-label="Search advanced settings" bind:value={query} spellcheck="false" /></label>
+      <label class="search"><Search size={15} /><input type="search" placeholder="Search all advanced settings" aria-label="Search advanced settings" bind:value={query} spellcheck="false" /></label>
       <button class="chip" class:on={onlyChanged} aria-pressed={onlyChanged} onclick={() => (onlyChanged = !onlyChanged)}>Only changed{changed ? ` (${changed})` : ""}</button>
       {#if asking}
         <button class="btn pri" onclick={() => { asking = false; change(() => invoke("advanced_reset")); }}>Reset {changed === 1 ? "1 setting" : `all ${changed}`}</button>
@@ -181,7 +181,7 @@
 
   <div class="scroll" bind:this={scroller}>
     {#if !list.length}
-      <p class="state">{words.length ? "No settings match." : "Nothing is changed from VLC's defaults."}</p>
+      <p class="state">{words.length ? "No settings match." : "Everything is at its default."}</p>
     {/if}
     <VirtualList items={list} keyOf={(row) => row.id} rowHeight={46} ariaLabel="Advanced settings">
       {#snippet children(row)}
@@ -242,7 +242,7 @@
         <span><code>--{o.name}</code></span>
       </p>
     {:else}
-      <p class="hint">These are VLC's own settings, for when you know what you need. Choose one to read about it.</p>
+      <p class="hint">These are the finer settings of playback, for when you know what you need. Choose one to read about it.</p>
     {/if}
   </section>
 {/if}

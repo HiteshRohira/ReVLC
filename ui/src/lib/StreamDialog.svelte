@@ -10,8 +10,8 @@
 
   // VLC's default ports. None needs an administrator.
   const METHODS: { id: StreamMethod; label: string; port: number; text: string }[] = [
-    { id: "http", label: "HTTP", port: 8080, text: "Anyone who can reach this computer can open the address below in ReVLC, VLC or a browser that knows the format." },
-    { id: "rtsp", label: "RTSP", port: 8554, text: "Anyone who can reach this computer can open the address below in ReVLC, VLC and other players." },
+    { id: "http", label: "HTTP", port: 8080, text: "Anyone who can reach this computer can open the address below in ReVLC, another player or a browser that knows the format." },
+    { id: "rtsp", label: "RTSP", port: 8554, text: "Anyone who can reach this computer can open the address below in ReVLC and other players." },
     { id: "rtp", label: "RTP", port: 5004, text: "Sent to one computer, or to everyone who listens to a group address like 239.0.0.1." },
     { id: "udp", label: "UDP", port: 1234, text: "Sent to one computer, or to everyone who listens to a group address like 239.0.0.1." },
   ];

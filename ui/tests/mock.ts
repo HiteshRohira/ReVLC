@@ -20,7 +20,7 @@ const SECOND = "/media/Sintel.mkv";
 const settingsDefaults: Json = {
   stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
   wheelHorizontal: "seek", gestures: false, gestureButton: "left",
-  autoUpdate: false, analytics: false,
+  autoUpdate: false, analytics: params.get("analytics") === "on",
   video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
