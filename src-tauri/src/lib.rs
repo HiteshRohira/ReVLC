@@ -5380,20 +5380,21 @@ async fn playlists_remove_item(player: Player, id: String, index: usize, uri: St
 /// it to the end of the queue instead.
 #[tauri::command]
 async fn playlists_play(player: Player, id: String, index: Option<usize>, queue: Option<bool>) -> Res {
-    off_main(player, move |core| {
-        let mut items = core.playlists().items(&id)?;
-        if items.is_empty() {
-            return Err("That playlist is empty".to_string());
+    off_main(player, move |core| play_saved(core, &id, index, queue == Some(true))).await?
+}
+
+fn play_saved(core: &Session, id: &str, index: Option<usize>, queue: bool) -> Res {
+    let mut items = core.playlists().items(id)?;
+    if items.is_empty() {
+        return Err("That playlist is empty".to_string());
+    }
+    if queue {
+        if let Some(index) = index {
+            items = items.into_iter().skip(index).take(1).collect();
         }
-        if queue == Some(true) {
-            if let Some(index) = index {
-                items = items.into_iter().skip(index).take(1).collect();
-            }
-            return core.add_items(items, false);
-        }
-        core.play_instead(items, index)
-    })
-    .await?
+        return core.add_items(items, false);
+    }
+    core.play_instead(items, index)
 }
 
 /// Where to find media on the network.
@@ -9073,6 +9074,22 @@ mod tests {
         // It can still be added back, from a new scan.
         shared.restore_folder(&a).unwrap();
         assert_eq!(uris().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_playlist_plays_or_goes_to_the_end_of_the_queue() {
+        let (shared, _, _, dir) = test_shared("saved-playlist");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
+        let id = shared.playlists().create("Trip", ["a.mp4", "b.mp4"].map(Item::new).to_vec()).unwrap();
+        play_saved(&session, &id, Some(1), true).unwrap();
+        assert_eq!(queue(), [film.as_str(), "b.mp4"]);
+        play_saved(&session, &id, None, true).unwrap();
+        assert_eq!(queue(), [film.as_str(), "a.mp4", "b.mp4"]);
+        assert_eq!((session.current_uri(), mock.opened_uris.lock().unwrap().len()), (Some(film), 1), "still what plays");
+        play_saved(&session, &id, Some(1), false).unwrap();
+        assert_eq!((queue(), session.playlist().current), (vec!["a.mp4".into(), "b.mp4".into()], Some(1)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
