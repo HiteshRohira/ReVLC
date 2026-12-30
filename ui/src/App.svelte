@@ -178,8 +178,8 @@
   });
   $effect(() => {
     if (!ui.fullscreen || showPlayer || !fullscreenForVideo) return;
-    // Not for a moment without one, between two of the queue.
-    const timer = setTimeout(exitFullscreen, 150);
+    // One that ended may have another of the queue after it, on a slow drive not at once.
+    const timer = setTimeout(exitFullscreen, player.state.state === "ended" ? 1000 : 100);
     return () => clearTimeout(timer);
   });
 
