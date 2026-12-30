@@ -89,15 +89,48 @@ Releases are built on GitHub Actions:
    Publish the release, then deploy the site so installed copies see the update:
 
 ```sh
-cd site && vercel deploy --prod
+npm run deploy:site
 ```
+
+   Always deploy the site with this command: it also publishes the add-ons
+   (below). `vercel deploy` on its own fails, because they're missing.
 
 Updates are signed with the key in the `TAURI_SIGNING_PRIVATE_KEY` secret
 (or a local key file pointed to by `REVLC_UPDATER_KEY`); installed copies only
 accept updates signed with it. `npm run build:app` and `scripts/release-files.sh`
 also build and collect a signed release locally.
 
-Optional build-time secrets:
+## Publishing an add-on update
+
+The official add-ons are in `addons/`: a `.lua` file each, and `catalog.json`,
+which says what each one is and does. They're built into the app, and the site
+serves them too, so that installed copies of ReVLC get an update without a new
+version of the app (see [Where add-ons come from](extensions.md#where-add-ons-come-from)).
+
+1. Change the `.lua` file and raise its version, both in its `descriptor()` and
+   in `catalog.json`. ReVLC goes by the version: without a higher one, nobody
+   gets the change. Update `uses` if it does something new with people's things.
+2. If it needs something of ReVLC's API that was added later, say so in its
+   `descriptor()` with `revlc = 3` (the `revlc.version` it needs). Older copies
+   of ReVLC then don't offer it. Without that line, it's taken to need the
+   version in this checkout.
+3. Merge it, then run `npm run deploy:site` on an up-to-date `main`.
+
+A new add-on is one more file and entry. Its `id` has only a–z, 0–9 and `-`, and
+its file is named after it (`my-addon` and `my-addon.lua`).
+
+The command runs `scripts/site-addons.mjs`, which checks `addons/`, compares it
+with what's published (a changed file needs a higher version) and fills
+`site/addons/` with the files and the catalogue, with each file's SHA-256 added.
+Then it deploys, and removes the folder again. Git ignores that folder, but the
+Vercel CLI uploads it: the CLI goes by `.vercelignore`, not `.gitignore`. So
+don't add a `.vercelignore` that leaves it out. `site/vercel.json` stops a
+deployment without it.
+
+Copies of ReVLC that read the list lately see the update within six hours, when
+the Add-ons page is opened.
+
+## Optional build-time secrets
 
 - `REVLC_POSTHOG_KEY` and `REVLC_POSTHOG_HOST`: anonymous playback telemetry
   (disabled when unset, so local and contributor builds send nothing).

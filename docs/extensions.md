@@ -22,8 +22,10 @@ there too.)
   (or a **Run** button). One that still needs something, such as signing
   in, says so under it. The **…** menu has its version and file, takes back
   its permission, and uninstalls it.
-- **More add-ons** lists those that come with ReVLC. **Get** says what one
-  does with your things first, then installs it and turns it on.
+- **More add-ons** lists ReVLC's own (see [Where add-ons come
+  from](#where-add-ons-come-from)). **Get** says what one does with your
+  things first, then installs it and turns it on. **Update**, beside one you
+  have, does the same with its newer version.
 - **Install it…** installs any other `.lua` file, from a web address or from
   disk. Compiled `.luac` files can't be used: ask the author for the source.
   You can also put a file in the folder yourself (**Open add-ons folder**):
@@ -55,6 +57,25 @@ The folder is `extensions` in ReVLC's data folder:
 `%APPDATA%\app.revlc\extensions` on Windows and
 `~/.local/share/app.revlc/extensions` on Linux. Add-ons keep their
 own files in its `data` subfolder (`vlc.config.userdatadir()`).
+
+## Where add-ons come from
+
+ReVLC's own add-ons come with the app, so they can be had offline. ReVLC's
+website can have newer versions of them, and more add-ons, without a new
+version of the app. Of each add-on, ReVLC offers whichever version is newer.
+
+While the Add-ons page is open, ReVLC reads the website's list at most every
+six hours, in the background, and remembers it. If that fails, it goes on
+with what it has, and a line under **Messages** says why. The request says
+which version of ReVLC asks, as the check for updates does, and nothing about
+you or your add-ons. An add-on's file is downloaded only when you choose
+**Get** or **Update**, and used only if it's exactly the file the list is
+about (by its SHA-256).
+
+What the page says an add-on does is what was said of the file you have. A
+file from anywhere else is marked “Not from ReVLC”, even if it has the name of
+one of ReVLC's. An add-on that needs a newer ReVLC says “Update ReVLC to get
+it”.
 
 ## What an add-on can do
 
