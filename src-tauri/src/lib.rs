@@ -7222,8 +7222,21 @@ fn fail_to_start(error: &dyn std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+/// Has a panic on any thread end the app, once it's been reported. Going on
+/// would leave a thread missing or something half done, and libVLC and the
+/// system can't be unwound through. (Not `panic = "abort"`, which would end
+/// it for errors in add-ons too: see Cargo.toml.)
+fn end_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        std::process::abort();
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    end_on_panic();
     perf::init();
     now_playing::name_app();
     #[cfg(target_os = "linux")]
@@ -7296,8 +7309,7 @@ pub fn run() {
             }
             perf::mark("page_load", None, serde_json::json!({ "label": webview.label(), "event": format!("{:?}", payload.event()), "url": payload.url().as_str() }));
         })
-        // Tauri panics on a setup error, which with panic = "abort" closes
-        // the app without a word.
+        // Tauri panics on a setup error, which closes the app without a word.
         .setup(move |app| {
             let preload = preload_for_setup.lock().unwrap_or_else(|e| e.into_inner()).take();
             let direct_script = direct_overlay_for_setup.lock().unwrap_or_else(|e| e.into_inner()).take();

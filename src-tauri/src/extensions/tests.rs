@@ -1034,6 +1034,60 @@ fn extensions_that_were_on_start_again_unless_they_ended_themselves() {
 }
 
 #[test]
+fn an_extension_that_was_starting_when_the_app_ended_stays_off() {
+    let (manager, host, dir, changes) = manager("cut-short");
+    let state = dir.join("extensions.json");
+    script(&dir.join("extensions"), "a.lua", ON);
+    // Ends the app while it starts, as far as what's kept for the next launch goes.
+    script(&dir.join("extensions"), "b.lua", &format!(
+        "function descriptor() return {{ title = \"B\" }} end function activate() local f = io.open([[{0}]]) local o = io.open([[{0}.then]], \"w\") o:write(f:read(\"*a\")) f:close() o:close() end",
+        state.display()
+    ));
+    for name in ["a.lua", "b.lua"] {
+        manager.allow(name, true, None).unwrap();
+        manager.set_active(name, true).unwrap();
+    }
+    manager.shutdown();
+    let launch = |state_then: &str| {
+        std::fs::write(&state, state_then).unwrap();
+        let manager = reopen(&dir, &host, &changes);
+        manager.restore();
+        let on: Vec<bool> = manager.list().extensions.iter().map(|e| e.active).collect();
+        (manager, on)
+    };
+    let quit = std::fs::read_to_string(&state).unwrap();
+    let ended = std::fs::read_to_string(dir.join("extensions.json.then")).unwrap();
+    assert!(!quit.contains("starting") && ended.contains("starting"), "{quit} {ended}");
+
+    let (manager, on) = launch(&ended);
+    assert_eq!(on, [true, false]);
+    let why = manager.list().extensions[1].error.clone().unwrap();
+    assert!(why.starts_with("“B” was starting when ReVLC closed unexpectedly"), "{why}");
+    // The user can turn it on again, and it stays on.
+    manager.set_active("b.lua", true).unwrap();
+    assert_eq!(manager.list().extensions[1].error, None);
+    manager.shutdown();
+    let (manager, on) = launch(&std::fs::read_to_string(&state).unwrap());
+    assert_eq!(on, [true, true]);
+    manager.shutdown();
+    // Several were: they start one after the other, to find out which it was.
+    let both = quit.replacen('{', "{\"starting\": [\"a.lua\", \"b.lua\"],", 1);
+    let (manager, on) = launch(&both);
+    assert_eq!(on, [true, true]);
+    let ended = std::fs::read_to_string(dir.join("extensions.json.then")).unwrap();
+    assert!(ended.contains("starting") && serde_json::from_str::<serde_json::Value>(&ended).unwrap()["starting"] == serde_json::json!(["b.lua"]), "{ended}");
+    manager.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Without this, an error in an add-on ends the app on Windows.
+#[test]
+fn releases_unwind() {
+    let profile = include_str!("../../Cargo.toml").split("[profile.release]").nth(1).unwrap();
+    assert!(profile.contains("\npanic = \"unwind\"\n"));
+}
+
+#[test]
 fn allowing_names_the_version_the_user_was_shown() {
     let (manager, _, dir, _) = manager("allow-hash");
     let path = script(&dir.join("extensions"), "on.lua", ON);

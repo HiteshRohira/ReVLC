@@ -6,6 +6,10 @@
 //! [`Manager`] is what the app uses: it finds the extensions in a folder,
 //! remembers which ones the user allowed, and starts and stops them.
 
+// Lua leaves a failed call with longjmp, which on Windows unwinds the stack.
+#[cfg(panic = "abort")]
+compile_error!("With panic = \"abort\", any error in an add-on ends the app on Windows. Build with panic = \"unwind\".");
+
 mod api;
 pub mod catalog;
 mod dialog;
