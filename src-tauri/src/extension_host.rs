@@ -140,34 +140,53 @@ impl ShownState {
     }
 }
 
-/// The player window extensions act on: the one in front. One with nothing
-/// open doesn't draw them away from a window that has something open, unless
-/// the user does something with an extension in it.
+/// The player window extensions act on: the one in front if something is
+/// open in it, otherwise the one used last where something is, or the one in
+/// front if nothing is open anywhere. An extension the user uses in the
+/// window in front with nothing open in it acts there meanwhile.
 #[derive(Default)]
 struct ActsOn {
-    /// The window's label when they were last told of a change.
-    last: Mutex<Option<String>>,
+    windows: Mutex<ActedOn>,
+}
+
+/// Windows by their labels.
+#[derive(Default)]
+struct ActedOn {
+    /// The one they were last told of.
+    told: Option<String>,
+    /// The one where the user used an extension, with nothing open in it.
+    used: Option<String>,
 }
 
 impl ActsOn {
-    fn last(&self) -> MutexGuard<'_, Option<String>> {
-        self.last.lock().unwrap_or_else(|e| e.into_inner())
+    fn windows(&self) -> MutexGuard<'_, ActedOn> {
+        self.windows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn session(&self, shared: &Shared) -> Option<Arc<Session>> {
-        let has_something = |s: &Arc<Session>| !s.is_closing() && s.current_item().is_some();
         let front = shared.target_session();
-        if front.as_ref().is_some_and(has_something) {
+        let used = self.windows().used.clone();
+        if front.as_ref().is_some_and(|s| Self::has_open(s) || used.as_ref() == Some(&s.label)) {
             return front;
         }
-        let last = self.last().clone();
-        last.and_then(|label| shared.session(&label)).filter(has_something).or(front)
+        shared.sessions().into_iter().rev().find(|s| !s.is_closing() && Self::has_open(s)).or(front)
+    }
+
+    /// Whether something is open in a window, or a link of an extension's
+    /// that didn't play waits there for another.
+    fn has_open(session: &Session) -> bool {
+        session.has_open() || session.failed_link().as_ref().is_some_and(|f| f.link)
     }
 
     /// Notes which window it is now. True if it was another.
     fn moved(&self, shared: &Shared) -> bool {
+        // Once something is open there, it's a window like any other.
+        let used = self.windows().used.clone();
+        if used.and_then(|label| shared.session(&label)).is_some_and(|s| Self::has_open(&s)) {
+            self.windows().used = None;
+        }
         let Some(now) = self.session(shared).map(|s| s.label.clone()) else { return false };
-        self.last().replace(now.clone()).is_some_and(|before| before != now)
+        self.windows().told.replace(now.clone()).is_some_and(|before| before != now)
     }
 }
 
@@ -218,26 +237,48 @@ impl Extensions {
         self.acts_on.session(shared)
     }
 
-    /// Another window may be in front, `before` being the one that was.
-    pub fn window_focused(&self, shared: &Shared, before: Option<String>) {
+    /// Another window is in front, or one has closed. `before`: the one that
+    /// was in front, or has closed. True if they act on another one now,
+    /// which they're told.
+    pub fn windows_changed(&self, shared: &Shared, before: Option<String>) -> bool {
+        let front = shared.target_session().map(|s| s.label.clone());
         {
-            let mut last = self.acts_on.last();
-            if last.is_none() {
-                *last = before;
+            let mut windows = self.acts_on.windows();
+            if windows.used != front {
+                windows.used = None;
+            }
+            if windows.told.is_none() {
+                windows.told = before;
             }
         }
-        if self.acts_on.moved(shared) {
+        self.follow(shared)
+    }
+
+    /// Tells the extensions if they act on another window now: something else
+    /// is playing, and it may be playing or not.
+    fn follow(&self, shared: &Shared) -> bool {
+        let moved = self.acts_on.moved(shared);
+        if moved {
             self.manager.input_changed();
+            if let Some(session) = self.window(shared) {
+                self.manager.playing_changed(input_state(session.engine.state()));
+            }
         }
+        moved
     }
 
     /// The user is about to use an extension in window `label`: it's meant
     /// for that one, though it may have nothing open.
-    pub fn used_in(&self, label: Option<String>) {
-        let Some(label) = label else { return };
-        let before = self.acts_on.last().replace(label.clone());
-        if before.is_some_and(|before| before != label) {
-            self.manager.input_changed();
+    pub fn used_in(&self, shared: &Shared, label: Option<String>) {
+        if label.is_some() {
+            {
+                let mut windows = self.acts_on.windows();
+                if windows.told.is_none() {
+                    windows.told = shared.target_session().map(|s| s.label.clone());
+                }
+                windows.used = label;
+            }
+            self.follow(shared);
         }
     }
 
@@ -323,6 +364,17 @@ fn status_of(state: State) -> Status {
         State::Playing | State::Opening | State::Buffering => Status::Playing,
         State::Paused => Status::Paused,
         _ => Status::Stopped,
+    }
+}
+
+/// VLC's input states, for playing_changed().
+fn input_state(state: State) -> i32 {
+    match state {
+        State::Opening => 1,
+        State::Playing | State::Buffering => 2,
+        State::Paused => 3,
+        State::Error => 5,
+        _ => 4,
     }
 }
 
@@ -728,11 +780,8 @@ pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) 
     if !manager.any_running() {
         return;
     }
-    // Something was opened in the window in front, or closed in the other.
-    let moved = manager.acts_on.moved(core);
-    if moved {
-        manager.input_changed();
-    }
+    // Something was opened or stopped here, so that they act on another.
+    let moved = manager.follow(core);
     if manager.window(core).is_none_or(|s| s.label != core.label) {
         return;
     }
@@ -748,7 +797,7 @@ pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) 
         EventKind::Error => Some(5),
         _ => None,
     });
-    if let Some(status) = status {
+    if let Some(status) = status.filter(|_| !moved) {
         manager.playing_changed(status);
     }
     if title_changed || events.contains(&EventKind::Playing) {
@@ -798,7 +847,7 @@ fn label(player: &Player) -> Option<String> {
 pub async fn extension_trigger(player: Player, name: String) -> Res {
     let window = label(&player);
     off_shared(player, move |shared| {
-        shared.extensions.used_in(window);
+        shared.extensions.used_in(shared, window);
         shared.extensions.trigger(&name)
     })
     .await?
@@ -813,7 +862,7 @@ pub async fn extensions_menus(player: Player) -> Result<Vec<MenuGroup>, String> 
 pub async fn extension_menu_item(player: Player, name: String, id: i64) -> Res {
     let window = label(&player);
     off_shared(player, move |shared| {
-        shared.extensions.used_in(window);
+        shared.extensions.used_in(shared, window);
         shared.extensions.trigger_menu(&name, id)
     })
     .await?
@@ -836,7 +885,7 @@ pub async fn extension_dialog_event(player: Player, extension: String, dialog: u
     };
     let window = label(&player);
     off_shared(player, move |shared| {
-        shared.extensions.used_in(window);
+        shared.extensions.used_in(shared, window);
         shared.extensions.dialog_event(&extension, event)
     })
     .await?
@@ -861,7 +910,7 @@ pub async fn extensions_shown(player: Player) -> Result<ShownState, String> {
 pub async fn extension_used(player: Player, extension: String, event: Event) -> Res {
     let window = label(&player);
     off_shared(player, move |shared| {
-        shared.extensions.used_in(window);
+        shared.extensions.used_in(shared, window);
         shared.extensions.used(&extension, event)
     })
     .await?

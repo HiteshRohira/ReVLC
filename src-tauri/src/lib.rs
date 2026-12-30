@@ -5883,9 +5883,10 @@ fn forget_player(shared: &Shared, label: &str) -> (Option<Arc<Session>>, bool) {
     if let Some(session) = &session {
         session.begin_close(if last { "quit" } else { "closed" });
     }
-    // The menu bar is about another window's player now.
+    // The menu bar is about another window's player now, and extensions may be.
     if !last {
         shared.ui.menu_changed();
+        shared.extensions.windows_changed(shared, Some(label.into()));
     }
     (session, last)
 }
@@ -5932,6 +5933,7 @@ fn leave_roster(shared: &Shared, label: &str) -> Option<Arc<Session>> {
     if let Some(session) = &session {
         session.closing.store(true, Ordering::Release);
     }
+    shared.extensions.windows_changed(shared, Some(label.into()));
     session
 }
 
@@ -7281,8 +7283,8 @@ pub fn run() {
                     // extensions mostly do.
                     if moved {
                         shared.ui.menu_changed();
-                        shared.extensions.window_focused(&shared, before);
                     }
+                    shared.extensions.windows_changed(&shared, before);
                     #[cfg(windows)]
                     webview_windows::on_focused(window, true, active_playback);
                 }
@@ -8272,19 +8274,51 @@ mod tests {
         let focus = |session: &Session| {
             let before = shared.registry().windows.target().map(String::from);
             shared.registry().windows.focus(&session.label);
-            shared.extensions.window_focused(&shared, before);
+            shared.extensions.windows_changed(&shared, before);
             shared.extensions.window(&shared).unwrap().label.clone()
         };
         assert_eq!(focus(&film), film.label);
         assert_eq!(focus(&idle), film.label);
         // What the user does with one in the idle window is meant for that.
-        shared.extensions.used_in(Some(idle.label.clone()));
+        shared.extensions.used_in(&shared, Some(idle.label.clone()));
         assert_eq!(shared.extensions.window(&shared).unwrap().label, idle.label);
         assert_eq!(focus(&film), film.label);
         assert_eq!(focus(&idle), film.label);
         // Something is opened in the one in front.
         idle.add(vec![dir.join("b.mp4").to_string_lossy().into_owned()], true).unwrap();
         assert_eq!(shared.extensions.window(&shared).unwrap().label, idle.label);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extensions_leave_a_window_that_stops_or_closes() {
+        let (shared, _, _, dir) = test_shared("acts-on-open");
+        let acts_on = || shared.extensions.window(&shared).unwrap().label.clone();
+        let focus = |session: &Session| {
+            shared.registry().windows.focus(&session.label);
+            shared.extensions.windows_changed(&shared, None);
+        };
+        let (a, stopped, _) = playing_window(&shared, &dir, "a.mp4", 60_000);
+        let (b, _, _) = playing_window(&shared, &dir, "b.mp4", 60_000);
+        // Its film is still the current one in its queue.
+        *stopped.state.lock().unwrap() = State::Stopped;
+        focus(&a);
+        assert_eq!(acts_on(), b.label);
+        // Nothing is open anywhere: the one in front.
+        let empty = test_window(&shared, Arc::new(engine::mock::MockEngine::default()));
+        focus(&empty);
+        assert_eq!(acts_on(), b.label);
+        b.stop();
+        assert_eq!(acts_on(), empty.label);
+
+        // The one in front closes, which moves them without any focus.
+        b.play_index(0).unwrap();
+        focus(&b);
+        *stopped.state.lock().unwrap() = State::Paused;
+        assert_eq!(acts_on(), b.label);
+        leave_roster(&shared, &b.label);
+        assert_eq!(acts_on(), a.label);
+        assert!(!shared.extensions.windows_changed(&shared, None), "they were told already");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -45,11 +45,12 @@ This covers what it kept with `revlc.save()`, not other files it wrote.
 While something plays, open **Add-ons…** (in the player's ⚙ menu, Window →
 Add-ons… on macOS, Tools → Add-ons… on Windows) to turn them on and off and
 to pick their entries. Add-ons that run each time you choose them have a
-**Run** button instead of a switch. An add-on acts on the player window that
-last had the focus, and its dialogs open in that window. With two windows
-open, clicking the other one moves add-ons to it only if something is open
-there, or if you use an add-on there. Then Watch Party shows that window's film
-to the room, and Trakt Sync marks the first film as stopped where it was.
+**Run** button instead of a switch. An add-on acts on the player window in
+front, and its dialogs open in that window. With two windows open and nothing
+open in the one in front, add-ons act on the other one if something is open
+there, until you use an add-on in the empty one. When add-ons move to another
+window, Watch Party shows that window's film to the room, and Trakt Sync marks
+the first film as stopped where it was.
 
 When a file can't be used, the page says why in a sentence. The technical
 reason is under **Messages** at the bottom of the page, with everything
