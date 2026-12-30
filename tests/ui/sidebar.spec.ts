@@ -193,6 +193,13 @@ test("radio stations are searched, starred and played by name", async ({ page })
   await search.fill("zzz");
   await search.press("Enter");
   await expect(page.getByText("No stations match that search.")).toBeVisible();
+  // Typing is enough, once it pauses.
+  const asked = (await calls(page, "radio_stations")).length;
+  await search.fill("");
+  await search.pressSequentially("jazz", { delay: 30 });
+  const searched = async () => (await calls(page, "radio_stations")).slice(asked).filter((c) => (c as { query: string }).query);
+  await expect.poll(searched).toEqual([{ query: "jazz", tag: "Jazz" }]);
+  await expect(stations.getByRole("listitem")).toHaveCount(1);
 });
 
 test("Space on a station's star stars it, as Return does", async ({ page }, info) => {
@@ -220,9 +227,14 @@ test("an unreachable radio directory says so and can be tried again", async ({ p
   // It isn't asked over and over while it's down.
   await page.waitForTimeout(300);
   expect(await calls(page, "radio_stations")).toHaveLength(1);
+  // Nor is it said to have none, on coming back.
+  await section(page, "Podcasts").click();
+  await section(page, "Internet radio").click();
+  await expect(page.getByRole("alert")).toContainText("Couldn't reach the radio directory");
   await page.evaluate(() => delete window.__mock.failing.radio_stations);
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("list", { name: "Stations", exact: true }).getByRole("listitem")).toHaveCount(3);
+  expect(await calls(page, "radio_stations")).toHaveLength(3);
 });
 
 test("everything can be reached in a minimum-size window", async ({ page }) => {
