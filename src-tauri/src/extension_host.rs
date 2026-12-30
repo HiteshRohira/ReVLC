@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::{
-    CatalogItem, Change, DialogEvent, DialogView, Event, HistoryEntry, Host, Info, Level, Listing,
+    CatalogItem, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Info, Level, Listing,
     LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Owner, Playing, PlaylistEntry,
     PlaylistItem, Position, Queue, QueueItem, Site, Status, Switched, TorrentManager, View, WidgetValue,
 };
@@ -156,6 +156,8 @@ struct ActedOn {
     told: Option<String>,
     /// The one where the user used an extension, with nothing open in it.
     used: Option<String>,
+    /// The ones that extensions stay with, by the extension's name.
+    stays: HashMap<String, String>,
 }
 
 impl ActsOn {
@@ -170,6 +172,17 @@ impl ActsOn {
             return front;
         }
         shared.sessions().into_iter().rev().find(|s| !s.is_closing() && Self::has_open(s)).or(front)
+    }
+
+    /// The window `extension` stays with, while that's open.
+    fn stays(&self, shared: &Shared, extension: &str) -> Option<Arc<Session>> {
+        let label = self.windows().stays.get(extension).cloned()?;
+        shared.session(&label).filter(|s| !s.is_closing())
+    }
+
+    /// The window that `extension` acts on.
+    fn session_of(&self, shared: &Shared, extension: &str) -> Option<Arc<Session>> {
+        self.stays(shared, extension).or_else(|| self.session(shared))
     }
 
     /// Whether something is open in a window, or a link of an extension's
@@ -221,6 +234,7 @@ impl Extensions {
             dialogs: dialogs.clone(),
             shown: shown.clone(),
             torrents: torrents.clone(),
+            extension: None,
         });
         let manager = Manager::new(folder(data_dir), data_dir.join("extensions.json"), host, Site::new(data_dir.join("addons-catalog.json")), move || ui.emit_json("extensions://changed", serde_json::Value::Null));
         Self { acts_on, manager, dialogs, shown, torrents }
@@ -232,9 +246,36 @@ impl Extensions {
         self.torrents.shutdown();
     }
 
-    /// The player window they act on.
+    /// The player window they act on, but for those that stay with one.
     pub fn window(&self, shared: &Shared) -> Option<Arc<Session>> {
         self.acts_on.session(shared)
+    }
+
+    /// The running extensions that act on the window of `core`, and whether
+    /// each stays with it.
+    fn acting_on(&self, core: &Session) -> Vec<(Arc<Extension>, bool)> {
+        let here = self.window(core).is_some_and(|s| s.label == core.label);
+        self.manager
+            .each_running()
+            .into_iter()
+            .filter_map(|(name, extension)| match self.acts_on.stays(core, &name) {
+                Some(window) => (window.label == core.label).then_some((extension, true)),
+                None => here.then_some((extension, false)),
+            })
+            .collect()
+    }
+
+    /// The extensions whose window has closed stay with the one in front
+    /// from now on, which they're told.
+    fn leave_closed(&self, shared: &Shared) {
+        let Some(front) = shared.target_session() else { return };
+        for (name, extension) in self.manager.each_running() {
+            if self.acts_on.windows().stays.contains_key(&name) && self.acts_on.stays(shared, &name).is_none() {
+                self.acts_on.windows().stays.insert(name, front.label.clone());
+                extension.input_changed();
+                extension.playing_changed(input_state(front.engine.state()));
+            }
+        }
     }
 
     /// Another window is in front, or one has closed. `before`: the one that
@@ -251,6 +292,7 @@ impl Extensions {
                 windows.told = before;
             }
         }
+        self.leave_closed(shared);
         self.follow(shared)
     }
 
@@ -258,10 +300,10 @@ impl Extensions {
     /// is playing, and it may be playing or not.
     fn follow(&self, shared: &Shared) -> bool {
         let moved = self.acts_on.moved(shared);
-        if moved {
-            self.manager.input_changed();
-            if let Some(session) = self.window(shared) {
-                self.manager.playing_changed(input_state(session.engine.state()));
+        if moved && let Some(session) = self.window(shared) {
+            for (extension, _) in self.acting_on(&session).iter().filter(|(_, stays)| !stays) {
+                extension.input_changed();
+                extension.playing_changed(input_state(session.engine.state()));
             }
         }
         moved
@@ -312,6 +354,7 @@ struct DeletedDialog {
     id: u64,
 }
 
+#[derive(Clone)]
 struct AppHost {
     acts_on: Arc<ActsOn>,
     shared: Weak<Shared>,
@@ -320,12 +363,15 @@ struct AppHost {
     dialogs: Arc<Shown>,
     shown: Arc<Mutex<ShownState>>,
     torrents: Arc<TorrentManager>,
+    /// The extension it's for, once there's one.
+    extension: Option<String>,
 }
 
 impl AppHost {
-    /// The player window extensions act on.
+    /// The player window the extension acts on.
     fn session(&self) -> Option<Arc<Session>> {
-        self.acts_on.session(&*self.shared.upgrade()?)
+        let shared = self.shared.upgrade()?;
+        self.acts_on.session_of(&shared, self.extension.as_deref().unwrap_or_default())
     }
 
     fn with<T: Default>(&self, work: impl FnOnce(&Session) -> T) -> T {
@@ -397,6 +443,22 @@ fn from_vlc_volume(volume: i32) -> i32 {
 }
 
 impl Host for AppHost {
+    fn for_extension(&self, extension: &str) -> Option<Arc<dyn Host>> {
+        // One that starts stays with no window yet, whatever it did before.
+        self.acts_on.windows().stays.remove(extension);
+        Some(Arc::new(Self { extension: Some(extension.into()), ..self.clone() }))
+    }
+
+    fn stay(&self, on: bool) {
+        let Some(extension) = self.extension.clone() else { return };
+        let window = self.session().filter(|_| on).map(|s| s.label.clone());
+        let mut windows = self.acts_on.windows();
+        match window {
+            Some(label) => windows.stays.insert(extension, label),
+            None => windows.stays.remove(&extension),
+        };
+    }
+
     fn log(&self, extension: &str, level: Level, text: &str) {
         if matches!(level, Level::Warning | Level::Error) {
             eprintln!("revlc: extension {extension}: {text}");
@@ -768,7 +830,7 @@ pub fn link_failed(core: &Arc<Session>) {
     // An extension acts on one window, and looks at this one once it's that
     // (its input_changed() is called).
     let tell = |core: &Session, extension: &str, why| {
-        if core.extensions.window(core).is_some_and(|s| s.label == core.label) {
+        if core.extensions.acts_on.session_of(core, extension).is_some_and(|s| s.label == core.label) {
             core.extensions.link_failed(extension, why);
         }
     };
@@ -786,6 +848,14 @@ pub fn link_failed(core: &Arc<Session>) {
     });
 }
 
+/// Tells the extensions that act on `core`'s window about another speed.
+pub fn rate_changed(core: &Session) {
+    let state = core.engine.state();
+    if status_of(state) != Status::Stopped {
+        core.extensions.acting_on(core).iter().for_each(|(e, _)| e.playing_changed(input_state(state)));
+    }
+}
+
 /// Tells the extensions what happened in `core`'s player, if it is the
 /// window they act on. `events` is one batch from [`crate::pump_events`].
 pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) {
@@ -795,11 +865,11 @@ pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) 
     }
     // Something was opened or stopped here, so that they act on another.
     let moved = manager.follow(core);
-    if manager.window(core).is_none_or(|s| s.label != core.label) {
-        return;
-    }
-    if events.contains(&EventKind::MediaChanged) && !moved {
-        manager.input_changed();
+    let acting = manager.acting_on(core);
+    // Those that moved here were told what's open just now.
+    let to_tell = || acting.iter().filter(|(_, stays)| *stays || !moved).map(|(e, _)| e);
+    if events.contains(&EventKind::MediaChanged) {
+        to_tell().for_each(|e| e.input_changed());
     }
     // VLC's input states, for playing_changed().
     let status = events.iter().rev().find_map(|e| match e {
@@ -810,11 +880,11 @@ pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) 
         EventKind::Error => Some(5),
         _ => None,
     });
-    if let Some(status) = status.filter(|_| !moved) {
-        manager.playing_changed(status);
+    if let Some(status) = status {
+        to_tell().for_each(|e| e.playing_changed(status));
     }
     if title_changed || events.contains(&EventKind::Playing) {
-        manager.meta_changed();
+        acting.iter().for_each(|(e, _)| e.meta_changed());
     }
 }
 
@@ -1000,5 +1070,79 @@ mod tests {
         assert_eq!(status_of(State::Buffering), Status::Playing);
         assert_eq!(status_of(State::Paused), Status::Paused);
         assert_eq!(status_of(State::Idle), Status::Stopped);
+    }
+
+    /// One that stays, as Watch Party does in a room, and one that doesn't.
+    #[test]
+    fn an_extension_stays_with_its_window_until_that_closes() {
+        use crate::engine::mock::MockEngine;
+        use crate::tests::{test_shared, test_window};
+        let (shared, _, _, dir) = test_shared("stays");
+        let play = |name: &str| {
+            let session = test_window(&shared, Arc::new(MockEngine::default()));
+            session.add(vec![dir.join(name).to_string_lossy().into_owned()], true).unwrap();
+            session
+        };
+        let focus = |session: &Session| {
+            shared.registry().windows.focus(&session.label);
+            shared.extensions.windows_changed(&shared, None);
+        };
+        let a = play("a.mp4");
+        focus(&a);
+        for name in ["stays", "follows"] {
+            let source = format!(
+                r#"function descriptor() return {{ title = "{name}", capabilities = {{ "input-listener", "playing-listener" }} }} end
+                function activate() if "{name}" == "stays" then revlc.stay(true) end end
+                function deactivate() end
+                local function say(what) vlc.msg.info(what .. " " .. (vlc.input.item():uri():match("[^/]+$"))) end
+                function input_changed() say("opened") end
+                function playing_changed() say("now " .. vlc.playlist.status()) end"#
+            );
+            let info = shared.extensions.install_bytes(&format!("{name}.lua"), source.as_bytes()).unwrap();
+            shared.extensions.allow(&info.name, true, Some(&info.hash)).unwrap();
+            shared.extensions.set_active(&info.name, true).unwrap();
+        }
+        let mut seen = 0;
+        // What each was told since the last time, once there's nothing more.
+        let mut told = |count: usize| {
+            let lines = || -> Vec<String> { shared.extensions.log().iter().map(|l| format!("{} {}", l.extension.trim_end_matches(".lua"), l.text)).collect() };
+            for _ in 0..500 {
+                if lines().len() >= seen + count {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut new = lines().split_off(seen);
+            seen += new.len();
+            new.sort();
+            new
+        };
+        assert!(told(0).is_empty());
+
+        // Another window opens something and comes to the front.
+        let b = play("b.mp4");
+        focus(&b);
+        assert_eq!(told(2), ["follows now playing b.mp4", "follows opened b.mp4"]);
+        player_events(&b, &[EventKind::Paused], false);
+        assert_eq!(told(1), ["follows now playing b.mp4"]);
+        // What happens in its own window it's still told, a speed too.
+        player_events(&a, &[EventKind::Playing], false);
+        assert_eq!(told(1), ["stays now playing a.mp4"]);
+        rate_changed(&a);
+        assert_eq!(told(1), ["stays now playing a.mp4"]);
+        // The next one there is its own as well.
+        a.add(vec![dir.join("a2.mp4").to_string_lossy().into_owned()], true).unwrap();
+        player_events(&a, &[EventKind::MediaChanged], false);
+        assert_eq!(told(1), ["stays opened a2.mp4"]);
+
+        // Its window closes: it goes to the one in front, and stays there.
+        crate::leave_roster(&shared, &a.label);
+        assert_eq!(told(2), ["stays now playing b.mp4", "stays opened b.mp4"]);
+        let c = play("c.mp4");
+        focus(&c);
+        assert_eq!(told(2), ["follows now playing c.mp4", "follows opened c.mp4"]);
+        shared.extensions.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4804,6 +4804,7 @@ fn set_rate(player: Player, rate: f32) -> Res {
         core.engine.set_rate(rate);
         core.adjusted(|look| look.rate = rate);
         core.emit_state();
+        extension_host::rate_changed(core);
     });
     Ok(())
 }

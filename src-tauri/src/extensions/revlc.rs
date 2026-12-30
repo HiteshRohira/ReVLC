@@ -109,6 +109,11 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
         h.notify(&text, kind.as_deref() == Some("error"));
         Ok(())
     })?)?;
+    let h = cx.host.clone();
+    revlc.set("stay", lua.create_function(move |_, on: bool| {
+        h.stay(on);
+        Ok(())
+    })?)?;
     let (h, name) = (cx.host.clone(), cx.name.clone());
     revlc.set("setup", lua.create_function(move |lua, step: Value| {
         let step = match step {
