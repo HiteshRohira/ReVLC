@@ -252,6 +252,16 @@ answer("/join", nil, 401)
 expect(#timers == 0 and #asked == 0, "it goes on trying")
 expect(block(app.main, "room_conn_note").error, "it doesn't say why")
 
+-- A server that wants a password, before joining: it can be typed right there.
+start("watch-party.lua", { server_url = "", client_id = "me", name = "Me" })
+app.open()
+app.main.spec.blocks[1].form.submit("http://localhost:1")
+answer("/health", nil, 401)
+expect(block(app.main, "lobby_summary").items[1].status:find("below", 1, true), "it doesn't say where")
+block(app.main, "lobby_password").submit("secret")
+answer("/health", {})
+expect(app.saved.token == "secret" and not pcall(block, app.main, "lobby_password"), "the password isn't taken there")
+
 -- Another window comes to the front, just before it's told. Then a real jump.
 env = party()
 player.uri, player.time, player.clock = "file:///two.mkv", 4000, player.clock + 3
@@ -304,6 +314,17 @@ player.status = "paused"
 player.clock = player.clock + 3
 env.playing_changed(3)
 expect(not sent("pause"), "the wrong film paused the others")
+-- That they're apart is only said once it lasts: the next film can do that too.
+local function said_apart()
+  for _, item in ipairs(block(app.main, "room_log_list").items) do
+    if item.title:find("different films open", 1, true) then return true end
+  end
+end
+tick()
+expect(not said_apart(), "it's said at once that they're apart")
+player.clock = player.clock + 6
+tick()
+expect(said_apart(), "it isn't said that they're apart")
 -- The right one goes there, also where it's a little shorter, but never to its end.
 opens(5990, 5, there)
 tick()
