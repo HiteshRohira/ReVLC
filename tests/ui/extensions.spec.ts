@@ -69,13 +69,14 @@ test.describe("Settings, Extensions tab", () => {
   });
 
   test("lists every extension, the ones that failed, and messages", async ({ page }) => {
-    for (const title of ["Now Playing", "Note Timestamp", "Wikipedia Lookup"]) await expect(page.getByRole("switch", { name: `Allow ${title}` })).toBeVisible();
+    for (const title of ["Now Playing", "Wikipedia Lookup"]) await expect(page.getByRole("switch", { name: title })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Run Note Timestamp" })).toBeVisible();
     await expect(page.getByText("broken.lua:3: unexpected symbol")).toBeVisible();
     await expect(page.getByText("Now Playing is on")).toBeVisible();
   });
 
-  test("allowing asks first, and Cancel allows nothing", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
+  test("turning on one that isn't allowed asks first, and Cancel allows nothing", async ({ page }) => {
+    await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
     const ask = page.getByRole("alertdialog", { name: "Allow Wikipedia Lookup?" });
     await expect(ask).toContainText("runs with your permissions");
     await ask.getByRole("button", { name: "Cancel" }).click();
@@ -83,35 +84,46 @@ test.describe("Settings, Extensions tab", () => {
     expect(await calls(page, "extension_allow")).toEqual([]);
   });
 
-  test("confirming allows it, and it can then be turned on", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
-    await page.getByRole("button", { name: "Allow Wikipedia Lookup" }).click();
+  test("confirming allows it and turns it on", async ({ page }) => {
+    const power = page.getByRole("switch", { name: "Wikipedia Lookup" });
+    await power.click();
+    await page.getByRole("button", { name: "Allow & Turn on" }).click();
+    await expect(power).toHaveAttribute("aria-checked", "true");
     expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
-    await expect(page.getByRole("switch", { name: "Allow Wikipedia Lookup" })).toHaveAttribute("aria-checked", "true");
-    const row = page.locator(".ext", { hasText: "Wikipedia Lookup" });
-    await row.getByRole("button", { name: "Turn on" }).click();
     expect(await calls(page, "extension_set_active")).toEqual([{ name: "wikipedia_lookup.lua", active: true }]);
-    await expect(row.getByText("On", { exact: true })).toBeVisible();
+  });
+
+  test("a version that can't be allowed isn't turned on", async ({ page }) => {
+    await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
+    await page.evaluate(() => (window.__mock.failing.extension_allow = "Wikipedia Lookup has changed since it was listed."));
+    await page.getByRole("button", { name: "Allow & Turn on" }).click();
+    await expect(page.getByRole("alert")).toContainText("has changed since it was listed");
+    await expect(page.getByRole("switch", { name: "Wikipedia Lookup" })).toHaveAttribute("aria-checked", "false");
+    expect(await calls(page, "extension_set_active")).toEqual([]);
   });
 
   test("allowing sends the version the user was shown, though the list reloads meanwhile", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Wikipedia Lookup" }).click();
+    await page.getByRole("switch", { name: "Wikipedia Lookup" }).click();
     await page.evaluate(() => window.__mock.setExtension("wikipedia_lookup.lua", { hash: "hash-changed" }));
     await expect.poll(() => calls(page, "extensions_list").then((c) => c.length)).toBeGreaterThan(1);
-    await page.getByRole("button", { name: "Allow Wikipedia Lookup" }).click();
+    await page.getByRole("button", { name: "Allow & Turn on" }).click();
     expect(await calls(page, "extension_allow")).toEqual([{ name: "wikipedia_lookup.lua", allowed: true, hash: "hash-wikipedia_lookup.lua" }]);
   });
 
-  test("one that is on can be turned off after its file changed", async ({ page }) => {
+  test("one that is on can be turned off after its file changed, and asks before it's on again", async ({ page }) => {
     await page.evaluate(() => window.__mock.setExtension("now_playing.lua", { allowed: false, changed: true }));
     const row = page.locator(".ext", { hasText: "Now Playing" });
     await expect(row.getByText("Changed since you allowed it")).toBeVisible();
-    await row.getByRole("button", { name: "Turn off" }).click();
+    await row.getByRole("switch").click();
+    await expect(row.getByRole("switch")).toHaveAttribute("aria-checked", "false");
     expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
+    await row.getByRole("switch").click();
+    await expect(row.getByRole("alertdialog", { name: "Allow Now Playing?" })).toBeVisible();
+    expect(await calls(page, "extension_set_active")).toHaveLength(1);
   });
 
-  test("disallowing needs no confirmation", async ({ page }) => {
-    await page.getByRole("switch", { name: "Allow Now Playing" }).click();
+  test("taking the permission back needs no confirmation", async ({ page }) => {
+    await page.getByRole("button", { name: "Remove permission from Now Playing" }).click();
     expect(await calls(page, "extension_allow")).toEqual([{ name: "now_playing.lua", allowed: false, hash: null }]);
   });
 });

@@ -32,9 +32,13 @@ test("Heard-first then Saw-second shifts subtitle delay earlier", async ({ page 
   const syncBar = bar(page);
   await expect(syncBar).toBeVisible();
 
+  const second = syncBar.getByRole("button", { name: /Saw subtitle/ });
+  const before = await second.boundingBox();
   await syncBar.getByRole("button", { name: /Heard speech/ }).click();
   await expect(syncBar.getByRole("button", { name: /Heard speech/ })).toHaveAttribute("aria-pressed", "true");
   await expect(syncBar.getByRole("button", { name: "Cancel" })).toBeVisible();
+  // The button to tap next hasn't moved from under the pointer.
+  expect(await second.boundingBox()).toEqual(before);
   await expect(syncBar.getByRole("status")).toContainText("Heard speech marked");
 
   // Subtitle arrives 1.50 s after the spoken line -> shift 1.50 s earlier (-1500 ms).
@@ -42,7 +46,7 @@ test("Heard-first then Saw-second shifts subtitle delay earlier", async ({ page 
   await syncBar.getByRole("button", { name: /Saw subtitle/ }).click();
 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: -1500 });
-  await expect(syncBar.getByRole("status")).toHaveText("Shifted 1.50 s earlier · Delay -1.50 s");
+  await expect(syncBar.getByRole("status")).toHaveText("Shifted 1.50 s earlier");
   await expect(syncBar).toContainText("-1.50 s");
   await expect(syncBar.getByRole("button", { name: "Undo" })).toBeVisible();
   await expect(syncBar.getByRole("button", { name: "Reset" })).toBeVisible();
@@ -62,7 +66,7 @@ test("Saw-first then Heard-second shifts subtitle delay later via 1 and 2 keys w
   await page.keyboard.press("1");
 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 2250 });
-  await expect(syncBar.getByRole("status")).toHaveText("Shifted 2.25 s later · Delay +2.25 s");
+  await expect(syncBar.getByRole("status")).toHaveText("Shifted 2.25 s later");
   await expect(syncBar).toContainText("+2.25 s");
   // Number keys 1 and 2 were consumed by SubSync, not percentage seek.
   expect(await calls(page, "seek")).toEqual([]);

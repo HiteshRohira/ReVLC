@@ -52,7 +52,7 @@
     {#if groups === null}
       <p class="note">Loading…</p>
     {:else if !groups.length}
-      <p class="note">No extensions are allowed yet. Add VLC extensions (.lua files) to the extensions folder, then allow the ones you trust in Settings.</p>
+      <p class="note">No extensions to use yet. Install them from Add-ons on the home screen, then turn on the ones you trust.</p>
     {:else}
       <div class="groups">
         {#each groups as g (g.name)}
@@ -60,7 +60,7 @@
             <div class="head">
               <span class="title">{g.title}</span>
               {#if g.trigger}
-                <button class="btn" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={14} />Run</button>
+                <button class="btn run" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={13} />Run</button>
               {:else}
                 <button class="switch" class:on={g.active} role="switch" aria-checked={g.active} aria-label="{g.title} on" disabled={busy !== null}
                   onclick={() => act(g.name, () => extensions.setActive(g.name, !g.active))}></button>
@@ -150,6 +150,12 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+  }
+  .btn.run {
+    height: 26px;
+    margin: -3px 0;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .entries {
     display: flex;

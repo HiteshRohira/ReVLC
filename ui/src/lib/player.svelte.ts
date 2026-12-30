@@ -1015,8 +1015,9 @@ class Player {
     this.notify("osd", `Audio delay ${ms} ms`);
     return this.#call("set_audio_delay", { ms });
   }
-  setSubtitleDelay(ms: number) {
-    this.notify("osd", `Subtitle delay ${ms} ms`);
+  /** `quiet` where what sets it shows the delay itself. */
+  setSubtitleDelay(ms: number, quiet = false) {
+    if (!quiet) this.notify("osd", `Subtitle delay ${ms} ms`);
     return this.#call("set_subtitle_delay", { ms });
   }
 

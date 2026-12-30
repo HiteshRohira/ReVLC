@@ -18,22 +18,24 @@ sidebar:
 - **Explore** lists the built-in add-on catalog (filterable by category and
   search), and **Install…** lets you install a `.lua` file from a web address
   or from disk.
-- **Installed** shows every `.lua` add-on in your extensions folder, with
-  controls to allow, turn on or off, run, open its sidebar page, uninstall,
-  and inspect failed files or extension messages.
+- **Installed** shows every `.lua` add-on in your extensions folder, with a
+  switch to turn it on or off (or a **Run** button) and a button to
+  uninstall it, and lists failed files and extension messages.
 
 You can also manage installed extensions from **Settings → Extensions**:
 
-1. Open **Add-ons** in the sidebar (or **Settings → Extensions**) and click
-   **Open folder**.
+1. Open **Settings → Extensions** and click **Open extensions folder** (or
+   the folder button in **Add-ons**).
 2. Put the extension's `.lua` file in that folder, then click **Reload**.
    Compiled `.luac` files can't be used: ask the author for the source.
-3. Turn on **Allow** next to it and confirm. ReVLC never runs an extension
-   you haven't allowed, and if its file changes afterwards it asks again.
-4. Turn the extension on, or open **Extensions…** (in the player's ⚙ menu,
-   Window → Extensions… on macOS, Tools → Extensions… on Windows) to pick its
-   entries. Extensions marked "runs each time you choose it" have a **Run**
-   button instead.
+3. Turn on its switch. The first time, ReVLC asks whether you trust it:
+   it never runs an extension you haven't allowed, and if its file changes
+   afterwards it asks again. Turning one off keeps your permission; **Remove
+   permission** in Settings → Extensions takes it back.
+4. Open **Extensions…** (in the player's ⚙ menu, Window → Extensions… on
+   macOS, Tools → Extensions… on Windows) to pick its entries. Extensions
+   that run each time you choose them have a **Run** button instead of a
+   switch.
 
 Extensions that are on stay on the next time ReVLC starts. An extension
 acts on the player window that last had the focus, and its dialogs open in

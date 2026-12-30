@@ -101,7 +101,7 @@
   function applyDelay(nextMs: number) {
     const clamped = Math.max(-MAX_DELAY_MS, Math.min(MAX_DELAY_MS, Math.round(nextMs / 10) * 10)) || 0;
     optimisticDelay = clamped;
-    void player.setSubtitleDelay(clamped);
+    void player.setSubtitleDelay(clamped, true);
     return clamped;
   }
 
@@ -144,9 +144,9 @@
     const applied = next - prev;
     if (applied !== 0) {
       undoDelay = prev;
-      feedback = `Shifted ${fmtOffset(applied)} ${applied < 0 ? "earlier" : "later"} · Delay ${fmtDelay(next)}`;
+      feedback = `Shifted ${fmtOffset(applied)} ${applied < 0 ? "earlier" : "later"}`;
     } else {
-      feedback = `No change · Delay ${fmtDelay(next)}`;
+      feedback = "No change";
     }
   }
 
@@ -199,13 +199,10 @@
   }
 
   const hintText = $derived.by(() => {
-    if (pending) {
-      const secs = (liveElapsedMs / 1000).toFixed(1);
-      return pending.kind === "heard"
-        ? `Heard speech marked (${secs} s…) · Tap Saw subtitle when the text appears`
-        : `Saw subtitle marked (${secs} s…) · Tap Heard speech when you hear the line`;
-    }
-    return feedback ?? "Tap Heard speech and Saw subtitle in either order when the same line occurs";
+    // How long ago it was shows next to this, not in it: a screen reader
+    // would read every change.
+    if (pending) return pending.kind === "heard" ? "Heard speech marked. Now tap Saw subtitle." : "Saw subtitle marked. Now tap Heard speech.";
+    return feedback ?? "Tap both for the same line, in either order.";
   });
 </script>
 
@@ -223,11 +220,7 @@
     >
       <AudioLines size={16} />
       <span>Heard speech</span>
-      {#if pending?.kind === "heard"}
-        <span class="tick tnum">{(liveElapsedMs / 1000).toFixed(1)} s…</span>
-      {:else}
-        <kbd>1</kbd>
-      {/if}
+      <kbd>1</kbd>
     </button>
 
     <button
@@ -240,32 +233,31 @@
     >
       <Captions size={16} />
       <span>Saw subtitle</span>
-      {#if pending?.kind === "saw"}
-        <span class="tick tnum">{(liveElapsedMs / 1000).toFixed(1)} s…</span>
-      {:else}
-        <kbd>2</kbd>
-      {/if}
+      <kbd>2</kbd>
     </button>
 
     <span class="badge tnum" data-tip="Current subtitle delay">{fmtDelay(currentDelay)}</span>
-
-    {#if pending}
-      <button class="act" data-tip="Cancel mark (Esc)" onclick={cancelPending}>Cancel</button>
-    {:else}
-      {#if undoDelay !== null}
-        <button class="act" data-tip="Restore previous delay" onclick={undo}><Undo2 size={14} />Undo</button>
-      {/if}
-      {#if currentDelay !== 0}
-        <button class="act" data-tip="Reset delay to 0 s" onclick={reset}><RotateCcw size={14} />Reset</button>
-      {/if}
-    {/if}
 
     <button class="close" data-tip="Close (Esc)" aria-label="Close subtitle sync" onclick={close}>
       <X size={16} />
     </button>
   </div>
 
-  <div class="hint tnum" role="status" aria-live="polite">{hintText}</div>
+  <!-- On a line of their own: the two buttons stay put under the pointer. -->
+  <div class="below">
+    <span class="hint tnum" role="status" aria-live="polite">{hintText}</span>
+    {#if pending}
+      <span class="tick tnum">{(liveElapsedMs / 1000).toFixed(1)} s</span>
+      <button class="act" data-tip="Cancel mark (Esc)" onclick={cancelPending}>Cancel</button>
+    {:else}
+      {#if undoDelay !== null}
+        <button class="act" data-tip="Restore previous delay" onclick={undo}><Undo2 size={13} />Undo</button>
+      {/if}
+      {#if currentDelay !== 0}
+        <button class="act" data-tip="Reset delay to 0 s" onclick={reset}><RotateCcw size={13} />Reset</button>
+      {/if}
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -278,8 +270,10 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    width: max-content;
     max-width: calc(100vw - 32px);
-    padding: 10px 12px 9px;
+    box-sizing: border-box;
+    padding: 10px 10px 8px 12px;
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--border);
@@ -332,13 +326,12 @@
     border-color: rgb(0 0 0 / 0.28);
     color: var(--on-acc);
   }
-  .tick {
-    font-size: 12px;
-    font-weight: 600;
-  }
   .badge {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 70px;
     height: 28px;
     padding: 0 9px;
     border-radius: 8px;
@@ -352,9 +345,9 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 8px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 7px;
     background: var(--hover-strong);
     color: var(--text);
     font-size: 12px;
@@ -375,10 +368,25 @@
     background: var(--hover-strong);
     color: var(--text);
   }
-  .hint {
+  /* As wide as the buttons above, whatever it says. */
+  .below {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 0;
+    min-width: 100%;
+    min-height: 24px;
     font-size: 12px;
     color: var(--muted);
     line-height: 1.35;
+  }
+  .hint {
+    flex: 1;
+  }
+  .tick {
+    margin-right: 4px;
+    color: var(--text);
+    font-weight: 600;
   }
   @keyframes pulse {
     0%, 100% {

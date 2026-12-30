@@ -1,29 +1,15 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import {
-    Check,
-    ChevronDown,
-    ChevronRight,
-    Download,
-    ExternalLink,
-    FolderOpen,
-    Link,
-    Play,
-    Plus,
-    Puzzle,
-    RotateCw,
-    Search,
-    Trash2,
-    TriangleAlert,
-    Upload,
-    X,
-  } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, Download, FolderOpen, Link, Plus, Puzzle, RotateCw, Search, Upload, X } from "@lucide/svelte";
+  import AddonAsk from "./AddonAsk.svelte";
+  import AddonPower from "./AddonPower.svelte";
+  import AddonRow from "./AddonRow.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import Page from "./Page.svelte";
+  import { AddonControls } from "./addonControls.svelte";
   import { extensions, type CatalogItem, type ExtensionInfo, type Listing, type LogLine } from "./extensions.svelte";
-  import { pageKey, shown, type ShownPage } from "./shown.svelte";
-  import { ui } from "./ui.svelte";
+  import { shown } from "./shown.svelte";
 
   type Tab = "explore" | "installed";
 
@@ -33,16 +19,13 @@
   let catalog = $state<CatalogItem[]>([]);
   let listing = $state<Listing | null>(null);
   let log = $state<LogLine[]>([]);
-  let error = $state<string | null>(null);
-  let notice = $state<string | null>(null);
-  let busy = $state(false);
+  // What's being installed: a catalog id, or an address or file.
+  let installing = $state<string | null>(null);
   let installOpen = $state(false);
   let installUrl = $state("");
+  let urlInput = $state<HTMLInputElement>();
   let logsOpen = $state(false);
-  // Extension waiting for explicit user trust confirmation, pinned to the file hash shown.
-  let confirming = $state<{ name: string; title: string; hash: string; trigger: boolean } | null>(null);
-  // Extension waiting for a second click to uninstall.
-  let uninstalling = $state<string | null>(null);
+  const controls = new AddonControls(load);
 
   const CATEGORIES = ["All", "Sync", "Social", "Downloads"];
 
@@ -68,110 +51,57 @@
     }),
   );
 
-  const installedCount = $derived(listing?.extensions.length ?? 0);
-  const catalogByFile = $derived(new Map(catalog.map((c) => [c.file, c])));
+  const installedByFile = $derived(new Map(listing?.extensions.map((x) => [x.name, x])));
+  // An add-on's own error shows with it, so isn't repeated above the list.
+  const error = $derived(listing?.extensions.some((x) => x.error === controls.error) ? null : controls.error);
 
-  function pageFor(file: string): ShownPage | undefined {
-    return shown.pages.find((p) => p.extension === file);
-  }
-
-  function openPage(p: ShownPage) {
-    ui.homeView = pageKey(p);
-  }
-
-  const byline = (x: ExtensionInfo) => [x.version && `Version ${x.version}`, x.author].filter(Boolean).join(" · ");
+  /** The catalog's icon for an add-on, or that of the page it added. */
+  const iconOf = (file: string) => catalog.find((c) => c.file === file)?.icon ?? (shown.pages.find((p) => p.extension === file)?.icon || "puzzle");
 
   async function load() {
     try {
-      const [cat, list, msgs] = await Promise.all([extensions.catalog(), extensions.list(), extensions.log()]);
-      catalog = cat;
-      listing = list;
-      log = msgs;
+      [catalog, listing, log] = await Promise.all([extensions.catalog(), extensions.list(), extensions.log()]);
     } catch (e) {
-      error = String(e);
+      controls.error = String(e);
     }
   }
 
-  async function act(work: () => Promise<unknown>) {
-    busy = true;
-    error = null;
-    notice = null;
+  /** Installs an add-on, then asks whether to trust it. */
+  async function install(what: string, work: () => Promise<ExtensionInfo>) {
+    installing = what;
+    controls.error = null;
+    controls.cancel();
     try {
-      await work();
-    } catch (e) {
-      error = String(e);
-    } finally {
-      busy = false;
+      const installed = await work();
       await load();
-    }
-  }
-
-  function startConfirm(name: string, title: string, hash: string, trigger = false) {
-    confirming = { name, title, hash, trigger };
-    uninstalling = null;
-  }
-
-  async function confirmAllow(turnOn: boolean) {
-    if (!confirming) return;
-    const { name, hash, trigger } = confirming;
-    confirming = null;
-    await act(async () => {
-      await extensions.allow(name, true, hash);
-      if (turnOn && !trigger) {
-        await extensions.setActive(name, true);
-      }
-    });
-  }
-
-  function toggleAllowed(x: ExtensionInfo) {
-    if (x.allowed) {
-      confirming = null;
-      void act(() => extensions.allow(x.name, false));
-    } else {
-      startConfirm(x.name, x.title, x.hash, x.trigger);
-    }
-  }
-
-  async function installCatalog(item: CatalogItem) {
-    busy = true;
-    error = null;
-    notice = null;
-    try {
-      const installed = item.url ? await extensions.installUrl(item.url) : await extensions.installBundled(item.id);
-      await load();
-      if (!installed.allowed) {
-        startConfirm(installed.name, installed.title, installed.hash, installed.trigger);
-      }
-      notice = `Installed ${installed.title}. Allow it below to turn it on.`;
+      if (!installed.allowed) controls.question(installed);
+      return true;
     } catch (e) {
-      error = String(e);
+      controls.error = String(e);
+      return false;
     } finally {
-      busy = false;
+      installing = null;
     }
   }
 
-  async function submitInstallUrl(e: SubmitEvent) {
+  const installItem = (item: CatalogItem) => {
+    const { url, id } = item;
+    void install(id, () => (url ? extensions.installUrl(url) : extensions.installBundled(id)));
+  };
+
+  /** Installs one that isn't in the catalog, and shows it in the list. */
+  async function installCustom(what: string, work: () => Promise<ExtensionInfo>) {
+    if (!(await install(what, work))) return;
+    installUrl = "";
+    installOpen = false;
+    query = "";
+    tab = "installed";
+  }
+
+  function submitInstallUrl(e: SubmitEvent) {
     e.preventDefault();
     const url = installUrl.trim();
-    if (!url) return;
-    busy = true;
-    error = null;
-    notice = null;
-    try {
-      const installed = await extensions.installUrl(url);
-      installUrl = "";
-      installOpen = false;
-      tab = "installed";
-      await load();
-      if (!installed.allowed) {
-        startConfirm(installed.name, installed.title, installed.hash, installed.trigger);
-      }
-      notice = `Installed ${installed.title}. Allow it below to turn it on.`;
-    } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
-    }
+    if (url) void installCustom(url, () => extensions.installUrl(url));
   }
 
   async function pickInstallFile() {
@@ -180,34 +110,14 @@
       title: "Install Lua add-on",
       filters: [{ name: "Lua add-on", extensions: ["lua"] }],
     });
-    if (typeof picked !== "string") return;
-    busy = true;
-    error = null;
-    notice = null;
-    try {
-      const installed = await extensions.installFile(picked);
-      installOpen = false;
-      tab = "installed";
-      await load();
-      if (!installed.allowed) {
-        startConfirm(installed.name, installed.title, installed.hash, installed.trigger);
-      }
-      notice = `Installed ${installed.title}. Allow it below to turn it on.`;
-    } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
-    }
+    if (typeof picked === "string") await installCustom(picked, () => extensions.installFile(picked));
   }
 
-  async function uninstall(x: ExtensionInfo) {
-    if (uninstalling !== x.name) {
-      uninstalling = x.name;
-      confirming = null;
-      return;
-    }
-    uninstalling = null;
-    await act(() => extensions.uninstall(x.name));
+  async function toggleInstaller(open: boolean) {
+    installOpen = open;
+    if (!open) return;
+    await tick();
+    urlInput?.focus();
   }
 
   onMount(() => {
@@ -219,38 +129,17 @@
   });
 </script>
 
-{#snippet trustBanner(name: string, title: string, trigger: boolean)}
-  <div class="confirm" role="alertdialog" aria-label="Allow {title}?">
-    <TriangleAlert size={16} />
-    <div class="confirm-body">
-      <p>
-        An add-on runs with your permissions: it can read and change your files, start programs and use the network. Only allow add-ons from people
-        you trust. If the file changes, ReVLC asks again.
-      </p>
-      <div class="confirm-btns">
-        <button class="btn small" onclick={() => (confirming = null)}>Cancel</button>
-        <button class="btn small" disabled={busy} onclick={() => confirmAllow(false)}>Allow {title}</button>
-        {#if !trigger}
-          <button class="btn pri small" disabled={busy} onclick={() => confirmAllow(true)}>Allow & Turn on</button>
-        {/if}
-      </div>
-    </div>
-  </div>
-{/snippet}
-
 <Page title="Add-ons">
   {#snippet actions()}
-    <div class="search-box">
-      <Search size={14} />
-      <input type="search" aria-label="Search add-ons" placeholder="Search add-ons…" bind:value={query} spellcheck="false" />
+    <div class="search">
+      <Search size={15} />
+      <input type="search" aria-label="Search add-ons" placeholder="Search add-ons" bind:value={query} spellcheck="false" />
     </div>
-    <button class="btn" class:pri={installOpen} aria-expanded={installOpen} onclick={() => (installOpen = !installOpen)}>
-      <Plus size={15} />Install…
+    <button class="btn head" aria-expanded={installOpen} onclick={() => toggleInstaller(!installOpen)}><Plus size={16} />Install…</button>
+    <button class="btn head icon" aria-label="Open add-ons folder" data-tip="Open add-ons folder" onclick={() => extensions.openFolder().catch((e) => (controls.error = String(e)))}>
+      <FolderOpen size={16} />
     </button>
-    <button class="btn" onclick={() => extensions.openFolder().catch((e) => (error = String(e)))}>
-      <FolderOpen size={15} />Open folder
-    </button>
-    <button class="btn" disabled={busy} onclick={load}><RotateCw size={15} />Reload</button>
+    <button class="btn head icon" aria-label="Reload add-ons" data-tip="Reload" onclick={load}><RotateCw size={15} /></button>
   {/snippet}
 
   <div class="scroll">
@@ -258,42 +147,34 @@
       <div class="installer" role="region" aria-label="Install add-on">
         <div class="installer-head">
           <strong>Install a custom .lua add-on</strong>
-          <button class="icon-close" aria-label="Close installer" onclick={() => (installOpen = false)}><X size={15} /></button>
+          <button class="icon-close" aria-label="Close installer" onclick={() => toggleInstaller(false)}><X size={15} /></button>
         </div>
         <form class="installer-row" onsubmit={submitInstallUrl}>
           <div class="url-field">
             <Link size={14} />
-            <input
-              type="url"
-              aria-label="Add-on URL"
-              placeholder="https://example.org/my-addon.lua"
-              bind:value={installUrl}
-              spellcheck="false"
-            />
+            <input type="url" aria-label="Add-on URL" placeholder="https://example.org/my-addon.lua" bind:this={urlInput} bind:value={installUrl} spellcheck="false" />
           </div>
-          <button class="btn pri small" type="submit" disabled={busy || !installUrl.trim()}>Install URL</button>
-          <span class="or">or</span>
-          <button class="btn small" type="button" disabled={busy} onclick={pickInstallFile}>
-            <Upload size={14} />Choose .lua file…
-          </button>
+          <button class="btn pri" type="submit" disabled={installing !== null || !installUrl.trim()}>Install URL</button>
+          <span class="or">or <button class="btn" type="button" disabled={installing !== null} onclick={pickInstallFile}><Upload size={14} />Choose .lua file…</button></span>
         </form>
         <p class="installer-note">Only plain Lua source files (.lua, up to 2 MB) are accepted. New add-ons stay off until you allow them.</p>
       </div>
     {/if}
+
+    {#if error}<p class="banner" role="alert">{error}</p>{/if}
 
     <div class="tabs" role="tablist" aria-label="Add-ons sections">
       <button class="tab" class:on={tab === "explore"} role="tab" aria-selected={tab === "explore"} onclick={() => (tab = "explore")}>
         Explore
       </button>
       <button class="tab" class:on={tab === "installed"} role="tab" aria-selected={tab === "installed"} onclick={() => (tab = "installed")}>
-        Installed <span class="count">{installedCount}</span>
+        Installed <span class="count">{listing?.extensions.length ?? 0}</span>
       </button>
     </div>
 
-    {#if error}<p class="banner error" role="alert">{error}</p>{/if}
-    {#if notice}<p class="banner ok" role="status">{notice}</p>{/if}
-
-    {#if tab === "explore"}
+    {#if !listing}
+      {#if !error}<p class="empty-msg">Loading…</p>{/if}
+    {:else if tab === "explore"}
       <div class="chips" role="group" aria-label="Filter by category">
         {#each categories as cat (cat)}
           <button class="chip" class:on={category === cat} aria-pressed={category === cat} onclick={() => (category = cat)}>{cat}</button>
@@ -301,11 +182,11 @@
       </div>
 
       {#if !filteredCatalog.length}
-        <p class="empty-msg">No add-ons match “{query.trim()}”.</p>
+        <p class="empty-msg">No add-ons{category === "All" ? "" : ` in ${category}`} match “{query.trim()}”.</p>
       {:else}
         <div class="cards">
           {#each filteredCatalog as item (item.id)}
-            {@const shownPage = pageFor(item.file)}
+            {@const x = installedByFile.get(item.file)}
             <article class="card">
               <div class="card-top">
                 <div class="card-icon"><ExtensionIcon name={item.icon} size={22} /></div>
@@ -314,190 +195,129 @@
                     <h3>{item.title}</h3>
                     <span class="cat">{item.category}</span>
                   </div>
-                  <small>v{item.version} · {item.author}</small>
+                  <small>Version {item.version} · {item.author}</small>
                 </div>
               </div>
-              <p class="card-desc">{item.description}</p>
-              <div class="card-foot">
-                <div class="badges">
-                  {#if item.installed}
-                    <span class="badge installed"><Check size={12} />Installed</span>
-                  {/if}
-                  {#if item.active}
-                    <span class="badge on">On</span>
-                  {/if}
-                </div>
-                <div class="card-actions">
-                  {#if !item.installed}
-                    {#if item.available}
-                      <button class="btn pri small" disabled={busy} onclick={() => installCatalog(item)}>
-                        <Download size={14} />Install
-                      </button>
-                    {:else}
-                      <button class="btn small" disabled title="Not bundled in this build yet">Unavailable</button>
-                    {/if}
-                  {:else}
+              <!-- In place of the rest, so the other cards in its row stay as they are. -->
+              {#if controls.ask?.name === item.file}
+                {#key controls.ask}<AddonAsk ask={controls.ask} {controls} />{/key}
+              {:else}
+                <p class="card-desc">{item.description}</p>
+                {#if x?.error}<p class="card-error">{x.error}</p>{/if}
+                <div class="card-foot">
+                  {#if x}
+                    <span class="state" class:warn={x.changed}>{x.changed ? "Changed since you allowed it" : "Installed"}</span>
                     {#if item.updateAvailable && item.available}
-                      <button class="btn pri small" disabled={busy} onclick={() => installCatalog(item)}>Update</button>
+                      <button class="btn pri" disabled={installing !== null} onclick={() => installItem(item)}>Update</button>
                     {/if}
-                    {#if shownPage}
-                      <button class="btn small" onclick={() => openPage(shownPage)}><ExternalLink size={13} />Open</button>
-                    {/if}
-                    {#if !item.allowed}
-                      <button
-                        class="btn small"
-                        disabled={busy || !item.hash}
-                        onclick={() => item.hash && startConfirm(item.file, item.title, item.hash, false)}
-                      >
-                        Allow
-                      </button>
-                    {:else}
-                      <button class="btn small" disabled={busy} onclick={() => act(() => extensions.setActive(item.file, !item.active))}>
-                        {item.active ? "Turn off" : "Turn on"}
-                      </button>
-                    {/if}
+                    <AddonPower {x} {controls} />
+                  {:else if item.available}
+                    <button class="btn pri" disabled={installing !== null} onclick={() => installItem(item)}>
+                      <Download size={14} />{installing === item.id ? "Installing…" : "Install"}
+                    </button>
+                  {:else}
+                    <span class="state">Not in this version of ReVLC</span>
                   {/if}
                 </div>
-              </div>
-              {#if confirming?.name === item.file}
-                {@render trustBanner(item.file, item.title, confirming.trigger)}
               {/if}
             </article>
           {/each}
         </div>
       {/if}
     {:else}
-      {#if !listing}
-        <p class="empty-msg">Loading…</p>
-      {:else if !listing.extensions.length}
+      {#if !listing.extensions.length}
         <div class="blank-card">
           <Puzzle size={36} strokeWidth={1.4} />
           <h2>No add-ons installed yet</h2>
-          <p>Install an add-on from Explore, or place .lua files in <span class="path">{listing.folder}</span>.</p>
+          <p>Install one from Explore, or put .lua files in <span class="path">{listing.folder}</span>.</p>
           <div class="blank-btns">
-            <button class="btn pri small" onclick={() => (tab = "explore")}>Browse Explore</button>
-            <button class="btn small" onclick={() => (installOpen = true)}><Plus size={14} />Install .lua…</button>
+            <button class="btn pri" onclick={() => (tab = "explore")}>Explore add-ons</button>
+            <button class="btn" onclick={() => toggleInstaller(true)}><Plus size={14} />Install .lua…</button>
           </div>
         </div>
       {:else if !filteredInstalled.length}
         <p class="empty-msg">No installed add-ons match “{query.trim()}”.</p>
       {:else}
         <div class="group">
-          {#each filteredInstalled as x (x.name)}
-            {@const cat = catalogByFile.get(x.name)}
-            {@const shownPage = pageFor(x.name)}
-            <div class="ext">
-              <div class="ext-icon"><ExtensionIcon name={cat?.icon ?? "puzzle"} size={18} /></div>
-              <div class="info">
-                <div class="name">
-                  {x.title}
-                  {#if x.active}<span class="badge on">On</span>{/if}
-                  {#if x.changed}<span class="badge warn">Changed since you allowed it</span>{/if}
-                </div>
-                {#if byline(x)}<small>{byline(x)}</small>{/if}
-                {#if x.description || x.shortdesc}<p class="desc">{x.description || x.shortdesc}</p>{/if}
-                <small class="file">{x.name}{x.trigger ? " · runs each time you choose it" : ""}</small>
-                {#if x.error}<p class="err-line">{x.error}</p>{/if}
-                {#if confirming?.name === x.name}
-                  {@render trustBanner(x.name, x.title, x.trigger)}
-                {/if}
-              </div>
-              <div class="ctl">
-                {#if shownPage}
-                  <button class="btn small" onclick={() => openPage(shownPage)}><ExternalLink size={13} />Open page</button>
-                {/if}
-                {#if x.trigger && x.allowed}
-                  <button class="btn small" disabled={busy} onclick={() => act(() => extensions.trigger(x.name))}>
-                    <Play size={13} />Run
-                  </button>
-                {:else if (x.allowed || x.active) && !x.trigger}
-                  <button class="btn small" disabled={busy} onclick={() => act(() => extensions.setActive(x.name, !x.active))}>
-                    {x.active ? "Turn off" : "Turn on"}
-                  </button>
-                {/if}
-                <button
-                  class="switch"
-                  class:on={x.allowed}
-                  role="switch"
-                  aria-checked={x.allowed}
-                  aria-label="Allow {x.title}"
-                  disabled={busy}
-                  onclick={() => toggleAllowed(x)}
-                ></button>
-                <button
-                  class="btn small"
-                  class:danger={uninstalling === x.name}
-                  disabled={busy}
-                  aria-label={uninstalling === x.name ? `Confirm uninstall ${x.title}` : `Uninstall ${x.title}`}
-                  onclick={() => uninstall(x)}
-                  onblur={() => (uninstalling = null)}
-                >
-                  <Trash2 size={13} />{uninstalling === x.name ? "Confirm?" : "Uninstall"}
-                </button>
-              </div>
-            </div>
-          {/each}
+          {#each filteredInstalled as x (x.name)}<AddonRow {x} {controls} icon={iconOf(x.name)} />{/each}
         </div>
       {/if}
 
-      {#if listing?.failed.length}
-        <h2 class="sec">Couldn't be read</h2>
+      {#if listing.failed.length}
+        <h3 class="sec">Couldn't be read</h3>
         <div class="group">
           {#each listing.failed as f (f.file)}
-            <div class="ext">
-              <div class="info">
-                <div class="name">{f.file}</div>
-                <p class="err-line">{f.error}</p>
-              </div>
-            </div>
+            <div class="failed"><strong>{f.file}</strong><p>{f.error}</p></div>
           {/each}
         </div>
       {/if}
 
-      <div class="logs-section">
-        <button class="logs-toggle" aria-expanded={logsOpen} onclick={() => (logsOpen = !logsOpen)}>
-          {#if logsOpen}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
-          Messages <span class="count">{log.length}</span>
-        </button>
-        {#if logsOpen}
-          {#if log.length}
-            <div class="group log">
-              {#each log.slice(-100) as line, i (i)}
-                <div class="line {line.level}"><span class="who">{line.extension}</span>{line.text}</div>
-              {/each}
-            </div>
-          {:else}
-            <p class="empty-msg">No messages from add-ons yet.</p>
-          {/if}
+      <button class="logs-toggle" aria-expanded={logsOpen} onclick={() => (logsOpen = !logsOpen)}>
+        {#if logsOpen}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
+        Messages <span class="count">{log.length}</span>
+      </button>
+      {#if logsOpen}
+        {#if log.length}
+          <div class="group log">
+            {#each log.slice(-100) as line, i (i)}
+              <div class="line {line.level}"><span class="who">{line.extension}</span>{line.text}</div>
+            {/each}
+          </div>
+        {:else}
+          <p class="empty-msg">No messages from add-ons yet.</p>
         {/if}
-      </div>
+      {/if}
     {/if}
   </div>
 </Page>
 
 <style>
-  .search-box {
+  .search {
+    position: relative;
+    /* Gives way before the title does in a small window. */
+    flex: 1000 1 110px;
+    max-width: 260px;
     display: flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 10px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: rgb(255 255 255 / 0.05);
     color: var(--muted);
   }
-  .search-box:focus-within {
-    border-color: var(--acc);
+  .search :global(svg) {
+    position: absolute;
+    left: 10px;
+    pointer-events: none;
   }
-  .search-box input {
-    width: 170px;
-    border: none;
-    background: transparent;
+  .search input {
+    box-sizing: border-box;
+    width: 100%;
+    height: 34px;
+    padding: 0 10px 0 32px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgb(0 0 0 / 0.3);
     color: var(--text);
     font: inherit;
-    font-size: 12.5px;
+    font-size: 13px;
     outline: none;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .search input:focus {
+    border-color: var(--acc);
+  }
+  .btn {
+    flex: none;
+    white-space: nowrap;
+  }
+  .btn:not(.head) {
+    height: 28px;
+    padding: 0 11px;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .btn.icon {
+    justify-content: center;
+    width: 34px;
+    padding: 0;
   }
   .installer {
     margin: 0 0 16px;
@@ -557,6 +377,9 @@
     outline: none;
   }
   .or {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     font-size: 12px;
     color: var(--faint);
   }
@@ -605,15 +428,10 @@
     padding: 9px 12px;
     border-radius: 9px;
     font-size: 12.5px;
-  }
-  .banner.error {
     background: rgb(255 123 114 / 0.1);
     border: 1px solid rgb(255 123 114 / 0.25);
     color: #ff8f96;
-  }
-  .banner.ok {
-    background: var(--acc-soft);
-    color: var(--text);
+    overflow-wrap: anywhere;
   }
   .cards {
     display: grid;
@@ -685,150 +503,48 @@
   .card-foot {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    justify-content: flex-end;
+    gap: 10px;
+    min-height: 28px;
     padding-top: 4px;
   }
-  .badges,
-  .card-actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
+  .card-error {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: #ff7b72;
+    overflow-wrap: anywhere;
+  }
+  .state {
+    margin-right: auto;
+    font-size: 12px;
+    color: var(--faint);
+  }
+  .state.warn {
+    color: #ffb36b;
   }
   .group {
     border-radius: 12px;
     background: var(--sidebar);
     border: 1px solid var(--border);
   }
-  .ext {
-    display: flex;
-    align-items: flex-start;
-    gap: 14px;
+  .failed {
     padding: 12px 14px;
+    font-size: 13.5px;
   }
-  .ext + .ext {
+  .failed + .failed {
     border-top: 1px solid var(--border);
   }
-  .ext-icon {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
-    background: rgb(255 255 255 / 0.06);
-    color: var(--muted);
-  }
-  .info {
-    flex: 1;
-    min-width: 0;
-  }
-  .name {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    font-size: 13.5px;
+  .failed strong {
     font-weight: 600;
   }
-  small {
-    display: block;
-    margin-top: 2px;
-    font-size: 11.5px;
-    color: var(--faint);
-  }
-  .desc {
-    margin: 5px 0 0;
-    font-size: 12.5px;
-    color: var(--muted);
-    line-height: 1.45;
-  }
-  .err-line {
-    margin: 6px 0 0;
+  .failed p {
+    margin: 3px 0 0;
     font-size: 12.5px;
     color: #ff7b72;
-  }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-  }
-  .badge.on {
-    background: var(--acc-soft);
-    color: var(--text);
-  }
-  .badge.installed {
-    background: rgb(63 185 80 / 0.14);
-    color: #7ee787;
-  }
-  .badge.warn {
-    color: #ffb36b;
-    background: rgb(255 179 107 / 0.12);
-  }
-  .ctl {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-  .switch {
-    position: relative;
-    width: 38px;
-    height: 22px;
-    border-radius: 11px;
-    background: rgb(255 255 255 / 0.18);
-    transition: background 0.15s;
-  }
-  .switch::after {
-    content: "";
-    position: absolute;
-    left: 2px;
-    top: 2px;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.4);
-    transition: transform 0.15s;
-  }
-  .switch.on {
-    background: var(--acc);
-  }
-  .switch.on::after {
-    transform: translateX(16px);
-    background: var(--on-acc);
-  }
-  .confirm {
-    display: flex;
-    gap: 10px;
-    margin-top: 10px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: rgb(255 179 107 / 0.08);
-    border: 1px solid rgb(255 179 107 / 0.25);
-    color: #ffcf9e;
-  }
-  .confirm-body {
-    flex: 1;
-    min-width: 0;
-  }
-  .confirm p {
-    margin: 0 0 10px;
-    font-size: 12.5px;
-    line-height: 1.45;
-    color: var(--text);
-  }
-  .confirm-btns {
-    display: flex;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-    gap: 6px;
+    overflow-wrap: anywhere;
+    -webkit-user-select: text;
+    user-select: text;
   }
   .sec {
     margin: 20px 4px 8px;
@@ -836,15 +552,12 @@
     font-weight: 600;
     color: var(--muted);
   }
-  .logs-section {
-    margin-top: 18px;
-  }
   .logs-toggle {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    margin: 14px 0 6px -4px;
     padding: 6px 8px;
-    margin-bottom: 8px;
     border-radius: 8px;
     font-size: 12.5px;
     font-weight: 600;
