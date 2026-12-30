@@ -645,9 +645,9 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
                 answer(Answer::Failed("torrent engine is not available".into()));
                 return Ok(());
             };
-            let (h, name) = (h.clone(), ext_name.clone());
+            let (owner, h, name) = (manager.owner(&ext_name), h.clone(), ext_name.clone());
             tauri::async_runtime::spawn(async move {
-                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id).await };
+                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id, owner).await };
                 match res {
                     Ok(()) => answer(Answer::Json(Json::Bool(true))),
                     Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),

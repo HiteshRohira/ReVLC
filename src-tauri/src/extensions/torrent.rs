@@ -96,6 +96,7 @@ impl From<&str> for Failed {
 }
 
 const GONE: &str = "That download isn't there any more.";
+const OFF: &str = "The add-on was turned off.";
 const NOT_STARTED: &str = "The download couldn't be started.";
 
 /// One run of an add-on, from being turned on to being off again. What it
@@ -491,7 +492,7 @@ impl TorrentManager {
         if folder.is_empty() {
             return Err("There's no folder to download to.".into());
         }
-        let no_folder = |e: &dyn std::fmt::Display| Failed::new("The download folder can't be used. Check that it's there and can be changed.", e);
+        let no_folder = |e: &dyn std::fmt::Display| Failed::new("ReVLC can't create download folders there. Check that the folder is still there and can be changed.", e);
         std::fs::create_dir_all(folder).map_err(|e| no_folder(&e))?;
         let rt = self.runtime().await?;
 
@@ -499,7 +500,7 @@ impl TorrentManager {
         let list_only = AddTorrentOptions { list_only: true, ..Default::default() };
         let preview = async { rt.session.add_torrent(torrent_at(source).await?, Some(list_only)).await.map_err(|e| Failed::new("That isn't a torrent, or it's damaged.", format!("{e:#}"))) };
         let list = match tokio::time::timeout(ADD_TIMEOUT, preview).await {
-            Err(_) => return Err("Nobody who has it could be found. Try again later.".into()),
+            Err(_) => return Err("It timed out: nobody who has these files answered. Try again later.".into()),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(AddTorrentResponse::ListOnly(list))) => list,
             Ok(Ok(_)) => return Err(NOT_STARTED.into()),
@@ -510,10 +511,9 @@ impl TorrentManager {
 
         let _changing = self.changing.lock().await;
         let hash = list.info_hash.as_string();
-        let off = || "The add-on was turned off.".into();
         let was_owned = self.is_owned(&hash);
         if !self.claim(&hash, &owner) {
-            return Err(off());
+            return Err(OFF.into());
         }
         let started = match rt.session.get(TorrentIdOrHash::Hash(list.info_hash)) {
             Some(there) => {
@@ -540,7 +540,7 @@ impl TorrentManager {
         };
         if !self.is_owned(&hash) {
             rt.forget(&handle).await;
-            return Err(off());
+            return Err(OFF.into());
         }
         rt.set_sequential(handle.clone(), sequential);
         Ok(snapshot(&rt, &handle))
@@ -609,9 +609,13 @@ impl TorrentManager {
         rt.session.pause(&handle).await.map_err(|e| Failed::new("The download couldn't be paused.", format!("{e:#}")))
     }
 
-    pub async fn resume(&self, id: &str) -> Result<(), Failed> {
+    /// It's the owner's too from now on.
+    pub async fn resume(&self, id: &str, owner: Owner) -> Result<(), Failed> {
         let (rt, handle) = self.managed(id)?;
         check_files(&handle)?;
+        if !self.claim(&handle.info_hash().as_string(), &owner) {
+            return Err(OFF.into());
+        }
         rt.session.unpause(&handle).await.map_err(|e| Failed::new("The download couldn't go on.", format!("{e:#}")))?;
         if rt.is_sequential(handle.id()) {
             rt.start_prereader(handle);
