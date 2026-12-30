@@ -106,6 +106,7 @@
   }
   .note {
     white-space: pre-line;
+    overflow-wrap: anywhere;
   }
   .busy {
     display: flex;
