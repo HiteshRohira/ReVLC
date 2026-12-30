@@ -202,6 +202,8 @@ struct Shared {
     radio: Mutex<Favorites>,
     /// The last library scan, reused for a little while.
     library_scan: Mutex<Option<LibraryScan>>,
+    /// Folders just taken out of the library, which can still be put back.
+    removed_folders: Mutex<Vec<RemovedFolder>>,
     /// Wakes the thread that writes the history (see [`Shared::save_history`]).
     history_saves: mpsc::Sender<()>,
     /// Held while writing the history, so writes land in order.
@@ -306,6 +308,8 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
+    /// The queue as it was before it was cleared, to put back.
+    cleared: Mutex<Option<Playlist>>,
     /// Monotonic revision bumped under `playlist` on every full or delta emit.
     playlist_rev: AtomicU64,
     /// Playback is being stopped, which can take libVLC seconds with a
@@ -410,6 +414,19 @@ struct LibraryScan {
     /// mean going through the others again.
     files: library::FolderFiles,
 }
+
+struct RemovedFolder {
+    folder: String,
+    /// Its place in the list.
+    at: usize,
+    /// What was in it, if that was known.
+    files: Option<Vec<(PathBuf, u64)>>,
+    when: Instant,
+}
+
+/// How long what's known of a removed folder's files is kept. The UI offers
+/// to put it back for a few seconds, longer while the pointer is on that.
+const REMOVED_FOLDER_KEPT: Duration = Duration::from_secs(60);
 
 /// How long a library scan is reused. Refreshes come every couple of
 /// seconds while thumbnails are made; new files show up after this.
@@ -1623,6 +1640,33 @@ impl Session {
         self.ui.set_window_memory_low(&self.label, true);
     }
 
+    /// Takes everything but what's open out of the queue, and returns how
+    /// much that was.
+    fn clear_queue(&self) -> usize {
+        let _transition = self.transition();
+        let open = self.has_open() || self.failed_link().is_some();
+        let was = self.change_playlist(|p| {
+            if !open {
+                p.current = None;
+            }
+            p.clear_others()
+        });
+        let removed = was.items.len() - self.playlist().items.len();
+        if removed > 0 {
+            *self.cleared.lock().unwrap_or_else(|e| e.into_inner()) = Some(was);
+        }
+        self.emit_playlist();
+        removed
+    }
+
+    /// Puts back what [`Session::clear_queue`] took out.
+    fn restore_queue(&self) {
+        let _transition = self.transition();
+        let Some(was) = self.cleared.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        self.change_playlist(|p| p.restore(was));
+        self.emit_playlist();
+    }
+
     /// Adds paths or URLs to the playlist, optionally starting the first
     /// new item, or any of them with shuffle on. Folders add their media (and join the library); playlist
     /// files add their entries.
@@ -1694,7 +1738,7 @@ impl Session {
         let opened_now = !items.is_empty() && play != Play::No;
         if !items.is_empty() {
             let count = items.len();
-            let first = self.change_playlist(|p| p.add(items));
+            let first = self.change_playlist(|p| if play == Play::No { p.enqueue(items) } else { p.open(items) });
             self.emit_playlist();
             if play != Play::No {
                 let any = play == Play::Any && self.playlist().shuffle;
@@ -2132,7 +2176,7 @@ impl Shared {
                     let sp_walk = perf::Span::start("library_scan_folders");
                     // With other folders than last time, only the new ones are
                     // gone through, and the listing is as old as its oldest part.
-                    let last = cache.take().filter(|c| c.folders != folders && c.folders.iter().any(|f| folders.contains(f)));
+                    let last = cache.take().filter(|c| c.folders != folders && c.files.keys().any(|f| folders.contains(f)));
                     let (last_at, images, mut files) = last.map(|c| (Some(c.at), c.images, c.files)).unwrap_or_default();
                     let found = library::scan_folders(&folders, &mut files);
                     sp_walk.end_with(serde_json::json!({ "videos": found.videos.len(), "music": found.music.len(), "folders": folders.len() }));
@@ -2198,8 +2242,9 @@ impl Shared {
         if !retry_meta.is_empty() {
             self.meta_scanner.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !retry_meta.contains(key));
         }
-        // Only when every folder is there: files on an unplugged drive keep their thumbnails.
-        if scanned && folders.iter().all(|f| Path::new(f).is_dir()) {
+        // Only when every folder is there: files on an unplugged drive keep
+        // their thumbnails, and so do those of a folder that may be put back.
+        if scanned && !self.keeps_removed_folder() && folders.iter().all(|f| Path::new(f).is_dir()) {
             self.prune_library_cache(&items, &music, &jobs);
         }
         let n_meta_jobs = meta_jobs.len();
@@ -2370,6 +2415,54 @@ impl Shared {
         }
         self.thumbs.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| !forget_thumbs.contains(key));
         self.meta_scanner.tried.lock().unwrap_or_else(|e| e.into_inner()).retain(|uri| !forget_meta.contains(uri));
+    }
+
+    fn removed_folders(&self) -> MutexGuard<'_, Vec<RemovedFolder>> {
+        self.removed_folders.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a folder was removed so lately that it can still be put back.
+    fn keeps_removed_folder(&self) -> bool {
+        let mut removed = self.removed_folders();
+        removed.retain(|r| r.when.elapsed() < REMOVED_FOLDER_KEPT);
+        !removed.is_empty()
+    }
+
+    /// Takes a folder out of the library, keeping what's known of its files
+    /// for a while in case it's put back.
+    fn remove_folder(&self, folder: &str) -> Res {
+        let folder = library::normalize(folder);
+        let Some(at) = self.library().folders.iter().position(|f| *f == folder) else { return Ok(()) };
+        // Before it goes: a listing after that would clear all that away.
+        {
+            let mut removed = self.removed_folders();
+            removed.retain(|r| r.folder != folder);
+            removed.push(RemovedFolder { folder: folder.clone(), at, files: None, when: Instant::now() });
+        }
+        if let Err(e) = self.library().remove(&folder) {
+            self.removed_folders().retain(|r| r.folder != folder);
+            return Err(e);
+        }
+        let files = self.library_scan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.files.get(&folder)).cloned();
+        if let Some(r) = self.removed_folders().iter_mut().find(|r| r.folder == folder) {
+            r.files = files;
+        }
+        Ok(())
+    }
+
+    /// Puts a folder back in the library, without going through it again if
+    /// it was removed just now.
+    fn restore_folder(&self, folder: &str) -> Res {
+        let folder = library::normalize(folder);
+        let removed = {
+            let mut removed = self.removed_folders();
+            removed.iter().position(|r| r.folder == folder).map(|i| removed.remove(i))
+        };
+        let (at, files) = removed.map_or((usize::MAX, None), |r| (r.at, r.files));
+        if let (Some(files), Some(scan)) = (files, self.library_scan.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
+            scan.files.entry(folder.clone()).or_insert(files);
+        }
+        self.library().restore(&folder, at)
     }
 
     /// Forgets the last library scan, so the next list sees new files.
@@ -4264,10 +4357,31 @@ async fn library_add(player: Player, path: String) -> Result<LibraryList, String
 #[tauri::command]
 async fn library_remove(player: Player, path: String) -> Result<LibraryList, String> {
     off_shared(player, move |core| {
-        core.library().remove(&path)?;
+        core.remove_folder(&path)?;
         Ok(core.library_list())
     })
     .await?
+}
+
+/// Undoes [`library_remove`].
+#[tauri::command]
+async fn library_restore(player: Player, path: String) -> Result<LibraryList, String> {
+    off_shared(player, move |core| {
+        core.restore_folder(&path)?;
+        Ok(core.library_list())
+    })
+    .await?
+}
+
+/// Shows a file in Finder or Explorer.
+#[tauri::command]
+async fn show_in_folder(path: String) -> Res {
+    let path = Path::new(&path);
+    if !path.exists() {
+        return Err(format!("{} isn't there any more", path.display()));
+    }
+    convert::files::reveal(path);
+    Ok(())
 }
 
 #[tauri::command]
@@ -4743,11 +4857,19 @@ fn playlist_move(player: Player, from: usize, to: usize) -> Res {
     Ok(())
 }
 
+/// Empties the queue but for what's playing, and returns how many went.
 #[tauri::command]
-async fn playlist_clear(player: Player) -> Res {
-    off_main(player, playlist_clear_now).await
+async fn playlist_clear(player: Player) -> Result<usize, String> {
+    off_main(player, Session::clear_queue).await
 }
 
+/// Undoes [`playlist_clear`].
+#[tauri::command]
+async fn playlist_restore(player: Player) -> Res {
+    off_main(player, Session::restore_queue).await
+}
+
+/// Stops, and empties the queue: what `vlc.playlist.clear` does.
 fn playlist_clear_now(core: &Session) {
     let _transition = core.transition();
     core.stop_locked(true);
@@ -5200,6 +5322,7 @@ impl Session {
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
+            cleared: Mutex::default(),
             playlist_rev: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -6020,6 +6143,7 @@ fn start_macos_direct_playback(
         servers: Mutex::new(p.servers),
         radio: Mutex::new(p.radio),
         library_scan: Mutex::default(),
+        removed_folders: Mutex::default(),
         history_saves,
         history_write: Mutex::default(),
         settings_change: Mutex::default(),
@@ -6340,6 +6464,7 @@ fn setup(
             servers: Mutex::new(servers),
             radio: Mutex::new(radio),
             library_scan: Mutex::default(),
+            removed_folders: Mutex::default(),
             history_saves,
             history_write: Mutex::default(),
             settings_change: Mutex::default(),
@@ -6597,6 +6722,7 @@ fn setup(
         servers: Mutex::new(servers),
         radio: Mutex::new(radio),
         library_scan: Mutex::default(),
+        removed_folders: Mutex::default(),
         history_saves,
         history_write: Mutex::default(),
         settings_change: Mutex::default(),
@@ -6973,6 +7099,8 @@ pub fn run() {
             library_rescan,
             library_add,
             library_remove,
+            library_restore,
+            show_in_folder,
             seek,
             seek_by,
             next,
@@ -7036,6 +7164,7 @@ pub fn run() {
             playlist_remove,
             playlist_move,
             playlist_clear,
+            playlist_restore,
             set_repeat,
             set_shuffle,
             playlist_sort,
@@ -7396,6 +7525,7 @@ mod tests {
             servers: Mutex::new(Servers::load(&dir)),
             radio: Mutex::new(Favorites::load(&dir)),
             library_scan: Mutex::default(),
+            removed_folders: Mutex::default(),
             history_saves,
             history_write: Mutex::default(),
             settings_change: Mutex::default(),
@@ -7741,10 +7871,9 @@ mod tests {
         let starts = |play: Play, files: &[String]| -> Vec<usize> {
             (0..8)
                 .map(|_| {
-                    let before = session.playlist().items.len();
                     session.add_with_options(files.to_vec(), play, &[]).unwrap();
-                    let current = session.playlist().current;
-                    current.unwrap() - before
+                    let current = session.current_uri().unwrap();
+                    files.iter().position(|f| *f == current).unwrap()
                 })
                 .collect()
         };
@@ -8363,6 +8492,72 @@ mod tests {
         assert_eq!(listed(), [item("a/1.mkv", &a), item("a/inner/1.mkv", &a)]);
         shared.rescan_library();
         assert_eq!(listed(), [item("a/1.mkv", &a), item("a/2.mkv", &a), item("a/inner/1.mkv", &a)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removed_folder_comes_back_as_it_was() {
+        let (shared, _mock, _ui, dir) = test_shared("library-undo");
+        let folder = |name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("1.mkv"), b"x").unwrap();
+            dir.join(name).to_string_lossy().into_owned()
+        };
+        let (a, b) = (folder("a"), folder("b"));
+        let uris = || shared.library_list().items.into_iter().map(|i| i.uri).collect::<Vec<_>>();
+        std::fs::create_dir_all(&shared.thumbs_dir).unwrap();
+        for f in [&a, &b] {
+            shared.library().add(f).unwrap();
+            let video = Path::new(f).join("1.mkv").to_string_lossy().into_owned();
+            std::fs::write(shared.library_thumb_path(&video), b"x").unwrap();
+        }
+        let before = uris();
+        let thumbs = || std::fs::read_dir(&shared.thumbs_dir).unwrap().count();
+        shared.remove_folder(&a).unwrap();
+        assert_eq!(uris().len(), 1);
+        // The last one too: nothing is left of the scan then.
+        shared.remove_folder(&b).unwrap();
+        assert!(uris().is_empty());
+        assert_eq!(thumbs(), 2);
+        // Not gone through again, which would find this.
+        std::fs::write(dir.join("a/2.mkv"), b"x").unwrap();
+        shared.restore_folder(&b).unwrap();
+        shared.restore_folder(&a).unwrap();
+        assert_eq!(shared.library().folders, [a.clone(), b.clone()]);
+        assert_eq!(uris(), before);
+        // Not put back in time: the next scan clears up after it.
+        shared.remove_folder(&a).unwrap();
+        for r in shared.removed_folders().iter_mut() {
+            r.when = Instant::now().checked_sub(REMOVED_FOLDER_KEPT).unwrap();
+        }
+        assert_eq!((uris().len(), thumbs()), (1, 1));
+        // It can still be added back, from a new scan.
+        shared.restore_folder(&a).unwrap();
+        assert_eq!(uris().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_the_queue_goes_on_playing_and_can_be_undone() {
+        let (shared, _, _, dir) = test_shared("clear-queue");
+        let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 1_000);
+        let uri = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        session.add(vec![uri("a.mp4"), uri("b.mp4")], false).unwrap();
+        session.play_index(1).unwrap();
+        let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
+        assert_eq!(session.clear_queue(), 2);
+        assert_eq!((queue(), session.playlist().current), (vec![uri("a.mp4")], Some(0)));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 2, "still the same playback");
+        assert!(session.has_open());
+        // Nothing more to take out: the undo is still for the first time.
+        assert_eq!(session.clear_queue(), 0);
+        session.restore_queue();
+        assert_eq!((queue(), session.playlist().current), (vec![film.clone(), uri("a.mp4"), uri("b.mp4")], Some(1)));
+        session.restore_queue();
+        assert_eq!(queue().len(), 3);
+        // Opening one that's there plays it where it is.
+        session.add(vec![film.clone()], true).unwrap();
+        assert_eq!((queue().len(), session.playlist().current), (3, Some(0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

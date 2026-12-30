@@ -167,7 +167,8 @@
       onclick={() => player.setRepeat(NEXT[player.playlist.repeat])}>
       {#if player.playlist.repeat === "one"}<Repeat1 size={16} />{:else}<Repeat size={16} />{/if}
     </button>
-    <button class="icon sm" data-tip="Clear" aria-label="Clear queue" disabled={!player.playlist.items.length} onclick={player.clear}><Trash2 size={16} /></button>
+    <button class="icon sm" data-tip="Clear" aria-label="Clear queue" disabled={player.playlist.items.length <= (player.playlist.current === null ? 0 : 1)}
+      onclick={(e) => player.clear(e.detail === 0)}><Trash2 size={16} /></button>
   </div>
   {#if player.playlist.items.length > 1}
     <div class="search">

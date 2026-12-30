@@ -395,6 +395,15 @@ export interface Notice {
   id: number;
   kind: "info" | "error" | "osd";
   text: string;
+  action?: NoticeAction;
+}
+
+/** A button on a notice, which then stays for a while. */
+export interface NoticeAction {
+  label: string;
+  run: () => unknown;
+  /** The keyboard led here, so the button takes the focus. */
+  focus?: boolean;
 }
 
 export const SUBTITLE_EXTENSIONS = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "ttml", "mks"];
@@ -911,24 +920,30 @@ class Player {
     }, 1500);
   }
 
-  async addFolder(path: string) {
+  /** Runs a command that changes the library's folders and answers with it. Returns whether it worked. */
+  async #folders(cmd: string, args: { path: string }): Promise<boolean> {
     try {
-      this.library = await invoke<Library>("library_add", { path });
+      this.library = await invoke<Library>(cmd, args);
       this.#folderChanges++;
       this.#listed = true;
+      return true;
     } catch (e) {
       this.notify("error", String(e));
+      return false;
     }
   }
 
-  async removeFolder(path: string) {
-    try {
-      this.library = await invoke<Library>("library_remove", { path });
-      this.#folderChanges++;
-      this.#listed = true;
-    } catch (e) {
-      this.notify("error", String(e));
-    }
+  /** Adds a folder to the library. Returns it as it's listed there, or null if that failed. */
+  async addFolder(path: string): Promise<string | null> {
+    const before = new Set(this.library.folders);
+    if (!(await this.#folders("library_add", { path }))) return null;
+    return this.library.folders.find((f) => !before.has(f)) ?? path;
+  }
+
+  async removeFolder(path: string, byKeyboard = false) {
+    if (!(await this.#folders("library_remove", { path }))) return;
+    const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+    this.notify("info", `Removed ${name} from your library`, { label: "Undo", run: () => this.#folders("library_restore", { path }), focus: byKeyboard });
   }
 
   async loadHistory() {
@@ -950,12 +965,15 @@ class Player {
     if (offer) this.#resumeTimer = setTimeout(() => (this.resumeOffer = null), 12000);
   }
 
-  notify(kind: Notice["kind"], text: string) {
+  notify(kind: Notice["kind"], text: string, action?: NoticeAction) {
     const id = ++this.#noticeId;
-    // Only one OSD message at a time; it replaces the previous one.
-    this.notices = [...this.notices.filter((n) => kind !== "osd" || n.kind !== "osd"), { id, kind, text }];
-    setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), kind === "error" ? 6000 : 1500);
+    // Only one OSD message at a time; it replaces the previous one. So does an offer made again.
+    this.notices = [...this.notices.filter((n) => (action ? n.text !== text : kind !== "osd" || n.kind !== "osd")), { id, kind, text, action }];
+    // One with a button goes by itself (see NoticeAction).
+    if (!action) setTimeout(() => this.dismiss(id), kind === "error" ? 6000 : 1500);
   }
+
+  dismiss = (id: number) => (this.notices = this.notices.filter((n) => n.id !== id));
 
   /** Runs a command, showing any error. Returns whether it worked. */
   async #call(cmd: string, args?: Record<string, unknown>): Promise<boolean> {
@@ -969,6 +987,14 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
+  /** Adds files to the end of the queue. With nothing playing, offers to start it. */
+  async enqueue(uris: string[]) {
+    if (!(await this.open(uris, false))) return;
+    const start = { label: "Play", run: () => this.playIndex(this.playlist.current === null ? 0 : this.playlist.current + 1) };
+    this.notify("info", "Added to Up next", this.active ? undefined : start);
+  }
+  /** Shows a file in Finder or Explorer. */
+  showInFolder = (path: string) => this.#call("show_in_folder", { path });
   /** Plays the first, which was picked, then the rest: shuffle only mixes those. */
   playFrom = (uris: string[]) => this.#call("open", { uris, play: true, chosen: true });
   /** Opens with libVLC options for just this time, written ":name=value", and perhaps another file to play along. */
@@ -1095,7 +1121,15 @@ class Player {
 
   remove = (index: number) => this.#call("playlist_remove", { index });
   move = (from: number, to: number) => this.#call("playlist_move", { from, to });
-  clear = () => this.#call("playlist_clear");
+  /** Empties the queue but for what's playing. */
+  async clear(byKeyboard = false) {
+    try {
+      const removed = await invoke<number>("playlist_clear");
+      if (removed) this.notify("info", `Removed ${removed} item${removed === 1 ? "" : "s"} from Up next`, { label: "Undo", run: () => this.#call("playlist_restore"), focus: byKeyboard });
+    } catch (e) {
+      this.notify("error", String(e));
+    }
+  }
   setRepeat = (repeat: Repeat) => this.#call("set_repeat", { repeat });
   setShuffle = (shuffle: boolean) => this.#call("set_shuffle", { shuffle });
   sort = (by: SortKey) => this.#call("playlist_sort", { by });

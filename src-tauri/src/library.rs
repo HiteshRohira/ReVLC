@@ -506,6 +506,17 @@ impl Library {
         self.replace(folders)
     }
 
+    /// Puts `folder` back where it was in the list.
+    pub fn restore(&mut self, folder: &str, at: usize) -> Result<(), String> {
+        let folder = normalize(folder);
+        if self.folders.contains(&folder) {
+            return Ok(());
+        }
+        let mut folders = self.folders.clone();
+        folders.insert(at.min(folders.len()), folder);
+        self.replace(folders)
+    }
+
     /// Saves `folders` as the library, keeping the old list if that fails
     /// (so trying again saves again).
     fn replace(&mut self, folders: Vec<String>) -> Result<(), String> {
@@ -516,7 +527,7 @@ impl Library {
 
 /// A folder path written one way: the platform's separators, and no
 /// trailing one (except for a drive's root).
-fn normalize(folder: &str) -> String {
+pub(crate) fn normalize(folder: &str) -> String {
     let folder = crate::playlist_file::native_path(folder.trim().to_string());
     let trimmed = folder.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() || trimmed.ends_with(':') { folder } else { trimmed.to_string() }

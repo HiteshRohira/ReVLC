@@ -6,6 +6,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import Home from "./lib/Home.svelte";
+  import NoticeAction from "./lib/NoticeAction.svelte";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
@@ -435,7 +436,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)} class:queue-open={ui.playlistOpen && showPlayer}>
   <div class="stage" inert={ui.settingsOpen || ui.helpOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -482,7 +483,7 @@
 
   <div class="notices" aria-live="polite">
     {#each player.notices as notice (notice.id)}
-      <div class="notice {notice.kind}">{notice.text}</div>
+      <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}
   </div>
 
@@ -669,13 +670,22 @@
   .app.prompting .notices {
     top: 124px;
   }
-  /* On the home screen the top right has the library's own buttons. */
+  /* Beside the queue, whose buttons are in that corner. */
+  .app.queue-open .notices {
+    right: 360px;
+    left: 20px;
+  }
+  /* On the home screen the top right has the library's own buttons, and the
+     sidebar has some at the bottom. */
   .app.home .notices {
     top: auto;
     bottom: 24px;
-    right: 50%;
-    transform: translateX(50%);
+    left: 220px;
+    right: 0;
     align-items: center;
+  }
+  .app.home:has(.pills) .notices {
+    bottom: 52px;
   }
   /* The mini player has room for one short line. */
   .app.mini .notices {
@@ -721,6 +731,15 @@
     border-radius: 9px;
     background: rgb(20 20 22 / 0.88);
     font-size: 13px;
+  }
+  .notice.acting {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 6px 6px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
   }
   .notice.osd {
     font-size: 14px;

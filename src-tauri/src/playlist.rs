@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use serde::{Deserialize, Serialize};
 
 use crate::library::natural_cmp;
@@ -24,6 +26,12 @@ pub struct Item {
 }
 
 impl Item {
+    /// What tells it from other things to play. Not the options the user gave,
+    /// which are for how it's played this time.
+    fn key(&self) -> (&str, &[String], bool, Option<u64>) {
+        (&self.uri, &self.options, self.trusted, self.stream)
+    }
+
     /// Whether the history is for it, and what's remembered along with it.
     pub fn in_history(&self) -> bool {
         self.stream.is_none() && crate::in_history(&self.uri)
@@ -136,6 +144,55 @@ impl Playlist {
         first
     }
 
+    /// Puts `items`, opened together to play, in the queue and returns where
+    /// the first is. What's in it already isn't added again: if all of them
+    /// are there one after another, they stay where they are; otherwise their
+    /// old entries go and they follow at the end. One that `items` itself has
+    /// twice, as a playlist file can, stays twice.
+    pub fn open(&mut self, items: Vec<Item>) -> usize {
+        let count = items.len();
+        let run = |at: usize| self.items.get(at..at + count).is_some_and(|there| there.iter().zip(&items).all(|(a, b)| a.key() == b.key()));
+        // The one playing, should there be several.
+        let Some(first) = self.current.filter(|&c| run(c)).or_else(|| (0..self.items.len()).find(|&i| run(i))) else {
+            return self.add_last(items, false);
+        };
+        for (there, opened) in self.items[first..first + count].iter_mut().zip(items) {
+            there.user_options = opened.user_options;
+        }
+        // Opened again, so with shuffle they all get another turn.
+        self.round.moved(|i| if (first..first + count).contains(&i) { None } else { Some(i) });
+        first
+    }
+
+    /// Adds `items` to the end, to play when it's their turn. One that's
+    /// waiting already moves there; one that's playing plays again after.
+    pub fn enqueue(&mut self, items: Vec<Item>) -> usize {
+        self.add_last(items, true)
+    }
+
+    /// Appends items, taking out the entries there are for them already.
+    /// With `keep_current` the current one stays. Otherwise what's added for
+    /// it is the current one, until something else plays.
+    fn add_last(&mut self, items: Vec<Item>, keep_current: bool) -> usize {
+        let new: HashSet<_> = items.iter().map(Item::key).collect();
+        let mut first = 0;
+        let mut places: Vec<Option<usize>> = Vec::with_capacity(self.items.len());
+        for (i, item) in self.items.iter().enumerate() {
+            let stays = (keep_current && self.current == Some(i)) || !new.contains(&item.key());
+            places.push(stays.then_some(first));
+            first += stays as usize;
+        }
+        self.current = self.current.and_then(|c| {
+            let key = self.items.get(c)?.key();
+            places[c].or_else(|| items.iter().position(|item| item.key() == key).map(|i| first + i))
+        });
+        self.round.moved(|i| places.get(i).copied().flatten());
+        let mut stays = places.iter().map(Option::is_some);
+        self.items.retain(|_| stays.next() == Some(true));
+        self.items.extend(items);
+        first
+    }
+
     /// Sorts the items, keeping the current one current.
     pub fn sort(&mut self, key: SortKey) {
         let mut items: Vec<(usize, Item)> = std::mem::take(&mut self.items).into_iter().enumerate().collect();
@@ -207,6 +264,51 @@ impl Playlist {
         self.items.clear();
         self.current = None;
         self.round = Round::default();
+    }
+
+    /// Takes out all but the current item, and returns the queue as it was,
+    /// for [`Playlist::restore`].
+    pub fn clear_others(&mut self) -> Self {
+        let was = self.clone();
+        self.items = self.current.and_then(|c| was.items.get(c)).cloned().into_iter().collect();
+        self.current = (!self.items.is_empty()).then_some(0);
+        self.round = Round::start(self.current);
+        was
+    }
+
+    /// Puts back the queue as it `was`, in the same order. What was added
+    /// since follows it, and what plays now stays current.
+    pub fn restore(&mut self, was: Self) {
+        let now = std::mem::take(&mut self.items);
+        let mut there: HashMap<_, VecDeque<usize>> = HashMap::new();
+        for (i, item) in was.items.iter().enumerate() {
+            let same = there.entry(item.key()).or_default();
+            // The one that stayed, should there be several.
+            if was.current == Some(i) { same.push_front(i) } else { same.push_back(i) }
+        }
+        let mut len = was.items.len();
+        let mut places: Vec<usize> = Vec::with_capacity(now.len());
+        for item in &now {
+            places.push(there.get_mut(&item.key()).and_then(VecDeque::pop_front).unwrap_or(len));
+            len = len.max(places[places.len() - 1] + 1);
+        }
+        self.current = if now.is_empty() { was.current } else { self.current.and_then(|c| places.get(c).copied()) };
+        self.items = was.items;
+        for (item, &at) in now.into_iter().zip(&places) {
+            match self.items.get_mut(at) {
+                // It may have learned its title since.
+                Some(old) => *old = item,
+                None => self.items.push(item),
+            }
+        }
+        if self.shuffle != was.shuffle {
+            self.round = Round::start(self.current);
+            return;
+        }
+        self.round = was.round;
+        if let Some(current) = self.current.filter(|_| self.shuffle && self.current != was.current) {
+            self.round.play(current, was.current, self.items.len());
+        }
     }
 
     /// The item to play after the current one. `auto` is true when the
@@ -295,6 +397,103 @@ mod tests {
         let mut p = Playlist::default();
         p.add((0..n).map(|i| Item::new(format!("/m/{i}.mkv"))).collect());
         p
+    }
+
+    fn uris(p: &Playlist) -> Vec<&str> {
+        p.items.iter().map(|i| i.uri.as_str()).collect()
+    }
+
+    fn items(uris: &[&str]) -> Vec<Item> {
+        uris.iter().copied().map(Item::new).collect()
+    }
+
+    #[test]
+    fn opening_what_is_queued_adds_nothing_again() {
+        let mut p = Playlist::default();
+        assert_eq!(p.open(items(&["/1", "/2", "/3", "/4"])), 0);
+        p.play(0);
+        // One, or several in a row: where they are, with this time's options.
+        let mut again = items(&["/3"]);
+        again[0].user_options = vec![":start-time=30".into()];
+        assert_eq!(p.open(again), 2);
+        assert_eq!(p.items[2].user_options, [":start-time=30"]);
+        assert_eq!(p.open(items(&["/2", "/3", "/4"])), 1);
+        assert_eq!(uris(&p), ["/1", "/2", "/3", "/4"]);
+        // In another order, or with something new: together at the end, and
+        // what's playing is current until the first of them plays.
+        p.play(1);
+        assert_eq!(p.open(items(&["/3", "/2", "/5"])), 2);
+        assert_eq!((uris(&p), p.current), (vec!["/1", "/4", "/3", "/2", "/5"], Some(3)));
+        // A playlist file can list one twice, and opening it again finds it.
+        assert_eq!(p.open(items(&["/6", "/1", "/6"])), 4);
+        assert_eq!(p.open(items(&["/6", "/1", "/6"])), 4);
+        assert_eq!(uris(&p), ["/4", "/3", "/2", "/5", "/6", "/1", "/6"]);
+        // The tracks of a disc have one address and their own options.
+        let track = |n: u32| Item { options: vec![format!(":cdda-track={n}")], ..Item::new("cdda:///dev/cd") };
+        p.open(vec![track(1), track(2)]);
+        assert_eq!(p.open(vec![track(2)]), 8);
+    }
+
+    #[test]
+    fn opening_what_was_shuffled_gives_it_another_turn() {
+        let mut p = list(4);
+        p.set_shuffle(true);
+        play_on(&mut p, 10);
+        assert_eq!(p.next_index(true), None);
+        let first = p.open((0..4).map(|i| Item::new(format!("/m/{i}.mkv"))).collect());
+        p.play(first);
+        assert_eq!(sorted(play_on(&mut p, 10)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn adding_moves_what_is_waiting_to_the_end() {
+        let mut p = Playlist::default();
+        p.add(items(&["/1", "/2", "/3"]));
+        p.play(1);
+        p.enqueue(items(&["/1"]));
+        assert_eq!((uris(&p), p.current), (vec!["/2", "/3", "/1"], Some(0)));
+        // What's playing plays again after, once.
+        p.enqueue(items(&["/2"]));
+        p.enqueue(items(&["/2"]));
+        assert_eq!((uris(&p), p.current), (vec!["/2", "/3", "/1", "/2"], Some(0)));
+    }
+
+    #[test]
+    fn clearing_keeps_the_current_item_and_can_be_undone() {
+        let mut p = Playlist::default();
+        p.add(items(&["/1", "/2", "/1", "/3"]));
+        p.play(2);
+        let was = p.clear_others();
+        assert_eq!((uris(&p), p.current), (vec!["/1"], Some(0)));
+        p.items[0].title = "One".into();
+        p.restore(was.clone());
+        assert_eq!((uris(&p), p.current), (vec!["/1", "/2", "/1", "/3"], Some(2)));
+        assert_eq!(p.items[2].title, "One");
+        // Others opened since: one that was there, and a new one that plays.
+        p.clear_others();
+        p.open(items(&["/3"]));
+        let first = p.open(items(&["/4"]));
+        p.play(first);
+        p.restore(was);
+        assert_eq!((uris(&p), p.current), (vec!["/1", "/2", "/1", "/3", "/4"], Some(4)));
+        // With nothing playing all of it goes, and comes back.
+        p.current = None;
+        let was = p.clear_others();
+        assert!(p.items.is_empty());
+        p.restore(was);
+        assert_eq!((p.items.len(), p.current), (5, None));
+    }
+
+    #[test]
+    fn an_undone_clear_goes_on_with_the_shuffled_round() {
+        let mut p = list(6);
+        p.set_shuffle(true);
+        let played = play_on(&mut p, 3);
+        let was = p.clear_others();
+        assert_eq!(p.next_index(true), None);
+        p.restore(was);
+        assert_eq!(p.current, played.last().copied());
+        assert_eq!(play_on(&mut p, 10).len(), 3);
     }
 
     #[test]

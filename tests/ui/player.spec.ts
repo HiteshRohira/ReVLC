@@ -253,6 +253,17 @@ test("Up next lists the queue and removes an item", async ({ page }) => {
   await expect.poll(() => calls(page, "playlist_remove")).toEqual([{ index: 1 }]);
 });
 
+test("clearing the queue keeps what's playing, and can be undone", async ({ page }) => {
+  await page.getByRole("button", { name: "Up next" }).click();
+  const queue = page.getByRole("complementary", { name: "Up next" });
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(queue).not.toContainText("Sintel");
+  await expect(queue).toContainText("Big Buck Bunny");
+  await expect(queue.getByRole("button", { name: "Clear queue" })).toBeDisabled();
+  await page.getByRole("button", { name: "Undo" }).click();
+  await expect(queue).toContainText("Sintel");
+});
+
 test("every control has an accessible name", async ({ page }) => {
   const unnamed = await page.evaluate(() =>
     [...document.querySelectorAll<HTMLElement>("button, [role=button], input, [role=switch], [role=slider]")]
