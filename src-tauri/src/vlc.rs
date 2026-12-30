@@ -437,6 +437,7 @@ struct CoreApi {
     var_change: Option<unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64, *mut i64) -> c_int>,
     /// libVLC's clock, in µs.
     mdate: Option<unsafe extern "C" fn() -> i64>,
+    input_stop: Option<unsafe extern "C" fn(*mut c_void)>,
     /// block_Alloc and input_DecoderDecode.
     blocks: Option<(unsafe extern "C" fn(usize) -> *mut Block, unsafe extern "C" fn(*mut c_void, *mut Block, bool))>,
     /// For the list of every option, if this libVLC can give it.
@@ -1029,6 +1030,7 @@ impl Instance {
                 input_control: core_lib.get(b"input_Control\0").ok().map(|f| *f),
                 var_change: core_lib.get(b"var_Change\0").ok().map(|f| *f),
                 mdate: core_lib.get(b"mdate\0").ok().map(|f| *f),
+                input_stop: core_lib.get(b"input_Stop\0").ok().map(|f| *f),
                 blocks: core_lib.get(b"block_Alloc\0").ok().zip(core_lib.get(b"input_DecoderDecode\0").ok()).map(|(a, d)| (*a, *d)),
                 options: options::OptionsApi::load(core_lib, &CStr::from_ptr((api.libvlc_get_version)()).to_string_lossy()),
             }
@@ -3404,6 +3406,14 @@ impl Engine for VlcEngine {
 
     fn stop(&self) {
         VlcEngine::stop(self)
+    }
+
+    /// As closing it begins, which ends all waiting for a server. It isn't
+    /// closed yet, so libVLC says that it failed.
+    fn give_up(&self) {
+        if let Some(stop) = self.core.input_stop {
+            self.each_child("input", |input| unsafe { stop(input) });
+        }
     }
 
     fn hold(&self) -> Option<Hold<'_>> {

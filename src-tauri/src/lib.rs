@@ -48,6 +48,7 @@ mod quality;
 mod quit;
 mod radio;
 mod record;
+mod refused;
 mod remote;
 mod roster;
 mod scrub;
@@ -1493,10 +1494,17 @@ impl Session {
 
     /// Finds out why `case` didn't play, then says so: in the player if it
     /// `stays` on it, else in passing, as the queue has gone on.
-    fn explain(self: &Arc<Self>, case: failure::Case, stays: bool) {
+    fn explain(self: &Arc<Self>, case: failure::Case, watch: Option<refused::Watch>, stays: bool) {
         let core = self.clone();
         tauri::async_runtime::spawn(async move {
-            let reason = failure::reason(&case).await;
+            let refused = match watch {
+                Some(watch) => watch.reason().await,
+                None => None,
+            };
+            let reason = match refused {
+                Some(reason) => reason,
+                None => failure::reason(&case).await,
+            };
             messages::own(messages::Level::Error, &format!("{}: {}", case.item.title, reason.text));
             if !stays {
                 return core.send_notice(Notice { kind: "skipped", text: reason.text, title: Some(case.item.title) });
@@ -3128,6 +3136,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // The replaced file that started part-way, and where, until its length is
     // known.
     let mut replaced: Option<(u64, i64)> = None;
+    // The link that's being opened.
+    let mut watch = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -3208,6 +3218,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         } else {
             let events: Vec<EngineEvent> = batch.iter().filter(|e| e.kind != EventKind::EndReached).copied().collect();
             core.quality().handle(&events, &*core.engine);
+        }
+        if current(EventKind::Opening) {
+            watch = refused::watch(&core, generation);
         }
         match expansion {
             SubitemExpansion::Followed => {
@@ -3321,7 +3334,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                         *core.failed_link() = Some(FailedLink { uri, at, why: None, link: false, played, missing: false });
                         core.emit_state();
                     }
-                    core.explain(case, stays);
+                    core.explain(case, watch.take().filter(|w| w.generation == generation), stays);
                 }
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
