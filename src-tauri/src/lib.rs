@@ -2273,7 +2273,10 @@ impl Session {
         match next {
             Some(i) => self.play_index_locked(i, beside),
             None if auto => Ok(()),
-            None => Err("end of playlist".into()),
+            None => {
+                self.notice("osd", "That was the last one in the queue.");
+                Ok(())
+            }
         }
     }
 }
@@ -4740,6 +4743,9 @@ async fn library_rescan(player: Player) -> Result<LibraryList, String> {
 #[tauri::command]
 async fn library_add(player: Player, path: String) -> Result<LibraryList, String> {
     off_shared(player, move |core| {
+        if let Some(why) = unreadable(Path::new(&path)) {
+            return Err(why);
+        }
         core.library().add(&path)?;
         Ok(core.library_list())
     })
@@ -9008,6 +9014,7 @@ mod tests {
             core.state().failure.is_some_and(|f| f.uri == bad_2 && f.missing && f.why.is_some())
         }));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
+        assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "2.mp4"));
         // Neither played, so neither stays in the history.
         assert!(wait_until(Duration::from_secs(2), || {
             core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)
@@ -9297,6 +9304,9 @@ mod tests {
         assert_eq!((session.current_uri(), mock.opened_uris.lock().unwrap().len()), (Some(film), 1), "still what plays");
         play_saved(&session, &id, Some(1), false).unwrap();
         assert_eq!((queue(), session.playlist().current), (vec!["a.mp4".into(), "b.mp4".into()], Some(1)));
+        // Nothing comes after the last one, which is no error.
+        session.advance(false).unwrap();
+        assert_eq!(session.playlist().current, Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

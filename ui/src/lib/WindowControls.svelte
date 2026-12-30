@@ -1,13 +1,16 @@
 <script lang="ts">
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount } from "svelte";
+  import { ui } from "./ui.svelte";
 
   // Minimise, maximise and close, drawn by the UI on Windows (the window has no title bar).
-  // Fixed to the top right, over the title strip or the player.
+  // Fixed to the top right, over the title strip or the player. On Home in
+  // fullscreen too, where the middle one leaves that.
   let { hidden = false }: { hidden?: boolean } = $props();
 
   const win = getCurrentWindow();
   let maximized = $state(false);
+  const middle = $derived(ui.fullscreen ? "Exit fullscreen" : maximized ? "Restore" : "Maximise");
 
   onMount(() => {
     win.isMaximized().then((m) => (maximized = m));
@@ -20,10 +23,10 @@
   <button aria-label="Minimise" data-tip="Minimise" onclick={() => win.minimize()}>
     <i><svg viewBox="0 0 12 12"><path d="M1 6h10" /></svg></i>
   </button>
-  <button aria-label={maximized ? "Restore" : "Maximise"} data-tip={maximized ? "Restore" : "Maximise"} onclick={() => win.toggleMaximize()}>
+  <button aria-label={middle} data-tip={middle} onclick={() => (ui.fullscreen ? win.setFullscreen(false) : win.toggleMaximize())}>
     <i>
       <svg viewBox="0 0 12 12">
-        {#if maximized}
+        {#if maximized || ui.fullscreen}
           <rect x="0.8" y="3.4" width="7.8" height="7.8" rx="2.2" /><path d="M4 .9h4.6a2.6 2.6 0 0 1 2.6 2.6v4.6" />
         {:else}
           <rect x="1" y="1" width="10" height="10" rx="2.6" />

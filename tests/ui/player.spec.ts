@@ -200,6 +200,29 @@ test("a click on the video pauses; a double click goes fullscreen without pausin
   expect(await calls(page, "toggle_pause")).toHaveLength(1);
 });
 
+test("closing a video leaves the fullscreen it was in, and Home's own has a way out", async ({ page }, info) => {
+  const home = page.getByRole("complementary").getByRole("button", { name: "Home", exact: true });
+  const asked = async () => (await calls(page, "plugin:window|set_fullscreen")).map((c) => (c as { value: boolean }).value);
+  await page.keyboard.press("f");
+  await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
+  // The next in the queue, or saying what didn't play, stays in it.
+  await page.evaluate(() => window.__mock.setState({ state: "ended" }));
+  await page.evaluate(() => window.__mock.setState({ state: "opening" }));
+  await page.waitForTimeout(300);
+  expect(await asked()).toEqual([true]);
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(home).toBeVisible();
+  await expect.poll(asked).toEqual([true, false]);
+
+  await page.keyboard.press("f");
+  await expect.poll(asked).toEqual([true, false, true]);
+  if (!isMacProject(info.project.name)) {
+    await page.getByRole("button", { name: "Exit fullscreen" }).click();
+    await expect.poll(asked).toEqual([true, false, true, false]);
+    await expect(page.getByRole("button", { name: "Maximise" })).toBeVisible();
+  }
+});
+
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
@@ -536,10 +559,14 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
   await page.getByRole("dialog").getByRole("textbox").fill("4:53");
   await page.keyboard.press("Enter");
   await expect(spot).toHaveText("4:53");
+  await page.keyboard.press("Shift+N");
+  await expect(spot).toHaveText("5:00");
+  await page.keyboard.press("Shift+P");
+  await expect(spot).toHaveText("0:00");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
-  expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek"))]).toEqual([]);
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek")), ...(await calls(page, "set_chapter"))]).toEqual([]);
 
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
@@ -841,6 +868,11 @@ test("what the queue skipped stays readable until it's dismissed", async ({ page
   await skip("Two");
   await skip("One");
   await expect(page.getByText("Skipped 2 items that didn't play")).toBeVisible();
+  // Not what the player itself says didn't play.
+  const failure = { uri: "/media/One", title: "One", kind: "video", why: "The file is empty.", played: false, missing: false, inHistory: false };
+  await page.evaluate((failure) => window.__mock.setState({ state: "error", failure }), failure);
+  await expect(page.getByText("Skipped 1 item that didn't play")).toBeVisible();
+  await page.evaluate(() => window.__mock.setState({ state: "playing", failure: null }));
   await page.getByRole("button", { name: "Dismiss" }).click();
   await expect(page.getByText("Skipped 2 items")).toHaveCount(0);
 });

@@ -550,6 +550,8 @@ class Player {
   notices = $state<Notice[]>([]);
   /** What the queue went on without, and why, until that's dismissed. */
   skipped = $state<{ title: string; text: string }[]>([]);
+  /** Those of them that the player isn't already saying didn't play. */
+  skippedToShow = $derived(this.skipped.filter((s) => s.title !== this.state.failure?.title));
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
   /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
@@ -583,6 +585,8 @@ class Player {
   /** None in a disc's menu: libVLC lists its menus there (Root, Angle and so on). */
   chapters = $derived(this.inMenu ? [] : this.#chapters);
   chapter = $derived(chapterAt(this.chapters, this.state.time));
+  /** The chapter that's on, or the one the chosen spot is in, by its place in the list. */
+  chapterIndex = $derived(this.chosenTime === null ? this.state.chapter : this.chapters.indexOf(chapterAt(this.chapters, this.chosenTime)!));
 
   #noticeId = 0;
   /** A resume point waiting for the user's answer; it lapses after a while. */
@@ -1191,12 +1195,13 @@ class Player {
   openCapture = (capture: Capture) => this.#call("open_capture", { capture });
 
   setTitle = (index: number) => this.#call("set_title", { index });
-  setChapter = (index: number) => this.#call("set_chapter", { index });
+  /** In precise seeking, a chapter's start becomes the chosen spot. */
+  setChapter = (index: number) => (this.moveStrip ? this.moveStrip(() => this.chapters[index].start) : this.#call("set_chapter", { index }));
   navigate = (action: "activate" | "up" | "down" | "left" | "right" | "popup") => this.#call("navigate", { action });
 
   /** Moves by one chapter; with no chapters, by one title. */
   stepChapter(delta: 1 | -1) {
-    const { chapter } = this.state;
+    const chapter = this.chapterIndex;
     const target = chapter + delta;
     if (this.chapters.length > 1 && chapter >= 0) {
       if (target < 0 || target >= this.chapters.length) return;
