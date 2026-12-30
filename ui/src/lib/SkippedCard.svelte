@@ -5,7 +5,7 @@
   // What the queue went on without, and why. It stays until it's dismissed,
   // since the next item is already playing, but goes with the controls.
   let { hidden }: { hidden: boolean } = $props();
-  const count = $derived(player.skipped.length);
+  const count = $derived(player.skippedToShow.length);
 </script>
 
 <!-- Only out of sight, so screen readers don't hear it again each time. -->
@@ -15,7 +15,7 @@
     <button aria-label="Dismiss" data-tip="Dismiss" onclick={() => (player.skipped = [])}><X size={15} /></button>
   </div>
   <ul>
-    {#each player.skipped as item (`${item.title}\n${item.text}`)}
+    {#each player.skippedToShow as item (`${item.title}\n${item.text}`)}
       <li><span class="title">{item.title}</span><span class="why">{item.text}</span></li>
     {/each}
   </ul>

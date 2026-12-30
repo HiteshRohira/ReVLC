@@ -268,6 +268,8 @@ enum Failure {
     NoRanges(String),
     /// No answer at all in the time a request gets.
     Silent,
+    /// Nobody takes connections there.
+    Refused,
     /// Anything else (a dropped connection, a 503): try again later.
     #[allow(dead_code, reason = "says why when debugging")]
     Other(String),
@@ -541,7 +543,7 @@ impl Remote {
                         break;
                     }
                     Some(Err(e)) => {
-                        if matches!(e, Failure::Silent) {
+                        if matches!(e, Failure::Silent | Failure::Refused) {
                             *self.silent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         }
                         return Err(e.clone());
@@ -815,7 +817,7 @@ impl Remote {
         match self.request(resolved.as_deref().unwrap_or(&self.url), start, end, fetch) {
             // Once more, from the original address: a connection can drop,
             // and a redirect's target can expire (often as a 403 or 410).
-            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_))) => {
+            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_) | Failure::Refused)) => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.request(&self.url, start, end, fetch)
             }
@@ -872,7 +874,11 @@ impl Remote {
             .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
-            .map_err(|e| if e.is_timeout() { Failure::Silent } else { Failure::Other(e.to_string()) })?;
+            .map_err(|e| match () {
+                () if e.is_timeout() => Failure::Silent,
+                () if refused(&e) => Failure::Refused,
+                () => Failure::Other(e.to_string()),
+            })?;
         let status = response.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             // `200 OK` (no ranges) or a 4xx is the server's answer, not a
@@ -938,6 +944,11 @@ impl Remote {
         }
         Ok(())
     }
+}
+
+fn refused(error: &reqwest::Error) -> bool {
+    let causes = std::iter::successors(std::error::Error::source(error), |e| e.source());
+    causes.filter_map(|e| e.downcast_ref::<std::io::Error>()).any(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 fn client() -> Result<&'static reqwest::blocking::Client, String> {
@@ -1050,7 +1061,7 @@ fn serve(stream: TcpStream) {
     match remote.info() {
         Ok(info) => serve_cached(&mut out, &place, &info, &req),
         // There's no answer to pass on.
-        Err(Failure::Silent) => {
+        Err(Failure::Silent | Failure::Refused) => {
             let _ = out.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
         Err(_) => pass_through(&mut out, &remote.url, &req),
@@ -1784,9 +1795,11 @@ mod tests {
         let remote = Arc::new(Remote::new(url));
         *remote.silent.lock().unwrap() = Some(Instant::now());
         assert!(matches!(remote.info(), Err(Failure::Silent)));
-        // Later it is: nothing listens there, which is another failure.
+        // Later it is: nothing listens there, which is another failure, and
+        // that isn't asked again at once either.
         *remote.silent.lock().unwrap() = Instant::now().checked_sub(SILENT);
-        assert!(matches!(remote.info(), Err(Failure::Other(_))));
+        assert!(matches!(remote.info(), Err(Failure::Refused)));
+        assert!(matches!(remote.info(), Err(Failure::Silent)));
     }
 
     #[test]

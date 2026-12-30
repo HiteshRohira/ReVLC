@@ -30,6 +30,10 @@ unsafe extern "C" fn on_message(data: *mut c_void, level: c_int, context: *const
         2 => Level::Info,
         _ => Level::Debug,
     };
+    // Its web access says this once every address of a server has failed.
+    if matches!(level, Level::Error) && !format.is_null() && unsafe { CStr::from_ptr(format) } == c"HTTP connection failure" {
+        crate::refused::UNREACHED.fetch_add(1, Ordering::AcqRel);
+    }
     if !messages::wanted(level) || format.is_null() {
         return;
     }

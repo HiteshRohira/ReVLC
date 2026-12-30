@@ -101,7 +101,7 @@
 
   const hasChapters = $derived(player.chapters.length > 1 || player.titles.length > 1);
   const chapterLabel = $derived(
-    player.chapters.length > 1 && s.chapter >= 0 ? `${s.chapter + 1} of ${player.chapters.length}` : player.titles[s.title]?.name ?? "",
+    player.chapters.length > 1 && player.chapterIndex >= 0 ? `${player.chapterIndex + 1} of ${player.chapters.length}` : player.titles[s.title]?.name ?? "",
   );
   const loopLabel = $derived(
     s.loopA === null ? "Off" : s.loopB === null ? `From ${formatTime(s.loopA)}` : `${formatTime(s.loopA)}–${formatTime(s.loopB)}`,
@@ -300,7 +300,7 @@
         {#if player.titles.length > 1}<h6>Chapters</h6>{/if}
         <div role="radiogroup" aria-label="Chapters">
           {#each player.chapters as c, i}
-            {@render choice(c.name, i === s.chapter, () => player.setChapter(i), formatTime(c.start))}
+            {@render choice(c.name, i === player.chapterIndex, () => player.setChapter(i), formatTime(c.start))}
           {/each}
         </div>
       {/if}
@@ -340,7 +340,7 @@
               onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") rename(b.time, e.currentTarget.value); if (e.key === "Escape") editing = null; }}
               onblur={(e) => rename(b.time, e.currentTarget.value)} />
           {:else}
-            <button class="it" data-tip="Jump here · double-click to rename" onclick={() => player.seek(b.time)} ondblclick={() => (editing = b.time)}>
+            <button class="it" data-tip="Jump here · double-click to rename" onclick={() => player.seekTo(b.time)} ondblclick={() => (editing = b.time)}>
               <span class="lab">{b.name}</span><em class="tnum">{formatTime(b.time)}</em>
             </button>
           {/if}

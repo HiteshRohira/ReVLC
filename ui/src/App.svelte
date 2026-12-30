@@ -10,6 +10,7 @@
   import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
+  import { choiceKeys } from "./lib/choiceKeys";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
@@ -170,6 +171,18 @@
     });
   });
 
+  // Fullscreen entered with a video on goes when that's closed or over; on Home, it stays.
+  let fullscreenForVideo = false;
+  $effect(() => {
+    fullscreenForVideo = ui.fullscreen && untrack(() => showPlayer);
+  });
+  $effect(() => {
+    if (!ui.fullscreen || showPlayer || !fullscreenForVideo) return;
+    // Not for a moment without one, between two of the queue.
+    const timer = setTimeout(exitFullscreen, 150);
+    return () => clearTimeout(timer);
+  });
+
   // Keyed on the URI: the item object is rebuilt when, e.g., its title is updated.
   const currentUri = $derived(player.current?.uri ?? null);
 
@@ -231,6 +244,8 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    // The player's menus have the arrow keys for their rows.
+    if (!ui.menu && choiceKeys(e)) return wake();
     if (ui.settingsOpen) {
       if (e.key === "Escape") {
         ui.settingsOpen = false;
@@ -437,7 +452,7 @@
   {/if}
 
   <div class="notices" aria-live="polite">
-    {#if player.skipped.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
+    {#if player.skippedToShow.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
     {#each player.notices as notice (notice.id)}
       <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}
@@ -473,7 +488,7 @@
   {/if}
   </div>
 
-  {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
+  {#if !isMac && !(ui.fullscreen && showPlayer) && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if ui.settingsOpen}
     <div class="backdrop" role="presentation" tabindex="-1" {@attach holdFocus} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>

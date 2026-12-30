@@ -368,6 +368,19 @@ pub fn modified_in(metadata: &std::fs::Metadata) -> u64 {
     metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
+/// Whether the file may have been replaced since `then` (seconds since 1970).
+/// One put in another's place can keep its old modification time, so when it
+/// was put there counts too.
+pub fn replaced_since(path: &Path, then: u64) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else { return false };
+    #[cfg(unix)]
+    let put_there = std::os::unix::fs::MetadataExt::ctime(&metadata).max(0) as u64;
+    #[cfg(not(unix))]
+    let put_there =
+        metadata.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    modified_in(&metadata).max(put_there) >= then
+}
+
 /// Where the resized copy of an artwork file is cached (named after the
 /// source and its modification time, so edits make a new copy).
 pub fn art_cache_path(thumbs: &Path, src: &Path) -> PathBuf {

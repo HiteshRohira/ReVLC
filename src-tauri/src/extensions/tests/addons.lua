@@ -48,7 +48,7 @@ local function start(file, saved, more)
       play = function() player.status = "playing" end,
       pause = function() player.status = "paused" end,
     },
-    input = { item = function()
+    input = { is_playing = function() return player.uri ~= nil end, item = function()
       return player.uri and { uri = function() return player.uri end, name = function() return "" end,
         duration = function() return player.length end, metas = function() return {} end }
     end },
@@ -150,6 +150,22 @@ env.playing_changed(2)
 tick()
 expect(count("/scrobble/stop") == 1, "it wasn't tried again after a pause")
 
+-- Another speed is nothing to tell Trakt, also once the film was marked.
+env = trakt()
+plays(env, "Film (2001).mkv")
+answer("/search/movie", { { movie = { title = "Film", ids = { trakt = 7 } } } })
+answer("/scrobble/start", {})
+player.rate, player.time = 1.5, 1000
+env.playing_changed(2)
+expect(#asked == 0, "Trakt was told of another speed")
+player.time = 5900
+tick()
+answer("/scrobble/start", {})
+answer("/scrobble/stop", {})
+player.rate = 2
+env.playing_changed(2)
+expect(#asked == 0, "it was started again after it was marked")
+
 -- Signed out while new tokens are on their way.
 trakt()
 app.open()
@@ -173,12 +189,27 @@ answer("/sync/history", {})
 answer("/sync/playback", { { type = "movie", progress = 50, paused_at = "2026-01-01T00:00:00.000Z", movie = { title = "Film", year = 2001 } } })
 expect(app.said[1]:find("couldn't be saved", 1, true) and not app.said[1]:find("disk full", 1, true), app.said[1])
 
+-- Half a Client ID is told apart at once, and a wrong one from being offline.
+start("trakt-sync.lua")
+app.open()
+block(app.main, "client_id").submit("abc")
+expect(block(app.main, "client_id").error:find("64 letters and digits", 1, true), "half a Client ID was taken")
+block(app.main, "client_id").submit(("a1"):rep(32))
+block(app.main, "client_secret").submit(("b2"):rep(32))
+for _, item in ipairs(block(app.main, "step_rows").items) do
+  for _, button in ipairs(item.buttons) do
+    if button.title == "Sign in" then button.pressed() end
+  end
+end
+answer("/oauth/device/code", nil, 401)
+expect(block(app.main, "auth_error").text:find("Trakt doesn't know that Client ID", 1, true), block(app.main, "auth_error").text)
+
 -- Watch Party -------------------------------------------------------------------
 
-local me = { clientId = "me", name = "Me" }
-local other = { clientId = "other", name = "Other" }
+local me, other
 
 local function party()
+  me, other = { clientId = "me", name = "Me" }, { clientId = "other", name = "Other" }
   local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" })
   app.open()
   player.uri, player.status, player.time = "file:///one.mkv", "playing", 100
@@ -244,6 +275,138 @@ expect(block(app.main, "room_chat_form").busy, "the field isn't told that it's b
 table.remove(asked, 1) -- the one waiting for news
 expect(answer("/event", { seq = 6 }).body.text == ("日"):rep(500), "the message was cut wrongly")
 expect(not block(app.main, "room_chat_form").busy, "it stays busy")
+
+-- In a room, with a film of `length` seconds just opened; the other one has
+-- one of 6000 seconds open.
+local function opens(length, seq, state)
+  local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" })
+  app.open()
+  block(app.main, "lobby_room_form").submit("room")
+  me, other = { clientId = "me", name = "Me" }, { clientId = "other", name = "Other", file = "one.mkv", duration = 6000 }
+  answer("/join", { seq = seq, state = state, serverTime = 1000, members = { me, other }, messages = {} })
+  player.uri, player.status, player.length = "file:///mine.mkv", "playing", length
+  env.input_changed()
+  return env
+end
+local function sent(kind)
+  for _, request in ipairs(asked) do
+    if request.body and request.body.type == kind then return request.body end
+  end
+end
+local there = { playing = true, time = 4000, rate = 1, updatedAt = 1000, updatedBy = "other" }
+
+-- Another film than the room's is left where it is, and doesn't move the others.
+env = opens(20, 5, there)
+tick()
+expect(player.time == 0, "the wrong film was moved to " .. player.time)
+expect(block(app.main, "room_overview").items[2].status:find("Only films of about the same length", 1, true), "it doesn't say so")
+player.status = "paused"
+player.clock = player.clock + 3
+env.playing_changed(3)
+expect(not sent("pause"), "the wrong film paused the others")
+-- The right one goes there, also where it's a little shorter, but never to its end.
+opens(5990, 5, there)
+tick()
+expect(player.time == 4000, "it didn't catch up")
+opens(5990, 5, { playing = false, time = 5989, rate = 1, updatedAt = 1000, updatedBy = "other" })
+tick()
+expect(player.time == 0, "it was moved to its end")
+
+-- Nobody has moved the room: the first to open the film says where they are
+-- once someone else has it, and where a film resumes isn't a jump.
+opens(6000, 5)
+answer("/event", { seq = 6 })
+player.time, player.clock = 500, player.clock + 3
+tick()
+expect(not sent("seek") and not sent("sync"), "the second one moved the first")
+local function news(events) answer("/events", { seq = 9, members = { me, other }, events = events }) end
+opens(6000, 5)
+player.time, player.clock = 500, player.clock + 3
+tick()
+news({ { seq = 6, type = "file", clientId = "me", file = "mine.mkv" }, { seq = 7, type = "file", clientId = "other", file = "again.mkv" } })
+expect(sent("sync") and sent("sync").time == 500, "the first one didn't say where they are")
+
+-- A jump right after someone else did something is told all the same.
+env = opens(6000, 5, there)
+tick()
+news({ { seq = 6, type = "seek", clientId = "other", name = "Other", time = 100, playing = true, rate = 1, at = 1000 } })
+expect(player.time == 100, "it didn't follow the other one")
+player.time, player.clock = 403, player.clock + 0.3
+env.playing_changed(2)
+tick()
+player.clock = player.clock + 2
+player.time = 405
+tick()
+expect(sent("seek") and sent("seek").time == 405, "the jump was lost")
+
+-- On to the next episode while the other one is still at this one: it starts
+-- where it starts, and what's done in it is nobody else's, until they open it.
+env = opens(6000, 5, there)
+player.uri = "file:///one.mkv"
+env.input_changed()
+player.uri, player.time, player.length = "file:///two.mkv", 0, 6010
+env.input_changed()
+tick()
+player.clock = player.clock + 3
+tick()
+expect(player.time == 0, "the next one starts at " .. player.time)
+player.status = "paused"
+env.playing_changed(3)
+expect(not sent("pause"), "it paused the last one")
+other.file = "two.mkv"
+answer("/events", { seq = 9, members = { me, other }, events = {
+  { seq = 7, type = "file", clientId = "me", file = "two.mkv" },
+  { seq = 8, type = "file", clientId = "other", file = "two.mkv" },
+} })
+expect(sent("sync"), "they don't start it together")
+
+-- Another speed is told as soon as ReVLC says that something changed.
+env = party()
+player.rate = 1.25
+env.playing_changed(2)
+expect(sent("rate") and block(app.main, "room_log_list").items[1].title == "You set the speed to 1.25×", "the speed wasn't told")
+
+-- The password changes: the film stays where it is until the right one is
+-- typed, which can be done right there.
+env = opens(6000, 5, there)
+tick()
+answer("/events", nil, 401)
+player.time, player.clock = 100, player.clock + 9
+tick()
+expect(player.time == 100, "it still follows the room")
+block(app.main, "room_conn_note_password").submit("new")
+expect(app.saved.token == "new", "the password wasn't saved")
+answer("/join", { seq = 9, state = there, members = { me, other }, messages = {} })
+expect(player.time == 4009, "it isn't back in the room")
+
+-- Discord -----------------------------------------------------------------------
+
+-- Another speed waits for the next look, as Discord takes few updates in a row.
+local written = 0
+env = start("discord-rpc.lua", { client_id = "123456789012345678" }, {
+  pid = function() return 1 end,
+  json_encode = function() return "{}" end,
+  json_decode = function() return { cmd = "DISPATCH", evt = "READY" } end,
+  ipc_connect = function()
+    return {
+      write = function() written = written + 1; return true end,
+      read_exact = function(_, n) return n == 8 and "\1\0\0\0\2\0\0\0" or "{}" end,
+      close = function() end,
+    }
+  end,
+})
+player.time = 100
+plays(env, "Film (2001).mkv")
+env.playing_changed(2)
+local before = written
+expect(before > 1, "nothing was shown")
+for _, rate in ipairs({ 1.25, 1.5, 1.75 }) do
+  player.rate = rate
+  env.playing_changed(2)
+end
+expect(written == before, "each speed was sent")
+tick()
+expect(written == before + 1, "the time left was sent " .. written - before .. " times")
 
 -- Torrent Downloader ------------------------------------------------------------
 

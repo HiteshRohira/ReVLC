@@ -349,6 +349,8 @@ pub trait Engine: Send + Sync {
     /// `user_options` are trusted even when `options` aren't.
     fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String>;
     fn stop(&self);
+    /// Has what's being opened fail at once, rather than after trying more.
+    fn give_up(&self) {}
     /// Keeps what's open from being closed for as long as the answer lives, or
     /// `None` while it's being closed. libVLC makes everyone who asks about
     /// it wait for that, which takes as long as the drive it's on, and
@@ -697,6 +699,11 @@ impl Engine for LazyEngine {
     fn stop(&self) {
         if let Some(e) = self.live.get() {
             e.stop();
+        }
+    }
+    fn give_up(&self) {
+        if let Some(e) = self.live.get() {
+            e.give_up();
         }
     }
     fn hold(&self) -> Option<Hold<'_>> {
