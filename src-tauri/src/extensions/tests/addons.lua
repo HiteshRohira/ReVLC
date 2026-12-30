@@ -49,7 +49,7 @@ local function start(file, saved, more)
       pause = function() player.status = "paused" end,
     },
     input = { is_playing = function() return player.uri ~= nil end, item = function()
-      return player.uri and { uri = function() return player.uri end, name = function() return "" end,
+      return player.uri and player.status ~= "stopped" and { uri = function() return player.uri end, name = function() return "" end,
         duration = function() return player.length end, metas = function() return {} end }
     end },
     object = { input = function() return player.uri and {} end },
@@ -279,7 +279,7 @@ expect(not block(app.main, "room_chat_form").busy, "it stays busy")
 -- In a room, with a film of `length` seconds just opened; the other one has
 -- one of 6000 seconds open.
 local function opens(length, seq, state)
-  local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" })
+  local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" }, { stay = function() end })
   app.open()
   block(app.main, "lobby_room_form").submit("room")
   me, other = { clientId = "me", name = "Me" }, { clientId = "other", name = "Other", file = "one.mkv", duration = 6000 }
@@ -359,6 +359,60 @@ answer("/events", { seq = 9, members = { me, other }, events = {
   { seq = 8, type = "file", clientId = "other", file = "two.mkv" },
 } })
 expect(sent("sync"), "they don't start it together")
+
+-- Add-ons look at the player a little after it says something, so a film that
+-- opens can be told of in any order. It never moves the others to its start or
+-- to where it resumes, and goes to where they are.
+local function comes(env, order)
+  for what in order:gmatch("%S+") do
+    if what == "stopped" then player.status = "stopped"
+    elseif what == "starts" then player.status, player.time = "playing", 0
+    elseif what == "resumes" then player.time = 500
+    elseif what == "changed" then env.input_changed()
+    elseif what == "looks" then tick()
+    else env.playing_changed(tonumber(what)) end
+  end
+end
+local missed = {}
+for _, before in ipairs({ "nothing", "the same film", "one that failed", "the last episode" }) do
+  for _, order in ipairs({
+    "stopped changed starts 1 2 resumes", "starts changed 1 2 resumes", "starts 1 changed 2 resumes",
+    "starts looks changed 1 2 resumes", "stopped 4 starts changed 1 2 resumes", "starts 4 changed 1 2 resumes",
+  }) do
+    env = opens(6000, 5, before ~= "the last episode" and there or { playing = true, time = 5900, rate = 1, updatedAt = 1000, updatedBy = "other" })
+    player.status = "stopped"
+    env.playing_changed(before == "one that failed" and 5 or 4)
+    if before == "nothing" then
+      env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" }, { stay = function() end })
+      app.open()
+      block(app.main, "lobby_room_form").submit("room")
+      answer("/join", { seq = 5, state = there, serverTime = 1000, members = { me, other }, messages = {} })
+    elseif before ~= "one that failed" then
+      player.status = "playing"
+      env.input_changed()
+      tick()
+      player.clock, player.time = player.clock + 3, player.time + 3
+      tick()
+    end
+    asked = {}
+    -- The same film opened over itself, and looked at before anything is said
+    -- of it, is the same as a jump to its start.
+    if before == "the same film" then order = order:gsub("^starts looks", "stopped 4 starts looks") end
+    player.uri = before == "the last episode" and "file:///next.mkv" or "file:///mine.mkv"
+    comes(env, order)
+    for _ = 1, 3 do
+      player.clock = player.clock + 2.5
+      player.time = player.time + 2.5
+      tick()
+    end
+    local at = before == "the last episode" and 507.5 or 4000 + player.clock - 1000
+    local moved = sent("play") or sent("pause") or sent("seek") or sent("rate")
+    if moved or math.abs(player.time - at) > 1.5 then
+      missed[#missed + 1] = before .. ": " .. order .. ": " .. (moved and moved.type .. " at " .. moved.time or "it's at " .. player.time)
+    end
+  end
+end
+expect(#missed == 0, "\n" .. table.concat(missed, "\n"))
 
 -- Another speed is told as soon as ReVLC says that something changed.
 env = party()
