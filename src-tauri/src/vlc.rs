@@ -540,6 +540,11 @@ impl RecordSlot {
         });
         *begun = now.into_inner();
     }
+
+    /// The recording's writers are gone, and the next one's can get their addresses.
+    fn forget_begun(&self) {
+        self.begun.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// A value for `VlcEngine::set_config`.
@@ -2670,6 +2675,8 @@ impl Vlc {
                 }
                 if on & 0xff != 0 {
                     slot.begin_subtitles(input);
+                } else if event != TRACK {
+                    slot.forget_begun();
                 }
                 if event == TRACK {
                     return 0;
@@ -2698,6 +2705,7 @@ impl Vlc {
             }
             // SAFETY: freed only in `drop`, after the player's inputs are gone.
             *unsafe { &*slot }.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(recording.clone());
+            unsafe { &*slot }.forget_begun();
             if new {
                 unsafe { (self.core.var_add_callback)(input, c"intf-event".as_ptr(), on_input, slot as *mut c_void) };
             }
