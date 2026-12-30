@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { choiceKeys } from "./choiceKeys";
   import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -167,7 +168,8 @@
   });
 </script>
 
-<svelte:window onkeydowncapture={onKey} onblur={() => (recording = null)} />
+<!-- Over the player, App has the keys. -->
+<svelte:window onkeydowncapture={onKey} onkeydown={modal ? undefined : choiceKeys} onblur={() => (recording = null)} />
 
 {#snippet toggle(key: keyof Settings)}
   <!-- svelte-ignore a11y_consider_explicit_label (Row names it after its label) -->

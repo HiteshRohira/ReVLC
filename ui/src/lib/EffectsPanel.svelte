@@ -114,7 +114,7 @@
   </header>
   <div class="tabs" role="tablist">
     {#each TABS as [id, label]}
-      <button role="tab" aria-selected={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
+      <button role="tab" tabindex={tab === id ? 0 : -1} aria-selected={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
     {/each}
   </div>
 

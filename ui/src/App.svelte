@@ -10,6 +10,7 @@
   import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
+  import { choiceKeys } from "./lib/choiceKeys";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
@@ -231,6 +232,8 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    // The player's menus have the arrow keys for their rows.
+    if (!ui.menu && choiceKeys(e)) return wake();
     if (ui.settingsOpen) {
       if (e.key === "Escape") {
         ui.settingsOpen = false;

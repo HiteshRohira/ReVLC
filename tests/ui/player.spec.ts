@@ -290,6 +290,22 @@ test("errors from the backend show as notices", async ({ page }) => {
   await expect(page.getByText("Could not play Sintel.mkv")).toBeVisible();
 });
 
+test("the arrow keys go through tabs and choices, and leave the video alone", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  const tab = (name: string) => page.getByRole("tab", { name });
+  await tab("Equaliser").focus();
+  for (const [key, name] of [["ArrowRight", "Audio"], ["ArrowLeft", "Equaliser"], ["ArrowLeft", "Overlays"], ["Home", "Equaliser"], ["End", "Overlays"], ["ArrowDown", "Equaliser"]]) {
+    await page.keyboard.press(key);
+    await expect(tab(name)).toBeFocused();
+    await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+  }
+  await page.evaluate(() => window.__mock.emit("menu://action", "openDisc"));
+  await page.getByRole("radio", { name: "DVD" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "Blu-ray" })).toBeChecked();
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "set_volume"))]).toEqual([]);
+});
+
 test("effects: a filter switch sends the filter", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: /^Effects and filters/ }).click();
@@ -493,6 +509,16 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
     await page.mouse.up();
     await expect(page.locator(".strip:not(.peek)")).toBeVisible();
   };
+  // In front of the panels, whichever is open.
+  const close = page.getByRole("button", { name: "Close precise seeking" });
+  for (const panel of ["queue", "messages"]) {
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+    await expect(page.locator(`.${panel}`)).toBeVisible();
+    await pullUp();
+    await close.click({ trial: true });
+    await page.keyboard.press("Escape");
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+  }
   await pullUp();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
   // The arrow keys move the chosen spot, not the video under it.
@@ -506,6 +532,10 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
   await expect(spot).toHaveText("4:53");
   await page.keyboard.press("5");
   await expect(spot).toHaveText("4:58");
+  await page.evaluate(() => window.__mock.emit("menu://action", "jumpToTime"));
+  await page.getByRole("dialog").getByRole("textbox").fill("4:53");
+  await page.keyboard.press("Enter");
+  await expect(spot).toHaveText("4:53");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await expect(page.locator(".time")).toHaveText("0:12 / 9:56");

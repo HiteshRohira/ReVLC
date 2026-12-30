@@ -1905,7 +1905,13 @@ impl Session {
     /// (on the command line or under More options, like ":start-time=30").
     fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
         let Opened { mut items, subtitles, folders, failed } = opened(uris);
-        let empty = items.is_empty() && subtitles.is_empty() && failed.is_empty();
+        let mut empty = items.is_empty() && subtitles.is_empty() && failed.is_empty();
+        for folder in &folders {
+            if let Some(why) = unreadable(Path::new(folder)) {
+                self.notice("error", why);
+                empty = false;
+            }
+        }
         match folders.len() {
             1 if empty => self.notice("info", "No videos or music in this folder."),
             2.. if empty => self.notice("info", "No videos or music in these folders."),
@@ -2835,6 +2841,16 @@ struct Opened {
     folders: Vec<String>,
     /// Why some of them couldn't be opened; the rest still are.
     failed: Vec<String>,
+}
+
+/// Why nothing can be read from `folder`, if that's so.
+fn unreadable(folder: &Path) -> Option<String> {
+    let error = std::fs::read_dir(folder).err()?;
+    let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
+    Some(match error.kind() {
+        std::io::ErrorKind::PermissionDenied => format!("You don't have permission to open the folder “{name}”."),
+        _ => format!("The folder “{name}” can't be read."),
+    })
 }
 
 /// Sorts paths and URLs into what to play: folders give their media,
@@ -9189,8 +9205,20 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("notes.txt"), "").unwrap();
         session.add(vec![folder.to_string_lossy().into_owned()], true).unwrap();
-        let told = ui.events().into_iter().any(|(event, notice)| event == "player://notice" && notice["text"] == "No videos or music in this folder.");
-        assert!(told && session.current_uri() == Some(film));
+        let told = |text: &str| ui.events().into_iter().any(|(event, notice)| event == "player://notice" && notice["text"] == text);
+        assert!(told("No videos or music in this folder."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("Locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+            // Root may read it all the same.
+            let refused = std::fs::read_dir(&locked).is_err();
+            session.add(vec![locked.to_string_lossy().into_owned()], true).unwrap();
+            assert_eq!(told("You don't have permission to open the folder “Locked”."), refused);
+        }
+        assert_eq!(session.current_uri(), Some(film));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
