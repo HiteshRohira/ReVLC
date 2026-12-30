@@ -327,8 +327,6 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
-    /// The queue as it was each time it was cleared lately, to put back.
-    cleared: Mutex<VecDeque<(u64, Playlist)>>,
     /// Monotonic revision bumped under `playlist` on every full or delta emit.
     playlist_rev: AtomicU64,
     /// Playback is being stopped, which can take libVLC seconds with a
@@ -1840,27 +1838,16 @@ impl Session {
 
     /// Takes everything but what's open out of the queue.
     fn clear_queue(&self) -> Cleared {
-        // Far more than have their Undo on show at once.
-        const KEPT: usize = 20;
         static IDS: AtomicU64 = AtomicU64::new(1);
         let _transition = self.transition();
         let open = self.has_open() || self.failed_link().is_some();
-        let (was, removed) = self.change_playlist(|p| {
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
+        let removed = self.change_playlist(|p| {
             if !open {
                 p.current = None;
             }
-            let was = p.clear_others();
-            let removed = was.items.len() - p.items.len();
-            (was, removed)
+            p.clear_others(id)
         });
-        let id = IDS.fetch_add(1, Ordering::Relaxed);
-        if removed > 0 {
-            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
-            cleared.push_back((id, was));
-            if cleared.len() > KEPT {
-                cleared.pop_front();
-            }
-        }
         self.emit_playlist();
         Cleared { id, removed }
     }
@@ -1868,15 +1855,7 @@ impl Session {
     /// Puts back what [`Session::clear_queue`] took out that time.
     fn restore_queue(&self, id: u64) {
         let _transition = self.transition();
-        let was = {
-            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
-            let was = cleared.iter().position(|c| c.0 == id).and_then(|i| cleared.remove(i));
-            let Some((_, was)) = was else { return };
-            // Undoing a later one then puts these where they belong too.
-            cleared.iter_mut().filter(|c| c.0 > id).for_each(|(_, later)| later.restore(was.clone()));
-            was
-        };
-        self.change_playlist(|p| p.restore(was));
+        self.change_playlist(|p| p.restore(id));
         self.emit_playlist();
     }
 
@@ -5607,7 +5586,6 @@ impl Session {
             chosen_volume,
             volume_lock: Mutex::default(),
             playlist: Mutex::new(playlist),
-            cleared: Mutex::default(),
             playlist_rev: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -9081,6 +9059,16 @@ mod tests {
             assert_eq!(session.current_uri(), Some(uri("a.mp4")), "still what plays");
             session.change_playlist(|p| p.remove(3));
         }
+        // What was taken out by hand since stays out.
+        let first = session.clear_queue();
+        session.add(vec![uri("c.mp4")], false).unwrap();
+        let second = session.clear_queue();
+        session.restore_queue(first.id);
+        session.change_playlist(|p| p.remove(2));
+        session.restore_queue(second.id);
+        assert_eq!(queue(), [film.clone(), uri("a.mp4"), uri("c.mp4")]);
+        session.change_playlist(|p| p.remove(2));
+        session.add(vec![uri("b.mp4")], false).unwrap();
         // Opening one that's there plays it where it is.
         session.add(vec![film.clone()], true).unwrap();
         assert_eq!((queue().len(), session.playlist().current), (3, Some(0)));

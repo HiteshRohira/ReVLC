@@ -3,7 +3,7 @@
 //! module's tests. A failure prints the smallest input that breaks it.
 
 use crate::history::History;
-use crate::playlist::Item;
+use crate::playlist::{Item, Playlist, SortKey};
 use crate::playlist_file::{file_uri, file_uri_path, native_path, read, write};
 use proptest::prelude::*;
 use std::path::PathBuf;
@@ -92,6 +92,66 @@ proptest! {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever happens between a clear and its undo, that brings back what
+    /// the clear took out and changes nothing else.
+    #[test]
+    fn undoing_a_clear_changes_nothing_else(ops in prop::collection::vec((0u8..9, 0usize..12), 1..40)) {
+        let uris = |p: &Playlist| p.items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
+        let current = |p: &Playlist| p.current.map(|c| p.items[c].uri.clone());
+        let mut p = Playlist::default();
+        p.set_shuffle(true);
+        let mut added = 0;
+        let mut clears: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut had_turn = std::collections::HashSet::new();
+        // Added again, so it can have a turn as each.
+        let mut again = std::collections::HashSet::new();
+        for (step, (op, n)) in ops.into_iter().enumerate() {
+            let before = uris(&p);
+            match op {
+                0 | 1 => {
+                    p.add((0..=n % 3).map(|i| Item::new(format!("/{}", added + i))).collect());
+                    added += 1 + n % 3;
+                }
+                // One there was, which may have been cleared: it gets another turn.
+                2 if n < added && current(&p) != Some(format!("/{n}")) => {
+                    p.enqueue(vec![Item::new(format!("/{n}"))]);
+                    again.insert(format!("/{n}"));
+                }
+                3 | 4 if p.current.is_none() || before.iter().any(|uri| !had_turn.contains(uri)) => {
+                    if let Some(i) = p.next_index(true) {
+                        // Only once stopped, with nothing left: another round.
+                        if before.iter().all(|uri| had_turn.contains(uri)) {
+                            had_turn.retain(|uri| !before.contains(uri));
+                        }
+                        prop_assert!(again.contains(&before[i]) || !had_turn.contains(&before[i]), "played twice");
+                        p.play(i);
+                        had_turn.insert(before[i].clone());
+                    }
+                }
+                5 if !before.is_empty() => { p.remove(n % before.len()); }
+                6 if !before.is_empty() => if n % 4 == 0 { p.sort(SortKey::Reverse) } else { p.move_item(n % before.len(), n / 2 % before.len()) },
+                7 => {
+                    let was = current(&p);
+                    if p.clear_others(step as u64) > 0 {
+                        prop_assert_eq!(current(&p), was.clone());
+                        clears.push((step as u64, before.into_iter().filter(|uri| Some(uri) != was.as_ref()).collect()));
+                    }
+                }
+                8 if !clears.is_empty() => {
+                    let (id, removed) = clears.remove(n % clears.len());
+                    let was = current(&p);
+                    p.restore(id);
+                    let after = uris(&p);
+                    prop_assert_eq!(current(&p), was);
+                    prop_assert_eq!(after.iter().filter(|uri| before.contains(uri)).cloned().collect::<Vec<_>>(), before.clone(), "the rest as it was");
+                    let back: Vec<String> = after.into_iter().filter(|uri| !before.contains(uri)).collect();
+                    prop_assert_eq!(back, removed.into_iter().filter(|uri| !before.contains(uri)).collect::<Vec<_>>(), "in the same order");
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]

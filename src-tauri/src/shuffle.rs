@@ -133,6 +133,20 @@ impl Round {
         self.ahead.dedup();
         self.going_back = None;
     }
+
+    /// Part of the queue, taken out in the round `was`, is back: `to` gives
+    /// where that round's items are now. What had its turn then or since has
+    /// had it. `same`: nothing else has played since.
+    pub fn rejoin(&mut self, was: &Round, to: impl Fn(usize) -> Option<usize>, same: bool) {
+        let mapped = |list: &[usize]| list.iter().filter_map(|&i| to(i)).collect::<Vec<_>>();
+        self.played.extend(was.played.iter().filter_map(|&i| to(i)));
+        if same && self.behind.is_empty() && self.ahead.is_empty() {
+            self.ahead = mapped(&was.ahead);
+        }
+        self.behind.splice(..0, mapped(&was.behind));
+        self.behind.dedup();
+        self.ahead.dedup();
+    }
 }
 
 pub fn random_index(len: usize) -> usize {
