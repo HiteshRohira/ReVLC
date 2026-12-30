@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { focusTrap } from "./focusTrap";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { covered, ui } from "./ui.svelte";
 
   let {
@@ -18,9 +18,10 @@
     submitLabel?: string;
     closeLabel?: string;
     canSubmit?: boolean;
-    /** Wider, and scrolls when it doesn't fit the window; the buttons stay in view. */
+    /** Wider, for more than a question or two. */
     tall?: boolean;
-    onsubmit: () => void;
+    /** Without it there's only the button that closes it. */
+    onsubmit?: () => void;
     children: Snippet;
   } = $props();
 
@@ -30,20 +31,22 @@
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (canSubmit) onsubmit();
+    if (canSubmit) onsubmit?.();
   }
 </script>
 
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="dialog" class:tall role="dialog" aria-modal="true" aria-label={title} {@attach focusTrap}><form onsubmit={submit}>
+  <div class="dialog" class:tall role="dialog" aria-modal="true" aria-label={title} {@attach focusFirst} {@attach focusTrap}><form onsubmit={submit}>
     <h2>{title}</h2>
-    {#if text}<p>{text}</p>{/if}
-    {@render children()}
+    <div class="content">
+      {#if text}<p>{text}</p>{/if}
+      {@render children()}
+    </div>
     <div class="buttons">
-      <button type="button" class="btn" onclick={close}>{closeLabel}</button>
-      <button type="submit" class="btn primary" disabled={!canSubmit}>{submitLabel}</button>
+      <button type="button" class="btn" data-not-first onclick={close}>{closeLabel}</button>
+      {#if onsubmit}<button type="submit" class="btn primary" disabled={!canSubmit}>{submitLabel}</button>{/if}
     </div>
   </form></div>
 </div>
@@ -58,33 +61,40 @@
     z-index: 50;
   }
   .dialog {
-    width: min(520px, calc(100vw - 48px));
-    padding: 20px;
+    display: flex;
+    box-sizing: border-box;
+    width: min(562px, calc(100vw - 48px));
+    max-height: 100%;
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--border);
     box-shadow: 0 20px 60px rgb(0 0 0 / 0.6);
   }
   .dialog.tall {
-    width: min(600px, calc(100vw - 48px));
-    max-height: calc(100vh - 48px);
+    width: min(642px, calc(100vw - 48px));
+  }
+  /* The heading and the buttons stay; what's between them scrolls when the
+     window is too short for it. */
+  form {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .content {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding-bottom: 0;
-  }
-  .tall h2 {
-    margin-bottom: 14px;
-  }
-  .tall .buttons {
-    position: sticky;
-    bottom: 0;
-    margin: 18px -20px 0;
-    padding: 12px 20px 20px;
-    /* Solid: --panel alone lets what scrolls under it show through. */
-    background: linear-gradient(var(--panel), var(--panel)) var(--bg);
+    /* Room for the focus rings at its edges. */
+    padding: 4px 20px;
   }
   h2 {
-    margin: 0 0 4px;
+    margin: 0;
+    padding: 20px 20px 0;
     font-size: 16px;
+  }
+  .tall h2 {
+    padding-bottom: 10px;
   }
   p {
     margin: 0 0 14px;
@@ -170,6 +180,16 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-    margin-top: 18px;
+    padding: 14px 20px 20px;
+  }
+  /* A line where what's between scrolls away under the buttons. */
+  @media (max-height: 640px) {
+    h2 {
+      padding-top: 14px;
+    }
+    .buttons {
+      padding: 10px 20px 14px;
+      border-top: 1px solid var(--border);
+    }
   }
 </style>

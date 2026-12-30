@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { Play, Puzzle, Settings2 } from "@lucide/svelte";
   import { extensions, type MenuGroup } from "./extensions.svelte";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { player } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
@@ -47,7 +48,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="panel" role="dialog" aria-modal="true" aria-label="Extensions">
+  <div class="panel" role="dialog" aria-modal="true" aria-label="Extensions" {@attach focusFirst} {@attach focusTrap}>
     <h2><Puzzle size={18} />Extensions</h2>
     {#if groups === null}
       <p class="note">Loading…</p>
@@ -84,7 +85,7 @@
         <button class="btn" onclick={() => { extensions.openAddons(); close(); }}><Puzzle size={14} />Add-ons…</button>
       {/if}
       <button class="btn" onclick={() => { extensions.manage(); close(); }}><Settings2 size={14} />Manage extensions…</button>
-      <button class="btn primary" onclick={close}>Done</button>
+      <button class="btn primary" data-not-first onclick={close}>Done</button>
     </div>
   </div>
 </div>
@@ -99,8 +100,9 @@
     z-index: 50;
   }
   .panel {
-    width: min(460px, calc(100vw - 48px));
-    max-height: calc(100vh - 96px);
+    width: min(502px, calc(100vw - 48px));
+    box-sizing: border-box;
+    max-height: 100%;
     display: flex;
     flex-direction: column;
     padding: 20px;

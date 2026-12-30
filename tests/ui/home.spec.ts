@@ -88,10 +88,50 @@ test("Windows and Linux show the title-bar menus on Home", async ({ page }, info
 test("the Help menu on Windows and Linux has About and the licences", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "macOS has them in the app menu");
   await open(page, "home");
-  for (const [name, id] of [["About ReVLC", "about"], ["Third-Party Licences", "licenses"]]) {
+  const choose = async (name: string) => {
     await page.getByRole("button", { name: "Help", exact: true }).first().click();
     await page.getByRole("menuitem", { name }).click();
-    expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id });
+  };
+  await choose("Third-Party Licences");
+  expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id: "licenses" });
+  await choose("About ReVLC");
+  const about = page.getByRole("dialog", { name: "About ReVLC" });
+  await about.getByRole("button", { name: "ReVLC on GitHub" }).click();
+  expect((await calls(page, "app_menu_item")).at(-1)).toEqual({ id: "github" });
+  await about.getByRole("button", { name: "Close" }).click();
+  await expect(about).toHaveCount(0);
+});
+
+test("menu items with nothing to do are greyed out", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS uses the menu bar (src-tauri/src/menu.rs)");
+  await open(page, "home");
+  await page.getByRole("button", { name: "Playback", exact: true }).first().click();
+  const item = (name: RegExp) => page.getByRole("menuitem", { name });
+  await expect(item(/^Play \/ Pause/)).toBeDisabled();
+  await expect(item(/^Faster/)).toBeDisabled();
+  // Something queued can be played again.
+  await page.evaluate(() => window.__mock.emit("player://playlist", { items: [{ uri: "/media/Sintel.mkv", title: "Sintel.mkv" }], current: 0, repeat: "off", shuffle: false }));
+  await expect(item(/^Play \/ Pause/)).toBeEnabled();
+  await expect(item(/^Faster/)).toBeDisabled();
+});
+
+test("dialogs stay below the title strip in the smallest window", async ({ page }) => {
+  await page.setViewportSize({ width: 720, height: 450 });
+  await open(page, "home");
+  await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
+  for (const id of ["openUrl", "stream", "convert", "help"]) {
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), id);
+    const dialog = page.getByRole("dialog");
+    if (id === "openUrl") await dialog.getByRole("button", { name: "More options" }).click();
+    if (id === "stream") await expect(dialog.getByLabel("Address to open")).toBeAttached();
+    const box = (await dialog.boundingBox())!;
+    expect(box.y, id).toBeGreaterThan(36);
+    expect(box.y + box.height, id).toBeLessThan(450);
+    await expect(dialog.getByRole("button", { name: id === "help" ? "Close" : "Cancel" })).toBeInViewport({ ratio: 1 });
+    // The focus is in it, and not on what closes it.
+    expect(await dialog.evaluate((el) => el.contains(document.activeElement) && !document.activeElement!.matches("[data-not-first]")), id).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
   }
 });
 

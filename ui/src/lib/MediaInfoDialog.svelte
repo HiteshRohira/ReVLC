@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { X } from "@lucide/svelte";
   import { player, type MediaInfo, type Stats, type TrackInfo } from "./player.svelte";
-  import { focusTrap } from "./focusTrap";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { covered, ui } from "./ui.svelte";
   import { shownLocation } from "./location";
   import { isWindows } from "./platform";
@@ -17,15 +17,6 @@
   let failed = $state(false);
 
   const close = () => (ui.dialog = null);
-
-  let closeButton: HTMLButtonElement;
-
-  // Focus moves into the dialog while it's open, and back where it was after.
-  onMount(() => {
-    const before = document.activeElement as HTMLElement | null;
-    closeButton.focus();
-    return () => before?.focus();
-  });
 
   const onKey = (e: KeyboardEvent) => e.key === "Escape" && !covered(e) && close();
 
@@ -100,10 +91,10 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onpointerdown={(e) => e.target === e.currentTarget && close()}>
-  <div class="dialog" role="dialog" aria-modal="true" aria-label="Media information" {@attach focusTrap}>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="Media information" {@attach focusFirst} {@attach focusTrap}>
     <header>
       <h2>Media information</h2>
-      <button class="icon" data-tip="Close" aria-label="Close" onclick={close} bind:this={closeButton}><X size={18} /></button>
+      <button class="icon" data-tip="Close" aria-label="Close" data-not-first onclick={close}><X size={18} /></button>
     </header>
     <div class="tabs" role="tablist">
       {#each TABS as [id, label]}
@@ -177,7 +168,7 @@
     display: flex;
     flex-direction: column;
     width: min(560px, calc(100vw - 48px));
-    max-height: min(620px, calc(100vh - 80px));
+    max-height: min(620px, 100%);
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--border);

@@ -29,8 +29,17 @@ pub enum Level {
 }
 
 impl Level {
-    /// VLC's verbosity the message starts to show at: 0 errors (and
-    /// notices), 1 warnings, 2 everything.
+    /// The panel's choice the message starts to show at: 0 errors, 1 errors
+    /// and warnings, 2 everything.
+    fn shown_at(self) -> i32 {
+        match self {
+            Self::Error => 0,
+            Self::Warning => 1,
+            Self::Info | Self::Debug => 2,
+        }
+    }
+
+    /// VLC's verbosity it goes to stderr at, where notices come with errors.
     fn verbosity(self) -> i32 {
         match self {
             Self::Error | Self::Info => 0,
@@ -313,7 +322,7 @@ pub struct Messages {
     note: Option<&'static str>,
 }
 
-/// The messages after `since`, up to VLC's `verbosity` (2 also starts
+/// The messages after `since`, up to `verbosity` (2 also starts
 /// collecting everything libVLC says). A panel asks again and again.
 #[tauri::command]
 pub async fn messages_read(webview: tauri::Webview, since: u64, verbosity: i32) -> Messages {
@@ -328,7 +337,7 @@ pub fn read(window: &str, since: u64, verbosity: i32) -> Messages {
         } else if log.leases.iter().any(|(w, _)| w == window) {
             log.lease(window, None);
         }
-        let new = log.messages.iter().rev().take_while(|m| m.seq > since).filter(|m| m.level.verbosity() <= verbosity).cloned().collect();
+        let new = log.messages.iter().rev().take_while(|m| m.seq > since).filter(|m| m.level.shown_at() <= verbosity).cloned().collect();
         (new, log.next - 1, log.note)
     };
     messages.reverse();
@@ -414,6 +423,11 @@ mod tests {
         close("b");
         assert_eq!(mine(&read(0, 1)), [("late".to_string(), 2)]);
         assert!(mine(&read(0, 0)).is_empty());
+        // Plain information isn't an error or a warning.
+        say(Level::Info, "saved");
+        assert_eq!(mine(&read(0, 1)), [("late".to_string(), 2)]);
+        assert!(mine(&read(0, 2)).contains(&("saved".to_string(), 1)));
+        close("a");
         for i in 0..KEPT + 50 {
             say(Level::Error, &format!("{i}"));
         }

@@ -28,7 +28,7 @@
         <div class="top">
           <span class="title">{stream.title}</span>
           <span class="state">{stream.state === "starting" ? "Starting…" : stream.state === "running" ? stream.method.toUpperCase() : "Stopped"}</span>
-          <button type="button" class="btn" aria-label="Stop streaming {stream.title} by {stream.method.toUpperCase()}" onclick={() => invoke("stream_stop", { id: stream.id }).catch(() => {})}>Stop</button>
+          <button type="button" class="btn" data-not-first aria-label="Stop streaming {stream.title} by {stream.method.toUpperCase()}" onclick={() => invoke("stream_stop", { id: stream.id }).catch(() => {})}>Stop</button>
         </div>
         <p>{stream.address ? `Sent to ${stream.address}. Open it there with` : "Open it on another device with"}</p>
         <div class="url">

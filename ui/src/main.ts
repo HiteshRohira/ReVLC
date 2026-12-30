@@ -1,6 +1,7 @@
 import { mount } from "svelte";
 import App from "./App.svelte";
 import "./app.css";
+import "./forced-colors.css";
 import { isMac } from "./lib/platform";
 import { installTooltips } from "./lib/tooltip";
 import { getBootData, perfEnabled, perfMark } from "./lib/boot";

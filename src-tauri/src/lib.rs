@@ -127,6 +127,9 @@ trait UiEvents: Send + Sync {
     fn set_window_memory_low(&self, _label: &str, _low: bool) {}
     /// Another visualisation was chosen, for the menu bar's check mark.
     fn visualisation_changed(&self, _chosen: visualisation::Visualisation) {}
+    /// A window started or stopped playing, or its queue filled or emptied,
+    /// for what the menu bar greys out.
+    fn menu_changed(&self) {}
 }
 
 impl UiEvents for AppHandle {
@@ -150,6 +153,18 @@ impl UiEvents for AppHandle {
     #[cfg(target_os = "macos")]
     fn visualisation_changed(&self, chosen: visualisation::Visualisation) {
         visualisation::menu_bar::sync(self, chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn menu_changed(&self) {
+        let app = self.clone();
+        // Queued rather than waited for: the caller can hold locks.
+        let _ = self.run_on_main_thread(move || {
+            let Some(shared) = shared_of(&app) else { return };
+            // Commands go to this window's player, whichever changed.
+            let has = shared.target_session().map(|s| s.menu_has()).unwrap_or_default();
+            menu::sync(&app, has);
+        });
     }
 }
 
@@ -328,6 +343,10 @@ struct Session {
     /// playing, or paused) so window focus/resize handlers never lock mutexes
     /// or call into libVLC on the OS UI thread.
     active_playback: AtomicBool,
+    /// What the menu bar was last told: whether something is playing or
+    /// paused, and whether anything is queued.
+    menu_playing: AtomicBool,
+    menu_queued: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
     /// The address last looked for in the podcast feeds, and its title there.
@@ -1410,7 +1429,23 @@ impl Session {
         let state = self.state();
         *self.last_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
         now_playing::changed(self, &state);
+        // This runs many times a second; the menu bar only hears of a change.
+        let playing = matches!(state.state, State::Opening | State::Buffering | State::Playing | State::Paused);
+        if self.menu_playing.swap(playing, Ordering::AcqRel) != playing {
+            self.ui.menu_changed();
+        }
         self.emit("player://state", state);
+    }
+
+    fn menu_queue(&self, queued: bool) {
+        if self.menu_queued.swap(queued, Ordering::AcqRel) != queued {
+            self.ui.menu_changed();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn menu_has(&self) -> menu::Has {
+        menu::Has { playing: self.menu_playing.load(Ordering::Acquire), queued: self.menu_queued.load(Ordering::Acquire) }
     }
 
     fn emit_tracks(&self) {
@@ -1449,6 +1484,7 @@ impl Session {
             let rev = self.playlist_rev.fetch_add(1, Ordering::AcqRel) + 1;
             (rev, playlist.clone())
         };
+        self.menu_queue(!playlist.items.is_empty());
         self.emit("player://playlist", PlaylistSnapshot { rev, playlist });
         // Whether there's a next item, which no event tells while it's paused.
         if self.engine.state() == State::Paused {
@@ -1457,6 +1493,8 @@ impl Session {
     }
 
     fn emit_playlist_delta(&self, delta: PlaylistDelta) {
+        let queued = !self.playlist().items.is_empty();
+        self.menu_queue(queued);
         self.emit("player://playlist-delta", delta);
         if self.engine.state() == State::Paused {
             now_playing::changed(self, &self.state());
@@ -4147,23 +4185,7 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
             tauri::async_runtime::spawn(async move { updater::check(&app, true).await });
         }
         "github" => open_externally("https://github.com/HiteshRohira/ReVLC"),
-        // macOS has its own About panel in the app menu; these are for the
-        // menus the UI draws elsewhere.
-        "about" => {
-            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-            let text = format!(
-                "ReVLC {}\n\nA media player built on libVLC.\nThe licences of ReVLC and the software it includes are under Help → Third-Party Licences.",
-                app.package_info().version
-            );
-            let mut dialog = app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info);
-            // Owned by the window in front, so it stays above it instead of
-            // getting lost behind it.
-            let windows = app.webview_windows();
-            if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN)) {
-                dialog = dialog.parent(window);
-            }
-            dialog.show(|_| {});
-        }
+        // For the About box and Help menu the UI draws where there is no menu bar.
         "licenses" => {
             if let Ok(dir) = app.path().resource_dir() {
                 // The Linux package keeps "../licenses/" under "_up_".
@@ -5300,6 +5322,8 @@ impl Session {
             closing: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
             active_playback: AtomicBool::new(false),
+            menu_playing: AtomicBool::new(false),
+            menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
             episode: Mutex::default(),
             scrub_lock: Mutex::default(),
@@ -5597,6 +5621,10 @@ fn forget_player(shared: &Shared, label: &str) -> (Option<Arc<Session>>, bool) {
     };
     if let Some(session) = &session {
         session.begin_close(if last { "quit" } else { "closed" });
+    }
+    // The menu bar is about another window's player now.
+    if !last {
+        shared.ui.menu_changed();
     }
     (session, last)
 }
@@ -6988,8 +7016,9 @@ pub fn run() {
                     registry.windows.focus(window.label());
                     let moved = registry.windows.target() != before.as_deref();
                     drop(registry);
-                    // Extensions follow the window menu actions go to.
+                    // Extensions and the menu bar follow the window menu actions go to.
                     if moved {
+                        shared.ui.menu_changed();
                         shared.extensions.input_changed();
                     }
                     #[cfg(windows)]

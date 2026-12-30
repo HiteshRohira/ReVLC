@@ -177,12 +177,31 @@ test("Space after clicking a button still pauses", async ({ page }) => {
 test("arrow keys in a dialog stay in it, not the player", async ({ page }) => {
   await page.keyboard.press("?");
   const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
-  await expect(help).toBeFocused();
+  await expect(help.getByLabel("Search shortcuts")).toBeFocused();
+  // They scroll the list, from its search box too.
+  const list = help.getByRole("region", { name: "Shortcuts" });
+  await page.keyboard.press("PageDown");
+  await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("ArrowUp");
   expect(await calls(page, "set_volume"), "the arrow keys went to the player").toEqual([]);
   await page.keyboard.press("Escape");
   await expect(help).toHaveCount(0);
+});
+
+test("the shortcut list can be searched, and gives the focus back", async ({ page }) => {
+  await page.evaluate(() => window.__mock.setSettings({ shortcuts: { mute: "Y" } }));
+  const mute = page.getByRole("button", { name: "Mute" });
+  await mute.focus();
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+  await expect(help.getByRole("heading", { level: 3 })).toHaveText(["Playback", "Audio", "Video", "Subtitles", "App", "Fixed"]);
+  await page.keyboard.type("mute");
+  await expect(help.locator("dl > div")).toHaveText(["MuteY"]);
+  await help.getByRole("button", { name: "Close" }).click();
+  await expect(help).toHaveCount(0);
+  await expect(mute).toBeFocused();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
 });
 
 test("a click on the video pauses; a double click goes fullscreen without pausing", async ({ page }) => {
