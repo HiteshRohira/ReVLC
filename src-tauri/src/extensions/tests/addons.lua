@@ -287,3 +287,39 @@ for _, why in ipairs({
     expect(block(app.main, "add_form").error == why, block(app.main, "add_form").error)
   end
 end
+
+-- A finished download is the same before and after a restart, which doesn't
+-- start it: only whether it's shared differs.
+local function row(torrents, saved, files, deleted)
+  start("torrent-downloader.lua", { download_folder = "/d", saved_torrents = { saved } }, { torrent = {
+    list = function() return torrents end,
+    add = function() error("it was started") end,
+    remove = function() error("it isn't running") end,
+    files = function(hash, folder) return hash == "aa" and folder == "/d/A" and files or nil end,
+    delete_files = function(hash, folder, done) deleted[#deleted + 1] = hash .. folder; done(true) end,
+  } })
+  app.open()
+  return block(app.main, "downloads_list").items[1]
+end
+local function tips(item)
+  local all = {}
+  for i, b in ipairs(item.buttons) do all[i] = b.tip end
+  return table.concat(all, ", ")
+end
+local files = { { index = 0, name = "a.mkv", path = "/d/A/a.mkv", size = 2048, downloaded = 2048, finished = true } }
+local entry = { source = "magnet:a", folder = "/d", name = "A", info_hash = "aa" }
+local running = row({ { id = 0, info_hash = "aa", name = "A", folder = "/d/A", state = "live", finished = true, total = 2048, files = files } }, entry, files)
+expect(running.sub == "Finished · 2.0 KB · Sharing", running.sub)
+expect(tips(running) == "Play, Stop sharing, Files and details, Open its folder, Remove from the list", tips(running))
+local deleted = {}
+local after = row({}, app.saved.saved_torrents[1], files, deleted)
+expect(after.title == running.title and after.sub == "Finished · 2.0 KB", after.sub)
+expect(tips(after) == "Play, Share again, Files and details, Open its folder, Remove from the list", tips(after))
+after.buttons[3].pressed()
+local controls = block(app.pushed, "detail_controls").items
+expect(controls[2].sub == "/d/A", "it opens the wrong folder")
+controls[3].buttons[2].pressed()
+expect(deleted[1] == "aa/d/A" and #app.saved.saved_torrents == 0, "its files weren't deleted")
+-- Its files are gone: there's nothing to play.
+local gone = row({}, { source = "magnet:a", folder = "/d", own_folder = "/d/A", name = "A", info_hash = "aa", finished = true })
+expect(gone.sub == "Finished · Its files were moved or deleted" and not tips(gone):find("Play"), gone.sub)
