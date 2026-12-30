@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekEx
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
-use super::torrent_files::{CheckedFiles, Folders, link_inside, on_disk, readable};
+use super::torrent_files::{CheckedFiles, Folders, Unusable, link_inside, on_disk, readable};
 use crate::web;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -111,6 +111,27 @@ impl From<&str> for Failed {
     fn from(say: &str) -> Self {
         Self { say: say.into(), detail: None }
     }
+}
+
+/// `general`, or what's really wrong, where the system or ReVLC says that.
+fn not_saved(general: &str, e: &anyhow::Error) -> Failed {
+    use std::io::ErrorKind;
+    let named = |e: &(dyn std::error::Error + 'static)| {
+        if let Some(e) = e.downcast_ref::<Unusable>() {
+            return Some(match e {
+                Unusable::Unsafe(_) => "This torrent has a file name that isn't safe to use, so nothing was downloaded.",
+                Unusable::TooLong(_) => "A file in this torrent would have a path that's too long for this computer. Choose a download folder with a shorter path, then try again.",
+            });
+        }
+        Some(match e.downcast_ref::<std::io::Error>()?.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "There isn't enough space left on the disk. Make some, or choose a folder on another disk, then try again.",
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => "ReVLC isn't allowed to save in that folder. Allow it to, or choose another folder.",
+            ErrorKind::InvalidFilename => "A file in this torrent has a name or path that's too long for this disk. Choose a folder with a shorter path, or one on another disk.",
+            ErrorKind::NotFound => "The download folder isn't there any more. Choose another one, then try again.",
+            _ => return None,
+        })
+    };
+    Failed::new(e.chain().find_map(named).unwrap_or(general), format!("{e:#}"))
 }
 
 const GONE: &str = "That download isn't there any more.";
@@ -599,8 +620,8 @@ impl TorrentManager {
         if folder.is_empty() {
             return Err("There's no folder to download to.".into());
         }
-        let no_folder = |e: &dyn std::fmt::Display| Failed::new("Nothing can be saved in that folder. Check that it's still there and can be changed, or choose another one.", e);
-        std::fs::create_dir_all(folder).map_err(|e| no_folder(&e))?;
+        let no_folder = |e: anyhow::Error| not_saved("Nothing can be saved in that folder. Check that it's still there and can be changed, or choose another one.", &e);
+        std::fs::create_dir_all(folder).map_err(|e| no_folder(e.into()))?;
         let _adding = Adding::new(&self.owners);
         let rt = self.runtime().await?;
 
@@ -613,8 +634,6 @@ impl TorrentManager {
             Ok(Ok(AddTorrentResponse::ListOnly(list))) => list,
             Ok(Ok(_)) => return Err(NOT_STARTED.into()),
         };
-        let files = on_disk(&list.info).map_err(|file| Failed::new("This torrent has a file name that isn't safe to use, so nothing was downloaded.", format!("the file name {file}")))?;
-
         let _changing = self.changing.lock().await;
         let hash = list.info_hash.as_string();
         let was_owned = self.is_owned(&hash);
@@ -635,12 +654,12 @@ impl TorrentManager {
             }
             None => {
                 let name = list.info.name().map(|name| name.into_owned()).unwrap_or_default();
-                match self.folders.take(Path::new(folder), &name, &hash, &files, &owner.extension) {
-                    Ok(dir) => match link_inside(&dir, &files) {
+                match self.folders.take(Path::new(folder), &name, &hash, |folder| on_disk(&list.info, folder), &owner.extension) {
+                    Ok(dir) => match link_inside(&dir, on_disk(&list.info, &dir).unwrap_or_default()) {
                         None => start(&rt, list, &dir).await.inspect(|handle| self.note(&rt, handle.clone())),
                         Some(link) => Err(Failed::new("There's a link in the folder this was downloaded to before, so nothing is saved there. Move or delete that folder, then try again.", format!("{} is a link", link.display()))),
                     },
-                    Err(e) => Err(no_folder(&e)),
+                    Err(e) => Err(no_folder(e)),
                 }
             }
         };
@@ -995,7 +1014,7 @@ pub fn is_stream_of(uri: &str, hash: &str, file_idx: usize) -> bool {
 
 /// Where each of a running torrent's files is on the disk.
 fn paths(handle: &ManagedTorrent) -> Vec<PathBuf> {
-    let names = handle.with_metadata(|meta| on_disk(&meta.info).unwrap_or_default()).unwrap_or_default();
+    let names = handle.with_metadata(|meta| on_disk(&meta.info, handle.output_folder()).unwrap_or_default()).unwrap_or_default();
     names.into_iter().map(|name| handle.output_folder().join(name)).collect()
 }
 
@@ -1807,7 +1826,7 @@ async fn start(rt: &TorrentRuntime, list: ListOnlyResponse, dir: &Path) -> Resul
     match tokio::time::timeout(ADD_TIMEOUT, rt.session.add_torrent(AddTorrent::from_bytes(list.torrent_bytes), Some(opts))).await {
         Ok(Ok(AddTorrentResponse::Added(_, handle) | AddTorrentResponse::AlreadyManaged(_, handle))) => Ok(handle),
         Ok(Ok(AddTorrentResponse::ListOnly(_))) => Err(NOT_STARTED.into()),
-        Ok(Err(e)) => Err(Failed::new("The download couldn't be started. Check that there's space on the disk and that the download folder can be changed.", format!("{e:#}"))),
+        Ok(Err(e)) => Err(not_saved("The download couldn't be started. Check that there's space on the disk and that the download folder can be changed.", &e)),
         Err(_) => Err(Failed::new(NOT_STARTED, "it took too long")),
     }
 }
@@ -1912,7 +1931,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
         .with_metadata(|meta| {
             let piece_len = meta.lengths().default_piece_length() as u64;
             // They were checked when it was added.
-            let names = on_disk(&meta.info).unwrap_or_default();
+            let names = on_disk(&meta.info, &folder).unwrap_or_default();
             meta.file_infos
                 .iter()
                 .zip(names)
@@ -1944,7 +1963,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
                             rt,
                             &hash,
                             idx,
-                            &fi.relative_filename,
+                            &path,
                         )),
                         ready_to_play,
                     }
@@ -1974,7 +1993,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::super::torrent_files::is_safe_name;
+    use super::super::torrent_files::{LONGEST_PATH, is_safe_name, size};
     use super::*;
     use std::io::Cursor;
     use std::pin::Pin;
@@ -2224,6 +2243,54 @@ mod tests {
         }
         tauri::async_runtime::block_on(manager.remove(&info.info_hash, true)).unwrap();
         assert!(!folder.exists());
+        manager.shutdown();
+    }
+
+    /// Names and paths longer than the system takes are shortened, always the
+    /// same way: they keep their ending, and what differed still does.
+    #[test]
+    fn a_torrents_long_names_are_shortened() {
+        let dir = Dir::new();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let add = |source: &str| tauri::async_runtime::block_on(manager.add(source.into(), dir.downloads(), false, manager.owner("t.lua")));
+        let (long, other, wide, nested) = ("L".repeat(300), "L".repeat(299) + "M", "\u{5f71}".repeat(300), "n".repeat(200));
+        let [mkv, srt, other, wide] = [long.clone() + ".mkv", long.clone() + ".srt", other + ".mkv", wide + ".mkv"];
+        let deep: Vec<&[u8]> = std::iter::repeat_n(nested.as_bytes(), if cfg!(windows) { 4 } else { 12 }).chain([mkv.as_bytes()]).collect();
+        let source = dir.torrent("Show", &[
+            (&[mkv.as_bytes()], 10), (&[srt.as_bytes()], 20), (&[other.as_bytes()], 30), (&[mkv.to_lowercase().as_bytes()], 40), (&[wide.as_bytes()], 50),
+            (&[long.as_bytes(), b"one.mkv"], 60), (&deep, 70),
+            // A file and a folder with the same name.
+            (&[b"same"], 80), (&[b"same", b"one.mkv"], 90), (&[b"Same", b"two.mkv"], 100),
+        ]);
+        let info = add(&source).unwrap();
+        for file in &info.files {
+            assert!((0..500).any(|_| std::fs::metadata(&file.path).is_ok_and(|m| m.len() == file.size) || { std::thread::sleep(Duration::from_millis(10)); false }), "{}", file.path);
+            assert!(size(&file.path) <= LONGEST_PATH, "{}", file.path);
+        }
+        assert_eq!(info.files[0].name, mkv);
+        let stem = |idx: usize| Path::new(&info.files[idx].path).with_extension("");
+        let ending = |idx: usize| Path::new(&info.files[idx].path).extension().unwrap().to_owned();
+        assert!(stem(0) == stem(1) && stem(0) != stem(2) && ending(0) == "mkv" && ending(1) == "srt" && ending(4) == "mkv");
+        manager.stopped("t.lua");
+        let again = add(&source).unwrap();
+        assert!(again.files.iter().zip(&info.files).all(|(a, b)| a.path == b.path));
+        tauri::async_runtime::block_on(manager.remove(&info.info_hash, true)).unwrap();
+        assert!(!Path::new(&info.folder).exists());
+
+        // What can't be made to fit, or saved, says so.
+        let deepest: Vec<&[u8]> = [&b"a longer name"[..]; 400].to_vec();
+        let failed = |source: &str| add(source).unwrap_err().say;
+        assert!(add(&dir.torrent(&"\u{5f71}".repeat(300), &[(&[b"one.mkv"], 10)])).is_ok());
+        assert!(failed(&dir.torrent("Deep", &[(&deepest, 10)])).contains("too long"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |mode| std::fs::set_permissions(dir.downloads(), std::fs::Permissions::from_mode(mode)).unwrap();
+            allow(0o555);
+            let why = failed(&dir.torrent("Kept out", &[(&[b"one.mkv"], 10)]));
+            allow(0o755);
+            assert!(why.contains("isn't allowed"), "{why}");
+        }
         manager.shutdown();
     }
 
