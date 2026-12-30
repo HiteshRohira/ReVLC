@@ -354,6 +354,9 @@ struct Session {
     /// Where it was sent as it started playing, and until when it may still
     /// be on its way there.
     going_back: Mutex<Option<(i64, Instant)>>,
+    /// The media that has said what time it's at, or was sent somewhere by the
+    /// user. Until then its time is 0, wherever it is to start.
+    timed: AtomicU64,
     /// The address last looked for in the podcast feeds, and its title there.
     episode: Mutex<Option<(String, Option<String>)>>,
     /// Serializes `scrub_prepare` and `scrub_cancel` so two concurrent calls can
@@ -1199,8 +1202,14 @@ impl Session {
 
     /// Tells the quality measurements about a seek the user asked for.
     fn seeking(&self, target: i64, kind: &'static str) {
-        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.sent_elsewhere();
         self.quality().seek_requested(&*self.engine, self.engine.time(), target, kind);
+    }
+
+    /// The user picked where what's open goes: that's its place from now on.
+    fn sent_elsewhere(&self) {
+        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.timed.store(self.engine.generation(), Ordering::Release);
     }
 
     /// Queues a "continue watching" thumbnail at the current position.
@@ -1247,8 +1256,7 @@ impl Session {
     fn save_progress(&self, thumbnail: bool) {
         self.kept_save();
         let Some(uri) = self.current_in_history() else { return };
-        // Left before it got back to where it was: that's still its place.
-        if self.pending_seek().is_some() || self.still_going_back() {
+        if !self.knows_place() {
             return;
         }
         let started = match self.engine.state() {
@@ -1269,6 +1277,13 @@ impl Session {
             return;
         }
         self.save_place();
+    }
+
+    /// Whether the time libVLC gives is where what's open has got to. Left
+    /// before it got back to where it was, that's still its place.
+    fn knows_place(&self) -> bool {
+        let timed = self.engine.time() > 0 || self.timed.load(Ordering::Acquire) == self.engine.generation();
+        timed && self.pending_seek().is_none() && !self.still_going_back()
     }
 
     /// Whether libVLC hasn't got to the resume point it was sent to yet. A
@@ -1660,6 +1675,7 @@ impl Session {
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
         *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.saved_place() = None;
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
             from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3066,6 +3082,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let current = |ty: EventKind| batch.iter().any(|e| e.kind == ty && e.generation == generation);
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
             played = Some(generation);
+            core.timed.store(generation, Ordering::Release);
         }
         for e in batch.iter().filter(|e| e.generation == generation) {
             match e.kind {
@@ -3352,7 +3369,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 core.watch_output();
             }
             core.kept_save();
-            core.save_place();
+            if core.knows_place() {
+                core.save_place();
+            }
         }
         if [EventKind::Playing, EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged].iter().any(|&e| has(e)) {
             core.emit_chapters();
@@ -4606,7 +4625,7 @@ async fn previous(player: Player) -> Res {
 fn previous_now(core: &Session) -> Res {
     // Like most players: restart the current item unless we're near its start.
     if core.engine.time() > 3000 {
-        *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        core.sent_elsewhere();
         core.engine.set_time(0);
         return Ok(());
     }
@@ -5520,6 +5539,7 @@ impl Session {
             menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
             going_back: Mutex::default(),
+            timed: AtomicU64::new(0),
             episode: Mutex::default(),
             scrub_lock: Mutex::default(),
             scrub_cache: Arc::new(preview::cache::ScrubCache::default()),
@@ -7831,6 +7851,58 @@ mod tests {
         // These start where they did, and are sought in once they play.
         assert!(!opened_at("https://example.com/live/index.m3u8", ""));
         assert!(!opened_at(&film, ":run-time=100"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_before_it_is_back_where_it_was_keeps_its_place() {
+        let (core, mock, _, dir) = test_core("left-early");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let [a, film, b] = ["a.mp4", "film.mp4", "b.mp4"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        mock.length.store(7_200_000, Ordering::Release);
+        core.history().touch(&film, "film.mp4");
+        core.add(vec![a, film.clone(), b], false).unwrap();
+        // Playing, though it hasn't said where yet.
+        let resumes = || {
+            core.history().update(&film, 3_600_000, 7_200_000);
+            mock.time.store(0, Ordering::Release);
+            core.play_index(1).unwrap();
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || core.pending_seek().is_none()));
+        };
+        let place = || core.history().resume_point(&film);
+        let leave: [(&str, &dyn Fn()); 6] = [
+            ("stop", &|| core.stop()),
+            ("next", &|| core.advance(false).unwrap()),
+            ("previous", &|| previous_now(&core).unwrap()),
+            ("a jump in the queue", &|| core.play_index(2).unwrap()),
+            ("quit", &|| core.save_progress(false)),
+            ("pause", &|| core.save_progress(true)),
+        ];
+        for (how, leave) in leave {
+            resumes();
+            leave();
+            assert_eq!(place(), Some(3_600_000), "{how}");
+        }
+
+        // Sent to its start by the user: that's its place now.
+        resumes();
+        seek_now(&core, 0);
+        core.stop();
+        assert_eq!(place(), None);
+        // Or back there from further on, and paused.
+        resumes();
+        mock.time.store(3_600_000, Ordering::Release);
+        previous_now(&core).unwrap();
+        core.engine.set_pause(true);
+        core.save_progress(false);
+        assert_eq!(place(), None);
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
