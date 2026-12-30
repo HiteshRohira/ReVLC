@@ -571,11 +571,4 @@
       padding: 8px 20px;
     }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .group :global(svg),
-    .switch,
-    .switch::after {
-      transition: none;
-    }
-  }
 </style>

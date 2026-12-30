@@ -336,9 +336,4 @@
       box-shadow: 0 0 0 3px var(--acc-soft);
     }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .tap.next {
-      animation: none;
-    }
-  }
 </style>

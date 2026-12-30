@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { prefersReducedMotion } from "svelte/motion";
   import { ChevronLeft, Search, X } from "@lucide/svelte";
   import ExtensionBlock from "./ExtensionBlock.svelte";
   import ExtensionButton from "./ExtensionButton.svelte";
@@ -38,7 +39,7 @@
     picked = ui.extensionPicked;
     untrack(() => {
       if (page.views.length > 1) void shown.home(page);
-      else scroller?.scrollTo({ top: 0, behavior: "smooth" });
+      else scroller?.scrollTo({ top: 0, behavior: prefersReducedMotion.current ? "auto" : "smooth" });
     });
   });
 

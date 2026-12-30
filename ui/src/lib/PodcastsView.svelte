@@ -678,10 +678,4 @@
       transform: rotate(360deg);
     }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .tools :global(.spin),
-    .foot :global(.spin) {
-      animation: none;
-    }
-  }
 </style>

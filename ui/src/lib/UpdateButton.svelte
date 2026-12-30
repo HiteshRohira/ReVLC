@@ -229,15 +229,4 @@
       transform: rotate(270deg);
     }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .upd,
-    .bar {
-      transition: none;
-    }
-    .text,
-    .spin,
-    .ring.indeterminate {
-      animation: none;
-    }
-  }
 </style>

@@ -170,10 +170,4 @@
     transform: translateX(12px);
     background: var(--on-acc);
   }
-  @media (prefers-reduced-motion: reduce) {
-    .tog,
-    .tog::after {
-      transition: none;
-    }
-  }
 </style>

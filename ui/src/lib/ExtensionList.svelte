@@ -237,11 +237,6 @@
       transform: rotate(1turn);
     }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .spin {
-      animation-duration: 3s;
-    }
-  }
   .still {
     position: relative;
     flex: none;

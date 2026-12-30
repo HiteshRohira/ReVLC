@@ -55,9 +55,4 @@
       opacity: 0.3;
     }
   }
-  @media (prefers-reduced-motion: reduce) {
-    span {
-      animation: none;
-    }
-  }
 </style>
