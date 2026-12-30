@@ -1241,6 +1241,11 @@ fn now_playing_announces_the_item_and_shows_its_details() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The text a script wrote: on Windows, Lua ends lines the Windows way.
+fn written(file: &Path) -> String {
+    std::fs::read_to_string(file).unwrap().replace("\r\n", "\n")
+}
+
 #[test]
 fn skip_intro_skips_once_and_saves_its_settings() {
     let dir = folder("example-skip-intro");
@@ -1259,7 +1264,7 @@ fn skip_intro_skips_once_and_saves_its_settings() {
     let values = vec![(seconds, WidgetValue::Text("45".into())), (minutes, WidgetValue::Text("5".into())), (enabled, WidgetValue::Checked(false))];
     extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: save, values });
     wait_for(|| host.calls().len() == 1);
-    assert_eq!(std::fs::read_to_string(dir.join("skip_intro.conf")).unwrap(), "seconds=45\nminimum=300\nenabled=false\n");
+    assert_eq!(written(&dir.join("skip_intro.conf")), "seconds=45\nminimum=300\nenabled=false\n");
     assert!(host.dialog(1).unwrap().widgets.iter().any(|w| w.text == "Saved."));
     extension.deactivate();
     host.take();
@@ -1321,7 +1326,7 @@ fn note_timestamp_writes_the_position_down() {
     let dir = folder("example-timestamp");
     let host = playing_episode(&dir);
     trigger(&example("note_timestamp.lua"), host.clone()).unwrap();
-    let notes = std::fs::read_to_string(dir.join("timestamps.txt")).unwrap();
+    let notes = written(&dir.join("timestamps.txt"));
     assert!(notes.ends_with("\t0:01:05\tShow S01E02\tfile:///shows/Show.S01E02.mkv\n"), "{notes}");
     let calls = host.calls();
     assert_eq!(calls[1..], ["message Noted 0:01:05".to_string(), "stopped note_timestamp.lua".to_string()]);

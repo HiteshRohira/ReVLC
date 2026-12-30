@@ -9115,7 +9115,8 @@ mod tests {
             std::fs::create_dir_all(dir.join(name)).unwrap();
             std::fs::write(dir.join(name).join("poster.jpg"), b"x").unwrap();
             std::fs::write(dir.join(name).join("1.mkv"), b"x").unwrap();
-            dir.join(name).to_string_lossy().into_owned()
+            // As the system writes it, which the library does too.
+            dir.join(name).components().collect::<PathBuf>().to_string_lossy().into_owned()
         };
         let (a, b, inner) = (folder("a"), folder("b"), folder("a/inner"));
         let listed = || shared.library_list().items.iter().map(|i| (Path::new(&i.uri).strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), i.root.clone())).collect::<Vec<_>>();
