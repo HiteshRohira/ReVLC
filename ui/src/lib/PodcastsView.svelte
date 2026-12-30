@@ -34,6 +34,7 @@
   import VirtualList from "./VirtualList.svelte";
   import { player, formatTime, resumable } from "./player.svelte";
   import { artworkFile, podcasts, type Episode } from "./podcasts.svelte";
+  import { sentence } from "./sentence";
   import { ui } from "./ui.svelte";
 
   const OPML = [{ name: "Podcast lists (OPML)", extensions: ["opml", "xml"] }];
@@ -369,7 +370,7 @@
       {/if}
 
       {#if showError}
-        <p class="note error" role="alert">{showError}{#if open}. These are the episodes from last time.{/if}</p>
+        <p class="note error" role="alert">{open ? `${sentence(showError)} These are the episodes from last time.` : showError}</p>
         {#if !open}<button class="btn small" onclick={() => load(at.show!)}><RefreshCw size={13} />Try again</button>{/if}
       {/if}
       {#if open}
