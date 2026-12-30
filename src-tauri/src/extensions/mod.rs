@@ -47,6 +47,9 @@ pub use ui::{Change, Event, View};
 
 /// How often a running script is checked against its limits, in Lua instructions.
 const CHECK_EVERY: u32 = 1_000;
+/// The same for a file that's only looked at, which may be anyone's: with
+/// long texts, one instruction can take a tenth of a second.
+const SCAN_CHECK_EVERY: u32 = 100;
 /// The stack a script's thread has. Lua's own limits on how deep calls may
 /// go hold for each coroutine, so with the most there can be inside each
 /// other (see [`PRELUDE`]) it needs more than a thread usually has.
@@ -380,11 +383,11 @@ const PRELUDE: &str = r#"
 -- Everything these wrappers use is kept in locals, so a script that replaces
 -- error, string.sub and the like can't change what they check.
 local error_, type_, tostring_, concat_ = error, type, tostring, table and table.concat
+local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
+__revlc_stopping = nil
 -- Once a script is to stop, the error that stops it can't be caught: a
 -- pcall, xpcall or coroutine that caught it raises it again.
 do
-  local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
-  __revlc_stopping = nil
   local function check(...)
     if stopping() then error_("the script took too long and was stopped", 0) end
     return ...
@@ -416,18 +419,126 @@ do
     end
   end
 end
--- What these do for ever isn't Lua code, so the time limit doesn't stop it.
+-- The time limit stops Lua code, and not what these do in one call.
 newproxy = nil
 do
-  local rep, insert, tonumber_, select_ = string.rep, table.insert, tonumber, select
+  -- `f`, after which a script whose time is over stops: each call can take a
+  -- moment, and there can be many before the limit is looked at.
+  local gsub_ = string.gsub
+  local function watched(name, f)
+    local function given(ok, ...)
+      if stopping() then error_("the script took too long and was stopped", 0) end
+      if ok then return ... end
+      local why = ...
+      if type_(why) == "string" then why = gsub_(why, "'%?'", "'" .. name .. "'", 1) end
+      error_(why, 3)
+    end
+    return function(...) return given(pcall_(f, ...)) end
+  end
+  local rep, tonumber_ = watched("rep", string.rep), tonumber
   string.rep = function(s, n)
     if s == "" then return "" end
     return rep(s, n)
   end
+  for _, name in ipairs({ "upper", "lower", "reverse", "format" }) do string[name] = watched(name, string[name]) end
+  for _, name in ipairs({ "concat", "maxn" }) do table[name] = watched(name, table[name]) end
+  collectgarbage, loadstring = watched("collectgarbage", collectgarbage), watched("loadstring", loadstring)
+  tonumber = watched("tonumber", tonumber)
+
+  -- A small table can have a border (`#`) in the hundreds of millions. These
+  -- go up to it, so they're Lua code where that's far.
+  local FAR = 10000
+  local insert, remove, foreach, foreachi, sort = table.insert, table.remove, table.foreach, table.foreachi, table.sort
+  local select_, rawget_, rawset_, next_ = select, rawget, rawset, next
   table.insert = function(t, ...)
-    local at = select_('#', ...) > 1 and tonumber_((...)) or 1
+    local n = select_('#', ...)
+    local at = n > 1 and tonumber_((...)) or 1
     if not (at > -1000 and at < 2^31) then error_("bad argument #2 to 'insert' (position out of bounds)", 2) end
-    return insert(t, ...)
+    if n ~= 2 or type_(t) ~= "table" or #t - at < FAR then return insert(t, ...) end
+    local _, value = ...
+    at = at - at % 1
+    for i = #t + 1, at + 1, -1 do rawset_(t, i, rawget_(t, i - 1)) end
+    rawset_(t, at, value)
+  end
+  table.remove = function(t, ...)
+    local at = tonumber_((...))
+    if type_(t) ~= "table" or not at then return remove(t, ...) end
+    local last = #t
+    at = at - at % 1
+    if not (at >= 1 and at <= last) then return end
+    if last - at < FAR then return remove(t, at) end
+    local value = rawget_(t, at)
+    for i = at, last - 1 do rawset_(t, i, rawget_(t, i + 1)) end
+    rawset_(t, last, nil)
+    return value
+  end
+  table.foreach = function(t, f)
+    if type_(t) ~= "table" or type_(f) ~= "function" then return foreach(t, f) end
+    for key, value in next_, t do
+      local result = f(key, value)
+      if result ~= nil then return result end
+    end
+  end
+  table.foreachi = function(t, f)
+    if type_(t) ~= "table" or type_(f) ~= "function" then return foreachi(t, f) end
+    for i = 1, #t do
+      local result = f(i, rawget_(t, i))
+      if result ~= nil then return result end
+    end
+  end
+  -- The same steps as Lua's own, which gives what's equal the same order.
+  local function sorted(t, from, to, less)
+    local function swap(i, a, j, b)
+      rawset_(t, i, b)
+      rawset_(t, j, a)
+    end
+    while from < to do
+      local a, b = rawget_(t, from), rawget_(t, to)
+      if less(b, a) then swap(from, a, to, b) end
+      if to - from == 1 then return end
+      local middle = (from + to - (from + to) % 2) / 2
+      a, b = rawget_(t, middle), rawget_(t, from)
+      if less(a, b) then
+        swap(middle, a, from, b)
+      else
+        b = rawget_(t, to)
+        if less(b, a) then swap(middle, a, to, b) end
+      end
+      if to - from == 2 then return end
+      local pivot = rawget_(t, middle)
+      swap(middle, pivot, to - 1, rawget_(t, to - 1))
+      local i, j = from, to - 1
+      while true do
+        i = i + 1
+        a = rawget_(t, i)
+        while less(a, pivot) do
+          if i > to then error_("invalid order function for sorting", 0) end
+          i = i + 1
+          a = rawget_(t, i)
+        end
+        j = j - 1
+        b = rawget_(t, j)
+        while less(pivot, b) do
+          if j < from then error_("invalid order function for sorting", 0) end
+          j = j - 1
+          b = rawget_(t, j)
+        end
+        if j < i then break end
+        swap(i, a, j, b)
+      end
+      swap(to - 1, rawget_(t, to - 1), i, rawget_(t, i))
+      if i - from < to - i then
+        sorted(t, from, i - 1, less)
+        from = i + 1
+      else
+        sorted(t, i + 1, to, less)
+        to = i - 1
+      end
+    end
+  end
+  table.sort = function(t, less)
+    if type_(t) ~= "table" or (less ~= nil and type_(less) ~= "function") then return sort(t, less) end
+    sorted(t, 1, #t, less or function(a, b) return a < b end)
   end
 end
 require = function(name)
@@ -482,12 +593,12 @@ fn check_text(source: &[u8]) -> Result<(), Fault> {
 
 /// A Lua state with the given libraries, whose scripts are stopped at
 /// `watch`'s limits.
-fn state(libs: StdLib, memory: usize, watch: &Arc<Watch>) -> Result<Lua, String> {
+fn state(libs: StdLib, memory: usize, check_every: u32, watch: &Arc<Watch>) -> Result<Lua, String> {
     let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
     lua.set_memory_limit(memory).map_err(|e| e.to_string())?;
     let watching = watch.clone();
     // Global, so that coroutines the script makes are watched too.
-    lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
+    lua.set_global_hook(HookTriggers::new().every_nth_instruction(check_every), move |_, _| {
         if watching.over() { Err(mlua::Error::runtime("the script took too long and was stopped")) } else { Ok(VmState::Continue) }
     })
     .map_err(|e| e.to_string())?;
@@ -565,7 +676,7 @@ fn describe_here(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descrip
     let watch = Watch::new(limits.scan);
     let source: Arc<[u8]> = source.into();
     let hash = hash_of(&source);
-    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, &watch).map_err(Fault::broken)?;
+    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, SCAN_CHECK_EVERY, &watch).map_err(Fault::broken)?;
     load(&lua, path, &source).map_err(|e| Fault::new(if source.contains(&0) { Kind::NotLua } else { Kind::Broken }, e))?;
     if !matches!(lua.globals().get("descriptor"), Ok(Value::Function(_))) {
         return Err(Fault::new(Kind::NotAddon, "function descriptor() not found"));
@@ -1047,7 +1158,7 @@ fn prepared(
     commands: Option<Sender<Command>>,
 ) -> Result<Lua, String> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::IO;
-    let lua = state(libs, limits.memory, watch)?;
+    let lua = state(libs, limits.memory, CHECK_EVERY, watch)?;
     let context = api::Context {
         name: descriptor.name.clone(),
         host: host.clone(),

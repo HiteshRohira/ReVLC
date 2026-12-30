@@ -323,6 +323,27 @@ fn a_file_that_would_crash_or_hang_is_listed_as_failed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A handful of keys give a table a border in the hundreds of millions.
+#[test]
+fn the_time_limit_stops_luas_own_functions_on_a_small_table() {
+    let dir = folder("sparse");
+    let table = "local t = {} for i = 1, 64 do t['k' .. i] = 1 end for i = 1, 64 do t['k' .. i] = nil end for i = 0, 28 do t[2 ^ i] = 1 end";
+    for (i, code) in ["table.insert(t, 1, 1)", "table.remove(t, 1)", "table.sort(t, rawequal)", "table.foreachi(t, math.randomseed)"].iter().enumerate() {
+        let path = script(&dir, &format!("{i}.lua"), &format!("function descriptor() return {{}} end {table} {code}"));
+        let error = describe_within(&path, Limits { scan: Duration::from_millis(500), ..quick() }).unwrap_err().detail;
+        assert!(error.contains("took too long and was stopped"), "{code}: {error}");
+    }
+    // They do as Lua's own where it's far, too.
+    let does = |lua: &Lua| {
+        lua.load("local t, s = {}, 1 for i = 1, 12000 do s = s * 16807 % 2147483647 t[i] = { s % 9, i } end
+            table.insert(t, 7, { 0, 'new' }) local gone = table.remove(t, 3) table.sort(t, function(a, b) return a[1] < b[1] end)
+            for i, v in ipairs(t) do t[i] = v[2] end return gone[2] .. ' ' .. table.concat(t, ' ')").eval::<String>().unwrap()
+    };
+    let watch = Watch::new(Duration::from_secs(10));
+    assert_eq!(does(&state(StdLib::TABLE | StdLib::MATH | StdLib::STRING, 64 << 20, CHECK_EVERY, &watch).unwrap()), does(&Lua::new()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_descriptor_that_never_returns_is_stopped() {
     let dir = folder("endless-descriptor");
