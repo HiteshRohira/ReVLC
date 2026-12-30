@@ -131,16 +131,23 @@ local function notify_problem(text, why)
   notify(text, true)
 end
 
+-- What ReVLC says about a problem, if that's meant to be read: a whole
+-- sentence. Otherwise it's one for the log.
+local function own_words(why)
+  why = tostring(why or "")
+  return string.find(why, "^%u.*%.$") and why or nil
+end
+
 -- What to tell the user when a download couldn't be added.
 local function add_problem(source, why)
+  if own_words(why) then
+    return own_words(why)
+  end
   local lower = string.lower(tostring(why or ""))
   local function about(words)
     return string.find(lower, words, 1, true) ~= nil
   end
-  -- ReVLC refused it, and its own sentence says why.
-  if about("isn't safe") then
-    return tostring(why)
-  elseif about("timed out") then
+  if about("timed out") then
     return "Nobody who has these files answered. Check that you're online, or try again later."
   elseif about("read torrent file") then
     return "That .torrent file can't be opened. Check that it's still there."
@@ -1572,7 +1579,7 @@ local function pause_torrent(info)
       return
     end
     if not ok then
-      notify_problem("It couldn't be paused. Try again in a moment.", err)
+      notify_problem(own_words(err) or "It couldn't be paused. Try again in a moment.", err)
       return
     end
     local idx = find_saved_index(rt.id_to_source[tostring(info.id)], info.info_hash)
@@ -1596,7 +1603,7 @@ local function resume_torrent(info)
       return
     end
     if not ok then
-      notify_problem("It couldn't go on. Check that its folder is still there and the disk isn't full, then try again.", err)
+      notify_problem(own_words(err) or "It couldn't go on. Check that its folder is still there and the disk isn't full, then try again.", err)
       return
     end
     local idx = find_saved_index(rt.id_to_source[tostring(info.id)], info.info_hash)
@@ -1625,7 +1632,7 @@ local function remove_torrent(info, delete_files, from_detail)
       return
     end
     if not ok then
-      notify_problem("It couldn't be removed. Try again in a moment.", err)
+      notify_problem(own_words(err) or "It couldn't be removed. Try again in a moment.", err)
       return
     end
     rt.id_to_source[id_key] = nil

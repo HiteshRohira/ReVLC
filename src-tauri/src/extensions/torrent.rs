@@ -97,7 +97,7 @@ impl From<&str> for Failed {
 
 const GONE: &str = "That download isn't there any more.";
 const OFF: &str = "The add-on was turned off.";
-const NOT_STARTED: &str = "The download couldn't be started.";
+const NOT_STARTED: &str = "Downloads couldn't be started. Close ReVLC, open it again and try once more.";
 
 /// One run of an add-on, from being turned on to being off again. What it
 /// asks for is its own only for as long.
@@ -492,7 +492,7 @@ impl TorrentManager {
         if folder.is_empty() {
             return Err("There's no folder to download to.".into());
         }
-        let no_folder = |e: &dyn std::fmt::Display| Failed::new("ReVLC can't create download folders there. Check that the folder is still there and can be changed.", e);
+        let no_folder = |e: &dyn std::fmt::Display| Failed::new("Nothing can be saved in that folder. Check that it's still there and can be changed, or choose another one.", e);
         std::fs::create_dir_all(folder).map_err(|e| no_folder(&e))?;
         let rt = self.runtime().await?;
 
@@ -500,7 +500,7 @@ impl TorrentManager {
         let list_only = AddTorrentOptions { list_only: true, ..Default::default() };
         let preview = async { rt.session.add_torrent(torrent_at(source).await?, Some(list_only)).await.map_err(|e| Failed::new("That isn't a torrent, or it's damaged.", format!("{e:#}"))) };
         let list = match tokio::time::timeout(ADD_TIMEOUT, preview).await {
-            Err(_) => return Err("It timed out: nobody who has these files answered. Try again later.".into()),
+            Err(_) => return Err("Nobody who has these files answered. Check that you're online, or try again later.".into()),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(AddTorrentResponse::ListOnly(list))) => list,
             Ok(Ok(_)) => return Err(NOT_STARTED.into()),
@@ -606,7 +606,7 @@ impl TorrentManager {
     pub async fn pause(&self, id: &str) -> Result<(), Failed> {
         let (rt, handle) = self.managed(id)?;
         rt.stop_prereader(handle.id());
-        rt.session.pause(&handle).await.map_err(|e| Failed::new("The download couldn't be paused.", format!("{e:#}")))
+        rt.session.pause(&handle).await.map_err(|e| Failed::new("The download couldn't be paused. Try again in a moment.", format!("{e:#}")))
     }
 
     /// It's the owner's too from now on.
@@ -616,7 +616,7 @@ impl TorrentManager {
         if !self.claim(&handle.info_hash().as_string(), &owner) {
             return Err(OFF.into());
         }
-        rt.session.unpause(&handle).await.map_err(|e| Failed::new("The download couldn't go on.", format!("{e:#}")))?;
+        rt.session.unpause(&handle).await.map_err(|e| Failed::new("The download couldn't go on. Check that its folder is still there and the disk isn't full, then try again.", format!("{e:#}")))?;
         if rt.is_sequential(handle.id()) {
             rt.start_prereader(handle);
         }
@@ -631,7 +631,7 @@ impl TorrentManager {
         let _changing = self.changing.lock().await;
         let folder = torrent_files::key(handle.output_folder());
         rt.cleanup_torrent(handle.id());
-        rt.session.delete(TorrentIdOrHash::Id(handle.id()), delete_files).await.map_err(|e| Failed::new("The download couldn't be removed.", format!("{e:#}")))?;
+        rt.session.delete(TorrentIdOrHash::Id(handle.id()), delete_files).await.map_err(|e| Failed::new("The download couldn't be removed. Try again in a moment.", format!("{e:#}")))?;
         self.owners().of.remove(&handle.info_hash().as_string());
         if delete_files && let Ok(folder) = folder {
             self.folders.give_back(&folder);
@@ -1425,7 +1425,7 @@ async fn torrent_at(source: &str) -> Result<AddTorrent<'static>, Failed> {
         let asked = web::ask(web::Request { url: source.into(), ..Default::default() }, MAX_TORRENT_FILE).await;
         return asked.map(AddTorrent::from_bytes).map_err(|e| Failed::new("The .torrent file couldn't be downloaded. Check the address, then try again.", format!("the server with the .torrent file {}", e.why)));
     }
-    let unread = |e: &dyn std::fmt::Display| Failed::new("The .torrent file couldn't be read.", e);
+    let unread = |e: &dyn std::fmt::Display| Failed::new("The .torrent file couldn't be read. Check that it's still there.", e);
     let about = std::fs::metadata(source).map_err(|e| unread(&e))?;
     if !about.is_file() || about.len() > MAX_TORRENT_FILE as u64 {
         return Err(unread(&"it isn't a file, or it's too large"));
