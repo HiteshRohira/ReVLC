@@ -13,7 +13,7 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::file_info::FileInfo;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ManagedTorrent,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ListOnlyResponse, DhtSessionConfig, ManagedTorrent,
     Session, SessionOptions, TorrentStatsState,
 };
 use serde::Serialize;
@@ -21,10 +21,13 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekEx
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
-use super::torrent_files::{CheckedFiles, unsafe_file, unsafe_name};
+use super::torrent_files::{self, CheckedFiles, Folders, unsafe_file, unsafe_name};
+use crate::web;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const ADD_TIMEOUT: Duration = Duration::from_secs(45);
+/// The largest .torrent file that's read.
+const MAX_TORRENT_FILE: usize = 32 << 20;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WAITING_THRESHOLD: Duration = Duration::from_millis(120);
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -72,6 +75,46 @@ pub struct TorrentInfo {
     pub files: Vec<TorrentFileInfo>,
 }
 
+/// Why something about a torrent didn't work: what to tell the user, and
+/// what's worth writing down about it.
+#[derive(Debug)]
+pub struct Failed {
+    pub say: String,
+    pub detail: Option<String>,
+}
+
+impl Failed {
+    fn new(say: &str, detail: impl std::fmt::Display) -> Self {
+        Self { say: say.into(), detail: Some(detail.to_string()) }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(say: &str) -> Self {
+        Self { say: say.into(), detail: None }
+    }
+}
+
+const GONE: &str = "That download isn't there any more.";
+const NOT_STARTED: &str = "The download couldn't be started.";
+
+/// One run of an add-on, from being turned on to being off again. What it
+/// asks for is its own only for as long.
+#[derive(Clone)]
+pub struct Owner {
+    extension: String,
+    run: u64,
+}
+
+/// Whose the torrents are.
+#[derive(Default)]
+struct Owners {
+    /// How often each add-on has been off.
+    runs: HashMap<String, u64>,
+    /// The add-ons each torrent is there for, by its info hash.
+    of: HashMap<String, HashSet<String>>,
+}
+
 /// Simple cooperative cancellation signal without extra crate dependencies.
 struct ShutdownSignal {
     flag: AtomicBool,
@@ -114,6 +157,9 @@ struct TorrentRuntime {
     session: Arc<Session>,
     api: Api,
     port: u16,
+    /// A part of each stream's address that only ReVLC knows, so web pages
+    /// and other programs can't tell what's being watched, or read it.
+    token: String,
     shutdown: Arc<ShutdownSignal>,
     waiting: Mutex<HashMap<(usize, usize), usize>>,
     active_streams: Mutex<HashMap<usize, usize>>,
@@ -233,6 +279,14 @@ impl TorrentRuntime {
             .remove(&torrent_id);
     }
 
+    /// Takes a torrent out of the session. Its files stay.
+    async fn forget(&self, handle: &ManagedTorrent) {
+        self.cleanup_torrent(handle.id());
+        if let Err(e) = self.session.delete(TorrentIdOrHash::Id(handle.id()), false).await {
+            eprintln!("revlc: a torrent didn't stop: {e:#}");
+        }
+    }
+
     fn cancel_all(&self) {
         self.shutdown.cancel();
         let prereaders: Vec<_> = self
@@ -307,17 +361,22 @@ pub struct TorrentManager {
     default_dir: PathBuf,
     active: Mutex<Option<Arc<TorrentRuntime>>>,
     init: tokio::sync::Mutex<()>,
-    owners: Mutex<HashSet<String>>,
+    owners: Mutex<Owners>,
+    folders: Folders,
+    /// Held while a torrent gets its folder and its files are made or deleted.
+    changing: tokio::sync::Mutex<()>,
     closed: AtomicBool,
 }
 
 impl TorrentManager {
     pub fn new(default_dir: PathBuf) -> Self {
         Self {
+            folders: Folders(default_dir.join("folders.json")),
+            changing: tokio::sync::Mutex::new(()),
             default_dir,
             active: Mutex::new(None),
             init: tokio::sync::Mutex::new(()),
-            owners: Mutex::new(HashSet::new()),
+            owners: Mutex::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -326,16 +385,16 @@ impl TorrentManager {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    async fn runtime(&self) -> Result<Arc<TorrentRuntime>, String> {
+    async fn runtime(&self) -> Result<Arc<TorrentRuntime>, Failed> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err("ReVLC is quitting".into());
+            return Err("ReVLC is quitting.".into());
         }
         if let Some(rt) = self.current() {
             return Ok(rt);
         }
         let _guard = self.init.lock().await;
         if self.closed.load(Ordering::Relaxed) {
-            return Err("ReVLC is quitting".into());
+            return Err("ReVLC is quitting.".into());
         }
         if let Some(rt) = self.current() {
             return Ok(rt);
@@ -344,7 +403,7 @@ impl TorrentManager {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         std::fs::create_dir_all(&self.default_dir)
-            .map_err(|e| format!("could not create torrent folder: {e}"))?;
+            .map_err(|e| Failed::new(NOT_STARTED, format!("could not create torrent folder: {e}")))?;
         let opts = SessionOptions {
             // Tests stay off the network.
             dht: (!cfg!(test)).then(|| DhtSessionConfig {
@@ -358,18 +417,18 @@ impl TorrentManager {
         };
         let session = Session::new_with_opts(self.default_dir.clone(), opts)
             .await
-            .map_err(|e| format!("could not start torrent session: {e}"))?;
+            .map_err(|e| Failed::new(NOT_STARTED, format!("could not start torrent session: {e}")))?;
         if self.closed.load(Ordering::Relaxed) {
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.stop()).await;
-            return Err("ReVLC is quitting".into());
+            return Err("ReVLC is quitting.".into());
         }
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|e| format!("could not start torrent stream server: {e}"))?;
+            .map_err(|e| Failed::new(NOT_STARTED, format!("could not start torrent stream server: {e}")))?;
         let port = listener
             .local_addr()
-            .map_err(|e| format!("could not inspect torrent stream server address: {e}"))?
+            .map_err(|e| Failed::new(NOT_STARTED, format!("could not inspect torrent stream server address: {e}")))?
             .port();
 
         let api = Api::new(session.clone(), None);
@@ -378,6 +437,7 @@ impl TorrentManager {
             session,
             api,
             port,
+            token: uuid::Uuid::new_v4().simple().to_string(),
             shutdown,
             waiting: Mutex::new(HashMap::new()),
             active_streams: Mutex::new(HashMap::new()),
@@ -397,108 +457,90 @@ impl TorrentManager {
         Ok(rt)
     }
 
-    pub async fn add(
-        &self,
-        source: String,
-        folder: String,
-        sequential: bool,
-        owner: Option<String>,
-    ) -> Result<TorrentInfo, String> {
-        let source = source.trim().to_string();
+    fn owners(&self) -> std::sync::MutexGuard<'_, Owners> {
+        self.owners.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `extension` as it's running now.
+    pub fn owner(&self, extension: &str) -> Owner {
+        Owner { extension: extension.into(), run: self.owners().runs.get(extension).copied().unwrap_or(0) }
+    }
+
+    /// Makes the torrent the owner's. Not if it was turned off since.
+    fn claim(&self, hash: &str, owner: &Owner) -> bool {
+        let mut owners = self.owners();
+        let on = owners.runs.get(&owner.extension).copied().unwrap_or(0) == owner.run;
+        if on {
+            owners.of.entry(hash.into()).or_default().insert(owner.extension.clone());
+        }
+        on
+    }
+
+    fn is_owned(&self, hash: &str) -> bool {
+        self.owners().of.contains_key(hash)
+    }
+
+    /// Downloads `source` into a folder of its own in `folder`. If its owner
+    /// is turned off meanwhile, nothing is downloaded.
+    pub async fn add(&self, source: String, folder: String, sequential: bool, owner: Owner) -> Result<TorrentInfo, Failed> {
+        let source = source.trim();
         if source.is_empty() {
-            return Err("torrent source is required".into());
+            return Err("There's no magnet link or .torrent file to download.".into());
         }
-        let folder = folder.trim().to_string();
+        let folder = folder.trim();
         if folder.is_empty() {
-            return Err("download folder is required".into());
+            return Err("There's no folder to download to.".into());
         }
-        std::fs::create_dir_all(&folder)
-            .map_err(|e| format!("could not create download folder: {e}"))?;
-
-        let make_add = |src: &str| -> Result<AddTorrent<'static>, String> {
-            if is_remote_source(src) {
-                Ok(AddTorrent::from_url(src.to_string()))
-            } else {
-                let bytes = std::fs::read(src)
-                    .map_err(|e| format!("could not read torrent file: {e}"))?;
-                Ok(AddTorrent::from_bytes(bytes))
-            }
-        };
-
+        let no_folder = |e: &dyn std::fmt::Display| Failed::new("The download folder can't be used. Check that it's there and can be changed.", e);
+        std::fs::create_dir_all(folder).map_err(|e| no_folder(&e))?;
         let rt = self.runtime().await?;
 
-        // Resolve metadata first (with timeout so dead magnets never hang the UI)
-        // so we can place every torrent inside its own subfolder and never overwrite
-        // or delete unrelated user files in the chosen download folder.
-        let list_opts = AddTorrentOptions {
-            list_only: true,
-            ..Default::default()
+        // What's in it comes first: that decides on its folder.
+        let list_only = AddTorrentOptions { list_only: true, ..Default::default() };
+        let preview = async { rt.session.add_torrent(torrent_at(source).await?, Some(list_only)).await.map_err(|e| Failed::new("That isn't a torrent, or it's damaged.", format!("{e:#}"))) };
+        let list = match tokio::time::timeout(ADD_TIMEOUT, preview).await {
+            Err(_) => return Err("Nobody who has it could be found. Try again later.".into()),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(AddTorrentResponse::ListOnly(list))) => list,
+            Ok(Ok(_)) => return Err(NOT_STARTED.into()),
         };
-        let preview = tokio::time::timeout(
-            ADD_TIMEOUT,
-            rt.session.add_torrent(make_add(&source)?, Some(list_opts)),
-        )
-        .await
-        .map_err(|_| "Timed out waiting for torrent metadata (no peers or unreachable tracker)".to_string())?
-        .map_err(|e| e.to_string())?;
-
-        let (info_hash_hex, target_dir) = match preview {
-            AddTorrentResponse::ListOnly(list) => {
-                if let Some(file) = unsafe_name(&list.info) {
-                    return Err(refused(&file));
-                }
-                let hash = list.info_hash.as_string();
-                let name = list.info.name().map(|s| s.into_owned()).unwrap_or_default();
-                let expected: HashSet<PathBuf> = list
-                    .info
-                    .iter_file_details()
-                    .map(|d| d.filename.to_pathbuf())
-                    .collect();
-                let dir = safe_torrent_dir(Path::new(&folder), &name, &hash, &expected)?;
-                (hash, dir)
-            }
-            AddTorrentResponse::AlreadyManaged(_, handle) | AddTorrentResponse::Added(_, handle) => {
-                if let Some(ext) = owner {
-                    self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(ext);
-                }
-                rt.set_sequential(handle.clone(), sequential);
-                return Ok(snapshot(&rt, &handle));
-            }
-        };
-
-        // If already managed under this info_hash, return existing handle cleanly.
-        if let Ok(key) = TorrentIdOrHash::parse(&info_hash_hex)
-            && let Some(existing) = rt.session.get(key)
-        {
-            if let Some(ext) = owner {
-                self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(ext);
-            }
-            rt.set_sequential(existing.clone(), sequential);
-            return Ok(snapshot(&rt, &existing));
+        if let Some(file) = unsafe_name(&list.info) {
+            return Err(refused(&file));
         }
 
-        std::fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("could not create torrent folder: {e}"))?;
-
-        let opts = AddTorrentOptions {
-            output_folder: Some(target_dir.to_string_lossy().into_owned()),
-            overwrite: true,
-            ..Default::default()
+        let _changing = self.changing.lock().await;
+        let hash = list.info_hash.as_string();
+        let off = || "The add-on was turned off.".into();
+        let was_owned = self.is_owned(&hash);
+        if !self.claim(&hash, &owner) {
+            return Err(off());
+        }
+        let started = match rt.session.get(TorrentIdOrHash::Hash(list.info_hash)) {
+            Some(there) => {
+                // Left paused by an add-on that's off now.
+                if !was_owned {
+                    let _ = rt.session.unpause(&there).await;
+                }
+                Ok(there)
+            }
+            None => {
+                let name = list.info.name().map(|name| name.into_owned()).unwrap_or_default();
+                match self.folders.take(Path::new(folder), &name, &hash) {
+                    Ok(dir) => start(&rt, list, &dir).await,
+                    Err(e) => Err(no_folder(&e)),
+                }
+            }
         };
-        let response = tokio::time::timeout(
-            ADD_TIMEOUT,
-            rt.session.add_torrent(make_add(&source)?, Some(opts)),
-        )
-        .await
-        .map_err(|_| "Timed out starting torrent download".to_string())?
-        .map_err(|e| e.to_string())?;
-        let handle = match response {
-            AddTorrentResponse::Added(_, handle)
-            | AddTorrentResponse::AlreadyManaged(_, handle) => handle,
-            AddTorrentResponse::ListOnly(_) => return Err("torrent was not added".into()),
+        let handle = match started {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.owners().of.remove(&hash);
+                return Err(e);
+            }
         };
-        if let Some(ext) = owner {
-            self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(ext);
+        if !self.is_owned(&hash) {
+            rt.forget(&handle).await;
+            return Err(off());
         }
         rt.set_sequential(handle.clone(), sequential);
         Ok(snapshot(&rt, &handle))
@@ -514,36 +556,38 @@ impl TorrentManager {
         let handles: Vec<Arc<ManagedTorrent>> = rt
             .session
             .with_torrents(|torrents| torrents.map(|(_, handle)| handle.clone()).collect());
-        let mut items: Vec<TorrentInfo> = handles.iter().map(|h| snapshot(&rt, h)).collect();
+        let mut items: Vec<TorrentInfo> = handles.iter().filter(|h| self.is_owned(&h.info_hash().as_string())).map(|h| snapshot(&rt, h)).collect();
         items.sort_by_key(|t| t.id);
         items
     }
 
-    /// Pauses all active torrents when an extension that started transfers stops
-    /// or is uninstalled, so background transfers never keep running unseen.
-    pub fn pause_for_owner(&self, extension: &str) {
-        let had = self
-            .owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(extension);
-        if !had {
-            return;
+    /// `extension` is off: what it alone was downloading stops, and its files
+    /// stay. Turned on again, it starts them as it does after a launch.
+    pub fn stopped(&self, extension: &str) {
+        let mut left = Vec::new();
+        {
+            let mut owners = self.owners();
+            *owners.runs.entry(extension.into()).or_default() += 1;
+            owners.of.retain(|hash, of| {
+                let last = of.remove(extension) && of.is_empty();
+                if last {
+                    left.push(hash.clone());
+                }
+                !last
+            });
         }
-        let Some(rt) = self.current() else {
-            return;
-        };
-        let handles: Vec<Arc<ManagedTorrent>> = rt
-            .session
-            .with_torrents(|torrents| torrents.map(|(_, handle)| handle.clone()).collect());
-        for handle in &handles {
-            rt.stop_prereader(handle.id());
+        let Some(rt) = self.current() else { return };
+        for handle in left.iter().filter_map(|hash| rt.session.get(TorrentIdOrHash::parse(hash).ok()?)) {
+            tauri::async_runtime::block_on(async {
+                // Being watched: what's there of it can be watched to the end.
+                if rt.has_active_stream(handle.id()) {
+                    rt.stop_prereader(handle.id());
+                    let _ = rt.session.pause(&handle).await;
+                } else {
+                    rt.forget(&handle).await;
+                }
+            });
         }
-        tauri::async_runtime::spawn(async move {
-            for handle in handles {
-                let _ = rt.session.pause(&handle).await;
-            }
-        });
     }
 
     pub fn get(&self, id: &str) -> Option<TorrentInfo> {
@@ -553,39 +597,42 @@ impl TorrentManager {
         Some(snapshot(&rt, &handle))
     }
 
-    pub async fn pause(&self, id: &str) -> Result<(), String> {
-        let rt = self.current().ok_or("torrent session is not running")?;
-        let key = parse_id(id)?;
-        let handle = rt.session.get(key).ok_or("torrent not found")?;
-        rt.stop_prereader(handle.id());
-        rt.session.pause(&handle).await.map_err(|e| e.to_string())
+    fn managed(&self, id: &str) -> Result<(Arc<TorrentRuntime>, Arc<ManagedTorrent>), Failed> {
+        let rt = self.current().ok_or(GONE)?;
+        let handle = rt.session.get(parse_id(id).map_err(|e| Failed::new(GONE, e))?).ok_or(GONE)?;
+        Ok((rt, handle))
     }
 
-    pub async fn resume(&self, id: &str) -> Result<(), String> {
-        let rt = self.current().ok_or("torrent session is not running")?;
-        let key = parse_id(id)?;
-        let handle = rt.session.get(key).ok_or("torrent not found")?;
+    pub async fn pause(&self, id: &str) -> Result<(), Failed> {
+        let (rt, handle) = self.managed(id)?;
+        rt.stop_prereader(handle.id());
+        rt.session.pause(&handle).await.map_err(|e| Failed::new("The download couldn't be paused.", format!("{e:#}")))
+    }
+
+    pub async fn resume(&self, id: &str) -> Result<(), Failed> {
+        let (rt, handle) = self.managed(id)?;
         check_files(&handle)?;
-        rt.session.unpause(&handle).await.map_err(|e| e.to_string())?;
+        rt.session.unpause(&handle).await.map_err(|e| Failed::new("The download couldn't go on.", format!("{e:#}")))?;
         if rt.is_sequential(handle.id()) {
             rt.start_prereader(handle);
         }
         Ok(())
     }
 
-    pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), String> {
-        let rt = self.current().ok_or("torrent session is not running")?;
-        let key = parse_id(id)?;
-        if let Some(handle) = rt.session.get(key) {
-            if delete_files {
-                check_files(&handle)?;
-            }
-            rt.cleanup_torrent(handle.id());
+    pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), Failed> {
+        let (rt, handle) = self.managed(id)?;
+        if delete_files {
+            check_files(&handle)?;
         }
-        rt.session
-            .delete(key, delete_files)
-            .await
-            .map_err(|e| e.to_string())
+        let _changing = self.changing.lock().await;
+        let folder = torrent_files::key(handle.output_folder());
+        rt.cleanup_torrent(handle.id());
+        rt.session.delete(TorrentIdOrHash::Id(handle.id()), delete_files).await.map_err(|e| Failed::new("The download couldn't be removed.", format!("{e:#}")))?;
+        self.owners().of.remove(&handle.info_hash().as_string());
+        if delete_files && let Ok(folder) = folder {
+            self.folders.give_back(&folder);
+        }
+        Ok(())
     }
 
     /// Stops the active session and loopback stream server cleanly on app shutdown.
@@ -612,35 +659,36 @@ pub fn is_torrent_url(uri: &str) -> bool {
     parse_torrent_url(uri).is_some()
 }
 
-/// Parses `http://127.0.0.1:<port>/torrent/<torrent_id>/<file_idx>/...`.
-pub(crate) fn parse_torrent_url(uri: &str) -> Option<(u16, usize, usize)> {
+/// Parses `http://127.0.0.1:<port>/torrent/<token>/<torrent_id>/<file_idx>/...`.
+fn parse_torrent_url(uri: &str) -> Option<(u16, &str, usize, usize)> {
     let clean = uri.split(['?', '#']).next()?;
     let rest = clean.strip_prefix("http://127.0.0.1:")?;
     let (port_str, path) = rest.split_once('/')?;
     let port: u16 = port_str.parse().ok()?;
-    let (torrent_id, file_idx) = parse_torrent_path(path)?;
-    Some((port, torrent_id, file_idx))
+    let (token, torrent_id, file_idx) = parse_torrent_path(path)?;
+    Some((port, token, torrent_id, file_idx))
 }
 
-/// Parses `torrent/<torrent_id>/<file_idx>[/<filename>]` (with or without leading `/`).
-fn parse_torrent_path(path: &str) -> Option<(usize, usize)> {
+/// Parses `torrent/<token>/<torrent_id>/<file_idx>[/<filename>]` (with or without leading `/`).
+fn parse_torrent_path(path: &str) -> Option<(&str, usize, usize)> {
     let path = path.split(['?', '#']).next()?;
     let path = path.strip_prefix('/').unwrap_or(path);
     let mut segs = path.split('/');
     if segs.next()? != "torrent" {
         return None;
     }
+    let token = segs.next()?;
     let torrent_id: usize = segs.next()?.parse().ok()?;
     let file_idx: usize = segs.next()?.parse().ok()?;
-    Some((torrent_id, file_idx))
+    Some((token, torrent_id, file_idx))
 }
 
 /// Live downloaded ranges and buffering state for a torrent stream URI,
 /// matching the exact format `webcache::player_kept` returns to the seek bar.
 pub fn kept(uri: &str, length_ms: i64) -> Option<crate::webcache::Kept> {
-    let (port, torrent_id, file_idx) = parse_torrent_url(uri)?;
+    let (port, token, torrent_id, file_idx) = parse_torrent_url(uri)?;
     let rt = active_runtime()?;
-    if rt.port != port {
+    if rt.port != port || rt.token != token {
         return None;
     }
     let handle = rt.session.get(TorrentIdOrHash::Id(torrent_id))?;
@@ -1195,7 +1243,7 @@ async fn handle_http_connection(
         return;
     };
 
-    let Some((torrent_id, file_idx)) = parse_torrent_path(&req.path) else {
+    let Some((_, torrent_id, file_idx)) = parse_torrent_path(&req.path).filter(|(token, _, _)| *token == runtime.token) else {
         write_simple_response(&mut write_half, "404 Not Found", "").await;
         return;
     };
@@ -1363,89 +1411,53 @@ async fn serve_range_stream<R, W, S, OpenFut, OpenFn, WaitFn, WaitGuard>(
 
 // --- Helpers & snapshot building ---------------------------------------------
 
-fn sanitize_folder_name(name: &str, hash: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
-    let truncated: String = trimmed.chars().take(80).collect();
-    let truncated = truncated.trim().trim_matches('.').trim();
-    if truncated.is_empty() || truncated == "." || truncated == ".." {
-        let short: String = hash.chars().take(12).collect();
-        if short.is_empty() { "torrent".into() } else { format!("torrent-{short}") }
-    } else {
-        truncated.to_string()
+/// The torrent the user gave: a magnet link, or a .torrent file on the web or
+/// on this disk.
+async fn torrent_at(source: &str) -> Result<AddTorrent<'static>, Failed> {
+    if source.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:")) {
+        return Ok(AddTorrent::from_url(format!("magnet:{}", &source[7..])));
     }
+    if web::is_http(source) {
+        let asked = web::ask(web::Request { url: source.into(), ..Default::default() }, MAX_TORRENT_FILE).await;
+        return asked.map(AddTorrent::from_bytes).map_err(|e| Failed::new("The .torrent file couldn't be downloaded. Check the address, then try again.", format!("the server with the .torrent file {}", e.why)));
+    }
+    let unread = |e: &dyn std::fmt::Display| Failed::new("The .torrent file couldn't be read.", e);
+    let about = std::fs::metadata(source).map_err(|e| unread(&e))?;
+    if !about.is_file() || about.len() > MAX_TORRENT_FILE as u64 {
+        return Err(unread(&"it isn't a file, or it's too large"));
+    }
+    std::fs::read(source).map(AddTorrent::from_bytes).map_err(|e| unread(&e))
 }
 
-/// Returns true if `dir` already contains an entry whose top-level name isn't
-/// part of `expected` (meaning it holds unrelated user files).
-fn has_unrelated_entries(dir: &Path, expected: &HashSet<PathBuf>) -> bool {
-    let expected_roots: HashSet<String> = expected
-        .iter()
-        .filter_map(|p| p.components().next())
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return false;
+/// Starts the torrent that was looked at, as it was then, in folder `dir`.
+async fn start(rt: &TorrentRuntime, list: ListOnlyResponse, dir: &Path) -> Result<Arc<ManagedTorrent>, Failed> {
+    let opts = AddTorrentOptions {
+        output_folder: Some(dir.to_string_lossy().into_owned()),
+        only_files: list.only_files,
+        initial_peers: Some(list.seen_peers),
+        // Its own files, from before.
+        overwrite: true,
+        ..Default::default()
     };
-    for entry in read.flatten() {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if !expected_roots.is_empty() && !expected_roots.contains(&name) {
-            return true;
-        }
+    match tokio::time::timeout(ADD_TIMEOUT, rt.session.add_torrent(AddTorrent::from_bytes(list.torrent_bytes), Some(opts))).await {
+        Ok(Ok(AddTorrentResponse::Added(_, handle) | AddTorrentResponse::AlreadyManaged(_, handle))) => Ok(handle),
+        Ok(Ok(AddTorrentResponse::ListOnly(_))) => Err(NOT_STARTED.into()),
+        Ok(Err(e)) => Err(Failed::new("The download couldn't be started. Check that there's space on the disk and that the download folder can be changed.", format!("{e:#}"))),
+        Err(_) => Err(Failed::new(NOT_STARTED, "it took too long")),
     }
-    false
 }
 
-/// Chooses an isolated per-torrent subfolder under `base` so downloads never
-/// overwrite or delete unrelated user files in the chosen download folder.
-fn safe_torrent_dir(
-    base: &Path,
-    name: &str,
-    hash: &str,
-    expected: &HashSet<PathBuf>,
-) -> Result<PathBuf, String> {
-    let sub = sanitize_folder_name(name, hash);
-    let candidate = base.join(&sub);
-    if !candidate.exists() {
-        return Ok(candidate);
-    }
-    if candidate.is_dir() && !has_unrelated_entries(&candidate, expected) {
-        return Ok(candidate);
-    }
-    let short: String = hash.chars().take(8).collect();
-    let fallback = base.join(format!("{sub}-{short}"));
-    if fallback.exists() && !fallback.is_dir() {
-        return Err(format!("download path collides with an existing file: {}", fallback.display()));
-    }
-    Ok(fallback)
-}
-
-fn refused(file: &str) -> String {
-    eprintln!("revlc: refused a torrent with an unsafe file name: {file}");
-    "This torrent has a file name that isn't safe to use, so nothing was downloaded.".into()
+fn refused(file: &str) -> Failed {
+    Failed::new("This torrent has a file name that isn't safe to use, so nothing was downloaded.", format!("the file name {file}"))
 }
 
 /// Names are checked when a torrent is added. This is for whatever way
 /// around that there might be, before its files are touched again.
-fn check_files(handle: &ManagedTorrent) -> Result<(), String> {
+fn check_files(handle: &ManagedTorrent) -> Result<(), Failed> {
     match handle.with_metadata(|meta| unsafe_file(&meta.file_infos)) {
         Ok(Some(file)) => Err(refused(&file)),
         _ => Ok(()),
     }
-}
-
-fn is_remote_source(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 fn parse_id(id: &str) -> Result<TorrentIdOrHash, String> {
@@ -1504,13 +1516,13 @@ pub(crate) fn percent_encode_filename(name: &str) -> String {
     }
 }
 
-fn build_stream_url(port: u16, torrent_id: usize, file_idx: usize, rel_path: &Path) -> String {
+fn build_stream_url(rt: &TorrentRuntime, torrent_id: usize, file_idx: usize, rel_path: &Path) -> String {
     let basename = rel_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let encoded = percent_encode_filename(basename);
-    format!("http://127.0.0.1:{port}/torrent/{torrent_id}/{file_idx}/{encoded}")
+    format!("http://127.0.0.1:{}/torrent/{}/{torrent_id}/{file_idx}/{encoded}", rt.port, rt.token)
 }
 
 fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
@@ -1573,7 +1585,7 @@ fn snapshot(rt: &TorrentRuntime, handle: &ManagedTorrent) -> TorrentInfo {
                         downloaded,
                         finished,
                         stream_url: Some(build_stream_url(
-                            rt.port,
+                            rt,
                             torrent_id,
                             idx,
                             &fi.relative_filename,
@@ -1615,16 +1627,16 @@ mod tests {
 
     #[test]
     fn torrent_url_parsing_and_detection() {
-        assert!(is_torrent_url("http://127.0.0.1:41234/torrent/0/1/Movie%202026.mkv"));
-        assert!(is_torrent_url("http://127.0.0.1:8080/torrent/42/0/clip.mp4?x=1"));
+        assert!(is_torrent_url("http://127.0.0.1:41234/torrent/a1/0/1/Movie%202026.mkv"));
+        assert!(is_torrent_url("http://127.0.0.1:8080/torrent/a1/42/0/clip.mp4?x=1"));
         assert_eq!(
-            parse_torrent_url("http://127.0.0.1:41234/torrent/7/3/Episode%201.mkv"),
-            Some((41234, 7, 3))
+            parse_torrent_url("http://127.0.0.1:41234/torrent/a1/7/3/Episode%201.mkv"),
+            Some((41234, "a1", 7, 3))
         );
         assert!(!is_torrent_url("https://example.org/movie.mkv"));
         assert!(!is_torrent_url("http://127.0.0.1:41234/other/0/1/movie.mkv"));
-        assert!(!is_torrent_url("http://127.0.0.1:41234/torrent/abc/1/movie.mkv"));
-        assert!(!is_torrent_url("http://127.0.0.1:41234/torrent/0/"));
+        assert!(!is_torrent_url("http://127.0.0.1:41234/torrent/a1/abc/1/movie.mkv"));
+        assert!(!is_torrent_url("http://127.0.0.1:41234/torrent/a1/0/"));
     }
 
     #[test]
@@ -1812,10 +1824,10 @@ mod tests {
         std::fs::write(dir.0.join("notes.txt"), "mine").unwrap();
         let manager = TorrentManager::new(dir.0.join("data"));
         let up: &[u8] = b"\xef\xbb\xbf..";
-        let add = |source: String| tauri::async_runtime::block_on(manager.add(source, dir.downloads(), false, None));
+        let add = |source: String| tauri::async_runtime::block_on(manager.add(source, dir.downloads(), false, manager.owner("t.lua")));
         for path in [&[up, b"notes.txt"][..], &[up, up, b"notes.txt"], &[b"a", up, up, b"notes.txt"], &[b"C:notes.txt"], &[b"aux.txt"], &[b"dir.", b"notes.txt"]] {
             let error = add(dir.torrent("Show", &[(&[b"fine.mkv"], 20_000), (path, 5)])).err().unwrap();
-            assert!(error.contains("isn't safe"), "{error}");
+            assert!(error.say.contains("isn't safe"), "{error:?}");
         }
         assert!(manager.list().is_empty());
         assert_eq!(std::fs::read_dir(dir.0.join("downloads")).unwrap().count(), 1);
@@ -1831,6 +1843,59 @@ mod tests {
         for file in ["downloads/notes.txt", "notes.txt"] {
             assert_eq!(std::fs::read_to_string(dir.0.join(file)).unwrap(), "mine");
         }
+        manager.shutdown();
+    }
+
+    #[test]
+    fn a_torrent_never_takes_a_folder_that_isnt_its_own() {
+        let dir = Dir::new();
+        let own = dir.0.join("downloads/Holiday");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("video.mkv"), "mine").unwrap();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let add = |source: &str| tauri::async_runtime::block_on(manager.add(source.into(), dir.downloads(), false, manager.owner("t.lua"))).unwrap();
+        let [one, two] = [20_000, 30_000].map(|size| dir.torrent("Holiday", &[(&[b"video.mkv"], size)]));
+        let (a, b) = (add(&one), add(&two));
+        assert!(a.folder != b.folder && Path::new(&a.folder) != own && Path::new(&b.folder) != own, "{} {}", a.folder, b.folder);
+        // Its files get their size a moment later.
+        let has = |t: &TorrentInfo, size: u64| {
+            (0..500).any(|_| std::fs::metadata(&t.files[0].path).is_ok_and(|m| m.len() == size) || {
+                std::thread::sleep(Duration::from_millis(10));
+                false
+            })
+        };
+        assert!(has(&a, 20_000) && has(&b, 30_000));
+
+        // It goes on in the folder it had.
+        manager.stopped("t.lua");
+        assert_eq!(add(&one).folder, a.folder);
+        tauri::async_runtime::block_on(manager.remove(&a.info_hash, true)).unwrap();
+        assert!(!Path::new(&a.folder).exists());
+        assert_eq!(std::fs::read_to_string(own.join("video.mkv")).unwrap(), "mine");
+        assert!(has(&b, 30_000));
+        manager.shutdown();
+    }
+
+    #[test]
+    fn nothing_is_downloaded_for_an_add_on_thats_off() {
+        let dir = Dir::new();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let source = dir.torrent("Show", &[(&[b"video.mkv"], 20_000)]);
+        let add = |owner| tauri::async_runtime::block_on(manager.add(source.clone(), dir.downloads(), false, owner));
+        let before = manager.owner("t.lua");
+        manager.stopped("t.lua");
+        assert!(add(before).is_err());
+        assert_eq!(std::fs::read_dir(dir.0.join("downloads")).unwrap().count(), 0);
+
+        let running = || manager.current().unwrap().session.with_torrents(|all| all.count());
+        add(manager.owner("t.lua")).unwrap();
+        add(manager.owner("other.lua")).unwrap();
+        manager.stopped("t.lua");
+        assert_eq!(running(), 1);
+        manager.stopped("other.lua");
+        assert_eq!((running(), manager.list().len()), (0, 0));
+        // On again, it isn't left paused.
+        assert_ne!(add(manager.owner("t.lua")).unwrap().state, "paused");
         manager.shutdown();
     }
 

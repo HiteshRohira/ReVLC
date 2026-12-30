@@ -1813,10 +1813,10 @@ fn an_extension_says_what_is_left_to_set_up_until_it_is_done() {
 
 #[test]
 fn torrent_urls_bypass_webcache_and_kept_handles_unknown_urls() {
-    let url = "http://127.0.0.1:45678/torrent/0/1/Sample%20Movie.mkv";
+    let url = "http://127.0.0.1:45678/torrent/a1/0/1/Sample%20Movie.mkv";
     assert!(torrent::is_torrent_url(url));
     assert_eq!(crate::webcache::wrap(url), None);
-    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/0/2/Track.mp3"), None);
+    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/a1/0/2/Track.mp3"), None);
     assert_eq!(torrent::kept(url, 120_000), None);
     assert_eq!(torrent::kept("https://example.org/movie.mkv", 120_000), None);
 }

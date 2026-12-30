@@ -280,7 +280,7 @@ impl Host for AppHost {
     }
 
     fn stopped(&self, extension: &str) {
-        self.torrents.pause_for_owner(extension);
+        self.torrents.stopped(extension);
     }
 
     fn playing(&self) -> Option<Playing> {
