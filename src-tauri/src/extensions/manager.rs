@@ -617,6 +617,9 @@ impl Manager {
     }
 
     fn erase_data(&self, name: &str) -> std::io::Result<()> {
+        if let Some(torrents) = self.host.torrent_manager() {
+            torrents.forget_all_of(name);
+        }
         let mut inner = self.inner();
         // Still in a long call: it could save once more, so again when it ends.
         if inner.stopping.get(name).is_some_and(|e| e.is_alive()) {

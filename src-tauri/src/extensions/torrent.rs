@@ -547,7 +547,7 @@ impl TorrentManager {
             }
             None => {
                 let name = list.info.name().map(|name| name.into_owned()).unwrap_or_default();
-                match self.folders.take(Path::new(folder), &name, &hash, &files) {
+                match self.folders.take(Path::new(folder), &name, &hash, &files, &owner.extension) {
                     Ok(dir) => match link_inside(&dir, &files) {
                         None => start(&rt, list, &dir).await,
                         Some(link) => Err(Failed::new("There's a link in the folder this was downloaded to before, so nothing is saved there. Move or delete that folder, then try again.", format!("{} is a link", link.display()))),
@@ -656,7 +656,7 @@ impl TorrentManager {
         rt.cleanup_torrent(handle.id());
         rt.session.delete(TorrentIdOrHash::Id(handle.id()), false).await.map_err(|e| Failed::new("The download couldn't be removed. Try again in a moment.", format!("{e:#}")))?;
         self.owners().of.remove(&hash);
-        self.delete(folder, &files)
+        self.delete(&hash, folder, &files)
     }
 
     /// The files that are still there of a torrent that was downloaded to
@@ -680,7 +680,7 @@ impl TorrentManager {
             return Err("This download is running, so its files weren't deleted. Remove it from the list first.".into());
         }
         let folder = Path::new(folder);
-        self.delete(folder, &self.deletable(hash, folder)?)
+        self.delete(hash, folder, &self.deletable(hash, folder)?)
     }
 
     /// The torrent's files in `folder`, if that's still its own.
@@ -692,11 +692,19 @@ impl TorrentManager {
         self.folders.files(folder, hash).map_err(|why| Failed::new("This download's folder was replaced, or there's a link in it, so its files weren't deleted. Remove it from the list, then delete them yourself.", why))
     }
 
-    fn delete(&self, folder: &Path, files: &[PathBuf]) -> Result<(), Failed> {
+    fn delete(&self, hash: &str, folder: &Path, files: &[PathBuf]) -> Result<(), Failed> {
         if files.is_empty() {
+            self.folders.forget_deleted(hash);
             return Ok(());
         }
         self.folders.delete(folder, files).map_err(|e| Failed::new("Some of its files couldn't be deleted. If one of them is playing, stop it and try again.", e))
+    }
+
+    /// Forgets which folders were made for `extension`, which is uninstalled
+    /// with what it saved. What's in them stays, and is the user's.
+    pub fn forget_all_of(&self, extension: &str) {
+        let _changing = tauri::async_runtime::block_on(self.changing.lock());
+        self.folders.forget_all_of(extension);
     }
 
     /// Whether the torrent's folder is still the one that was made for it,
@@ -1976,7 +1984,29 @@ mod tests {
         assert_eq!(left, ["notes.txt"]);
         assert_eq!(std::fs::read_to_string(own.join("one.mkv")).unwrap(), "mine");
         // It's the user's from then on, and nothing is remembered about it.
-        assert_eq!(std::fs::read_to_string(dir.0.join("data/folders.json")).unwrap().trim(), "{}");
+        let known = || std::fs::read_to_string(dir.0.join("data/folders.json")).unwrap();
+        assert_eq!(known().trim(), "{}");
+
+        // Nor about one the user deleted, or once the add-ons that had it
+        // downloaded are uninstalled. Then its files are the user's.
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let again = add(&manager, &source);
+        assert!((0..500).any(|_| Path::new(&again.files[1].path).exists() || { std::thread::sleep(Duration::from_millis(10)); false }));
+        std::fs::remove_dir_all(&again.folder).unwrap();
+        tauri::async_runtime::block_on(manager.remove(&again.info_hash, true)).unwrap();
+        assert_eq!(known().trim(), "{}");
+        let again = add(&manager, &source);
+        tauri::async_runtime::block_on(manager.add(source.clone(), dir.downloads(), false, manager.owner("other.lua"))).unwrap();
+        manager.stopped("t.lua");
+        manager.stopped("other.lua");
+        tauri::async_runtime::block_on(manager.add(source.clone(), dir.downloads(), false, manager.owner("other.lua"))).unwrap();
+        manager.stopped("other.lua");
+        manager.forget_all_of("t.lua");
+        assert!(manager.files(&again.info_hash, &again.folder).is_some());
+        manager.forget_all_of("other.lua");
+        assert_eq!(known().trim(), "{}");
+        assert!(Path::new(&again.folder).exists() && delete(&manager, &again, &again.folder).is_err());
+        manager.shutdown();
     }
 
     #[test]

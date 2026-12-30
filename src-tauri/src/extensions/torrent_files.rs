@@ -228,6 +228,9 @@ struct Made {
     /// Where the torrent's files go in it. Anything else there is the user's.
     #[serde(default)]
     files: Vec<PathBuf>,
+    /// The add-ons that had it downloaded.
+    #[serde(default)]
+    of: BTreeSet<String>,
 }
 
 impl Made {
@@ -239,7 +242,7 @@ impl Made {
         let number = Some(std::os::unix::fs::MetadataExt::ino(&about));
         #[cfg(not(unix))]
         let number = None;
-        Some(Self { torrent: torrent.into(), at, number, files: Vec::new() })
+        Some(Self { torrent: torrent.into(), at, number, files: Vec::new(), of: BTreeSet::new() })
     }
 
     fn is(&self, now: &Self) -> bool {
@@ -264,16 +267,16 @@ impl Folders {
     }
 
     /// The folder in `base` for torrent `hash` and its `files`, there for it
-    /// alone: the one it had before, or a new one.
-    pub fn take(&self, base: &Path, name: &str, hash: &str, files: &[PathBuf]) -> Result<PathBuf, String> {
+    /// alone: the one it had before, or a new one. `extension` wants it.
+    pub fn take(&self, base: &Path, name: &str, hash: &str, files: &[PathBuf], extension: &str) -> Result<PathBuf, String> {
         let name = folder_name(name, hash);
         let short: String = hash.chars().take(8).collect();
         let others = (1..100).map(|n| if n == 1 { format!("{name}-{short}") } else { format!("{name}-{short}-{n}") });
         for folder in std::iter::once(name.clone()).chain(others).map(|name| base.join(name)) {
             match std::fs::create_dir(&folder) {
-                Ok(()) => return self.add(&folder, hash, files).map(|()| folder.clone()).inspect_err(|_| drop(std::fs::remove_dir(&folder))),
+                Ok(()) => return self.add(&folder, hash, files, extension).map(|()| folder.clone()).inspect_err(|_| drop(std::fs::remove_dir(&folder))),
                 Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(format!("{}: {e}", folder.display())),
-                Err(_) if self.made(&folder, hash).is_some() => return self.add(&folder, hash, files).map(|()| folder),
+                Err(_) if self.made(&folder, hash).is_some() => return self.add(&folder, hash, files, extension).map(|()| folder),
                 Err(_) => {}
             }
         }
@@ -324,8 +327,10 @@ impl Folders {
         Ok(())
     }
 
-    fn add(&self, folder: &Path, hash: &str, files: &[PathBuf]) -> Result<(), String> {
-        let made = Made { files: files.to_vec(), ..Made::now(folder, hash).ok_or("it went away again")? };
+    fn add(&self, folder: &Path, hash: &str, files: &[PathBuf], extension: &str) -> Result<(), String> {
+        let mut of = self.made(folder, hash).map(|made| made.of).unwrap_or_default();
+        of.insert(extension.into());
+        let made = Made { files: files.to_vec(), of, ..Made::now(folder, hash).ok_or("it went away again")? };
         let mut folders = self.read();
         if folders.len() >= MANY {
             folders.retain(|folder, _| Path::new(folder).exists());
@@ -337,10 +342,31 @@ impl Folders {
     /// The folder's torrent is gone with its files. What may still be in it
     /// is the user's.
     fn give_back(&self, folder: &Path) {
+        if let Ok(key) = key(folder) {
+            self.keep(|path, _| path != key);
+        }
+    }
+
+    /// Forgets the folders of torrent `hash` that the user has deleted.
+    pub fn forget_deleted(&self, hash: &str) {
+        self.keep(|path, made| made.torrent != hash || Path::new(path).exists());
+    }
+
+    /// Forgets what was downloaded for `extension` alone. It's all the user's then.
+    pub fn forget_all_of(&self, extension: &str) {
+        self.keep(|_, made| {
+            made.of.remove(extension);
+            !made.of.is_empty()
+        });
+    }
+
+    fn keep(&self, wanted: impl Fn(&str, &mut Made) -> bool) {
         let mut folders = self.read();
-        if key(folder).is_ok_and(|key| folders.remove(&key).is_some())
-            && let Err(e) = store::write_json_private(&self.0, &folders, false)
-        {
+        if folders.is_empty() {
+            return;
+        }
+        folders.retain(|path, made| wanted(path, made));
+        if let Err(e) = store::write_json_private(&self.0, &folders, false) {
             eprintln!("revlc: {e}");
         }
     }
