@@ -3,7 +3,7 @@
     "id": "trakt-sync",
     "file": "trakt-sync.lua",
     "title": "Trakt Sync",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "author": "ReVLC",
     "category": "Sync",
     "icon": "tv",
@@ -19,7 +19,7 @@
       },
       {
         "icon": "history",
-        "text": "Reads and updates your watch history"
+        "text": "Reads and updates your watch history, here and on Trakt"
       }
     ]
   },
