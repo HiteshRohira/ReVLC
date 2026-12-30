@@ -18,10 +18,10 @@ const VIDEO = "/media/Big Buck Bunny.mp4";
 const SECOND = "/media/Sintel.mkv";
 
 const settingsDefaults: Json = {
-  resume: "ask", stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
+  stopAfterEach: false, pauseWhenMinimized: false, openInNewWindow: false, seekbarChapters: true, seekbarPreview: true, wheel: "volume",
   wheelHorizontal: "seek", gestures: false, gestureButton: "left",
   autoUpdate: false, analytics: false,
-  video: true, startFullscreen: false, playerMenus: true, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
+  video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
@@ -266,10 +266,10 @@ const handlers: Record<string, (args: Json) => unknown> = {
   snapshot: () =>
     scenario === "engine-error"
       ? { state: null, tracks: null, playlist: null, chapters: [], titles: [], bookmarks: [], effects, kept, startFullscreen: false,
-          engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [], resume: null } }
+          engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [] } }
       : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null, playlistRev: 10,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
-          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [], resume: null } },
+          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [] } },
   settings_get: () => {
     if (scenario === "engine-error" || scenario === "settings-error") throw "the playback engine couldn't start";
     return { settings, defaults: settingsDefaults, systemLanguages: ["en"], audioDevices: [["", "System default"]], fonts: ["Arial", "Helvetica Neue"] };
@@ -562,7 +562,7 @@ const NO_ANSWER = new Set([
   "convert_start", "convert_stop", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
-  "previous", "radio_play", "record_toggle", "resume_at",
+  "previous", "radio_play", "record_toggle",
   "scrub_cancel", "scrub_focus", "set_ab_loop", "set_adjust", "set_aspect_ratio", "set_audio_delay", "set_audio_track",
   "set_chapter", "set_crop", "set_deinterlace", "set_equalizer", "set_equalizer_preset", "set_filter", "set_logo", "set_marquee",
   "set_menu_shortcuts", "set_repeat", "set_shuffle", "set_sleep_timer", "set_stereo_mode", "set_subtitle_delay",

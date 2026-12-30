@@ -43,7 +43,7 @@
   });
 
   function onKey(e: KeyboardEvent) {
-    if (e.key !== "Escape" || covered(e) || ui.dialog || ui.fullscreen || ui.menu || ui.playlistOpen || ui.messagesOpen || ui.effectsOpen || page.views.length < 2) return;
+    if (e.key !== "Escape" || covered(e) || ui.dialog || ui.fullscreen || ui.menu || ui.side === "messages" || page.views.length < 2) return;
     if ((e.target as HTMLElement | null)?.closest("input, [role=listbox], [role=combobox]")) return;
     e.preventDefault();
     e.stopPropagation();

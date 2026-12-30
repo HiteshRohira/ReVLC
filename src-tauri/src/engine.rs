@@ -1463,7 +1463,7 @@ pub mod mock {
         lazy.set_volume(72);
         lazy.set_muted(true);
         lazy.set_rate(1.5);
-        lazy.apply_settings(&Settings { resume: crate::settings::Resume::Never, ..Settings::default() }, None, &[]);
+        lazy.apply_settings(&Settings::default(), None, &[]);
         // None of those should materialize a libVLC player.
         assert_eq!(shared.players.lock().unwrap().len(), 0);
         assert_eq!(lazy.volume(), 72);

@@ -206,27 +206,46 @@ test("a click on the video that closes a menu doesn't pause", async ({ page }) =
   expect(await calls(page, "toggle_pause")).toHaveLength(0);
 });
 
-test("the title-bar menus can be hidden while playing", async ({ page }, info) => {
+test("the menus are only on the home screen", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
-  await page.getByRole("button", { name: "Video", exact: true }).click();
-  await page.getByRole("menuitem", { name: /^Hide Menus While Playing/ }).click();
-  await expect(page.getByRole("button", { name: "Media", exact: true })).toHaveCount(0);
-  expect((await calls(page, "settings_set")).at(-1)).toMatchObject({ settings: { playerMenus: false } });
-  // The title moves up next to the back button.
-  const back = (await page.getByRole("button", { name: "Back to home" }).boundingBox())!;
-  const title = (await page.locator(".top .title").boundingBox())!;
-  expect(title.x - (back.x + back.width)).toBeLessThan(20);
-  // Settings brings them back.
-  await page.evaluate(() => window.__mock.setSettings({ playerMenus: true }));
-  await expect(page.getByRole("button", { name: "Media", exact: true })).toBeVisible();
+  const media = page.getByRole("button", { name: "Media", exact: true });
+  await expect(media).toHaveCount(0);
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(media).toBeVisible();
 });
 
-test("a resume offer continues from where it says", async ({ page }) => {
-  await page.evaluate(() => window.__mock.emit("player://resume-prompt", { uri: "/media/Big Buck Bunny.mp4", ms: 120_000 }));
-  await expect(page.getByText("Continue from 2:00?")).toBeVisible();
-  await page.getByRole("button", { name: "Continue" }).click();
-  await expect.poll(() => calls(page, "resume_at")).toEqual([{ ms: 120_000 }]);
-  await expect(page.getByText("Continue from")).toHaveCount(0);
+test("one panel is open beside the video, clear of the control bar", async ({ page }) => {
+  const action = (id: string) => page.evaluate((id) => window.__mock.emit("menu://action", id), id);
+  await action("effects");
+  await expect(page.getByRole("complementary", { name: "Effects and filters" })).toBeVisible();
+  await page.getByRole("button", { name: "Up next" }).click();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Effects and filters" })).toHaveCount(0);
+  await action("messages");
+  await expect(page.getByRole("region", { name: "Messages" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Up next" }).click();
+  // Its own button closes it again.
+  await page.getByRole("button", { name: "Up next" }).click();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
+});
+
+test("the settings menu works from the keyboard", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  const menu = page.getByRole("menu", { name: "Settings" });
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(menu.getByRole("menuitemradio", { name: "Normal" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "set_rate")).toHaveLength(1);
+  // Esc goes back a step, then closes.
+  await page.keyboard.press("Escape");
+  await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  expect(await calls(page, "set_volume"), "the arrow keys went to the player").toEqual([]);
 });
 
 test("errors from the backend show as notices", async ({ page }) => {

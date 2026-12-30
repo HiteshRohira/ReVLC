@@ -9,7 +9,7 @@
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
 use crate::library::Library;
-use crate::settings::{Resume, Settings, Wheel};
+use crate::settings::{Settings, Wheel};
 use std::path::{Path, PathBuf};
 
 const VERSIONS: &[&str] = &["0.1.0", "0.1.2", "0.2.5", "0.2.9", "0.2.10"];
@@ -38,7 +38,6 @@ fn every_released_settings_file_keeps_its_values() {
     for v in VERSIONS {
         let (s, damaged) = Settings::load(&copy(v));
         assert!(damaged.is_none(), "{v}: settings.json set aside as damaged");
-        assert_eq!(s.resume, Resume::Never, "{v}: resume");
         assert_eq!(s.font, "Georgia", "{v}: font");
         assert_eq!(s.font_size, 12, "{v}: font size");
         assert_eq!(s.subtitle_language.as_deref(), Some("es"), "{v}: subtitle language");
@@ -133,7 +132,6 @@ fn one_unreadable_setting_keeps_the_others() {
     let (s, damaged) = Settings::load(&dir);
     assert!(damaged.is_none(), "one bad value isn't a damaged file");
     assert!(!s.analytics, "analytics turned back on");
-    assert_eq!(s.resume, Resume::Never, "resume reset");
     assert_eq!(s.network_caching, 5000, "network caching reset");
     assert_eq!(s.font_size, Settings::default().font_size, "the unreadable font size takes its default");
 }

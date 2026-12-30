@@ -115,7 +115,7 @@
     invoke("messages_save", { path, text: text() }).then(() => player.notify("info", "Messages saved"), (e) => player.notify("error", String(e)));
   }
 
-  const close = () => (ui.messagesOpen = false);
+  const close = () => (ui.side = null);
 
   onMount(() => {
     const before = document.activeElement as HTMLElement | null;
@@ -179,14 +179,15 @@
     overflow: hidden;
   }
   .raised {
-    bottom: 104px;
+    bottom: calc(var(--bar) + 4px);
   }
   header {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    padding: 8px 8px 8px 16px;
+    padding: 8px 46px 8px 16px;
     border-bottom: 1px solid var(--border);
   }
   h2 {
@@ -195,7 +196,9 @@
     font-weight: 700;
   }
   input {
-    width: 170px;
+    flex: 0 1 170px;
+    width: 0;
+    min-width: 90px;
     height: 30px;
     padding: 0 10px;
     border: 1px solid var(--border);
@@ -219,7 +222,11 @@
   .act:disabled {
     opacity: 0.45;
   }
+  /* In the corner, whether or not the rest takes a second line. */
   .icon {
+    position: absolute;
+    top: 8px;
+    right: 8px;
     width: 30px;
     height: 30px;
     border-radius: 7px;
@@ -236,6 +243,12 @@
     user-select: text;
     -webkit-user-select: text;
     cursor: text;
+  }
+  /* Inside its edges: outside, the panel cuts off all but the top. */
+  .scroll:focus-visible {
+    outline: 1px solid rgb(255 255 255 / 0.4);
+    outline-offset: -2px;
+    border-radius: 0 0 11px 11px;
   }
   .scroll :global(ol) {
     width: max-content;

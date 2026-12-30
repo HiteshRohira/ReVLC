@@ -1,0 +1,344 @@
+<script lang="ts">
+  import { untrack } from "svelte";
+  import { AudioLines, Captions, Minus, Plus, Undo2 } from "@lucide/svelte";
+  import { player } from "./player.svelte";
+  import { ui } from "./ui.svelte";
+
+  // Tap to sync, in the subtitles menu: a tap when a line is heard and one
+  // when it's seen say how far apart they are.
+  let { shortcut }: { shortcut: string } = $props();
+
+  type TapKind = "heard" | "saw";
+
+  interface PendingTap {
+    kind: TapKind;
+    perfAt: number;
+    mediaAt: number;
+    rate: number;
+    continuous: boolean;
+  }
+
+  const MAX_DELAY_MS = 60_000;
+  /** Maximum drift between media clock and wall clock before treating as a seek/jump. */
+  const JUMP_THRESHOLD_MS = 650;
+
+  let pending = $state<PendingTap | null>(null);
+  let liveElapsedMs = $state(0);
+  let undoDelay = $state<number | null>(null);
+  let feedback = $state<string | null>(null);
+  // Just synced: a last adjustment by ear, until it's right.
+  let tuning = $state(false);
+  const NUDGE_MS = 100;
+
+  // Optimistic delay mirrors our last setSubtitleDelay call until the backend
+  // emits an updated player://state.
+  let optimisticDelay = $state<number | null>(null);
+  let lastBackendDelay = untrack(() => player.state.subtitleDelay);
+  $effect(() => {
+    const backend = player.state.subtitleDelay;
+    if (backend !== lastBackendDelay) {
+      lastBackendDelay = backend;
+      optimisticDelay = null;
+    }
+  });
+  const currentDelay = $derived(optimisticDelay ?? player.state.subtitleDelay);
+
+  // Reset pending state when switching to a different video.
+  let lastUri = untrack(() => player.current?.uri ?? null);
+  $effect(() => {
+    const uri = player.current?.uri ?? null;
+    if (uri !== lastUri) {
+      lastUri = uri;
+      pending = null;
+      undoDelay = null;
+      feedback = null;
+      tuning = false;
+      optimisticDelay = null;
+    }
+  });
+
+  // Track whether playback remains continuous (same rate, playing, no seeks)
+  // while waiting for the second tap.
+  $effect(() => {
+    const playState = player.state.state;
+    const rate = player.state.rate;
+    const time = player.state.time;
+    const p = untrack(() => pending);
+    if (!p || !p.continuous) return;
+    if (playState !== "playing" || rate !== p.rate) {
+      p.continuous = false;
+      return;
+    }
+    if (time !== p.mediaAt) {
+      const expected = p.mediaAt + (performance.now() - p.perfAt) * p.rate;
+      if (Math.abs(time - expected) > JUMP_THRESHOLD_MS) p.continuous = false;
+    }
+  });
+
+  // Live ticking offset while a first tap is pending.
+  $effect(() => {
+    const p = pending;
+    if (!p) {
+      liveElapsedMs = 0;
+      return;
+    }
+    const update = () => {
+      liveElapsedMs = p.continuous && player.state.state === "playing"
+        ? Math.max(0, (performance.now() - p.perfAt) * p.rate)
+        : Math.abs(player.state.time - p.mediaAt);
+    };
+    update();
+    const timer = setInterval(update, 100);
+    return () => clearInterval(timer);
+  });
+
+  function fmtDelay(ms: number) {
+    const normalized = ms === 0 ? 0 : ms;
+    return `${normalized > 0 ? "+" : ""}${(normalized / 1000).toFixed(2)} s`;
+  }
+
+  function fmtOffset(ms: number) {
+    return `${(Math.abs(ms) / 1000).toFixed(2)} s`;
+  }
+
+  function applyDelay(nextMs: number) {
+    const clamped = Math.max(-MAX_DELAY_MS, Math.min(MAX_DELAY_MS, Math.round(nextMs / 10) * 10)) || 0;
+    optimisticDelay = clamped;
+    void player.setSubtitleDelay(clamped, true);
+    return clamped;
+  }
+
+  function tap(kind: TapKind) {
+    const nowPerf = performance.now();
+    const nowMedia = player.state.time;
+    const playingNow = player.state.state === "playing";
+
+    tuning = false;
+    if (!pending || pending.kind === kind) {
+      pending = {
+        kind,
+        perfAt: nowPerf,
+        mediaAt: nowMedia,
+        rate: player.state.rate,
+        continuous: playingNow,
+      };
+      feedback = null;
+      return;
+    }
+
+    const first = pending;
+    pending = null;
+
+    const wallElapsed = (nowPerf - first.perfAt) * first.rate;
+    const mediaElapsed = nowMedia - first.mediaAt;
+    const continuous =
+      first.continuous &&
+      playingNow &&
+      player.state.rate === first.rate &&
+      (nowMedia === first.mediaAt || Math.abs(mediaElapsed - wallElapsed) <= JUMP_THRESHOLD_MS);
+
+    const elapsed = continuous ? wallElapsed : mediaElapsed;
+    // Heard first then saw => subtitle was late => negative delta (shift earlier).
+    // Saw first then heard => subtitle was early => positive delta (shift later).
+    const rawDelta = first.kind === "heard" ? -elapsed : elapsed;
+    const deltaMs = Math.round(rawDelta / 10) * 10;
+
+    const prev = currentDelay;
+    const next = applyDelay(prev + deltaMs);
+    const applied = next - prev;
+    if (applied !== 0) {
+      undoDelay = prev;
+      feedback = null;
+      tuning = true;
+    } else {
+      feedback = "No change";
+    }
+  }
+
+  /** Forgets a first tap. Whether there was one. */
+  export function cancel() {
+    const had = pending !== null;
+    pending = null;
+    return had;
+  }
+
+  /** What the sync and the adjustments since come to. */
+  const moved = $derived.by(() => {
+    const by = currentDelay - (undoDelay ?? 0);
+    return by === 0 ? "Subtitles are back where they were" : `Subtitles moved ${fmtOffset(by)} ${by < 0 ? "earlier" : "later"}`;
+  });
+
+  function undo() {
+    if (undoDelay === null) return;
+    tuning = false;
+    const restored = applyDelay(undoDelay);
+    undoDelay = null;
+    feedback = `Back to ${fmtDelay(restored)}`;
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (ui.settingsOpen || ui.helpOpen || ui.dialog) return;
+    if ((e.target as HTMLElement | null)?.closest("input:not([type=range]), textarea")) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat) return;
+    const k = e.key.toLowerCase();
+    if (k === "1" || k === "h") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      tap("heard");
+    } else if (k === "2" || k === "s") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      tap("saw");
+    }
+  }
+
+  const hint = $derived.by(() => {
+    // How long ago it was shows next to this, not in it: a screen reader
+    // would read every change.
+    if (pending) return pending.kind === "heard" ? "Now tap Saw subtitle" : "Now tap Heard speech";
+    if (tuning) return moved;
+    return feedback ?? "Tap each for the same line, in either order. Or press 1 and 2.";
+  });
+
+  // Asked for by its shortcut or menu command: into view, where the menu is taller than the window.
+  function show(el: HTMLElement) {
+    if (ui.syncAsked) el.scrollIntoView({ block: "nearest" });
+  }
+</script>
+
+<svelte:window onkeydowncapture={onKeyDown} />
+
+{#snippet tapButton(kind: TapKind, label: string, tip: string, Icon: typeof Captions)}
+  <button class="tap" class:marked={pending?.kind === kind} class:next={pending && pending.kind !== kind} aria-pressed={pending?.kind === kind} data-tip={tip} onclick={() => tap(kind)}>
+    <Icon size={16} />{label}
+  </button>
+{/snippet}
+
+<section aria-label="Sync subtitles" {@attach (el) => untrack(() => show(el))}>
+  <h6>Sync subtitles<span>{shortcut}</span></h6>
+  <div class="taps">
+    {@render tapButton("heard", "Heard speech", "Tap when you hear the line (1 or H)", AudioLines)}
+    {@render tapButton("saw", "Saw subtitle", "Tap when you see the subtitle (2 or S)", Captions)}
+  </div>
+  <!-- Under the two buttons, which stay put under the pointer. -->
+  <div class="below">
+    <span class="hint tnum" class:told={pending || tuning} role="status">{hint}</span>
+    {#if pending}
+      <span class="tick tnum">{(liveElapsedMs / 1000).toFixed(1)} s</span>
+      <button class="act" data-tip="Cancel (Esc)" onclick={cancel}>Cancel</button>
+    {:else if undoDelay !== null}
+      <button class="act" data-tip="Back to the delay before" onclick={undo}><Undo2 size={13} />Undo</button>
+    {/if}
+  </div>
+  {#if tuning && !pending}
+    <div class="tune" {@attach (el) => el.scrollIntoView({ block: "nearest" })}>
+      <button class="act" onclick={() => applyDelay(currentDelay - NUDGE_MS)}><Minus size={13} />0.1 s earlier</button>
+      <button class="act" onclick={() => applyDelay(currentDelay + NUDGE_MS)}><Plus size={13} />0.1 s later</button>
+    </div>
+  {/if}
+</section>
+
+<style>
+  section {
+    padding: calc(4 * var(--u)) calc(16 * var(--u)) calc(8 * var(--u));
+    font-size: calc(12.5 * var(--u));
+  }
+  h6 {
+    display: flex;
+    justify-content: space-between;
+    margin: 0 0 calc(8 * var(--u));
+    font-size: calc(13.5 * var(--u));
+    font-weight: 600;
+  }
+  h6 span {
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .taps,
+  .tune {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: calc(8 * var(--u));
+  }
+  .tap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: calc(7 * var(--u));
+    height: calc(38 * var(--u));
+    border-radius: calc(9 * var(--u));
+    border: 1px solid transparent;
+    background: var(--hover-strong);
+    font-size: calc(13 * var(--u));
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .tap:hover,
+  .act:hover {
+    background: rgb(255 255 255 / 0.18);
+  }
+  .tap.marked {
+    background: var(--acc-soft);
+    border-color: var(--acc);
+  }
+  .tap.next {
+    background: var(--acc);
+    color: var(--on-acc);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .tap.next:hover {
+    background: var(--acc);
+    filter: brightness(0.92);
+  }
+  .below {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: calc(36 * var(--u));
+    margin-top: calc(7 * var(--u));
+    line-height: 1.35;
+    color: var(--muted);
+  }
+  .hint {
+    flex: 1;
+  }
+  .told,
+  .tick {
+    color: var(--text);
+  }
+  .tick {
+    font-weight: 600;
+  }
+  .act {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: calc(26 * var(--u));
+    padding: 0 calc(10 * var(--u));
+    border-radius: calc(7 * var(--u));
+    background: var(--hover-strong);
+    color: var(--text);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .tune {
+    margin-top: calc(7 * var(--u));
+  }
+  .tune .act {
+    height: calc(30 * var(--u));
+  }
+  @keyframes pulse {
+    0%, 100% {
+      box-shadow: 0 0 0 0 transparent;
+    }
+    50% {
+      box-shadow: 0 0 0 3px var(--acc-soft);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tap.next {
+      animation: none;
+    }
+  }
+</style>

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { player, ASPECT_RATIOS, CROPS, PLAYLIST_EXTENSIONS, SUBTITLE_EXTENSIONS } from "./player.svelte";
 import { jobs } from "./jobs.svelte";
-import { ui } from "./ui.svelte";
+import { toggleSide, ui } from "./ui.svelte";
 import { isMac, isWindows } from "./platform";
 import { toggleMini } from "./mini.svelte";
 import { cycleVisualisation } from "./visualisation.svelte";
@@ -103,7 +103,7 @@ export const ACTIONS: Action[] = [
   { id: "panRight", label: "Pan right when zoomed in", group: "Video", keys: "Alt+ArrowRight", run: () => player.look(1, 0) },
   { id: "panUp", label: "Pan up when zoomed in", group: "Video", keys: "Alt+ArrowUp", run: () => player.look(0, -1) },
   { id: "panDown", label: "Pan down when zoomed in", group: "Video", keys: "Alt+ArrowDown", run: () => player.look(0, 1) },
-  { id: "effects", label: "Effects and filters", group: "Video", keys: "Cmd+E", run: () => (ui.effectsOpen = !ui.effectsOpen) },
+  { id: "effects", label: "Effects and filters", group: "Video", keys: "Cmd+E", run: () => toggleSide("effects") },
 
   { id: "toggleSubtitles", label: "Subtitles on / off", group: "Subtitles", keys: "V", run: () => player.toggleSubtitles() },
   {
@@ -121,8 +121,8 @@ export const ACTIONS: Action[] = [
     id: "subSync", label: "Sync subtitles (tap to sync)", group: "Subtitles", keys: "Shift+H",
     run: () => {
       if (player.active) {
-        ui.menu = null;
-        ui.subSyncOpen = !ui.subSyncOpen;
+        ui.syncAsked = ui.menu !== "subtitles";
+        ui.menu = ui.syncAsked ? "subtitles" : null;
       } else {
         player.notify("info", "Nothing is playing");
       }
@@ -141,11 +141,11 @@ export const ACTIONS: Action[] = [
   { id: "conversions", label: "Conversions", group: "App", keys: "", run: () => (ui.dialog = "jobs") },
   { id: "stream", label: "Stream to the network", group: "App", keys: isMac ? "Shift+Cmd+S" : "Cmd+U", run: () => (ui.dialog = "stream") },
   { id: "savePlaylist", label: "Save playlist", group: "App", keys: "Cmd+S", run: () => savePlaylist() },
-  { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => (ui.playlistOpen = !ui.playlistOpen) },
+  { id: "queue", label: "Up next", group: "App", keys: "Cmd+L", run: () => toggleSide("queue") },
   { id: "mediaInfo", label: "Media information", group: "App", keys: "Cmd+I", run: () => openInfo("general") },
   { id: "codecInfo", label: "Codec information", group: "App", keys: "Cmd+J", run: () => openInfo("codec") },
   // VLC's keys: ⌘M minimises on macOS.
-  { id: "messages", label: "Messages", group: "App", keys: isMac ? "Shift+Cmd+M" : "Cmd+M", run: () => (ui.messagesOpen = !ui.messagesOpen) },
+  { id: "messages", label: "Messages", group: "App", keys: isMac ? "Shift+Cmd+M" : "Cmd+M", run: () => toggleSide("messages") },
   { id: "extensions", label: "Extensions", group: "App", keys: "", run: () => (ui.dialog = "extensions") },
   { id: "help", label: "Keyboard shortcuts", group: "App", keys: "?", run: () => (ui.helpOpen = !ui.helpOpen) },
 ];

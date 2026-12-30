@@ -8,35 +8,19 @@
   // watch, and nothing else says so once playback stops.
   let { controlsHidden }: { controlsHidden: boolean } = $props();
   const failed = $derived(jobs.unseen.some((j) => j.state === "failed"));
+  const streams = $derived(jobs.streaming.length > 1 ? `${jobs.streaming.length} streams` : "Streaming");
   const percent = $derived(jobs.running?.progress != null ? ` ${Math.floor(jobs.running.progress * 100)}%` : "");
-    const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
+  const more = $derived(jobs.waiting ? ` · ${jobs.waiting} waiting` : "");
 </script>
 
 {#if jobs.streaming.length}
-  <button class="pill" data-tip="Show streams" onclick={() => (ui.dialog = "streams")}><Cast size={13} />{jobs.streaming.length > 1 ? `${jobs.streaming.length} streams` : "Streaming"}</button>
+  <button class="pill" data-tip="Show streams" aria-label={streams} onclick={() => (ui.dialog = "streams")}><Cast size={13} />{#if jobs.streaming.length > 1}{jobs.streaming.length}<span class="more">streams</span>{:else}<span class="more">Streaming</span>{/if}</button>
 {/if}
 {#if controlsHidden}<!-- Only streams. -->
 {:else if jobs.running || jobs.waiting}
-  <button class="pill tnum" data-tip="Show conversions" onclick={() => (ui.dialog = "jobs")}><RefreshCw size={13} />Converting{percent}{more}</button>
+  <button class="pill tnum" data-tip="Show conversions" aria-label="Converting{percent}{more}" onclick={() => (ui.dialog = "jobs")}><RefreshCw size={13} /><span class="more">Converting</span>{percent.trim()}<span class="more">{more}</span></button>
 {:else if jobs.unseen.length}
-  <button class="pill" data-tip="Show conversions" onclick={() => (ui.dialog = "jobs")}>
-    {#if failed}<TriangleAlert size={13} />Conversion failed{:else}<Check size={13} />Converted{/if}
+  <button class="pill" data-tip="Show conversions" aria-label={failed ? "Conversion failed" : "Converted"} onclick={() => (ui.dialog = "jobs")}>
+    {#if failed}<TriangleAlert size={13} /><span class="more">Conversion failed</span>{:else}<Check size={13} /><span class="more">Converted</span>{/if}
   </button>
 {/if}
-
-<style>
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 22px;
-    padding: 0 9px;
-    border-radius: 11px;
-    background: rgb(20 20 22 / 0.8);
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .pill:hover {
-    color: var(--text);
-  }
-</style>

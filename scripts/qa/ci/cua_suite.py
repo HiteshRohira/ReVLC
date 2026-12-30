@@ -1672,16 +1672,6 @@ def menus(ctx):
 
             ctx.check("Ctrl+I opens media information", ctrl_i, app=app)
 
-    if not MAC:
-        def title_menus():
-            ensure(app.playing(), "not playing")
-            app.read(query="|".join(TITLE_MENUS))
-            found = [n for n in TITLE_MENUS if app.find(n, button=True, fresh=False)]
-            ensure(len(found) == len(TITLE_MENUS), f"menus while playing: {found or 'none'}")
-            return "every menu reachable while playing"
-
-        ctx.check("title-bar menus while playing", title_menus, app=app)
-
     if MAC:
         # The list itself is a browser test (tests/ui/player.spec.ts); this
         # is the native Help menu reaching it.
@@ -1705,23 +1695,18 @@ def resume(ctx):
     if not ctx.check("starts playing", lambda: app.wait_playing() or "playing", app=app):
         return
     app.key("5")
-    # A little past 2:30, so the offer below has a time to check.
+    # A little past 2:30, so there's a time to go back to.
     wait_for(lambda: app.time_ms() >= 152_000, "the clock past 2:32", 10)
     if not ctx.check("quits normally", lambda: app.close() or "exited", app=app):
         return
     again = ctx.launch(ctx.media / "playback.mp4")
 
-    def offer():
-        # The offer's own aria-label isn't exposed on every platform; its
-        # text and buttons are.
-        again.wait("Continue", button=True, timeout=15)
-        ensure("continue from" in again.text().lower(), "no Continue from… text")
-        again.press("Continue")
+    def goes_on():
         # It quit about 3 s after jumping to 2:30.
-        t = wait_for(lambda: 148_000 <= (t := again.time_ms()) <= 170_000 and t, "the clock near 2:33", 8)
-        return f"offered and resumed at {t // 1000} s"
+        t = wait_for(lambda: 148_000 <= (t := again.time_ms()) <= 170_000 and t, "the clock near 2:33", 15)
+        return f"resumed at {t // 1000} s"
 
-    ctx.check("offers to continue after relaunch", offer, app=again)
+    ctx.check("goes on where it was after relaunch", goes_on, app=again)
     if MAC and ctx.bundle:
         def finder_open():
             again.close()
@@ -1734,15 +1719,15 @@ def resume(ctx):
             ctx.apps.append(opened)
             opened.wait_window()
             try:
-                opened.wait("Continue", button=True, timeout=15)
+                wait_for(lambda: opened.time_ms() >= 148_000, "the clock past 2:28", 15)
             except Fail:
                 opened.shot("resume--finder-open--failed")
                 (ctx.out / "logs" / "resume--finder-open--failed.json").write_text(
                     json.dumps(opened.read(), indent=1, ensure_ascii=False), encoding="utf-8")
                 raise
-            return "a cold open from Finder offered to continue"
+            return "a cold open from Finder went on where it was"
 
-        ctx.check("cold open from Finder offers to continue", finder_open, app=again)
+        ctx.check("cold open from Finder goes on where it was", finder_open, app=again)
 
 
 @scenario

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, Timer, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronDown, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, Timer, X } from "@lucide/svelte";
   import { jobs } from "./jobs.svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
@@ -9,6 +10,7 @@
   import { settings } from "./settings.svelte";
   import { VISUALISATIONS, visualisations } from "./visualisation.svelte";
   import KeepSettings from "./KeepSettings.svelte";
+  import SubtitleSync from "./SubtitleSync.svelte";
 
   // "subtitles" is the subtitle button's menu; "settings" is the gear menu.
   let { kind = "settings", onclose }: { kind?: "settings" | "subtitles"; onclose: () => void } = $props();
@@ -18,6 +20,54 @@
   let page = $state<Page>(kind === "subtitles" ? "subtitles" : "root");
 
   visualisations.load();
+
+  let el: HTMLDivElement;
+  let sync = $state<SubtitleSync>();
+  // The slider waits behind its row: most only need the two buttons above it.
+  let customDelay = $state(false);
+
+  // Up and Down go through the menu, Right opens what a row leads to, and
+  // Left and Esc go back a step. Focus starts on the menu itself, so a key
+  // is all it takes, and goes back to its button after.
+  const rows = () => [...el.querySelectorAll<HTMLElement>("button, input")].filter((x) => !x.matches(":disabled") && x.getClientRects().length > 0);
+  async function go(to: Page) {
+    const from = page;
+    page = to;
+    await tick();
+    const row = to === "root" ? el.querySelector<HTMLElement>(`[data-page="${from}"]`) : (el.querySelector<HTMLElement>("[aria-checked=true]") ?? rows()[1]);
+    (row ?? el).focus();
+  }
+  function takeFocus(menu: HTMLDivElement) {
+    const before = document.activeElement as HTMLElement | null;
+    menu.focus({ preventScroll: true });
+    return () => {
+      if (before?.isConnected && (document.activeElement === document.body || menu.contains(document.activeElement))) before.focus({ preventScroll: true });
+    };
+  }
+  function onKey(e: KeyboardEvent) {
+    if (ui.settingsOpen || ui.helpOpen || ui.dialog || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const at = e.target as HTMLElement;
+    const slider = at.matches("input[type=range]");
+    if (at.matches("input, textarea") && !slider) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const all = rows();
+      const i = all.indexOf(at);
+      const to = i < 0 ? (e.key === "ArrowDown" ? 0 : all.length - 1) : (i + (e.key === "ArrowDown" ? 1 : -1) + all.length) % all.length;
+      all[to]?.focus();
+    } else if (e.key === "Home" || e.key === "End") {
+      rows().at(e.key === "Home" ? 0 : -1)?.focus();
+    } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      // The subtitles menu has no pages: they still find the line to sync.
+      if (slider || kind === "subtitles") return;
+      if (e.key === "ArrowLeft" && page !== "root") void go("root");
+      else if (e.key === "ArrowRight" && at.dataset.page) void go(at.dataset.page as Page);
+    } else if (e.key === "Escape") {
+      if (page !== "root" && kind === "settings") void go("root");
+      else if (!sync?.cancel()) onclose();
+    } else return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
 
   const s = $derived(player.state);
   const bindings = $derived(effectiveBindings(settings.value?.shortcuts ?? {}));
@@ -64,14 +114,14 @@
   }
 </script>
 
-{#snippet item(label: string, value: string, go: Page, Icon: typeof Gauge)}
-  <button class="it" onclick={() => (page = go)}>
+{#snippet item(label: string, value: string, to: Page, Icon: typeof Gauge)}
+  <button class="it" data-page={to} onclick={() => go(to)}>
     <Icon size={18} /><span class="lab">{label}</span><em>{value}</em><ChevronRight size={15} class="chev" />
   </button>
 {/snippet}
 
 {#snippet header(title: string)}
-  <button class="it head" onclick={() => (page = "root")}><ChevronLeft size={18} /><span class="lab">{title}</span></button>
+  <button class="it head" onclick={() => go("root")}><ChevronLeft size={18} /><span class="lab">{title}</span></button>
   <hr />
 {/snippet}
 
@@ -81,18 +131,20 @@
   </button>
 {/snippet}
 
-{#snippet delay(label: string, ms: number, set: (v: number) => void)}
+{#snippet delay(label: string, ms: number, set: (v: number) => void, bare = false)}
   {@const limit = Math.max(5000, Math.ceil(Math.abs(ms) / 5000) * 5000)}
   {@const pct = Math.max(0, Math.min(100, ((ms + limit) / (limit * 2)) * 100))}
-  <div class="delay">
-    <div class="row"><span>{label}</span><button class="val tnum" data-tip="Reset" aria-label="Reset {label}, now {fmtDelay(ms)}" onclick={() => set(0)}>{fmtDelay(ms)}</button></div>
+  <div class="delay" {@attach (el) => { if (bare) el.scrollIntoView({ block: "nearest" }); }}>
+    {#if !bare}<div class="row"><span>{label}</span><button class="val tnum" data-tip="Reset" aria-label="Reset {label}, now {fmtDelay(ms)}" onclick={() => set(0)}>{fmtDelay(ms)}</button></div>{/if}
     <input type="range" min={-limit} max={limit} step={ms % 50 === 0 ? 50 : 10} value={ms} style="--progress: {pct}%"
       aria-label={label} oninput={(e) => set(Number(e.currentTarget.value))} />
-    <div class="ends"><span>Earlier</span><span>Later</span></div>
+    <div class="ends"><span>Earlier</span>{#if bare}<button class="mini" disabled={ms === 0} onclick={() => set(0)}>Reset</button>{/if}<span>Later</span></div>
   </div>
 {/snippet}
 
-<div class="menu" role="menu" aria-label={kind === "subtitles" ? "Subtitles" : "Settings"}>
+<svelte:window onkeydowncapture={onKey} />
+
+<div class="menu" role="menu" tabindex="-1" aria-label={kind === "subtitles" ? "Subtitles" : "Settings"} bind:this={el} {@attach takeFocus}>
   {#if page === "root"}
     {@render item("Playback speed", speedLabel, "speed", Gauge)}
     {@render item("Audio", name(t.audio, t.audioCurrent), "audio", AudioLines)}
@@ -115,7 +167,7 @@
       {#if jobs.recording.on}<CircleStop size={18} />{:else}<CircleDot size={18} />{/if}<span class="lab">{jobs.recording.on ? "Stop recording" : "Record"}</span><em>{key("record")}</em>
     </button>
     <hr />
-    <button class="it" onclick={() => { ui.effectsOpen = true; onclose(); }}>
+    <button class="it" onclick={() => { ui.side = "effects"; onclose(); }}>
       <SlidersVertical size={18} /><span class="lab">Effects and filters…</span><em>{key("effects")}</em>
     </button>
     <button class="it" onclick={() => { ui.infoTab = "general"; ui.dialog = "info"; onclose(); }}>
@@ -205,11 +257,16 @@
         </button>
       {/if}
     {/if}
-    <hr />
-    <button class="it" onclick={() => { ui.subSyncOpen = true; onclose(); }}>
-      <Timer size={18} /><span class="lab">Tap to sync…</span><em>{key("subSync")}</em>
-    </button>
-    {@render delay("Subtitle delay", s.subtitleDelay, (v) => player.setSubtitleDelay(v))}
+    {#if t.subtitles.length && t.subtitleCurrent === -1}
+      {#if ui.syncAsked}<hr /><p class="empty">Turn subtitles on to sync them.</p>{/if}
+    {:else if t.subtitles.length}
+      <hr />
+      <SubtitleSync bind:this={sync} shortcut={key("subSync")} />
+      <button class="it" aria-expanded={customDelay} onclick={() => (customDelay = !customDelay)}>
+        <Timer size={18} /><span class="lab">Custom delay</span><em class="tnum">{fmtDelay(s.subtitleDelay)}</em><ChevronDown size={15} class="chev {customDelay ? 'up' : ''}" />
+      </button>
+      {#if customDelay}{@render delay("Subtitle delay", s.subtitleDelay, (v) => player.setSubtitleDelay(v), true)}{/if}
+    {/if}
   {:else if page === "chapters"}
     {@render header("Chapters")}
     <div class="scroll tall">
@@ -298,22 +355,31 @@
 
 <style>
   .menu {
-    width: 320px;
-    max-height: calc(100vh - 140px);
+    width: calc(320 * var(--u));
+    max-height: calc(100vh - var(--top) - var(--bar) - 16px);
+    box-sizing: border-box;
+    outline: none;
     overflow-y: auto;
     padding: 8px 0;
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--border);
     box-shadow: 0 16px 48px rgb(0 0 0 / 0.55);
-    font-size: 13.5px;
+    font-size: calc(13.5 * var(--u));
+  }
+  .menu :global(svg) {
+    flex: none;
+  }
+  .it > :global(svg:first-child) {
+    width: calc(18 * var(--u));
+    height: calc(18 * var(--u));
   }
   .it {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: calc(12 * var(--u));
     width: 100%;
-    padding: 9px 16px;
+    padding: calc(9 * var(--u)) calc(16 * var(--u));
     text-align: left;
   }
   .it:hover,
@@ -330,14 +396,17 @@
   em {
     font-style: normal;
     color: var(--muted);
-    max-width: 120px;
+    max-width: calc(120 * var(--u));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .it :global(.chev) {
     color: var(--muted);
-    flex-shrink: 0;
+    transition: transform 0.15s;
+  }
+  .it :global(.up) {
+    transform: rotate(180deg);
   }
   .head,
   h5 {
@@ -404,6 +473,7 @@
   }
   .ends {
     display: flex;
+    align-items: center;
     justify-content: space-between;
     font-size: 11px;
     color: var(--muted);
@@ -413,7 +483,7 @@
     color: var(--muted);
   }
   .scroll {
-    max-height: 220px;
+    max-height: min(calc(220 * var(--u)), 36vh);
     overflow-y: auto;
   }
   .tall {

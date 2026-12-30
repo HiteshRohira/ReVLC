@@ -3,8 +3,7 @@
   import { jobs } from "./jobs.svelte";
   import { formatTime } from "./player.svelte";
 
-  // Stays while the controls hide: recording is easy to forget. Its place
-  // is under the title, where nothing else is. Most videos can only be
+  // Stays while the controls hide: recording is easy to forget. Most videos can only be
   // recorded from their next keyframe, some seconds on: it waits for that.
   let { since, mini = false }: { since: number | null; mini?: boolean } = $props();
 
@@ -21,24 +20,20 @@
 
 <style>
   .badge {
-    position: absolute;
-    top: 44px;
-    left: 16px;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 24px;
-    padding: 0 10px;
-    border-radius: 12px;
+    height: calc(24 * var(--u));
+    padding: 0 calc(10 * var(--u));
+    border-radius: calc(12 * var(--u));
     background: rgb(20 20 22 / 0.8);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12 * var(--u));
     font-weight: 600;
-    z-index: 3;
+    white-space: nowrap;
   }
   /* In the mini player's row of them. */
   .mini {
-    position: static;
     height: 22px;
     padding: 0 8px;
     font-size: 11px;

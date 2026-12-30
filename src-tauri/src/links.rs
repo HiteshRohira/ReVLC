@@ -431,7 +431,7 @@ mod tests {
         let (third, item) = pick(4);
         assert_eq!(core.switch_link(third, &link(3), item, || remember(4, "one")), Ok(true));
         assert_eq!((queue(), core.playlist().current), (vec![link(4), link(9)], Some(0)));
-        assert!(matches!(*core.resume.lock().unwrap(), Some(crate::PendingSeek::Seek { ms: 61_000, .. })));
+        assert!(matches!(*core.resume.lock().unwrap(), Some(crate::PendingSeek { ms: 61_000, .. })));
         assert_eq!(core.history().uris(), [link(4)], "one entry for one episode");
 
         // Stopped while a link is still being checked: it doesn't start by itself.

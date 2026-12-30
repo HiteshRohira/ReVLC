@@ -380,15 +380,9 @@ interface Snapshot {
   startFullscreen: boolean;
   engine: { Ok: string } | { Err: string };
   /** What was sent before the UI was listening. */
-  early: { notices: { kind: Notice["kind"]; text: string }[]; resume: ResumeOffer | null };
+  early: { notices: { kind: Notice["kind"]; text: string }[] };
   /** Canonical post-startup settings (reconciles boot hydration after audio-device migration). */
   settings?: Settings | null;
-}
-
-/** An offer to continue `uri` from `ms` (the "Ask" resume setting). */
-export interface ResumeOffer {
-  uri: string;
-  ms: number;
 }
 
 export interface Notice {
@@ -548,8 +542,6 @@ class Player {
 
   #noticeId = 0;
   /** A resume point waiting for the user's answer; it lapses after a while. */
-  resumeOffer = $state<ResumeOffer | null>(null);
-  #resumeTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Shows the whole queue as it was at `rev`, unless a newer one is shown: they can arrive out of order. */
   #setPlaylist(playlist: Playlist, rev: number) {
@@ -617,8 +609,8 @@ class Player {
 
   async init() {
     // Register event listeners before requesting `snapshot`, which drains
-    // `early` notices and resume offers on the backend so no event can be
-    // lost between draining `early` and subscribing.
+    // `early` notices on the backend, so none can be lost between draining
+    // them and subscribing.
     await Promise.all([
       listen<PlayerState>("player://state", (e) => {
         const next = e.payload;
@@ -684,7 +676,6 @@ class Player {
       listen<{ kind: "info" | "error"; text: string }>("player://notice", (e) =>
         this.notify(e.payload.kind, e.payload.text),
       ),
-      listen<ResumeOffer>("player://resume-prompt", (e) => this.offerResume(e.payload)),
       listen("history://changed", () => this.loadHistory()),
       listen("playlists://changed", () => this.loadPlaylists()),
     ]);
@@ -708,7 +699,6 @@ class Player {
     if (snap.picture) this.picture = snap.picture;
     this.startFullscreen = snap.startFullscreen;
     for (const n of snap.early.notices) this.notify(n.kind, n.text);
-    if (snap.early.resume) this.offerResume(snap.early.resume);
     this.initialized = true;
     // Skip library & history scans on direct video launches; returning Home loads them.
     if (!this.active) {
@@ -942,12 +932,6 @@ class Player {
   async forget(uri: string) {
     await this.#call("history_remove", { uri });
     await this.loadHistory();
-  }
-
-  offerResume(offer: ResumeOffer | null) {
-    this.resumeOffer = offer;
-    clearTimeout(this.#resumeTimer);
-    if (offer) this.#resumeTimer = setTimeout(() => (this.resumeOffer = null), 12000);
   }
 
   notify(kind: Notice["kind"], text: string) {

@@ -110,7 +110,7 @@
 <aside class="effects" aria-label="Effects and filters">
   <header>
     <h2>Effects and filters</h2>
-    <button class="icon" data-tip="Close" aria-label="Close" onclick={() => (ui.effectsOpen = false)}><X size={18} /></button>
+    <button class="icon" data-tip="Close" aria-label="Close" onclick={() => (ui.side = null)}><X size={18} /></button>
   </header>
   <div class="tabs" role="tablist">
     {#each TABS as [id, label]}
@@ -193,23 +193,25 @@
 <style>
   .effects {
     position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: 380px;
+    top: calc(var(--top) + 8px);
+    right: 12px;
+    bottom: calc(var(--bar) + 4px);
+    width: var(--side);
     display: flex;
     flex-direction: column;
     background: var(--panel);
-    border-left: 1px solid var(--border);
-    box-shadow: -12px 0 40px rgb(0 0 0 / 0.35);
-    z-index: 21;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 12px 40px rgb(0 0 0 / 0.45);
+    overflow: hidden;
+    z-index: 20;
     font-size: 13.5px;
   }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 44px 12px 6px 18px;
+    padding: 10px 12px 4px 18px;
   }
   h2 {
     margin: 0;

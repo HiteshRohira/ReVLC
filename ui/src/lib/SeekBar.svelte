@@ -198,6 +198,21 @@
     player.seek(t);
     if (resume && !player.playing) player.togglePause();
   }
+  /** Leaves it for where the video was. */
+  function cancelFine() {
+    fineOpen = false;
+    pull = 0;
+    drag = null;
+    fineAt = null;
+    stripDrag = null;
+    if (!player.playing) player.togglePause();
+  }
+  function onEscape(e: KeyboardEvent) {
+    if (e.key !== "Escape" || !fineOpen || ui.dialog || ui.settingsOpen || ui.helpOpen || ui.menu) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    cancelFine();
+  }
   // A click on the video closes the strip too (see PlayerView and App).
   $effect(() => {
     player.closeStrip = fineOpen ? () => closeFine(true) : null;
@@ -307,6 +322,8 @@
   }
 </script>
 
+<svelte:window onkeydowncapture={onEscape} />
+
 <div
   class="seek"
   class:enabled
@@ -351,12 +368,12 @@
       </button>
     </div>
   {/if}
-  {#if hover !== null && enabled && fineAt === null && pull < 0.3}
+  <!-- Not over the strip, which has its own time. -->
+  {#if hover !== null && enabled && !fineOpen && pull < 0.3}
     {@const ch = player.chapters.length > 1 && settings.value?.seekbarChapters !== false ? chapterAt(player.chapters, hover) : null}
-    <!-- No preview box while the zoomed strip is open: it shows the frames. -->
-    {@const boxed = previews !== "off" && !fineOpen}
+    {@const boxed = previews !== "off"}
     <!-- Not "tip": that is the global tooltip, hidden unless shown. -->
-    <div class="hint" class:framed={boxed} style="left: clamp({boxed ? 92 : 60}px, {(hover / length) * 100}%, calc(100% - {boxed ? 92 : 60}px))">
+    <div class="hint" class:framed={boxed} style="--half: calc({boxed ? 92 : 60} * var(--u)); left: clamp(var(--half), {(hover / length) * 100}%, calc(100% - var(--half)))">
       {#if frame}
         <img src={thumbUrl(frame, player.scrubVersion)} alt="Seek preview" draggable="false" />
       {:else if boxed}
@@ -391,7 +408,7 @@
 <style>
   .seek {
     position: relative;
-    height: 22px;
+    height: calc(22 * var(--u));
     display: flex;
     align-items: center;
     outline: none;
@@ -403,12 +420,12 @@
     display: flex;
     gap: 3px;
     width: 100%;
-    height: 4px;
+    height: calc(4 * var(--u));
     transition: height 0.12s;
   }
   .enabled:hover .segs,
   .active .segs {
-    height: 6px;
+    height: calc(6 * var(--u));
   }
   .seg {
     position: relative;
@@ -462,9 +479,9 @@
   .knob {
     position: absolute;
     top: 50%;
-    width: 14px;
-    height: 14px;
-    margin: -7px 0 0 -7px;
+    width: calc(14 * var(--u));
+    height: calc(14 * var(--u));
+    margin: calc(-7 * var(--u)) 0 0 calc(-7 * var(--u));
     border-radius: 50%;
     background: var(--acc);
     box-shadow: 0 1px 4px rgb(0 0 0 / 0.5);
@@ -478,12 +495,12 @@
   }
   .hint {
     position: absolute;
-    bottom: 24px;
+    bottom: calc(24 * var(--u));
     transform: translateX(-50%);
     padding: 4px 9px;
     border-radius: 7px;
     background: rgb(20 20 22 / 0.95);
-    font-size: 12px;
+    font-size: calc(12 * var(--u));
     font-weight: 600;
     white-space: nowrap;
     pointer-events: none;
@@ -580,14 +597,14 @@
   }
   /* As wide as the frame at most; a long chapter name ends in "…". */
   .hint.framed .label {
-    max-width: 168px;
+    max-width: calc(168 * var(--u));
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .hint img {
     display: block;
-    width: 168px;
-    max-height: 120px;
+    width: calc(168 * var(--u));
+    max-height: calc(120 * var(--u));
     object-fit: contain;
     border-radius: 5px;
     background: #000;
@@ -595,7 +612,7 @@
   .making {
     display: grid;
     place-items: center;
-    width: 168px;
+    width: calc(168 * var(--u));
     aspect-ratio: 16 / 9;
     border-radius: 5px;
     background: #000;

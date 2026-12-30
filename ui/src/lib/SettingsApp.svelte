@@ -57,8 +57,8 @@
 
   // Keys reset by each tab's "Restore defaults".
   const TAB_KEYS: Record<Exclude<Tab, "shortcuts" | "advanced" | "extensions">, (keyof Settings)[]> = {
-    general: ["resume", "stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
-    video: ["video", "startFullscreen", "playerMenus", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
+    general: ["stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
+    video: ["video", "startFullscreen", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
     subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
     input: ["hardwareDecoding", "fileCaching", "networkCaching", "webCache", "skipLoopFilter"],
@@ -235,9 +235,6 @@
       </div>
       <h3>Playback</h3>
       <div class="group">
-        <Row label="Continue where you left off" help="When reopening a video you stopped part-way through.">
-          {@render choice("resume", [["ask", "Ask"], ["always", "Always"], ["never", "Never"]])}
-        </Row>
         <Row label="When a video ends">
           <Select value={v.stopAfterEach ? "stop" : "next"} options={[["next", "Play the next item"], ["stop", "Stop"]]}
             onchange={(val) => settings.set({ stopAfterEach: val === "stop" })} />
@@ -289,9 +286,6 @@
       <div class="group">
         <Row label="Enable video" help="Turn off to play only the audio of videos.">{@render toggle("video")}</Row>
         <Row label="Start in fullscreen">{@render toggle("startFullscreen")}</Row>
-        {#if !isMac}
-          <Row label="Show menus while playing" help="Media, Playback and the other menus, next to the title. They're always on the home screen.">{@render toggle("playerMenus")}</Row>
-        {/if}
         <Row label="Keep window on top">{@render toggle("alwaysOnTop")}</Row>
       </div>
       <h3>Deinterlacing</h3>

@@ -112,7 +112,7 @@ use playlist_file::file_uri;
 use playlists::{Playlists, Saved};
 use radio::{Favorites, Station};
 use roster::Roster;
-use settings::{Resume, Settings};
+use settings::Settings;
 use vlc::VlcEngine;
 
 /// UI event sink abstracted from Tauri's `AppHandle` so a [`Session`] can be
@@ -534,13 +534,13 @@ fn from_the_start(option: &str) -> bool {
     [":stop-time=", ":run-time=", ":input-repeat="].iter().any(|o| option.starts_with(o))
 }
 
+/// Where to go once it plays, optionally with a "Resuming from…" message,
+/// unless it was opened there.
 #[derive(Clone, Copy)]
-enum PendingSeek {
-    /// Jump there, optionally with a "Resuming from…" message, unless it was
-    /// opened there.
-    Seek { ms: i64, announce: bool, opened_there: bool },
-    /// Offer to resume (the "Ask" setting).
-    Ask(i64),
+struct PendingSeek {
+    ms: i64,
+    announce: bool,
+    opened_there: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -765,19 +765,10 @@ struct Notice {
     text: String,
 }
 
-/// An offer to continue `uri` from `ms` (the "Ask" setting).
-#[derive(Clone, Serialize)]
-struct ResumeOffer {
-    uri: String,
-    ms: i64,
-}
-
-/// Notices and a resume offer from before the UI was listening (a
-/// damaged history, or a file opened on a cold launch).
+/// Notices from before the UI was listening (a damaged history, say).
 #[derive(Clone, Default, Serialize)]
 struct Early {
     notices: Vec<Notice>,
-    resume: Option<ResumeOffer>,
 }
 
 /// Which of the items added to the queue plays now.
@@ -925,7 +916,7 @@ impl Session {
                 return;
             }
             *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PendingSeek::Seek { ms: self.engine.time(), announce: false, opened_there: false });
+                Some(PendingSeek { ms: self.engine.time(), announce: false, opened_there: false });
             let subtitles_on = self.engine.subtitle_track() >= 0;
             self.quality().close("settings_changed");
             advanced::opened(&self.label);
@@ -1091,7 +1082,7 @@ impl Session {
         }
         // libVLC goes there itself before it plays anything, rather than
         // starting from 0 and seeking once that has loaded.
-        if let Some(PendingSeek::Seek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(PendingSeek { ms, opened_there, .. }) = &mut *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
             *opened_there = is_one_file(&item.uri) && !item.options.iter().chain(&user_options).any(|o| from_the_start(o));
             if *opened_there {
                 // Paused from the start, libVLC says it's at 0 until it's sought.
@@ -1195,6 +1186,10 @@ impl Session {
     fn save_progress(&self, thumbnail: bool) {
         self.kept_save();
         let Some(uri) = self.current_in_history() else { return };
+        // Left before it got back to where it was: that's still its place.
+        if self.pending_seek().is_some() {
+            return;
+        }
         let started = match self.engine.state() {
             State::Playing | State::Paused => true,
             // Still loading, or buffering after a seek: only once it has a position.
@@ -1464,15 +1459,6 @@ impl Session {
         }
     }
 
-    fn offer_resume(&self, ms: i64) {
-        let Some(uri) = self.current_uri() else { return };
-        let offer = ResumeOffer { uri, ms };
-        match self.early().as_mut() {
-            Some(early) => early.resume = Some(offer),
-            None => self.emit("player://resume-prompt", offer),
-        }
-    }
-
     fn early(&self) -> MutexGuard<'_, Option<Early>> {
         self.early.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1515,7 +1501,7 @@ impl Session {
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
-            from.filter(|ms| *ms > 0).map(|ms| PendingSeek::Seek { ms, announce: false, opened_there: false });
+            from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.picture_gone();
         let user_options = self.kept_open(&item);
@@ -1559,10 +1545,7 @@ impl Session {
             self.active_playback.store(false, Ordering::Release);
             *self.track_restore() = None;
         }
-        let resume_ms = match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
-            _ => None,
-        };
+        let resume_ms = self.pending_seek().map(|seek| seek.ms);
         let open = {
             let settings = self.settings();
             quality::Open {
@@ -1586,12 +1569,13 @@ impl Session {
         if !played {
             point = self.links.place(uri).and_then(|place| place.resume_point());
         }
-        let pending = match (self.settings().resume, point) {
-            (Resume::Always, Some(ms)) => Some(PendingSeek::Seek { ms, announce: true, opened_there: false }),
-            (Resume::Ask, Some(ms)) => Some(PendingSeek::Ask(ms)),
-            _ => None,
-        };
-        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = pending;
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
+            point.map(|ms| PendingSeek { ms, announce: true, opened_there: false });
+    }
+
+    /// Where what's open is to go once it plays, until it does.
+    fn pending_seek(&self) -> Option<PendingSeek> {
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Stops playback, remembering where we were.
@@ -1878,10 +1862,7 @@ impl Session {
         if self.engine.length() > 0 && time > 0 {
             return Some(time);
         }
-        match *self.resume.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
-            _ => None,
-        }
+        self.pending_seek().map(|seek| seek.ms)
     }
 
     /// Plays `item`, another link to what the extension's link `from` plays (or
@@ -2997,17 +2978,16 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         // The resume point belongs to what's open now: only its own start
         // may use it, and before anything else can be opened.
         if current(EventKind::Playing) && !moved_on {
-            match core.resume.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some(PendingSeek::Seek { ms, announce, opened_there }) => {
-                    if !opened_there {
-                        core.engine.set_time(ms);
-                    }
-                    if announce {
-                        core.notice("osd", format!("Resuming from {}", format_time(ms)));
-                    }
+            let pending = core.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(PendingSeek { ms, announce, opened_there }) = pending {
+                if !opened_there {
+                    core.engine.set_time(ms);
+                    // It's at the start until that's done: not a place to save.
+                    last_progress = Instant::now();
                 }
-                Some(PendingSeek::Ask(ms)) => core.offer_resume(ms),
-                None => {}
+                if announce {
+                    core.notice("osd", format!("Resuming from {}", format_time(ms)));
+                }
             }
         }
         drop(transition);
@@ -3980,16 +3960,6 @@ async fn settings_get(app: AppHandle, player: Player, full: Option<bool>) -> Res
 #[tauri::command]
 async fn settings_set(player: Player, settings: Settings) -> Res {
     off_shared(player, move |core| core.set_settings(settings)).await?
-}
-
-/// Seeks to a resume point the user accepted.
-#[tauri::command]
-fn resume_at(player: Player, ms: i64) -> Res {
-    player.core()?.once_open_here(move |core| {
-        core.seeking(ms, "resume");
-        core.engine.set_time(ms);
-    });
-    Ok(())
 }
 
 /// Async: on Windows, creating a window from a synchronous command (which
@@ -6963,7 +6933,6 @@ pub fn run() {
             history_remove,
             settings_get,
             settings_set,
-            resume_at,
             open_settings,
             set_menu_shortcuts,
             shortcut_recording::shortcut_recording,
@@ -7454,7 +7423,6 @@ mod tests {
     #[test]
     fn a_restart_goes_back_to_what_was_playing() {
         let (shared, _, _, dir) = test_shared("reopen");
-        shared.settings().resume = Resume::Never;
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
         session.add(vec![dir.join("next.mp4").to_string_lossy().into_owned()], false).unwrap();
         session.playlist().items[0].options = vec![":from-a-playlist".into()];
@@ -7481,14 +7449,13 @@ mod tests {
         after.reopen(was).unwrap();
         assert_eq!((after.current_uri(), after.playlist().items.clone()), (Some(film), queue));
         assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=30", ":start-paused", ":sub-language=,", ":start-time=52.000"], "with its subtitles, where it was");
-        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 52_000, opened_there: false, .. })));
+        assert!(matches!(*after.resume.lock().unwrap(), Some(PendingSeek { ms: 52_000, opened_there: false, .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_video_left_part_way_opens_there() {
         let (shared, _, _, dir) = test_shared("open-there");
-        shared.settings().resume = Resume::Always;
         let (session, mock, film) = playing_window(&shared, &dir, "film.mp4", 52_000);
         let opened_at = |uri: &str, own: &str| {
             session.stop();
@@ -7496,7 +7463,7 @@ mod tests {
             shared.history().update(uri, 65_250, 600_000);
             let item = Item { user_options: Some(own.to_string()).filter(|o| !o.is_empty()).into_iter().collect(), ..Item::new(uri) };
             session.play_instead(vec![item], None).unwrap();
-            let there = matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 65_250, opened_there: true, .. }));
+            let there = matches!(*session.resume.lock().unwrap(), Some(PendingSeek { ms: 65_250, opened_there: true, .. }));
             assert_eq!(there, mock.user_options.lock().unwrap().iter().any(|o| o == ":start-time=65.250"));
             there
         };
@@ -7557,12 +7524,11 @@ mod tests {
     fn a_podcast_episode_keeps_its_place_and_its_own_speed() {
         let (shared, _, _, dir) = test_shared("kept-episode");
         let (session, mock, _) = playing_window(&shared, &dir, "film.mp4", 1_000);
-        shared.settings().resume = Resume::Always;
         let episode = |n: u32| Item { title: format!("Episode {n}"), ..Item::new(format!("https://example.com/show/ep{n}.mp3?from=feed")) };
         session.add_items(vec![episode(1), episode(2)], true).unwrap();
         let rate = || *mock.rate.lock().unwrap();
         let resume = || match *session.resume.lock().unwrap() {
-            Some(PendingSeek::Seek { ms, .. }) => Some(ms),
+            Some(PendingSeek { ms, .. }) => Some(ms),
             _ => None,
         };
         let uri = session.current_uri().unwrap();
@@ -7797,7 +7763,7 @@ mod tests {
         session.reopen(was).unwrap();
         let playlist = session.playlist().clone();
         assert_eq!((playlist.repeat, playlist.shuffle), (Repeat::One, false));
-        assert!(matches!(*session.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 1_000, opened_there: true, .. })), "and where it was");
+        assert!(matches!(*session.resume.lock().unwrap(), Some(PendingSeek { ms: 1_000, opened_there: true, .. })), "and where it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8104,7 +8070,6 @@ mod tests {
         // paths under `dir` so Windows path normalization (`\` vs `/`) matches identically.
         let path_a = dir.join("a.mp4").to_string_lossy().into_owned();
         let path_b = dir.join("b.mp4").to_string_lossy().into_owned();
-        core.settings().resume = Resume::Always;
         core.history().touch(&path_a, "a.mp4");
         core.history().update(&path_a, 42_000, 120_000);
 

@@ -163,7 +163,8 @@ class Shown {
         // It's in one window at a time.
         else if (c.do !== "panelOpen") this.panels = this.panels.filter((p) => panelKey(p) !== panelKey(c));
     }
-    if (ui.panelOpen !== null && !this.panels.some((p) => panelKey(p) === ui.panelOpen)) ui.panelOpen = null;
+    // Keys have a colon; ReVLC's own panels don't.
+    if (ui.side?.includes(":") && !this.panels.some((p) => panelKey(p) === ui.side)) ui.side = null;
   }
 
   #panel(c: Extract<Change, { panel: number }>) {
@@ -174,15 +175,14 @@ class Shown {
       this.panels = this.panels.some((p) => panelKey(p) === key) ? this.panels.map((p) => (panelKey(p) === key ? now : p)) : [...this.panels, now];
     } else if (c.do === "panelGone") this.panels = this.panels.filter((p) => panelKey(p) !== key);
     else if (c.open) this.openPanel(key);
-    else if (ui.panelOpen === key) ui.panelOpen = null;
+    else if (ui.side === key) ui.side = null;
   }
 
   openPanel(key: string) {
-    ui.playlistOpen = false;
     ui.menu = null;
-    ui.panelOpen = key;
+    ui.side = key;
   }
-  togglePanel = (key: string) => (ui.panelOpen === key ? (ui.panelOpen = null) : this.openPanel(key));
+  togglePanel = (key: string) => (ui.side === key ? (ui.side = null) : this.openPanel(key));
 
   // An extension that has just ended has nothing left to click.
   #used = (extension: string, event: Record<string, unknown>) => invoke("extension_used", { extension, event }).then(() => {}, () => {});
