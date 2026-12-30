@@ -9,13 +9,13 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use mlua::{Function, Lua, Table, Value};
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 use super::api::Context;
 use super::ui::{Text, plain, to_lua};
@@ -27,6 +27,8 @@ use crate::{store, web};
 pub(super) const VERSION: i32 = 3;
 /// The most a web request brings in.
 const MAX_ANSWER: usize = 32 << 20;
+/// The most files and folders `revlc.list_dir()` gives.
+const MAX_LISTED: usize = 10_000;
 /// The longest line about what is left to set up.
 const MAX_SETUP: usize = 120;
 /// The keys in page, view and panel tables that hold their ids.
@@ -468,6 +470,43 @@ fn sync_primitives(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)
 }
 
+/// A table's `extensions`: file name endings, with or without their dot.
+fn endings(t: &Table) -> mlua::Result<Vec<String>> {
+    let mut endings = Vec::new();
+    for ending in t.get::<Option<Table>>("extensions")?.iter().flat_map(|list| list.sequence_values::<String>()) {
+        let ending = ending?.trim().trim_start_matches('.').to_string();
+        if !ending.is_empty() {
+            endings.push(ending);
+        }
+    }
+    Ok(endings)
+}
+
+/// What's directly in `dir`, in name order; only files with one of the
+/// `endings`, if there are any. What goes away meanwhile is left out.
+fn list_dir(dir: &Path, endings: &[String]) -> Result<Vec<Json>, String> {
+    let mut listed = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !endings.is_empty() && !path.extension().is_some_and(|e| endings.iter().any(|x| e.eq_ignore_ascii_case(x))) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !endings.is_empty() && !meta.is_file() {
+            continue;
+        }
+        if listed.len() == MAX_LISTED {
+            return Err(format!("there's more than {MAX_LISTED} files in it"));
+        }
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let size = if meta.is_dir() { 0 } else { meta.len() };
+        listed.push((name.to_lowercase(), json!({ "name": name, "path": path.to_string_lossy(), "is_dir": meta.is_dir(), "size": size, "modified": modified })));
+    }
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(listed.into_iter().map(|(_, entry)| entry).collect())
+}
+
 fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
     revlc.set("pick_folder", lua.create_function(move |lua, (title, callback): (Option<String>, Function)| {
@@ -491,17 +530,7 @@ fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()>
             Value::String(s) => (s.to_string_lossy(), Vec::new()),
             Value::Table(t) => {
                 let title = t.get::<Option<String>>("title")?.unwrap_or_default();
-                let mut exts = Vec::new();
-                if let Some(list) = t.get::<Option<Table>>("extensions")? {
-                    for ext in list.sequence_values::<String>() {
-                        let e = ext?;
-                        let clean = e.trim().trim_start_matches('.').to_string();
-                        if !clean.is_empty() {
-                            exts.push(clean);
-                        }
-                    }
-                }
-                (title, exts)
+                (title, endings(&t)?)
             }
             _ => return Err(err("revlc.pick_file: expected a title or options table")),
         };
@@ -517,6 +546,25 @@ fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()>
             }
             let picked = dialog.pick_file().map(|p| p.to_string_lossy().into_owned());
             answer(Answer::Json(picked.map_or(Json::Null, Json::String)));
+        });
+        Ok(())
+    })?)?;
+
+    let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
+    revlc.set("list_dir", lua.create_function(move |lua, (what, callback): (Value, Function)| {
+        let (path, endings) = match what {
+            Value::Table(t) => (t.get::<String>("path")?, endings(&t)?),
+            Value::String(s) => (s.to_string_lossy(), Vec::new()),
+            _ => return Err(err("revlc.list_dir: a folder was expected")),
+        };
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        // A thread of its own: a folder on a drive that doesn't answer, or
+        // that macOS asks the user about, can take as long as it likes.
+        std::thread::spawn(move || {
+            answer(match list_dir(Path::new(&path), &endings) {
+                Ok(entries) => Answer::Json(entries.into()),
+                Err(why) => Answer::Failed(why.as_str().into()),
+            });
         });
         Ok(())
     })?)?;
