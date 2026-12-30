@@ -34,6 +34,7 @@
   import VirtualList from "./VirtualList.svelte";
   import { player, formatTime, resumable } from "./player.svelte";
   import { artworkFile, podcasts, type Episode } from "./podcasts.svelte";
+  import { sentence } from "./sentence";
   import { ui } from "./ui.svelte";
 
   const OPML = [{ name: "Podcast lists (OPML)", extensions: ["opml", "xml"] }];
@@ -327,7 +328,7 @@
         <span class="end tnum">{formatTime(e.duration || past!.length)}</span>
       {/if}
     </button>
-    <button class="act" class:on={picked} aria-pressed={picked} aria-label="Queue {e.title}" data-tip={picked ? "Remove from the queue" : "Add to the queue"} onclick={() => podcasts.toggleQueued(e)}>
+    <button class="act" class:on={picked} aria-pressed={picked} aria-label="Queue {e.title}" data-tip={picked ? "Remove from queue" : "Add to queue"} onclick={() => podcasts.toggleQueued(e)}>
       {#if picked}<Check size={16} />{:else}<ListPlus size={16} />{/if}
     </button>
   </li>
@@ -369,7 +370,7 @@
       {/if}
 
       {#if showError}
-        <p class="note error" role="alert">{showError}{#if open}. These are the episodes from last time.{/if}</p>
+        <p class="note error" role="alert">{open ? `${sentence(showError)} These are the episodes from last time.` : showError}</p>
         {#if !open}<button class="btn small" onclick={() => load(at.show!)}><RefreshCw size={13} />Try again</button>{/if}
       {/if}
       {#if open}
@@ -676,12 +677,6 @@
   @keyframes spin {
     to {
       transform: rotate(360deg);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .tools :global(.spin),
-    .foot :global(.spin) {
-      animation: none;
     }
   }
 </style>

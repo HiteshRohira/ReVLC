@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { prefersReducedMotion } from "svelte/motion";
   import { fly } from "svelte/transition";
   import { player, formatTime, chapterAt, genericChapter, thumbUrl } from "./player.svelte";
   import { kept } from "./kept.svelte";
@@ -356,7 +357,7 @@
       class:following={!fineOpen && drag !== null}
       class:peek={!fineOpen}
       style="opacity: {p}; transform: translateY({(1 - p) * 28}px) scaleY({0.55 + 0.45 * p})"
-      out:fly={{ y: 28, duration: 160 }}
+      out:fly={{ y: 28, duration: prefersReducedMotion.current ? 0 : 160 }}
       role="presentation" onpointerdown={onStripDown} onpointermove={onStripMove} onpointerup={onStripUp}>
       {#each fineFrames as f (f.k)}
         {@const src = player.scrubFrame(f.k)}

@@ -29,6 +29,7 @@
   import SubtitleForm from "./SubtitleForm.svelte";
   import { player } from "./player.svelte";
   import { focusFirst, focusTrap } from "./focusTrap";
+  import { sentence } from "./sentence";
   import { covered, ui } from "./ui.svelte";
   import { hasKey, openSite, problem, type Account, type Added, type Problem, type Results } from "./opensubtitles";
 
@@ -213,7 +214,7 @@
 
         {#if failed}
           <p class="note error" role="alert">
-            {failed.text}{#if failed.kind === "limit" && !at.start.account.user}. Signing in to a free OpenSubtitles account gets you more{/if}.
+            {sentence(failed.text)}{#if failed.kind === "limit" && !at.start.account.user}{" "}Signing in to a free OpenSubtitles account gets you more.{/if}
           </p>
         {/if}
         {#if form}
@@ -267,7 +268,7 @@
         {/if}
       </footer>
     {:else if failed}
-      <p class="note error" role="alert">{failed.text}.</p>
+      <p class="note error" role="alert">{sentence(failed.text)}</p>
     {/if}
   </div>
 </div>

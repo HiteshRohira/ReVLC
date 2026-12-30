@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { test, expect, open, calls } from "./fixtures";
+import { test, expect, open, calls, isMacProject } from "./fixtures";
 
 test.describe("Add-ons sidebar page", () => {
   test.beforeEach(async ({ page }) => {
@@ -223,6 +223,28 @@ test.describe("Add-ons sidebar page", () => {
     await expect.poll(() => calls(page, "extension_trigger")).toEqual([{ name: "note_timestamp.lua" }]);
   });
 
+  test("the title strip's menus open from the keyboard, but not over a modal window", async ({ page }, info) => {
+    test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
+    const menus = page.locator("header").getByRole("menu");
+    const alone = async (name: string) => {
+      await expect(page.getByRole(name.startsWith("Get") ? "alertdialog" : "dialog", { name })).toBeVisible();
+      await page.keyboard.press("Alt");
+      await expect(menus, name).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole(name.startsWith("Get") ? "alertdialog" : "dialog", { name })).toHaveCount(0);
+    };
+    await page.keyboard.press("Alt");
+    await expect(menus.getByRole("menuitem").first()).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menus).toHaveCount(0);
+    await page.evaluate(() => window.__mock.emit("ui://open-settings", null));
+    await alone("Settings");
+    await page.keyboard.press("?");
+    await alone("Keyboard shortcuts");
+    await page.getByRole("button", { name: "Get Trakt Sync" }).click();
+    await alone("Get Trakt Sync?");
+  });
+
   test("nothing is cut off or overlaps in the smallest window", async ({ page }) => {
     await page.setViewportSize({ width: 720, height: 450 });
     for (const row of await page.locator(".ext").all()) {
@@ -232,8 +254,8 @@ test.describe("Add-ons sidebar page", () => {
       expect(info.x + info.width).toBeLessThanOrEqual(controls.x);
       expect(controls.x + controls.width).toBeLessThanOrEqual(720);
     }
-    // The question fits, buttons and all.
-    await page.getByRole("button", { name: "Get Watch Party" }).click();
+    // The longest question scrolls, with its buttons in view.
+    await page.getByRole("button", { name: "Get Torrent Downloader" }).click();
     const buttons = (await page.getByRole("alertdialog").getByRole("button", { name: "Get and turn on" }).boundingBox())!;
     expect(buttons.y + buttons.height).toBeLessThanOrEqual(450);
   });

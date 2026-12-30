@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { prefersReducedMotion } from "svelte/motion";
   import { ChevronLeft, ChevronRight, RefreshCw } from "@lucide/svelte";
   import PosterTile from "./PosterTile.svelte";
   import { shown, type Tiles } from "./shown.svelte";
@@ -28,7 +29,7 @@
     return () => resized.disconnect();
   });
 
-  const page = (by: number) => strip?.scrollBy({ left: by * (strip.clientWidth - 120), behavior: "smooth" });
+  const page = (by: number) => strip?.scrollBy({ left: by * (strip.clientWidth - 120), behavior: prefersReducedMotion.current ? "auto" : "smooth" });
 </script>
 
 <section aria-label={row.title} {@attach near !== null && whenNear(() => use(near))}>

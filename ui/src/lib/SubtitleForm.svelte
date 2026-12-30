@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { openSite, problem, type Account } from "./opensubtitles";
+  import { sentence } from "./sentence";
 
   // Signs in to OpenSubtitles, or takes the user's own API key. Shown in the
   // subtitle search window and in Settings.
@@ -51,7 +52,7 @@
       <input bind:value={secret} type="password" aria-label="Password" placeholder="Password" autocomplete="off" />
     </div>
   {/if}
-  {#if error}<p class="error" role="alert">{error}.</p>{/if}
+  {#if error}<p class="error" role="alert">{sentence(error)}</p>{/if}
   <div class="buttons">
     <button type="button" class="btn small" onclick={() => openSite(mode === "key" ? "key" : "account")}>{mode === "key" ? "Get a key…" : "Create an account…"}</button>
     <span class="gap"></span>

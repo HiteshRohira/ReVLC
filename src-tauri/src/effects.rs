@@ -293,7 +293,7 @@ pub const VIDEO_FILTERS: &[FilterSpec] = &[
     filter("blur", "Blur", "gaussianblur", &[param("sigma", "Amount", 0.1, 10.0, 0.1, 2.0, "")]),
     filter("motionblur", "Motion blur", "motionblur", &[int("factor", "Amount", 1.0, 127.0, 80.0)]),
     filter("sepia", "Sepia", "sepia", &[int("intensity", "Intensity", 0.0, 255.0, 120.0)]),
-    filter("posterize", "Posterize", "posterize", &[int("level", "Levels", 2.0, 32.0, 6.0)]),
+    filter("posterize", "Posterise", "posterize", &[int("level", "Levels", 2.0, 32.0, 6.0)]),
     filter("invert", "Invert colours", "invert", &[]),
     FilterSpec { id: "edges", label: "Edge detection", module: "gradient", fixed: "mode=edge", params: &[] },
     filter("mirror", "Mirror", "mirror", &[]),

@@ -70,7 +70,7 @@
     [5, "Top left"], [4, "Top"], [6, "Top right"], [1, "Left"], [0, "Centre"], [2, "Right"], [9, "Bottom left"], [8, "Bottom"], [10, "Bottom right"],
   ];
   const COLORS: [number, string][] = [
-    [0xffffff, "White"], [0x000000, "Black"], [0xffff00, "Yellow"], [0xff0000, "Red"], [0x00ff00, "Lime"], [0x00ffff, "Aqua"], [0x0000ff, "Blue"], [0xff00ff, "Fuchsia"], [0x808080, "Gray"],
+    [0xffffff, "White"], [0x000000, "Black"], [0xffff00, "Yellow"], [0xff0000, "Red"], [0x00ff00, "Lime"], [0x00ffff, "Aqua"], [0x0000ff, "Blue"], [0xff00ff, "Fuchsia"], [0x808080, "Grey"],
   ];
   const pct = (n: number) => `${Math.round((n / 255) * 100)}%`;
 
@@ -123,7 +123,7 @@
       <div class="line"><span>Equaliser</span>{@render sw(eq.enabled, "Equaliser", (on) => setEq({ enabled: on }))}</div>
       <div class="line">
         <span>Preset</span>
-        <Select value={eq.preset ?? -1}
+        <Select label="Equaliser preset" value={eq.preset ?? -1}
           options={[...(eq.preset === null ? [[-1, "Custom"] as [number, string]] : []), ...presets.map((name, i) => [i, name] as [number, string])]}
           onchange={(i) => Number(i) >= 0 && player.setEqualizerPreset(Number(i))} />
       </div>
@@ -153,7 +153,7 @@
       {@render filters(specs.audio)}
       <p class="note">Like the equaliser, these stay on for everything you play until ReVLC quits.</p>
     {:else if tab === "video"}
-      <div class="line"><span>Rotate / flip</span><Select value={fx.transform} options={TRANSFORMS} onchange={(t) => player.setTransform(t)} /></div>
+      <div class="line"><span>Rotate / flip</span><Select label="Rotate / flip" value={fx.transform} options={TRANSFORMS} onchange={(t) => player.setTransform(t)} /></div>
       {@render filters(specs.video)}
     {:else if tab === "colour"}
       <div class="line"><span>Adjust colours</span>{@render sw(fx.adjust.enabled, "Adjust colours", (on) => setAdjust({ enabled: on }))}</div>
@@ -171,7 +171,7 @@
         <span class="file" data-tip={fx.logo.file || undefined}>{fx.logo.file ? fx.logo.file.split(/[\\/]/).pop() : "No image"}</span>
         <button class="btn" onclick={chooseLogo}>Choose…</button>
       </div>
-      <div class="line"><span>Position</span><Select value={fx.logo.position} options={POSITIONS} onchange={(v) => setLogo({ position: Number(v) })} /></div>
+      <div class="line"><span>Position</span><Select label="Logo position" value={fx.logo.position} options={POSITIONS} onchange={(v) => setLogo({ position: Number(v) })} /></div>
       {@render slider("Opacity", fx.logo.opacity, 0, 255, 1, pct(fx.logo.opacity), (v) => setLogo({ opacity: v }))}
 
       <h3>Text</h3>
@@ -179,11 +179,11 @@
       <input class="text" type="text" placeholder="Text, e.g. Now %H:%M" value={fx.marquee.text} spellcheck="false" autocomplete="off" aria-label="Text"
         onkeydown={(e) => e.stopPropagation()} onchange={(e) => setMarquee({ text: e.currentTarget.value, enabled: e.currentTarget.value.trim() !== "" || fx.marquee.enabled })} />
       <p class="note">Time codes work, like %H:%M for the time of day or %d/%m/%Y for the date.</p>
-      <div class="line"><span>Position</span><Select value={fx.marquee.position} options={POSITIONS} onchange={(v) => setMarquee({ position: Number(v) })} /></div>
-      <div class="line"><span>Colour</span><Select value={fx.marquee.color} options={COLORS} onchange={(v) => setMarquee({ color: Number(v) })} /></div>
+      <div class="line"><span>Position</span><Select label="Text position" value={fx.marquee.position} options={POSITIONS} onchange={(v) => setMarquee({ position: Number(v) })} /></div>
+      <div class="line"><span>Colour</span><Select label="Text colour" value={fx.marquee.color} options={COLORS} onchange={(v) => setMarquee({ color: Number(v) })} /></div>
       <div class="line">
         <span>Size</span>
-        <Select value={fx.marquee.size} options={[[0, "Automatic"], [16, "Small"], [24, "Medium"], [36, "Large"], [56, "Larger"]]} onchange={(v) => setMarquee({ size: Number(v) })} />
+        <Select label="Text size" value={fx.marquee.size} options={[[0, "Automatic"], [16, "Small"], [24, "Medium"], [36, "Large"], [56, "Larger"]]} onchange={(v) => setMarquee({ size: Number(v) })} />
       </div>
       {@render slider("Opacity", fx.marquee.opacity, 0, 255, 1, pct(fx.marquee.opacity), (v) => setMarquee({ opacity: v }))}
     {/if}
@@ -294,8 +294,12 @@
   .slider input {
     width: 100%;
   }
-  .off {
-    opacity: 0.45;
+  /* Off: only the sliders fade, so what they say can still be read. */
+  .off input {
+    opacity: 0.35;
+  }
+  .off span {
+    color: var(--faint);
   }
   .eq {
     display: flex;

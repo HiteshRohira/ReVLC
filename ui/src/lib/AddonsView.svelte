@@ -239,6 +239,7 @@
     flex: 1;
     min-width: 0;
     font-size: 13.5px;
+    overflow-wrap: anywhere;
   }
   .info strong {
     font-weight: 600;
@@ -367,6 +368,7 @@
   .failed {
     padding: 12px 14px;
     font-size: 13.5px;
+    overflow-wrap: anywhere;
   }
   .failed + .failed {
     border-top: 1px solid var(--border);
@@ -378,7 +380,6 @@
     margin: 3px 0 0;
     font-size: 12.5px;
     color: #ff7b72;
-    overflow-wrap: anywhere;
     -webkit-user-select: text;
     user-select: text;
   }

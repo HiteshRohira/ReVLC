@@ -4,7 +4,7 @@
   import { extensions, type MenuGroup } from "./extensions.svelte";
   import { focusFirst, focusTrap } from "./focusTrap";
   import { player } from "./player.svelte";
-  import { ui } from "./ui.svelte";
+  import { covered, ui } from "./ui.svelte";
 
   let groups = $state<MenuGroup[] | null>(null);
   // The extension being turned on or off, or run.
@@ -42,7 +42,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") close();
+    if (e.key === "Escape" && !covered(e)) close();
   }
 
   onMount(() => {
@@ -68,9 +68,9 @@
             <div class="head">
               <span class="title">{g.title}</span>
               {#if g.trigger}
-                <button class="btn run" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={13} />Run</button>
+                <button class="btn run" aria-label="Run {g.title}" disabled={busy !== null} onclick={() => act(g.name, () => extensions.trigger(g.name), true)}><Play size={13} />Run</button>
               {:else}
-                <button class="switch" class:on={g.active} role="switch" aria-checked={g.active} aria-label="{g.title} on" disabled={busy !== null}
+                <button class="switch" class:on={g.active} role="switch" aria-checked={g.active} aria-label={g.title} disabled={busy !== null}
                   onclick={() => act(g.name, () => extensions.setActive(g.name, !g.active))}></button>
               {/if}
             </div>
@@ -88,7 +88,7 @@
       </div>
     {/if}
     <div class="buttons">
-      <button class="btn" onclick={openPage}>{player.showing ? "Stop and open the Add-ons page" : "Open the Add-ons page"}</button>
+      <button class="btn" onclick={openPage}>{player.showing ? "Stop and open Add-ons" : "Open Add-ons"}</button>
       <button class="btn primary" data-not-first onclick={close}>Done</button>
     </div>
   </div>

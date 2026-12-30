@@ -132,7 +132,7 @@ fn message_box(window: Option<&tauri::Window>, title: String, what: String, go: 
         .set_level(rfd::MessageLevel::Warning)
         .set_title(title)
         .set_description(what)
-        .set_buttons(rfd::MessageButtons::OkCancelCustom("Keep Going".into(), go.clone()));
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(if cfg!(target_os = "macos") { "Keep Going" } else { "Keep going" }.into(), go.clone()));
     if let Some(window) = window {
         dialog = dialog.set_parent(window);
     }
@@ -154,7 +154,7 @@ fn show(window: Option<&tauri::Window>, title: String, what: String, go: String,
     dialog.set_title(&title);
     dialog.set_secondary_text(Some(&what));
     dialog.add_button(&go, gtk::ResponseType::Accept);
-    dialog.add_button("Keep Going", gtk::ResponseType::Cancel);
+    dialog.add_button("Keep going", gtk::ResponseType::Cancel);
     dialog.set_default_response(gtk::ResponseType::Cancel);
     let then = std::cell::Cell::new(Some(then));
     dialog.connect_response(move |dialog, response| {

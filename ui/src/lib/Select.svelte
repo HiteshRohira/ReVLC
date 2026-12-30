@@ -40,6 +40,8 @@
 
   async function show() {
     if (disabled || !options.length) return;
+    // The keys go to the button, and on macOS a click doesn't focus one.
+    button.focus({ preventScroll: true });
     const r = button.getBoundingClientRect();
     const height = Math.min(options.length * ROW + PAD * 2 + 2, 320);
     const below = innerHeight - r.bottom - 8;
@@ -80,7 +82,9 @@
   function onKeyDown(e: KeyboardEvent) {
     if (!open) {
       if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) {
+        // Space isn't play/pause as well.
         e.preventDefault();
+        e.stopPropagation();
         show();
       }
       return;

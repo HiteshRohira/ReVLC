@@ -395,12 +395,10 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .controls,
-    .names {
-      transition: none;
-    }
     .ring {
-      animation-duration: 3s, 0s;
+      animation:
+        waiting 2s ease-in-out infinite alternate,
+        appear 0s 0.5s backwards !important;
     }
   }
 </style>

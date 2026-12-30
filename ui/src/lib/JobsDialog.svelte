@@ -148,9 +148,4 @@
     padding-left: 12px;
     color: var(--muted);
   }
-  @media (prefers-reduced-motion: reduce) {
-    .bar div {
-      transition: none;
-    }
-  }
 </style>
