@@ -1,0 +1,277 @@
+-- Runs the real add-ons against a pretend ReVLC: what they ask the web for
+-- waits in `asked` and what they want later in `timers`, until a test answers.
+
+local app, asked, timers, player
+
+local function expect(ok, what)
+  if not ok then error(what, 2) end
+end
+
+-- Starts the add-on in `file` afresh, with `saved` as what it kept.
+local function start(file, saved, more)
+  asked, timers = {}, {}
+  player = { status = "stopped", time = 0, length = 6000, rate = 1, clock = 1000 }
+  app = { saved = saved, said = {}, log = {}, views = {} }
+  local function view(spec)
+    local v = { spec = spec }
+    function v:show(new) self.spec = new; return true end
+    function v:is_open() return true end
+    function v:set(id, block)
+      for i, b in ipairs(self.spec.blocks) do
+        if b.id == id then self.spec.blocks[i] = block end
+      end
+      return true
+    end
+    return v
+  end
+  local page = { back = function() end, remove = function() end }
+  function page:reset(spec) app.main = view(spec); return app.main end
+  function page:push(spec) app.pushed = view(spec); return app.pushed end
+  local function log(text) app.log[#app.log + 1] = text end
+  local env = setmetatable({}, { __index = _G })
+  env.revlc = {
+    version = 3,
+    fetch = function(what, done) asked[#asked + 1] = { url = what.url, body = what.body, done = done } end,
+    later = function(seconds, done) timers[#timers + 1] = { seconds = seconds, done = done } end,
+    load = function() return app.saved end,
+    save = function(t) app.saved = t; app.saves = (app.saves or 0) + 1; return true end,
+    notify = function(text) app.said[#app.said + 1] = text end,
+    page = function(about) app.open = about.opened; return page end,
+    panel = function() return { show = function() end, hide = function() end } end,
+  }
+  for name, value in pairs(more or {}) do env.revlc[name] = value end
+  env.vlc = {
+    msg = { info = log, warn = log, dbg = log, err = log },
+    misc = { mdate = function() return player.clock * 1000000 end },
+    playlist = {
+      status = function() return player.status end,
+      play = function() player.status = "playing" end,
+      pause = function() player.status = "paused" end,
+    },
+    input = { item = function()
+      return player.uri and { uri = function() return player.uri end, name = function() return "" end,
+        duration = function() return player.length end, metas = function() return {} end }
+    end },
+    object = { input = function() return player.uri and {} end },
+    var = {
+      get = function(_, name)
+        if name == "time" or name == "length" then return player[name] * 1000000 end
+        return name == "rate" and player.rate or nil
+      end,
+      set = function(_, name, value) player[name] = name == "time" and value / 1000000 or value end,
+    },
+  }
+  local run = assert(loadstring(sources[file], file))
+  setfenv(run, env)
+  run()
+  env.activate()
+  return env
+end
+
+-- Answers the oldest request whose address has `part` in it.
+local function answer(part, data, status)
+  for i, request in ipairs(asked) do
+    if request.url:find(part, 1, true) then
+      table.remove(asked, i)
+      request.done(data, not data and "no" or nil, status)
+      return request
+    end
+  end
+  error("nothing asked for " .. part, 2)
+end
+
+local function count(part)
+  local n = 0
+  for _, request in ipairs(asked) do
+    if request.url:find(part, 1, true) then n = n + 1 end
+  end
+  return n
+end
+
+local function tick()
+  local due = timers
+  timers = {}
+  for _, timer in ipairs(due) do timer.done() end
+end
+
+local function block(view, id)
+  for _, b in ipairs(view.spec.blocks) do
+    if b.id:sub(1, #id) == id then return b end
+  end
+  error("no " .. id, 2)
+end
+
+-- Trakt Sync --------------------------------------------------------------------
+
+local function trakt(more)
+  return start("trakt-sync.lua", {
+    cfg = { client_id = "id", client_secret = "secret" },
+    auth = { access_token = "old", refresh_token = "again", expires_at = os.time() + 9999, username = "me" },
+  }, more)
+end
+
+local function plays(env, name)
+  player.uri, player.status = "file:///Films/" .. name, "playing"
+  env.input_changed()
+end
+
+-- Titles that aren't English, or are written a little differently.
+for name, title in pairs({
+  ["千と千尋の神隠し (2001).mkv"] = "千と千尋の神隠し",
+  ["一.mkv"] = "一",
+  ["ИРОНИЯ СУДЬБЫ (1976).mkv"] = "Ирония судьбы",
+  ["À Bout de Souffle – (1960).mkv"] = "à bout de souffle",
+  ["Ocean’s Eleven (2001).mkv"] = "Ocean's Eleven",
+}) do
+  plays(trakt(), name)
+  local request = answer("/search/movie", { { movie = { title = "Something", ids = { trakt = 1 } } }, { movie = { title = title, ids = { trakt = 7 } } } })
+  expect(not request.url:find("%E4%B8&", 1, true), "half a character was sent: " .. request.url)
+  expect(answer("/scrobble/start", {}).body.movie.ids.trakt == 7, name .. " wasn't found")
+end
+plays(trakt(), "千と千尋の神隠し (2001).mkv")
+answer("/search/movie", { { movie = { title = "Spirited Away", original_title = "千と千尋の神隠し", year = 2001, ids = { trakt = 7 } } } })
+expect(count("/scrobble/start") == 1, "the original title wasn't looked at")
+
+-- Offline past the end: one try, then another only after a pause.
+local env = trakt()
+plays(env, "Film (2001).mkv")
+answer("/search/movie", { { movie = { title = "Film", ids = { trakt = 7 } } } })
+answer("/scrobble/start", {})
+player.time = 5000
+tick()
+answer("/scrobble/start")
+answer("/scrobble/stop")
+for _ = 1, 5 do tick() end
+expect(#asked == 0, "it was tried again while playing")
+player.status = "paused"
+env.playing_changed(3)
+player.status = "playing"
+env.playing_changed(2)
+tick()
+expect(count("/scrobble/stop") == 1, "it wasn't tried again after a pause")
+
+-- Signed out while new tokens are on their way.
+trakt()
+app.open()
+app.saved.auth = nil
+for _, button in ipairs(app.main.spec.buttons) do
+  if button.title == "Sync now" then button.pressed() end
+end
+answer("/sync/playback", nil, 401)
+block(app.main, "account").items[1].buttons[1].pressed()
+answer("/oauth/token", { access_token = "new", refresh_token = "new", expires_in = 100 })
+expect(app.saved.auth.access_token == "", "signing out was undone")
+
+-- Where films were left couldn't be saved here.
+trakt({
+  history = function() return { { uri = "file:///Film%20(2001).mkv", title = "", position = 5, length = 6000, updated = 5 } } end,
+  merge_history = function() return nil, "disk full" end,
+})
+app.open()
+app.main.spec.buttons[1].pressed()
+answer("/sync/history", {})
+answer("/sync/playback", { { type = "movie", progress = 50, paused_at = "2026-01-01T00:00:00.000Z", movie = { title = "Film", year = 2001 } } })
+expect(app.said[1]:find("couldn't be saved", 1, true) and not app.said[1]:find("disk full", 1, true), app.said[1])
+
+-- Watch Party -------------------------------------------------------------------
+
+local me = { clientId = "me", name = "Me" }
+local other = { clientId = "other", name = "Other" }
+
+local function party()
+  local env = start("watch-party.lua", { server_url = "http://localhost:1", room = "room", client_id = "me", name = "Me" })
+  app.open()
+  player.uri, player.status, player.time = "file:///one.mkv", "playing", 100
+  env.input_changed()
+  block(app.main, "lobby_room_form").submit("room")
+  answer("/join", { seq = 5, members = { me, other }, messages = { { seq = 5, clientId = "other", name = "Other", text = "before" } } })
+  return env
+end
+
+local function chats(text)
+  local list = block(app.main, "room_chat_list")
+  for _, item in ipairs(list.items or {}) do
+    if item.text == text then return true end
+  end
+  return false
+end
+
+-- The server was started again: its new room counts from the start.
+party()
+answer("/events", nil, 404)
+tick()
+answer("/join", { seq = 1, members = { me }, messages = {} })
+answer("/events", { seq = 5, members = { me }, events = { { seq = 5, type = "chat", clientId = "other", name = "Other", text = "after" } } })
+expect(chats("before") and chats("after"), "a message is missing after a restart")
+
+-- Dropped by the server while away: joins again, and gets what was said.
+party()
+answer("/events", { seq = 6, members = { other }, events = {} })
+tick()
+expect(count("/events") == 0, "it went on as if it were in the room")
+expect(answer("/join", { seq = 8, members = { other, me }, messages = { { seq = 7, clientId = "other", name = "Other", text = "missed" } } }).body.name == "Me", "it joined without a name")
+expect(chats("missed"), "what was said meanwhile is missing")
+
+-- The password was changed: it says so and stops trying.
+party()
+answer("/events", nil, 404)
+tick()
+timers = {}
+answer("/join", nil, 401)
+expect(#timers == 0 and #asked == 0, "it goes on trying")
+expect(block(app.main, "room_conn_note").error, "it doesn't say why")
+
+-- Another window comes to the front, just before it's told. Then a real jump.
+env = party()
+player.uri, player.time, player.clock = "file:///two.mkv", 4000, player.clock + 3
+tick()
+player.uri, player.time = "file:///one.mkv", 103
+env.playing_changed(2)
+player.uri, player.time, player.status = "file:///two.mkv", 4000, "paused"
+env.playing_changed(3)
+for _, request in ipairs(asked) do
+  expect(not request.body or request.body.type == nil or request.body.type == "file", "the room was moved: " .. tostring(request.body and request.body.type))
+end
+env = party()
+player.time, player.clock = 4000, player.clock + 3
+tick()
+expect(asked[2].body.type == "seek" and asked[2].body.time == 4000, "a real jump wasn't told")
+
+-- The chat's field empties once a message is sent, which is never cut inside a character.
+party()
+block(app.main, "room_chat_form").submit(("日"):rep(600))
+expect(block(app.main, "room_chat_form").busy, "the field isn't told that it's being sent")
+table.remove(asked, 1) -- the one waiting for news
+expect(answer("/event", { seq = 6 }).body.text == ("日"):rep(500), "the message was cut wrongly")
+expect(not block(app.main, "room_chat_form").busy, "it stays busy")
+
+-- Torrent Downloader ------------------------------------------------------------
+
+local function downloader()
+  local resumed = {}
+  start("torrent-downloader.lua", {
+    download_folder = "/d",
+    saved_torrents = { { source = "magnet:a", info_hash = "aa" }, { source = "magnet:b", info_hash = "bb", paused = true } },
+  }, { torrent = {
+    list = function()
+      return { { id = 0, info_hash = "aa", name = "A", state = "paused", files = {} }, { id = 1, info_hash = "bb", name = "B", state = "paused", files = {} } }
+    end,
+    add = function(what, done) asked[#asked + 1] = { url = what.source, done = done } end,
+    resume = function(id) resumed[#resumed + 1] = id end,
+  } })
+  app.open()
+  return resumed
+end
+
+-- Turned off and on again: what was going on goes on, what the user paused doesn't.
+local resumed = downloader()
+expect(#resumed == 1 and resumed[1] == 0, "the wrong downloads go on")
+block(app.main, "prefs_list").items[1].switch.changed(true)
+expect(not app.saved.saved_torrents[1].paused and app.saved.saved_torrents[2].paused, "it's saved as paused by the user")
+
+for _, address in ipairs({ "HTTPS://example.com/a.torrent", "http://[::1]:8080/a.torrent" }) do
+  block(app.main, "add_form").submit(address)
+  answer(address, nil)
+  local wrong = block(app.main, "add_form").error
+  expect(wrong:find("There's no .torrent file at that address", 1, true), wrong)
+end

@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod addons;
+
 /// Records what scripts ask for.
 #[derive(Default)]
 pub(super) struct Recorder {
