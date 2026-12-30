@@ -1566,7 +1566,7 @@ local function build_status_block()
 
   if state.conn_status == "unsupported" then
     icon = "warning"
-    title = "ReVLC v2 Extension API required"
+    title = "Needs a newer version of ReVLC"
     sub = "Update ReVLC to use local Discord IPC."
     badge = "Unsupported"
     bad = true

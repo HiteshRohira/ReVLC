@@ -80,7 +80,7 @@ class Updater {
 
   /** The button answers in the sidebar; while that isn't on show, a notice does. */
   #answered({ error, text }: { error: boolean; text: string }) {
-    if (player.active || player.state.linkFailed !== null || ui.mini) {
+    if (player.showing || ui.mini) {
       const label = { ready: "Restart", available: error ? "Retry" : "Download" }[this.state.status as string];
       player.notify(error ? "error" : "info", text, label && !ui.mini ? { label, run: this.act } : undefined);
       return;

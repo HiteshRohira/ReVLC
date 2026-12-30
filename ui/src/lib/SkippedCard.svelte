@@ -24,7 +24,7 @@
 <style>
   .card {
     box-sizing: border-box;
-    width: 340px;
+    width: min(340px, 100%);
     padding: 8px 8px 10px 14px;
     border: 1px solid var(--border);
     border-radius: 12px;

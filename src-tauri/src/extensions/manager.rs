@@ -379,6 +379,8 @@ impl Manager {
         let info = {
             let mut inner = self.inner();
             inner.errors.remove(file_name);
+            // What it saves from now on is this one's, not the one uninstalled.
+            inner.erasing.remove(file_name);
             inner.failed.retain(|(f, _)| f != file_name);
             inner.found.insert(file_name.to_string(), descriptor.clone());
             self.info_for(&inner, &descriptor)

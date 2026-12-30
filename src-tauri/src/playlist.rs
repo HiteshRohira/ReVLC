@@ -88,7 +88,8 @@ pub fn title_for(uri: &str) -> String {
     let trimmed = uri.trim_end_matches('/');
     let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let last = last.split(['?', '#']).next().unwrap_or(last);
-    if last.is_empty() { uri.to_string() } else { percent_decode(last) }
+    // Never what's after the "?", which can hold a key.
+    if last.is_empty() { uri.split(['?', '#']).next().unwrap_or(uri).to_string() } else { percent_decode(last) }
 }
 
 /// Whether `title` is only the web address `uri` or the last part of it: what
@@ -518,6 +519,7 @@ mod tests {
         assert_eq!(title_for("/Users/a/Movies/My%20Film.mkv"), "My Film.mkv");
         assert_eq!(title_for("https://example.com/live/stream.m3u8?token=1"), "stream.m3u8");
         assert_eq!(title_for("https://example.com/"), "example.com");
+        assert_eq!(title_for("https://example.com/?token=1"), "https://example.com/");
         assert_eq!(title_for("rtsp://me:p%40ss@cam.local:554"), "cam.local:554");
     }
 

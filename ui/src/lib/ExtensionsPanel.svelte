@@ -15,7 +15,7 @@
   /** Where they're got, set up and uninstalled. The player would cover it. */
   async function openPage() {
     close();
-    if (player.active) await player.stop();
+    if (player.showing) await player.stop();
     ui.homeView = "addons";
   }
 
@@ -88,7 +88,7 @@
       </div>
     {/if}
     <div class="buttons">
-      <button class="btn" onclick={openPage}>{player.active ? "Stop and open the Add-ons page" : "Open the Add-ons page"}</button>
+      <button class="btn" onclick={openPage}>{player.showing ? "Stop and open the Add-ons page" : "Open the Add-ons page"}</button>
       <button class="btn primary" data-not-first onclick={close}>Done</button>
     </div>
   </div>

@@ -147,7 +147,7 @@ export const ACTIONS: Action[] = [
   // VLC's keys: ⌘M minimises on macOS.
   { id: "messages", label: "Messages", group: "App", keys: isMac ? "Shift+Cmd+M" : "Cmd+M", run: () => toggleSide("messages") },
   { id: "extensions", label: "Add-ons", group: "App", keys: "", run: () => (ui.dialog = "extensions") },
-  { id: "help", label: "Keyboard shortcuts", group: "App", keys: "?", run: () => (ui.helpOpen = !ui.helpOpen) },
+  { id: "help", label: "Keyboard shortcuts", group: "App", keys: "?", run: () => ((ui.settingsOpen = false), (ui.helpOpen = !ui.helpOpen)) },
 ];
 
 /** Opens the media information dialog on `tab`, if something is playing. */

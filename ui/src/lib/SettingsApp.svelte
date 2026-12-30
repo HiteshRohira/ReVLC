@@ -12,7 +12,6 @@
   import Select from "./Select.svelte";
   import WindowControls from "./WindowControls.svelte";
   import { isMac, isWindows } from "./platform";
-  import { ui } from "./ui.svelte";
   import { updater } from "./updater.svelte";
 
   let { modal = false, onclose }: { modal?: boolean; onclose?: () => void } = $props();

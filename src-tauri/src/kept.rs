@@ -111,6 +111,9 @@ impl Store {
 
     /// The file of `from` is at `to` now.
     pub fn moved(&self, from: &str, to: &str) -> Res {
+        if from == to {
+            return Ok(());
+        }
         match self.with(|map| map.get(from).cloned()).0 {
             Some(kept) => self.set(to, Some(kept)).and_then(|()| self.set(from, None)),
             None => Ok(()),

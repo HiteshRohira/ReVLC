@@ -400,8 +400,12 @@ pub async fn stream_start(player: Player, streams: Managed<'_, Streams>, request
     tauri::async_runtime::spawn_blocking(move || start(&shared, &streams, request, current, &begun)).await.map_err(|e| e.to_string())?
 }
 
-fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
+fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Option<Item>, begun: &Channel<u64>) -> Result<StreamView, String> {
     let mut plan = request.target.check()?;
     plan.named = matches!(request.source, Source::Current);
     let items = request.source.items(current)?;
@@ -427,7 +431,7 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     // Until its own title is known, unless that's from its file name too.
     let title = if plan.named && item.title != title_for(&item.uri) { item.title.clone() } else { stem(&item) };
     let view = StreamView {
-        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        id: next_id(),
         title,
         method: plan.method,
         state: StreamState::Starting,
@@ -518,13 +522,15 @@ pub async fn stream_retry(player: Player, streams: Managed<'_, Streams>, id: u64
     check_port(&work.plan)?;
     // Once, however often it's pressed.
     let mut again = false;
-    streams.update(&shared, id, |view| {
-        if view.state == StreamState::Failed {
-            (view.state, view.error, view.since, again) = (StreamState::Starting, None, unix_ms(), true);
-        }
-    });
+    // As a new one: the thread of the one that failed may not be done with it.
+    let new = next_id();
+    if let Some(stream) = streams.list().iter_mut().find(|s| s.view.id == id && !s.live()) {
+        stream.stop = false;
+        (stream.view.id, stream.view.state, stream.view.error, stream.view.since, again) = (new, StreamState::Starting, None, unix_ms(), true);
+    }
     if again {
-        std::thread::spawn(move || streams.run(&shared, id, &work));
+        streams.update(&shared, new, |_| {});
+        std::thread::spawn(move || streams.run(&shared, new, &work));
     }
     Ok(())
 }

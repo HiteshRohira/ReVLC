@@ -351,6 +351,9 @@ struct Session {
     menu_queued: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
+    /// Where it was sent as it started playing, and until when it may still
+    /// be on its way there.
+    going_back: Mutex<Option<(i64, Instant)>>,
     /// The address last looked for in the podcast feeds, and its title there.
     episode: Mutex<Option<(String, Option<String>)>>,
     /// Serializes `scrub_prepare` and `scrub_cancel` so two concurrent calls can
@@ -1196,6 +1199,7 @@ impl Session {
 
     /// Tells the quality measurements about a seek the user asked for.
     fn seeking(&self, target: i64, kind: &'static str) {
+        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.quality().seek_requested(&*self.engine, self.engine.time(), target, kind);
     }
 
@@ -1244,7 +1248,7 @@ impl Session {
         self.kept_save();
         let Some(uri) = self.current_in_history() else { return };
         // Left before it got back to where it was: that's still its place.
-        if self.pending_seek().is_some() {
+        if self.pending_seek().is_some() || self.still_going_back() {
             return;
         }
         let started = match self.engine.state() {
@@ -1265,6 +1269,17 @@ impl Session {
             return;
         }
         self.save_place();
+    }
+
+    /// Whether libVLC hasn't got to the resume point it was sent to yet. A
+    /// slow server can take a while, and one that can't go there never does.
+    fn still_going_back(&self) -> bool {
+        let mut back = self.going_back.lock().unwrap_or_else(|e| e.into_inner());
+        let still = back.is_some_and(|(ms, until)| self.engine.time() + 3_000 < ms && Instant::now() < until);
+        if !still {
+            *back = None;
+        }
+        still
     }
 
     /// The address and time last written to the history.
@@ -1441,17 +1456,21 @@ impl Session {
     fn locate(&self, from: &str, path: String) -> Res {
         let _transition = self.transition();
         let Some(at) = self.failed_link().as_ref().filter(|f| f.uri == from).map(|f| f.at) else { return Ok(()) };
-        let Some(index) = self.playlist().current else { return Ok(()) };
+        let replaced = self.change_playlist(|p| {
+            // The queue may have been changed meanwhile.
+            let is_it = |i: &usize| p.items.get(*i).is_some_and(|item| item.uri == from);
+            let index = p.current.filter(is_it).or_else(|| p.items.iter().position(|item| item.uri == from))?;
+            let item = Item { user_options: p.items[index].user_options.clone(), ..Item::new(path.clone()) };
+            p.replace(index, vec![item]);
+            Some(index)
+        });
+        let Some(index) = replaced else { return Ok(()) };
         self.history().moved(from, &path);
         self.save_history();
         let moved = self.bookmarks().moved(from, &path).and_then(|()| self.kept_store.moved(from, &path));
         if let Err(e) = moved {
             self.notice("error", e);
         }
-        self.change_playlist(|p| {
-            let item = Item { user_options: p.items[index].user_options.clone(), ..Item::new(path) };
-            p.replace(index, vec![item]);
-        });
         self.emit_playlist();
         self.play_index_from(index, None, at)
     }
@@ -1640,6 +1659,7 @@ impl Session {
         // Tried again: from where it was.
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
+        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
             from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1752,13 +1772,14 @@ impl Session {
     fn clear_queue(&self) -> usize {
         let _transition = self.transition();
         let open = self.has_open() || self.failed_link().is_some();
-        let was = self.change_playlist(|p| {
+        let (was, removed) = self.change_playlist(|p| {
             if !open {
                 p.current = None;
             }
-            p.clear_others()
+            let was = p.clear_others();
+            let removed = was.items.len() - p.items.len();
+            (was, removed)
         });
-        let removed = was.items.len() - self.playlist().items.len();
         if removed > 0 {
             *self.cleared.lock().unwrap_or_else(|e| e.into_inner()) = Some(was);
         }
@@ -3211,6 +3232,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             let pending = core.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(PendingSeek { ms, announce, opened_there }) = pending {
                 if !opened_there {
+                    *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = Some((ms, Instant::now() + Duration::from_secs(10)));
                     core.engine.set_time(ms);
                     // It's at the start until that's done: not a place to save.
                     last_progress = Instant::now();
@@ -4533,6 +4555,7 @@ async fn previous(player: Player) -> Res {
 fn previous_now(core: &Session) -> Res {
     // Like most players: restart the current item unless we're near its start.
     if core.engine.time() > 3000 {
+        *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         core.engine.set_time(0);
         return Ok(());
     }
@@ -5445,6 +5468,7 @@ impl Session {
             menu_playing: AtomicBool::new(false),
             menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
+            going_back: Mutex::default(),
             episode: Mutex::default(),
             scrub_lock: Mutex::default(),
             scrub_cache: Arc::new(preview::cache::ScrubCache::default()),
@@ -8518,6 +8542,7 @@ mod tests {
         core.add(vec![other.clone(), old.clone()], true).unwrap();
         core.play_index(1).unwrap();
 
+        *mock.state.lock().unwrap() = State::Error;
         mock.send_event(EventKind::Error, 0.0, -1);
         assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| f.missing && f.in_history)));
         core.locate(&old, new.clone()).unwrap();

@@ -179,8 +179,8 @@ class Extensions {
    *  panel instead, which turns them on and off. */
   openAddons = () => {
     ui.settingsOpen = false;
-    ui.dialog = player.active ? "extensions" : null;
-    if (!player.active) ui.homeView = "addons";
+    ui.dialog = player.showing ? "extensions" : null;
+    if (!player.showing) ui.homeView = "addons";
   };
   /** The same in the player window, for Settings in a window of its own. */
   openAddonsThere = () => invoke("open_addons");

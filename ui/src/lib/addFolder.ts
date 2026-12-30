@@ -20,5 +20,5 @@ export async function addFolder() {
     ui.folderToShow = folder;
   }
   // Over a video the library isn't on show.
-  if (player.active) player.notify("info", `Added ${name} to your library`);
+  if (player.showing) player.notify("info", `Added ${name} to your library`);
 }

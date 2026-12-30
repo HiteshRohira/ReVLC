@@ -561,6 +561,8 @@ class Player {
   /** What's open didn't play, and the player stays on it to say so. */
   failed = $derived(this.state.linkFailed !== null || this.state.failure !== null);
   active = $derived(ACTIVE.includes(this.state.state));
+  /** The player is on show: something is open, or didn't play. */
+  showing = $derived(this.active || this.failed);
   playing = $derived(this.state.state === "playing" || this.state.state === "buffering" || this.state.state === "opening");
   /** Waiting for data: opening, or refilling the cache after a seek. */
   loading = $derived(
@@ -1005,8 +1007,9 @@ class Player {
   /** Adds files to the end of the queue. With nothing playing, offers to start it. */
   async enqueue(uris: string[]) {
     if (!(await this.open(uris, false))) return;
-    const start = { label: "Play", run: () => this.playIndex(this.playlist.current === null ? 0 : this.playlist.current + 1) };
-    this.notify("info", "Added to Up next", this.active ? undefined : start);
+    // The first of them, wherever the queue has it by then.
+    const start = { label: "Play", run: () => this.playIndex(Math.max(0, this.playlist.items.map((i) => i.uri).lastIndexOf(uris[0]))) };
+    this.notify("info", "Added to Up next", this.showing ? undefined : start);
   }
   /** Shows a file in Finder or Explorer. */
   showInFolder = (path: string) => this.#call("show_in_folder", { path });

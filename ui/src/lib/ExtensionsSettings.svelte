@@ -24,7 +24,7 @@
   <Puzzle size={34} strokeWidth={1.4} />
   <p>Get add-ons, turn them on or off, set them up and uninstall them on the Add-ons page.</p>
   <button class="btn pri" onclick={open}>Open Add-ons</button>
-  {#if modal && player.active}<p class="now">While something plays, this shows a short list to turn them on and off.</p>{/if}
+  {#if modal && player.showing}<p class="now">While something plays, this shows a short list to turn them on and off.</p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </div>
 

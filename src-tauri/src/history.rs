@@ -231,6 +231,9 @@ impl History {
         self.entries.retain(|e| e.uri != to);
         if let Some(entry) = self.find(from) {
             entry.uri = to.to_string();
+            if entry.title == crate::playlist::title_for(from) {
+                entry.title = crate::playlist::title_for(to);
+            }
         }
         self.dirty = true;
     }

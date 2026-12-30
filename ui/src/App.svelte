@@ -45,7 +45,7 @@
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let idleDeadline = 0;
 
-  const showPlayer = $derived(theme.onboarded && (player.active || player.failed));
+  const showPlayer = $derived(theme.onboarded && (player.showing));
   // On direct file launches (CLI/Finder), avoid flashing Home for a frame before
   // `snapshot` confirms active playback, and start loading PlayerView immediately.
   const expectingPlayer = $derived(!player.initialized && Boolean(getBootData()?.hasLaunchFiles));
@@ -85,7 +85,7 @@
   // Media opened before onboarding finishes (e.g. a first launch from
   // Finder) should play straight away; the accent can be picked later.
   $effect(() => {
-    if ((player.active || player.failed) && !theme.onboarded) theme.finishOnboarding();
+    if ((player.showing) && !theme.onboarded) theme.finishOnboarding();
   });
 
   // Back on the home screen: refresh "continue watching" and close player panels.
@@ -209,6 +209,7 @@
 
   async function openSettings() {
     await leaveMini();
+    ui.helpOpen = false;
     ui.settingsOpen = true;
   }
 
@@ -404,7 +405,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:beside={showPlayer && ui.side !== null && ui.side !== "messages"}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:beside={showPlayer && !ui.mini && ui.side !== null && ui.side !== "messages"}>
   <div class="stage" inert={ui.settingsOpen || ui.helpOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
