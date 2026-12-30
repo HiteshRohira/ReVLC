@@ -878,7 +878,7 @@ impl Extension {
             .name(format!("extension {}", descriptor.name))
             .stack_size(STACK)
             .spawn(move || {
-                run(&descriptor, host, &watching, limits, (own, &inbox), &started, &living, asking);
+                run(&descriptor, host, &watching, limits, (own, &inbox, asking), &started, &living);
                 ending.set();
             })
             .map_err(|e| NotStarted::Failed(e.to_string()))?;
@@ -1057,10 +1057,9 @@ fn run(
     host: Arc<dyn Host>,
     watch: &Arc<Watch>,
     limits: Limits,
-    (commands, inbox): (Sender<Command>, &Receiver<Command>),
+    (commands, inbox, requests): (Sender<Command>, &Receiver<Command>, Arc<Requests>),
     started: &Sender<Result<(), String>>,
     alive: &AtomicBool,
-    requests: Arc<Requests>,
 ) {
     let name = descriptor.name.as_str();
     let leaving = Arc::new(AtomicBool::new(false));
