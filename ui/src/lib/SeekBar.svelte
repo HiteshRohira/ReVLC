@@ -147,6 +147,8 @@
   let gliding = $state(false);
   let glideTimer: ReturnType<typeof setTimeout> | undefined;
   let seenPaused = false;
+  /** The strip paused the video, rather than the user before that. */
+  let pausedHere = false;
   let barW = $state(0);
   let asked = -1000;
   const half = $derived((barW / 2) * (fineStep / TILE)); // ms from the middle to an edge
@@ -185,7 +187,8 @@
     pull = 0;
     fineT = drag ?? s.time;
     seenPaused = false;
-    if (player.playing) player.togglePause();
+    pausedHere = player.playing;
+    if (pausedHere) player.togglePause();
   }
   /** Leaves precise seeking for the chosen spot, playing from there. */
   function closeFine(resume: boolean) {
@@ -198,14 +201,14 @@
     player.seek(t);
     if (resume && !player.playing) player.togglePause();
   }
-  /** Leaves it for where the video was. */
+  /** Leaves it for where the video was, and paused if it was. */
   function cancelFine() {
     fineOpen = false;
     pull = 0;
     drag = null;
     fineAt = null;
     stripDrag = null;
-    if (!player.playing) player.togglePause();
+    if (pausedHere && !player.playing) player.togglePause();
   }
   function onEscape(e: KeyboardEvent) {
     if (e.key !== "Escape" || !fineOpen || ui.dialog || ui.settingsOpen || ui.helpOpen || ui.menu) return;

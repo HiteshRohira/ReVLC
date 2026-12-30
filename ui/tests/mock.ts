@@ -52,7 +52,7 @@ const playlist: Json = {
   repeat: "off",
   shuffle: false,
 };
-let clearedQueue: Json = {};
+const clearedQueues: Json[] = [];
 let queueRev = 1000;
 const effects: Json = {
   equalizer: { enabled: false, preset: 0, preamp: 12, bands: Array(10).fill(0) },
@@ -311,13 +311,13 @@ const handlers: Record<string, (args: Json) => unknown> = {
   /** Leaves what's playing, as the app does. */
   playlist_clear: () => {
     const items = playlist.items as Json[];
-    clearedQueue = { items, current: playlist.current };
+    clearedQueues.push({ items, current: playlist.current });
     Object.assign(playlist, { items: playlist.current === null ? [] : [items[playlist.current as number]], current: playlist.current === null ? null : 0 });
     void push("player://playlist", { rev: ++queueRev, ...playlist });
-    return items.length - (playlist.items as Json[]).length;
+    return { id: clearedQueues.length, removed: items.length - (playlist.items as Json[]).length };
   },
-  playlist_restore: () => {
-    Object.assign(playlist, clearedQueue);
+  playlist_restore: (a) => {
+    Object.assign(playlist, clearedQueues[(a.id as number) - 1]);
     void push("player://playlist", { rev: ++queueRev, ...playlist });
   },
   playlists_list: () => playlists,

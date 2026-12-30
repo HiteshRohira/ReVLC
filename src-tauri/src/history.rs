@@ -223,10 +223,23 @@ impl History {
         self.dirty = true;
     }
 
-    /// The file of `from` is at `to` now: the entry goes on as that one's.
-    pub fn moved(&mut self, from: &str, to: &str) {
-        if from == to || !self.entries.iter().any(|e| e.uri == from) {
-            return;
+    /// `uri` was opened but didn't play, so it was last played when it was
+    /// `before` that.
+    pub fn did_not_play(&mut self, uri: &str, before: u64) {
+        if let Some(e) = self.find(uri) {
+            e.updated = before;
+            self.dirty = true;
+        }
+    }
+
+    /// The file of `from` is at `to` now: the entry goes on as that one's,
+    /// unless `to` was played later. Returns whether it was.
+    pub fn moved(&mut self, from: &str, to: &str) -> bool {
+        let played = |uri: &str| self.entries.iter().find(|e| e.uri == uri).map(|e| e.updated);
+        let Some(left) = played(from).filter(|_| from != to) else { return false };
+        if played(to).is_some_and(|later| later > left) {
+            self.remove(from);
+            return true;
         }
         self.entries.retain(|e| e.uri != to);
         if let Some(entry) = self.find(from) {
@@ -236,6 +249,7 @@ impl History {
             }
         }
         self.dirty = true;
+        false
     }
 
     pub fn title(&self, uri: &str) -> Option<String> {

@@ -154,11 +154,13 @@ pub async fn check(app: &AppHandle, manual: bool) {
                 s.version = version.clone();
             });
             let (asked, auto) = (asked(), auto_update(app));
+            // Before the answer, which offers to download it otherwise.
+            let begun = if auto { begin_install(app, asked) } else { None };
             if asked {
                 answer(app, false, if auto { format!("Downloading ReVLC {version}") } else { format!("ReVLC {version} is available") });
             }
-            if auto {
-                install(app, asked).await;
+            if let Some(update) = begun {
+                finish_install(app, update, asked).await;
             }
         }
         Ok(None) => {
@@ -180,10 +182,15 @@ pub async fn check(app: &AppHandle, manual: bool) {
 /// Downloads and installs the pending update; it takes effect on restart.
 /// On Windows it's only downloaded; [`update_restart`] installs it.
 pub async fn install(app: &AppHandle, by_user: bool) {
+    if let Some(update) = begin_install(app, by_user) {
+        finish_install(app, update, by_user).await;
+    }
+}
+
+/// The pending update, now said to be downloading. `None` if it already was.
+fn begin_install(app: &AppHandle, by_user: bool) -> Option<Update> {
     let updater = app.state::<Updater>();
-    let Some(update) = updater.update.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        return;
-    };
+    let update = updater.update.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let started = updater.claim(
         app,
         |s| s.status != Status::Downloading,
@@ -193,9 +200,11 @@ pub async fn install(app: &AppHandle, by_user: bool) {
             s.by_user = by_user;
         },
     );
-    if started.is_err() {
-        return;
-    }
+    started.is_ok().then_some(update)
+}
+
+async fn finish_install(app: &AppHandle, update: Update, by_user: bool) {
+    let updater = app.state::<Updater>();
     let mut received = 0u64;
     let mut last_emit = Instant::now();
     let on_chunk = |chunk: usize, total: Option<u64>| {

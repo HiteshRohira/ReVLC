@@ -92,6 +92,11 @@ test("a stream that failed says why, and is tried again or removed", async ({ pa
   await expect(list.getByRole("textbox")).toHaveCount(0);
   await list.getByRole("button", { name: "Try streaming Sintel again" }).click();
   expect(await calls(page, "stream_retry")).toEqual([{ id: 4 }]);
+  expect(await calls(page, "stream_play")).toEqual([]);
+  // One that was played here too is again.
+  await page.evaluate(() => (window.__mock.answers.stream_retry = 5));
+  await list.getByRole("button", { name: "Try streaming Sintel again" }).click();
+  await expect.poll(() => calls(page, "stream_play")).toEqual([{ id: 5 }]);
   await list.getByRole("button", { name: "Remove Sintel" }).click();
   expect(await calls(page, "stream_stop")).toEqual([{ id: 4 }]);
 });

@@ -181,6 +181,19 @@ test("Subtitles menu delay slider widens cleanly for synced delays beyond ±5 s"
   await expect(slider).toHaveAttribute("min", "-15000");
   await expect(slider).toHaveAttribute("max", "15000");
   await expect(slider).toHaveValue("-12000");
+  // Dragged back, it moves evenly past where a shorter delay has a smaller range.
+  const box = (await slider.boundingBox())!;
+  const at = (ms: number) => box.x + 8 + ((box.width - 16) * (ms + 15_000)) / 30_000;
+  await page.mouse.move(at(-12_000), box.y + box.height / 2);
+  await page.mouse.down();
+  for (const ms of [-8000, -5500, -4500, -3500]) {
+    await page.mouse.move(at(ms), box.y + box.height / 2);
+    await expect.poll(async () => Math.abs((await lastCall(page, "set_subtitle_delay") as { ms: number }).ms - ms)).toBeLessThan(300);
+    await page.evaluate((ms) => window.__mock.setState({ subtitleDelay: ms }), (await lastCall(page, "set_subtitle_delay") as { ms: number }).ms);
+    await expect(slider).toHaveAttribute("max", "15000");
+  }
+  await page.mouse.up();
+  await expect(slider).toHaveAttribute("max", "5000");
   await menu.getByRole("button", { name: "Reset" }).click();
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 0 });
 });

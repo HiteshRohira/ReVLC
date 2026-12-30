@@ -58,10 +58,14 @@ impl Bookmarks {
         self.save()
     }
 
-    /// The file of `from` is at `to` now.
+    /// The file of `from` is at `to` now, which may have some already. Of two
+    /// within a second of each other, as in [`Bookmarks::add`], its own stays.
     pub fn moved(&mut self, from: &str, to: &str) -> Result<(), String> {
-        let Some(list) = self.map.remove(from) else { return Ok(()) };
-        self.map.entry(to.to_string()).or_insert(list);
+        let Some(mut list) = self.map.remove(from) else { return Ok(()) };
+        let own = self.map.entry(to.to_string()).or_default();
+        list.retain(|b| own.iter().all(|o| (o.time - b.time).abs() >= 1000));
+        own.append(&mut list);
+        own.sort_by_key(|b| b.time);
         self.save()
     }
 
@@ -89,6 +93,14 @@ mod tests {
         b.rename("a", 10_000, "Opening").unwrap();
         b.remove("a", 60_400).unwrap();
         assert_eq!(Bookmarks::load(&dir).list("a"), [Bookmark { time: 10_000, name: "Opening".into() }]);
+        // Found again somewhere that has some of its own.
+        for (uri, time, name) in [("a", 90_000, "End"), ("b", 10_300, "Its own"), ("b", 50_000, "Middle")] {
+            b.add(uri, time, Some(name.into())).unwrap();
+        }
+        b.moved("a", "b").unwrap();
+        let both = Bookmarks::load(&dir);
+        assert_eq!(both.list("b").iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Its own", "Middle", "End"]);
+        assert!(both.list("a").is_empty());
     }
 
     #[test]

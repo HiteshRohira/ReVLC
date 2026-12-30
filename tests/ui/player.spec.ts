@@ -285,6 +285,16 @@ test("clearing the queue keeps what's playing, and can be undone", async ({ page
   await expect(queue.getByRole("button", { name: "Clear queue" })).toBeDisabled();
   await page.getByRole("button", { name: "Undo" }).click();
   await expect(queue).toContainText("Sintel");
+  // Cleared twice, each time has its own Undo, even in the same words.
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(1);
+  await page.evaluate(() => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: object) => Promise<unknown> } }).__TAURI_INTERNALS__.invoke("playlist_restore", { id: 2 }));
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(2);
+  await page.getByRole("button", { name: "Undo" }).last().click();
+  expect((await calls(page, "playlist_restore")).at(-1)).toEqual({ id: 3 });
+  await page.getByRole("button", { name: "Undo" }).click();
+  expect((await calls(page, "playlist_restore")).at(-1)).toEqual({ id: 2 });
 });
 
 test("every control has an accessible name", async ({ page }) => {
@@ -426,6 +436,39 @@ test("a video that makes no previews goes back to showing just the time", async 
   await expect(tip).toBeVisible();
   await expect(tip).not.toHaveClass(/framed/);
   await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
+});
+
+test("Escape in precise seeking leaves the video as it was, playing or paused", async ({ page }) => {
+  await page.route("http://scrub.localhost/**", (route) => route.fulfill({ status: 200, contentType: "image/jpeg", body: VALID_JPEG }));
+  await page.evaluate(() => {
+    window.__mock.scrubPrepare = () => ({ run: 9, prefix: "http://scrub.localhost/9/", step: 2000, ready: [149] });
+    void window.__mock.emit("player://playlist", { items: [{ uri: "/media/ClipC.mp4", title: "ClipC.mp4" }], current: 0, repeat: "off", shuffle: false });
+  });
+  const seek = page.getByRole("slider", { name: "Seek" });
+  await page.mouse.move(100, 100);
+  await seek.hover();
+  await expect.poll(async () => (await calls(page, "scrub_prepare")).length, { timeout: 6000 }).toBeGreaterThanOrEqual(1);
+  const box = (await seek.boundingBox())!;
+  const pullUp = async () => {
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2, box.y - 80, { steps: 8 });
+    await page.mouse.up();
+    await expect(page.locator(".strip:not(.peek)")).toBeVisible();
+  };
+  await pullUp();
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  const before = (await calls(page, "toggle_pause")).length;
+  await pullUp();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".strip:not(.peek)")).toHaveCount(0);
+  expect(await calls(page, "toggle_pause")).toHaveLength(before);
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
 });
 
 test("early scrub events buffer during prepare and cancelled prepares are discarded", async ({ page }, info) => {

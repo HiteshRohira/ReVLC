@@ -310,6 +310,8 @@ struct Session {
     /// another of an extension's links to be picked.
     failed_link: Mutex<Option<FailedLink>>,
     saved_place: Mutex<Option<(String, i64)>>,
+    /// When what's open was last played before that, in case it doesn't play.
+    played_before: Mutex<Option<(String, u64)>>,
     /// Bumped when another link is picked and when anything else is played or
     /// stopped: a link still being checked then no longer takes over.
     link_pick: AtomicU64,
@@ -325,8 +327,8 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
-    /// The queue as it was before it was cleared, to put back.
-    cleared: Mutex<Option<Playlist>>,
+    /// The queue as it was each time it was cleared lately, to put back.
+    cleared: Mutex<VecDeque<(u64, Playlist)>>,
     /// Monotonic revision bumped under `playlist` on every full or delta emit.
     playlist_rev: AtomicU64,
     /// Playback is being stopped, which can take libVLC seconds with a
@@ -346,14 +348,19 @@ struct Session {
     /// or call into libVLC on the OS UI thread.
     active_playback: AtomicBool,
     /// What the menu bar was last told: whether something is playing or
-    /// paused, and whether anything is queued.
+    /// paused, whether the player says why it didn't play, and whether
+    /// anything is queued.
     menu_playing: AtomicBool,
+    menu_failed: AtomicBool,
     menu_queued: AtomicBool,
     /// What to do once the current item starts playing.
     resume: Mutex<Option<PendingSeek>>,
     /// Where it was sent as it started playing, and until when it may still
     /// be on its way there.
     going_back: Mutex<Option<(i64, Instant)>>,
+    /// The media that has said what time it's at, or was sent somewhere by the
+    /// user. Until then its time is 0, wherever it is to start.
+    timed: AtomicU64,
     /// The address last looked for in the podcast feeds, and its title there.
     episode: Mutex<Option<(String, Option<String>)>>,
     /// Serializes `scrub_prepare` and `scrub_cancel` so two concurrent calls can
@@ -411,6 +418,13 @@ struct Session {
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
     play_and_exit: bool,
+}
+
+/// The queue was cleared: which time, to undo it, and how much that took out.
+#[derive(Serialize)]
+struct Cleared {
+    id: u64,
+    removed: usize,
 }
 
 /// See [`Session::failed_link`].
@@ -1199,8 +1213,14 @@ impl Session {
 
     /// Tells the quality measurements about a seek the user asked for.
     fn seeking(&self, target: i64, kind: &'static str) {
-        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.sent_elsewhere();
         self.quality().seek_requested(&*self.engine, self.engine.time(), target, kind);
+    }
+
+    /// The user picked where what's open goes: that's its place from now on.
+    fn sent_elsewhere(&self) {
+        *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.timed.store(self.engine.generation(), Ordering::Release);
     }
 
     /// Queues a "continue watching" thumbnail at the current position.
@@ -1247,8 +1267,7 @@ impl Session {
     fn save_progress(&self, thumbnail: bool) {
         self.kept_save();
         let Some(uri) = self.current_in_history() else { return };
-        // Left before it got back to where it was: that's still its place.
-        if self.pending_seek().is_some() || self.still_going_back() {
+        if !self.knows_place() {
             return;
         }
         let started = match self.engine.state() {
@@ -1269,6 +1288,13 @@ impl Session {
             return;
         }
         self.save_place();
+    }
+
+    /// Whether the time libVLC gives is where what's open has got to. Left
+    /// before it got back to where it was, that's still its place.
+    fn knows_place(&self) -> bool {
+        let timed = self.engine.time() > 0 || self.timed.load(Ordering::Acquire) == self.engine.generation();
+        timed && self.pending_seek().is_none() && !self.still_going_back()
     }
 
     /// Whether libVLC hasn't got to the resume point it was sent to yet. A
@@ -1452,7 +1478,7 @@ impl Session {
 
     /// Plays the file at `path` in place of `from`, which didn't play as it
     /// isn't where it was: it has its place in the queue and the history,
-    /// its bookmarks and its settings.
+    /// its bookmarks and its settings. What that file has already isn't lost.
     fn locate(&self, from: &str, path: String) -> Res {
         let _transition = self.transition();
         let Some(at) = self.failed_link().as_ref().filter(|f| f.uri == from).map(|f| f.at) else { return Ok(()) };
@@ -1465,14 +1491,14 @@ impl Session {
             Some(index)
         });
         let Some(index) = replaced else { return Ok(()) };
-        self.history().moved(from, &path);
+        let played_since = self.history().moved(from, &path);
         self.save_history();
         let moved = self.bookmarks().moved(from, &path).and_then(|()| self.kept_store.moved(from, &path));
         if let Err(e) = moved {
             self.notice("error", e);
         }
         self.emit_playlist();
-        self.play_index_from(index, None, at)
+        self.play_index_from(index, None, at.filter(|_| !played_since))
     }
 
     fn failed_link(&self) -> MutexGuard<'_, Option<FailedLink>> {
@@ -1531,7 +1557,9 @@ impl Session {
         now_playing::changed(self, &state);
         // This runs many times a second; the menu bar only hears of a change.
         let playing = matches!(state.state, State::Opening | State::Buffering | State::Playing | State::Paused);
-        if self.menu_playing.swap(playing, Ordering::AcqRel) != playing {
+        let failed = state.failure.is_some() || state.link_failed.is_some();
+        let changed = self.menu_playing.swap(playing, Ordering::AcqRel) != playing;
+        if self.menu_failed.swap(failed, Ordering::AcqRel) != failed || changed {
             self.ui.menu_changed();
         }
         self.emit("player://state", state);
@@ -1545,7 +1573,11 @@ impl Session {
 
     #[cfg(target_os = "macos")]
     fn menu_has(&self) -> menu::Has {
-        menu::Has { playing: self.menu_playing.load(Ordering::Acquire), queued: self.menu_queued.load(Ordering::Acquire) }
+        menu::Has {
+            playing: self.menu_playing.load(Ordering::Acquire),
+            queued: self.menu_queued.load(Ordering::Acquire),
+            failed: self.menu_failed.load(Ordering::Acquire),
+        }
     }
 
     fn emit_tracks(&self) {
@@ -1660,6 +1692,7 @@ impl Session {
         let from = from.or_else(|| self.failed_link().as_ref().filter(|f| f.uri == *uri).and_then(|f| f.at));
         *self.ab_loop() = (None, None);
         *self.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.saved_place() = None;
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) =
             from.filter(|ms| *ms > 0).map(|ms| PendingSeek { ms, announce: false, opened_there: false });
         *self.episode.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1683,7 +1716,11 @@ impl Session {
             if from.is_none() && !item.options.iter().chain(&item.user_options).any(|o| o.starts_with(":start-time=")) {
                 self.set_resume(uri);
             }
-            self.history().touch(uri, title);
+            let mut history = self.history();
+            let before = history.entries().iter().find(|e| e.uri == *uri).map(|e| (uri.clone(), e.updated));
+            *self.played_before.lock().unwrap_or_else(|e| e.into_inner()) = before;
+            history.touch(uri, title);
+            drop(history);
             self.save_history();
         }
         self.emit_playlist_delta(delta);
@@ -1767,9 +1804,11 @@ impl Session {
         self.ui.set_window_memory_low(&self.label, true);
     }
 
-    /// Takes everything but what's open out of the queue, and returns how
-    /// much that was.
-    fn clear_queue(&self) -> usize {
+    /// Takes everything but what's open out of the queue.
+    fn clear_queue(&self) -> Cleared {
+        // Far more than have their Undo on show at once.
+        const KEPT: usize = 20;
+        static IDS: AtomicU64 = AtomicU64::new(1);
         let _transition = self.transition();
         let open = self.has_open() || self.failed_link().is_some();
         let (was, removed) = self.change_playlist(|p| {
@@ -1780,17 +1819,29 @@ impl Session {
             let removed = was.items.len() - p.items.len();
             (was, removed)
         });
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
         if removed > 0 {
-            *self.cleared.lock().unwrap_or_else(|e| e.into_inner()) = Some(was);
+            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
+            cleared.push_back((id, was));
+            if cleared.len() > KEPT {
+                cleared.pop_front();
+            }
         }
         self.emit_playlist();
-        removed
+        Cleared { id, removed }
     }
 
-    /// Puts back what [`Session::clear_queue`] took out.
-    fn restore_queue(&self) {
+    /// Puts back what [`Session::clear_queue`] took out that time.
+    fn restore_queue(&self, id: u64) {
         let _transition = self.transition();
-        let Some(was) = self.cleared.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let was = {
+            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
+            let was = cleared.iter().position(|c| c.0 == id).and_then(|i| cleared.remove(i));
+            let Some((_, was)) = was else { return };
+            // Undoing a later one then puts these where they belong too.
+            cleared.iter_mut().filter(|c| c.0 > id).for_each(|(_, later)| later.restore(was.clone()));
+            was
+        };
         self.change_playlist(|p| p.restore(was));
         self.emit_playlist();
     }
@@ -3018,6 +3069,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     let mut chained = None;
     // The media whose successor has been read ahead.
     let mut prepared = None;
+    // The media that started part-way, and where it was to start.
+    let mut resumed = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -3064,6 +3117,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let current = |ty: EventKind| batch.iter().any(|e| e.kind == ty && e.generation == generation);
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
             played = Some(generation);
+            core.timed.store(generation, Ordering::Release);
         }
         for e in batch.iter().filter(|e| e.generation == generation) {
             match e.kind {
@@ -3126,9 +3180,18 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     Some(_) if (1..500).contains(&core.engine.length()) => true,
                     _ => played == Some(generation),
                 };
-                if did_play && !current(EventKind::Error) {
+                let length = core.engine.length();
+                let from = core.pending_seek().map(|seek| seek.ms).or(resumed.filter(|r: &(u64, i64)| r.0 == generation).map(|r| r.1));
+                // A shorter file has taken its place, with nothing where it was
+                // left: it plays from its start, which has no place to go to.
+                let start_over = !did_play && !current(EventKind::Error) && length > 0 && from.is_some_and(|ms| ms >= length);
+                if start_over {
+                    if let Some(uri) = core.current_in_history() {
+                        core.history().update(&uri, 0, length);
+                        core.save_history();
+                    }
+                } else if did_play && !current(EventKind::Error) {
                     let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
-                    let length = core.engine.length();
                     if let Some(uri) = core.current_in_history()
                         && history::reached_the_end(reached, length)
                     {
@@ -3155,6 +3218,11 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     }
                     // One that never played at all doesn't belong there.
                     if !did_play && let Some(uri) = core.current_in_history() {
+                        let before = core.played_before.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some((_, at)) = before.filter(|b| b.0 == uri) {
+                            core.history().did_not_play(&uri, at);
+                            core.save_history();
+                        }
                         let forgotten = core.history().forget_unplayed(&uri);
                         if forgotten {
                             core.save_history();
@@ -3165,13 +3233,19 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 if did_play || chained != Some(generation) {
                     failed.clear();
                 }
-                if !did_play && let Some(index) = core.playlist().current {
+                if !did_play && !start_over && let Some(index) = core.playlist().current {
                     failed.push(index);
                 }
-                let stop_after_each = core.settings().stop_after_each;
-                let sleep_now = std::mem::take(&mut core.sleep().after_item);
+                let stop_after_each = !start_over && core.settings().stop_after_each;
+                let sleep_now = !start_over && std::mem::take(&mut core.sleep().after_item);
                 // Not what just failed again, and not round and round a queue where nothing plays.
-                let next = if core.failed_link().is_some() { None } else { core.playlist().next_after(&failed) };
+                let next = if start_over {
+                    core.playlist().current
+                } else if core.failed_link().is_some() {
+                    None
+                } else {
+                    core.playlist().next_after(&failed)
+                };
                 // Like VLC's --play-and-exit: quit once there's nothing left to play.
                 if core.play_and_exit && next.is_none() {
                     core.ui.exit(0);
@@ -3231,6 +3305,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         if current(EventKind::Playing) && !moved_on {
             let pending = core.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(PendingSeek { ms, announce, opened_there }) = pending {
+                resumed = Some((generation, ms));
                 if !opened_there {
                     *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = Some((ms, Instant::now() + Duration::from_secs(10)));
                     core.engine.set_time(ms);
@@ -3334,7 +3409,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 core.watch_output();
             }
             core.kept_save();
-            core.save_place();
+            if core.knows_place() {
+                core.save_place();
+            }
         }
         if [EventKind::Playing, EventKind::LengthChanged, EventKind::MediaChanged, EventKind::TitleChanged].iter().any(|&e| has(e)) {
             core.emit_chapters();
@@ -4588,7 +4665,7 @@ async fn previous(player: Player) -> Res {
 fn previous_now(core: &Session) -> Res {
     // Like most players: restart the current item unless we're near its start.
     if core.engine.time() > 3000 {
-        *core.going_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        core.sent_elsewhere();
         core.engine.set_time(0);
         return Ok(());
     }
@@ -5015,16 +5092,16 @@ fn playlist_move(player: Player, from: usize, to: usize) -> Res {
     Ok(())
 }
 
-/// Empties the queue but for what's playing, and returns how many went.
+/// Empties the queue but for what's playing.
 #[tauri::command]
-async fn playlist_clear(player: Player) -> Result<usize, String> {
+async fn playlist_clear(player: Player) -> Result<Cleared, String> {
     off_main(player, Session::clear_queue).await
 }
 
-/// Undoes [`playlist_clear`].
+/// Undoes the [`playlist_clear`] that gave `id`.
 #[tauri::command]
-async fn playlist_restore(player: Player) -> Res {
-    off_main(player, Session::restore_queue).await
+async fn playlist_restore(player: Player, id: u64) -> Res {
+    off_main(player, move |core| core.restore_queue(id)).await
 }
 
 /// Stops, and empties the queue: what `vlc.playlist.clear` does.
@@ -5485,6 +5562,7 @@ impl Session {
             lined_up: Mutex::default(),
             failed_link: Mutex::default(),
             saved_place: Mutex::default(),
+            played_before: Mutex::default(),
             link_pick: AtomicU64::new(0),
             link_trying: AtomicU64::new(0),
             chosen_volume,
@@ -5499,9 +5577,11 @@ impl Session {
             claimed: AtomicBool::new(false),
             active_playback: AtomicBool::new(false),
             menu_playing: AtomicBool::new(false),
+            menu_failed: AtomicBool::new(false),
             menu_queued: AtomicBool::new(false),
             resume: Mutex::default(),
             going_back: Mutex::default(),
+            timed: AtomicU64::new(0),
             episode: Mutex::default(),
             scrub_lock: Mutex::default(),
             scrub_cache: Arc::new(preview::cache::ScrubCache::default()),
@@ -7818,6 +7898,58 @@ mod tests {
     }
 
     #[test]
+    fn leaving_before_it_is_back_where_it_was_keeps_its_place() {
+        let (core, mock, _, dir) = test_core("left-early");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let [a, film, b] = ["a.mp4", "film.mp4", "b.mp4"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        mock.length.store(7_200_000, Ordering::Release);
+        core.history().touch(&film, "film.mp4");
+        core.add(vec![a, film.clone(), b], false).unwrap();
+        // Playing, though it hasn't said where yet.
+        let resumes = || {
+            core.history().update(&film, 3_600_000, 7_200_000);
+            mock.time.store(0, Ordering::Release);
+            core.play_index(1).unwrap();
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || core.pending_seek().is_none()));
+        };
+        let place = || core.history().resume_point(&film);
+        let leave: [(&str, &dyn Fn()); 6] = [
+            ("stop", &|| core.stop()),
+            ("next", &|| core.advance(false).unwrap()),
+            ("previous", &|| previous_now(&core).unwrap()),
+            ("a jump in the queue", &|| core.play_index(2).unwrap()),
+            ("quit", &|| core.save_progress(false)),
+            ("pause", &|| core.save_progress(true)),
+        ];
+        for (how, leave) in leave {
+            resumes();
+            leave();
+            assert_eq!(place(), Some(3_600_000), "{how}");
+        }
+
+        // Sent to its start by the user: that's its place now.
+        resumes();
+        seek_now(&core, 0);
+        core.stop();
+        assert_eq!(place(), None);
+        // Or back there from further on, and paused.
+        resumes();
+        mock.time.store(3_600_000, Ordering::Release);
+        previous_now(&core).unwrap();
+        core.engine.set_pause(true);
+        core.save_progress(false);
+        assert_eq!(place(), None);
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn closing_the_last_window_saves_where_it_got_to() {
         let (shared, _, _, dir) = test_shared("close-last");
         let (session, mock, uri) = playing_window(&shared, &dir, "film.mp4", 52_000);
@@ -8482,6 +8614,44 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_file_under_the_same_name_starts_over() {
+        let (core, mock, ui, dir) = test_core("shorter");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let file = dir.join("export.mp4").to_string_lossy().into_owned();
+        std::fs::write(&file, b"x").unwrap();
+        core.history().touch(&file, "export.mp4");
+        core.history().update(&file, 600_000, 1_200_000);
+
+        mock.length.store(30_000, Ordering::Release);
+        core.add(vec![file.clone()], true).unwrap();
+        assert_eq!(mock.user_options.lock().unwrap().as_slice(), [":start-time=600.000"]);
+        let nothing_plays = || {
+            mock.send_event(EventKind::EsAdded, 100.0, -1);
+            mock.send_event(EventKind::EsSelected, 100.0, -1);
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            mock.send_event(EventKind::EndReached, 100.0, -1);
+        };
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().len() == 2));
+        assert!(mock.user_options.lock().unwrap().is_empty(), "from its start");
+        assert_eq!(core.history().resume_point(&file), None);
+        assert!(core.state().failure.is_none());
+
+        // Once: if it still doesn't play, that's said.
+        nothing_plays();
+        assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some()));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
+        assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped"));
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_clip_that_ends_before_any_progress_update_keeps_its_length() {
         let (core, mock, _, dir) = test_core("short-clip");
         let (tx, rx) = mpsc::channel();
@@ -8611,6 +8781,26 @@ mod tests {
         assert_eq!(core.history().resume_point(&old), None);
         assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 120_000, .. })));
         assert_eq!(core.bookmarks().list(&new).len(), 1);
+
+        // One that was played on since goes on from there, however often the
+        // old one has been tried.
+        let [gone, kept] = ["gone.mp4", "kept.mp4"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        std::fs::write(&kept, b"x").unwrap();
+        for (uri, place, at) in [(&gone, 100_000, 1_000), (&kept, 500_000, 2_000)] {
+            core.history().touch(uri, uri);
+            core.history().update(uri, place, 600_000);
+            core.history().did_not_play(uri, at);
+        }
+        for _ in 0..2 {
+            core.add(vec![gone.clone()], true).unwrap();
+            *mock.state.lock().unwrap() = State::Error;
+            mock.send_event(EventKind::Error, 0.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| f.missing)));
+        }
+        core.locate(&gone, kept.clone()).unwrap();
+        assert_eq!(core.history().resume_point(&kept), Some(500_000));
+        assert_eq!(core.history().resume_point(&gone), None);
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek { ms: 500_000, .. })));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
@@ -8788,16 +8978,30 @@ mod tests {
         session.add(vec![uri("a.mp4"), uri("b.mp4")], false).unwrap();
         session.play_index(1).unwrap();
         let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
-        assert_eq!(session.clear_queue(), 2);
+        let first = session.clear_queue();
+        assert_eq!(first.removed, 2);
         assert_eq!((queue(), session.playlist().current), (vec![uri("a.mp4")], Some(0)));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2, "still the same playback");
         assert!(session.has_open());
-        // Nothing more to take out: the undo is still for the first time.
-        assert_eq!(session.clear_queue(), 0);
-        session.restore_queue();
+        // Nothing more to take out.
+        assert_eq!(session.clear_queue().removed, 0);
+        session.restore_queue(first.id);
         assert_eq!((queue(), session.playlist().current), (vec![film.clone(), uri("a.mp4"), uri("b.mp4")], Some(1)));
-        session.restore_queue();
+        session.restore_queue(first.id);
         assert_eq!(queue().len(), 3);
+        // Cleared twice, each undo brings back its own, whichever comes first.
+        for first_first in [true, false] {
+            let first = session.clear_queue();
+            session.add(vec![uri("c.mp4")], false).unwrap();
+            let second = session.clear_queue();
+            assert_eq!((first.removed, second.removed), (2, 1));
+            let (one, other) = if first_first { (first.id, second.id) } else { (second.id, first.id) };
+            session.restore_queue(one);
+            session.restore_queue(other);
+            assert_eq!(queue(), [film.clone(), uri("a.mp4"), uri("b.mp4"), uri("c.mp4")]);
+            assert_eq!(session.current_uri(), Some(uri("a.mp4")), "still what plays");
+            session.change_playlist(|p| p.remove(3));
+        }
         // Opening one that's there plays it where it is.
         session.add(vec![film.clone()], true).unwrap();
         assert_eq!((queue().len(), session.playlist().current), (3, Some(0)));

@@ -391,8 +391,9 @@ impl Session {
         };
         // libVLC pauses it itself, before any sound; only this once.
         options(|o| o.push(":start-paused".into()));
-        // Whatever Settings says about resuming: it never really stopped.
-        let result = self.play_index_from(current, beside, Some(was.position));
+        // Whatever Settings says about resuming: it never really stopped. At 0
+        // it may not have got back to where it was, which the history knows.
+        let result = self.play_index_from(current, beside, Some(was.position).filter(|ms| *ms > 0));
         options(|o| drop(o.pop()));
         result
     }

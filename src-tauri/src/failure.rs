@@ -123,6 +123,14 @@ pub async fn source(item: &Item) -> Option<Reason> {
         let (server, port) = server_of(&item.uri)?;
         return connection(server, port).await;
     }
+    // At the same time, as each can take a while and both may be needed.
+    let asked = (links::host(&item.uri), port_of(&item.uri));
+    let connecting = tauri::async_runtime::spawn(connection(asked.0.clone(), asked.1));
+    let connection = async |server: String, port: u16| match (server, port) {
+        same if same == asked => connecting.await.ok().flatten(),
+        // Where it was sent on to.
+        (server, port) => connection(server, port).await,
+    };
     let trouble = tokio::time::timeout(ANSWER_WITHIN, links::trouble(item)).await;
     Some(match trouble.unwrap_or_else(|_| Some(Trouble::Late(links::host(&item.uri))))? {
         // Without a port there was nothing to connect with.

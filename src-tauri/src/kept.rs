@@ -109,14 +109,15 @@ impl Store {
         (f(map), damaged)
     }
 
-    /// The file of `from` is at `to` now.
+    /// The file of `from` is at `to` now, which keeps its own if it has some.
     pub fn moved(&self, from: &str, to: &str) -> Res {
         if from == to {
             return Ok(());
         }
-        match self.with(|map| map.get(from).cloned()).0 {
-            Some(kept) => self.set(to, Some(kept)).and_then(|()| self.set(from, None)),
-            None => Ok(()),
+        let (kept, own) = self.with(|map| (map.get(from).cloned(), map.contains_key(to))).0;
+        match kept {
+            Some(kept) if !own => self.set(to, Some(kept)).and_then(|()| self.set(from, None)),
+            _ => self.set(from, None),
         }
     }
 
@@ -563,6 +564,12 @@ mod tests {
         std::fs::write(dir.join("video-settings.json"), r#"{"b":{"crop":"4:3"}}"#).unwrap();
         let b = Store::new(&dir).with(|m| m["b"].clone()).0;
         assert_eq!((b.look.crop.as_deref(), b.look.rate, b.effects), (Some("4:3"), 1.0, Effects::default()));
+        // Found again under another name: with its settings, unless that has some.
+        let store = Store::new(&dir);
+        store.moved("b", "c").unwrap();
+        store.set("old", Some(Kept { volume: Some(10), ..Default::default() })).unwrap();
+        store.moved("old", "c").unwrap();
+        assert_eq!(store.with(|m| (m.len(), m["c"].look.crop.clone(), m["c"].volume)).0, (1, Some("4:3".into()), None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
