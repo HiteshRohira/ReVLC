@@ -540,6 +540,10 @@ class Player {
   scrubShown = $state<string | null>(null);
   /** Closes the seek bar's zoomed strip and plays from its chosen spot, while it's open. */
   closeStrip: (() => void) | null = null;
+  /** Moves the strip's chosen spot, while it's open: jumps go there, and the video stays where it is. */
+  moveStrip: ((deltaMs: number) => void) | null = null;
+  /** The spot being chosen on the seek bar or its strip, until the video goes there. */
+  chosenTime = $state<number | null>(null);
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
@@ -1035,9 +1039,7 @@ class Player {
   nextFrame = () => this.#call("next_frame");
 
   seek = (ms: number) => this.#call("seek", { ms: Math.round(ms) });
-  /** The folder `uri` was in, or the closest one above it that's still there. */
-  closestFolder = (uri: string) => invoke<string | null>("closest_folder", { uri }).catch(() => null);
-  seekBy = (deltaMs: number) => this.#call("seek_by", { deltaMs: Math.round(deltaMs) });
+  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip(deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
 
   setVolume(volume: number) {
     volume = Math.max(0, Math.min(200, Math.round(volume)));

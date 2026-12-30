@@ -164,7 +164,7 @@
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
         <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
-          {#if connecting}Connecting…{:else}{formatTime(s.time)}{#if !failed && total}&nbsp;<span>/ {total}</span>{/if}{/if}
+          {#if connecting}Connecting…{:else}{formatTime(player.chosenTime ?? s.time)}{#if !failed && total}&nbsp;<span>/ {total}</span>{/if}{/if}
         </button>
       </div>
       <div class="grp">

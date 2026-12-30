@@ -491,8 +491,19 @@ test("Escape in precise seeking leaves the video as it was, playing or paused", 
   };
   await pullUp();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  // The arrow keys move the chosen spot, not the video under it.
+  const spot = page.locator(".strip .when");
+  await expect(spot).toHaveText("4:58");
+  await page.keyboard.press("ArrowRight");
+  await expect(spot).toHaveText("5:03");
+  await expect(page.locator(".time")).toHaveText("5:03 / 9:56");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(spot).toHaveText("4:53");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek"))]).toEqual([]);
 
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
@@ -776,6 +787,7 @@ test("what didn't play says why, and offers what helps", async ({ page }) => {
   await page.evaluate(() => Object.assign(window.__mock.answers, { closest_folder: "/media", "plugin:dialog|open": "/media/Moved.mp4" }));
   await page.getByRole("button", { name: "Locate…" }).click();
   await expect.poll(() => calls(page, "locate_file")).toEqual([{ uri: failure.uri, path: "/media/Moved.mp4" }]);
+  expect(await calls(page, "plugin:dialog|open")).toMatchObject([{ options: { defaultPath: "/media" } }]);
   await page.getByRole("button", { name: "Try again" }).click();
   await expect.poll(async () => (await calls(page, "toggle_pause")).length).toBe(1);
 
@@ -787,7 +799,6 @@ test("what didn't play says why, and offers what helps", async ({ page }) => {
 
 test("what the queue skipped stays readable until it's dismissed", async ({ page }) => {
   await open(page, "playing");
-  expect(await calls(page, "plugin:dialog|open")).toMatchObject([{ options: { defaultPath: "/media" } }]);
   await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
   const skip = (title: string) => page.evaluate((title) => window.__mock.emit("player://notice", { kind: "skipped", title, text: "The file is empty." }), title);
   await skip("One");
