@@ -1,7 +1,7 @@
 //! Self-updates. Checks revlc.vercel.app/latest.json (set in tauri.conf.json)
 //! shortly after launch and then every few hours. With automatic updates on,
 //! a new version is downloaded and installed in the background; either way
-//! the UI asks the user, who decides when to restart.
+//! the button in the sidebar says so, and the user decides when to restart.
 //!
 //! On Windows, installing means running the installer, which closes the
 //! app; so there the update is only downloaded in the background and
@@ -11,6 +11,7 @@
 //! while the window is hidden.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -46,6 +47,8 @@ pub struct UpdateState {
 pub struct Updater {
     state: Mutex<UpdateState>,
     update: Mutex<Option<Update>>,
+    /// The user asked for a check that hasn't been answered yet.
+    asked: AtomicBool,
     /// The downloaded installer, waiting for a restart (Windows).
     #[cfg(windows)]
     installer: Mutex<Option<Vec<u8>>>,
@@ -56,6 +59,7 @@ impl Default for Updater {
         Self {
             state: Mutex::new(UpdateState { status: Status::Idle, version: String::new(), progress: None, by_user: false }),
             update: Mutex::default(),
+            asked: AtomicBool::new(false),
             #[cfg(windows)]
             installer: Mutex::default(),
         }
@@ -109,7 +113,7 @@ pub fn start(app: &AppHandle) {
     });
 }
 
-/// `manual` is a check the user asked for: it reports "up to date" and errors.
+/// `manual` is a check the user asked for: whatever comes of it is answered.
 pub async fn check(app: &AppHandle, manual: bool) {
     // Experimental .deb builds are updated through packages. The published
     // updater manifest has no Linux entry and must never replace this build.
@@ -121,15 +125,18 @@ pub async fn check(app: &AppHandle, manual: bool) {
     }
     let updater = app.state::<Updater>();
     if manual {
-        let _ = app.emit("update://manual-check", ());
+        updater.asked.store(true, Ordering::Release);
     }
-    // Not while checking, or downloading, or installed and waiting for a
-    // restart (the banner shows again; the manual-check event cleared "Later").
+    // Not while checking (which then answers this one too), or downloading,
+    // or installed and waiting for a restart.
     let busy = |s: &UpdateState| matches!(s.status, Status::Checking | Status::Downloading | Status::Ready);
     if let Err(state) = updater.claim(app, |s| !busy(s), |s| s.status = Status::Checking) {
-        if state.status == Status::Downloading && manual {
+        if state.status != Status::Checking && updater.asked.swap(false, Ordering::AcqRel) {
             let progress = state.progress.map(|p| format!(" ({}%)", (p * 100.0).floor())).unwrap_or_default();
-            notice(app, "info", format!("Downloading ReVLC {}{progress}", state.version));
+            answer(app, false, match state.status {
+                Status::Ready => format!("ReVLC {} is ready. Restart to update", state.version),
+                _ => format!("Downloading ReVLC {}{progress}", state.version),
+            });
         }
         return;
     }
@@ -137,29 +144,34 @@ pub async fn check(app: &AppHandle, manual: bool) {
         Ok(u) => u.check().await.map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
+    let asked = || updater.asked.swap(false, Ordering::AcqRel);
     match result {
         Ok(Some(update)) => {
             let version = update.version.clone();
             *updater.update.lock().unwrap_or_else(|e| e.into_inner()) = Some(update);
             updater.set(app, |s| {
                 s.status = Status::Available;
-                s.version = version;
+                s.version = version.clone();
             });
-            if auto_update(app) {
-                install(app, false).await;
+            let (asked, auto) = (asked(), auto_update(app));
+            if asked {
+                answer(app, false, if auto { format!("Downloading ReVLC {version}") } else { format!("ReVLC {version} is available") });
+            }
+            if auto {
+                install(app, asked).await;
             }
         }
         Ok(None) => {
             updater.set(app, |s| s.status = Status::Idle);
-            if manual {
-                notice(app, "info", "ReVLC is up to date".into());
+            if asked() {
+                answer(app, false, "ReVLC is up to date".into());
             }
         }
         Err(e) => {
             eprintln!("revlc: update check failed: {e}");
             updater.set(app, |s| s.status = Status::Error);
-            if manual {
-                notice(app, "error", format!("Could not check for updates: {e}"));
+            if asked() {
+                answer(app, true, format!("Could not check for updates: {e}"));
             }
         }
     }
@@ -206,12 +218,28 @@ pub async fn install(app: &AppHandle, by_user: bool) {
             eprintln!("revlc: update install failed: {e}");
             updater.set(app, |s| s.status = Status::Available);
             if by_user {
-                notice(app, "error", format!("Could not install the update: {e}"));
+                answer(app, true, format!("Could not install the update: {e}"));
             }
         }
     }
 }
 
+/// How a check or an update the user asked for turned out.
+#[derive(Clone, Serialize)]
+struct Answer {
+    error: bool,
+    text: String,
+}
+
+/// Answers the user in the window they're using: beside its update button, or
+/// with a notice while that isn't on show.
+fn answer(app: &AppHandle, error: bool, text: String) {
+    if let Some(label) = crate::target_label(app) {
+        let _ = app.emit_to(label.as_str(), "update://answer", Answer { error, text });
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn notice(app: &AppHandle, kind: &'static str, text: String) {
     crate::notify(app, crate::Notice { kind, text });
 }
@@ -268,7 +296,7 @@ pub async fn update_restart(app: AppHandle) {
                 shared.volume_frozen.store(false, std::sync::atomic::Ordering::Release);
             }
             updater.set(&app, |s| s.status = Status::Available);
-            notice(&app, "error", format!("Could not install the update: {e}"));
+            answer(&app, true, format!("Could not install the update: {e}"));
             return;
         }
     }

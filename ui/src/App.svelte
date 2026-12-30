@@ -436,7 +436,7 @@
 <svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={(resumePrompt !== null && showPlayer) || (updater.prompt && !controlsHidden)} class:queue-open={ui.playlistOpen && showPlayer}>
+<div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:prompting={resumePrompt !== null && showPlayer} class:queue-open={ui.playlistOpen && showPlayer}>
   <div class="stage" inert={ui.settingsOpen || ui.helpOpen}>
   {#if !theme.onboarded}
     {#await import("./lib/Onboarding.svelte") then { default: Onboarding }}<Onboarding />{/await}
@@ -470,14 +470,6 @@
       <span>Continue from <b class="tnum">{formatTime(resumePrompt)}</b>?</span>
       <button class="btn pri" onclick={() => answerResume(true)}>Continue</button>
       <button class="btn" onclick={() => answerResume(false)}>Start over</button>
-    </div>
-  {/if}
-
-  {#if updater.prompt && !controlsHidden && !ui.mini}
-    <div class="update" role="alertdialog" aria-label="Update ready">
-      <span><b>ReVLC {updater.state.version}</b> is ready. Restart to finish updating.</span>
-      <button class="btn pri" onclick={updater.restart}>Restart now</button>
-      <button class="btn" onclick={updater.later}>Later</button>
     </div>
   {/if}
 
@@ -590,25 +582,8 @@
     font-size: 13.5px;
     z-index: 45;
   }
-  .resume .btn,
-  .update .btn {
+  .resume .btn {
     height: 30px;
-  }
-  .update {
-    position: absolute;
-    top: 64px;
-    right: 16px;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 46px;
-    padding: 8px 8px 8px 16px;
-    border-radius: 12px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
-    font-size: 13.5px;
-    z-index: 45;
   }
   .sleep {
     position: absolute;
@@ -666,7 +641,7 @@
     pointer-events: none;
     z-index: 40;
   }
-  /* Below the resume or update prompt, which use the same strip. */
+  /* Below the resume prompt, which uses the same strip. */
   .app.prompting .notices {
     top: 124px;
   }

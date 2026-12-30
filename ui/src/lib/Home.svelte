@@ -93,6 +93,7 @@
   import { pageKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
   import UpdateButton from "./UpdateButton.svelte";
+  import { updater } from "./updater.svelte";
   import VirtualGrid from "./VirtualGrid.svelte";
   import VirtualGroups from "./VirtualGroups.svelte";
   import MusicView from "./MusicView.svelte";
@@ -244,7 +245,8 @@
       <button class="nv" onclick={() => (ui.dialog = "capture")}><Webcam size={17} />Capture device…</button>
     </nav>
     <div class="appearance">
-      <button class="nv" onclick={() => (ui.settingsOpen = true)}><Settings size={17} />Settings</button>
+      <!-- Only its icon while the update button beside it has something to say. -->
+      <button class="nv" aria-label="Settings" data-tip={updater.pill ? "Settings" : undefined} onclick={() => (ui.settingsOpen = true)}><Settings size={17} />{#if !updater.pill}Settings{/if}</button>
       <UpdateButton />
     </div>
   </aside>
@@ -376,6 +378,7 @@
     padding-top: 16px;
   }
   .appearance {
+    container: sidebar-foot / inline-size;
     flex: none;
     margin-top: 6px;
     display: flex;
@@ -411,6 +414,7 @@
     background: var(--hover);
   }
   .nv :global(svg) {
+    flex: none;
     color: var(--muted);
   }
   .nv.on {

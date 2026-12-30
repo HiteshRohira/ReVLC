@@ -268,3 +268,15 @@ test("a link's hint says where it's from, never its address, which can hold a ke
   await expect(page.getByRole("button", { name: /^Play Shared/ })).toHaveAttribute("data-tip", "ftp://nas.example/1.mkv");
   await expect(page.getByRole("button", { name: /^Play Big Buck Bunny/ })).toHaveAttribute("data-tip", /Big Buck Bunny/);
 });
+
+test("the sidebar's button says an update is ready and restarts", async ({ page }) => {
+  await open(page, "home");
+  await expect.poll(() => calls(page, "update_state")).not.toEqual([]);
+  const state = (status: string) => page.evaluate((status) => window.__mock.emit("update://state", { status, version: "9.9.9", progress: null, byUser: false }), status);
+  // A check that was asked for is answered.
+  await page.evaluate(() => window.__mock.emit("update://answer", { error: false, text: "ReVLC is up to date" }));
+  await expect(page.getByRole("button", { name: /^Up to date/ })).toBeVisible();
+  await state("ready");
+  await page.getByRole("button", { name: "Update ready. Restart to update to ReVLC 9.9.9" }).click();
+  expect(await calls(page, "update_restart")).toHaveLength(1);
+});
