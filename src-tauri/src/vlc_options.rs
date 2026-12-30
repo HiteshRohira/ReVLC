@@ -171,6 +171,26 @@ impl OptionsApi {
         Some(api)
     }
 
+    /// Whether there's a plugin with one of `names` that does `capability`.
+    /// Both, as plugins of other kinds share some names.
+    pub(super) fn has_plugin(&self, names: &[&CStr], capability: &CStr) -> bool {
+        // SAFETY: the list holds `count` modules, and stays valid until it's freed.
+        unsafe {
+            let mut count = 0;
+            let modules = (self.module_list_get)(&mut count);
+            if modules.is_null() {
+                return false;
+            }
+            let found = (0..count).any(|i| {
+                let module: *const c_void = *modules.add(i);
+                let name = (self.module_get_object)(module);
+                !name.is_null() && names.contains(&CStr::from_ptr(name)) && (self.module_provides)(module, capability.as_ptr())
+            });
+            (self.module_list_free)(modules);
+            found
+        }
+    }
+
     /// Checks the layout on an option every libVLC 3 has, before trusting it
     /// for the others. Only once libVLC has started: that fills its list.
     fn layout_holds(&self) -> bool {

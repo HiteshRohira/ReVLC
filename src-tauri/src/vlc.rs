@@ -2551,10 +2551,12 @@ impl Vlc {
         self.each_child_of(self.mp, kind, f);
     }
 
-    /// Whether this libVLC comes with the plugin `name`.
-    fn has_module(&self, name: &str) -> bool {
-        let name = cstr(name);
-        self.core.module_find.is_none_or(|find| unsafe { !find(name.as_ptr()).is_null() })
+    /// Whether this libVLC comes with the plugins that record. Yes, if it
+    /// can't be asked. They're named after their files or without the prefix.
+    fn has_recorder(&self) -> bool {
+        self.core.options.as_ref().is_none_or(|api| {
+            api.has_plugin(&[c"record", c"stream_out_record"], c"sout stream") && api.has_plugin(&[c"file", c"access_output_file"], c"sout access")
+        })
     }
 
     /// Records what's playing, as VLC's Record button does; see [`Engine::record_start`].
@@ -2578,7 +2580,7 @@ impl Vlc {
             }
             0
         }
-        if !["stream_out_record", "access_output_file"].iter().all(|m| self.has_module(m)) {
+        if !self.has_recorder() {
             return Err(NO_RECORDER.into());
         }
         let slot = *self.record_slot.get_or_init(|| {
