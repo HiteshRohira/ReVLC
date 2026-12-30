@@ -9,7 +9,7 @@
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
-  import { ACTIONS, ACTION_BY_ID, FIXED_SHORTCUTS, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, formatBinding, syncMenu, type Action, type Host } from "./lib/actions";
+  import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { formatTime } from "./lib/player.svelte";
   import { Moon } from "@lucide/svelte";
   import { jobs } from "./lib/jobs.svelte";
@@ -21,8 +21,7 @@
   import { extensions } from "./lib/extensions.svelte";
   import { shown } from "./lib/shown.svelte";
   import { videoClick, videoDoubleClick } from "./lib/videoClick";
-  import { gestureList, videoInput } from "./lib/videoInput";
-  import { focusTrap } from "./lib/focusTrap";
+  import { videoInput } from "./lib/videoInput";
 
   const appWindow = getCurrentWindow();
   const IDLE_HIDE_MS = 2500;
@@ -310,9 +309,9 @@
 
   const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
 
-  // The shortcut list takes focus while it's open, so it scrolls from the
-  // keyboard, and gives it back after.
-  function focusHelp(el: HTMLElement) {
+  // Settings and the shortcut list take the focus, here until they've
+  // loaded, and give it back after.
+  function holdFocus(el: HTMLElement) {
     const before = document.activeElement as HTMLElement | null;
     el.focus();
     return () => before?.focus();
@@ -528,7 +527,7 @@
   {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if ui.settingsOpen}
-    <div class="backdrop" role="presentation" tabindex="-1" {@attach focusHelp} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
+    <div class="backdrop" role="presentation" tabindex="-1" {@attach holdFocus} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>
       {#await import("./lib/SettingsApp.svelte") then { default: SettingsApp }}
         <SettingsApp modal onclose={() => (ui.settingsOpen = false)} />
       {/await}
@@ -536,15 +535,8 @@
   {/if}
 
   {#if ui.helpOpen}
-    <div class="backdrop" role="presentation" onpointerdown={() => (ui.helpOpen = false)}>
-      <div class="help" role="dialog" aria-label="Keyboard shortcuts" tabindex="0" {@attach focusHelp} {@attach focusTrap}>
-        <h2>Keyboard shortcuts</h2>
-        <dl>
-          {#each ACTIONS.filter((a) => bindings[a.id]) as a (a.id)}<dt>{formatBinding(bindings[a.id])}</dt><dd>{a.label}</dd>{/each}
-          {#each FIXED_SHORTCUTS as [k, label]}<dt>{formatBinding(k)}</dt><dd>{label}</dd>{/each}
-          {#if settings.value?.gestures}{#each gestureList() as [k, label]}<dt>{k}</dt><dd>{label}</dd>{/each}{/if}
-        </dl>
-      </div>
+    <div class="backdrop" role="presentation" tabindex="-1" {@attach holdFocus} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.helpOpen = false; }}>
+      {#await import("./lib/HelpDialog.svelte") then { default: HelpDialog }}<HelpDialog {bindings} />{/await}
     </div>
   {/if}
 </div>
@@ -749,32 +741,5 @@
     place-items: center;
     background: rgb(0 0 0 / 0.55);
     z-index: 50;
-  }
-  .help {
-    padding: 22px 26px;
-    border-radius: 16px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    max-height: 80vh;
-    overflow-y: auto;
-    outline: none;
-  }
-  .help h2 {
-    margin: 0 0 14px;
-    font-size: 17px;
-  }
-  dl {
-    display: grid;
-    grid-template-columns: auto auto;
-    gap: 7px 28px;
-    margin: 0;
-    font-size: 13px;
-  }
-  dt {
-    font-weight: 600;
-  }
-  dd {
-    margin: 0;
-    color: var(--muted);
   }
 </style>
