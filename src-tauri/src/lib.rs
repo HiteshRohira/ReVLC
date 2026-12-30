@@ -7193,10 +7193,11 @@ pub fn run() {
                     registry.windows.focus(window.label());
                     let moved = registry.windows.target() != before.as_deref();
                     drop(registry);
-                    // Extensions and the menu bar follow the window menu actions go to.
+                    // The menu bar follows the window menu actions go to, and
+                    // extensions mostly do.
                     if moved {
                         shared.ui.menu_changed();
-                        shared.extensions.input_changed();
+                        shared.extensions.window_focused(&shared, before);
                     }
                     #[cfg(windows)]
                     webview_windows::on_focused(window, true, active_playback);
@@ -8124,6 +8125,30 @@ mod tests {
         assert_eq!(second_mock.opened_uris.lock().unwrap().len(), before);
         // Its position is still saved as it goes.
         assert!(!forget_player(&shared, &second.label).1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extensions_stay_with_the_film_while_an_idle_window_is_in_front() {
+        let (shared, _, _, dir) = test_shared("acts-on");
+        let (film, _, _) = playing_window(&shared, &dir, "film.mp4", 60_000);
+        let idle = test_window(&shared, Arc::new(engine::mock::MockEngine::default()));
+        let focus = |session: &Session| {
+            let before = shared.registry().windows.target().map(String::from);
+            shared.registry().windows.focus(&session.label);
+            shared.extensions.window_focused(&shared, before);
+            shared.extensions.window(&shared).unwrap().label.clone()
+        };
+        assert_eq!(focus(&film), film.label);
+        assert_eq!(focus(&idle), film.label);
+        // What the user does with one in the idle window is meant for that.
+        shared.extensions.used_in(Some(idle.label.clone()));
+        assert_eq!(shared.extensions.window(&shared).unwrap().label, idle.label);
+        assert_eq!(focus(&film), film.label);
+        assert_eq!(focus(&idle), film.label);
+        // Something is opened in the one in front.
+        idle.add(vec![dir.join("b.mp4").to_string_lossy().into_owned()], true).unwrap();
+        assert_eq!(shared.extensions.window(&shared).unwrap().label, idle.label);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

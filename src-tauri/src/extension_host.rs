@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -140,8 +140,40 @@ impl ShownState {
     }
 }
 
+/// The player window extensions act on: the one in front. One with nothing
+/// open doesn't draw them away from a window that has something open, unless
+/// the user does something with an extension in it.
+#[derive(Default)]
+struct ActsOn {
+    /// The window's label when they were last told of a change.
+    last: Mutex<Option<String>>,
+}
+
+impl ActsOn {
+    fn last(&self) -> MutexGuard<'_, Option<String>> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn session(&self, shared: &Shared) -> Option<Arc<Session>> {
+        let has_something = |s: &Arc<Session>| !s.is_closing() && s.current_item().is_some();
+        let front = shared.target_session();
+        if front.as_ref().is_some_and(has_something) {
+            return front;
+        }
+        let last = self.last().clone();
+        last.and_then(|label| shared.session(&label)).filter(has_something).or(front)
+    }
+
+    /// Notes which window it is now. True if it was another.
+    fn moved(&self, shared: &Shared) -> bool {
+        let Some(now) = self.session(shared).map(|s| s.label.clone()) else { return false };
+        self.last().replace(now.clone()).is_some_and(|before| before != now)
+    }
+}
+
 /// The app's extensions: the manager, and what they show.
 pub struct Extensions {
+    acts_on: Arc<ActsOn>,
     manager: Arc<Manager>,
     dialogs: Arc<Shown>,
     shown: Arc<Mutex<ShownState>>,
@@ -161,7 +193,9 @@ impl Extensions {
         let dialogs = Arc::new(Shown::default());
         let shown = Arc::new(Mutex::new(ShownState::default()));
         let torrents = Arc::new(TorrentManager::new(folder(data_dir).join("data").join("torrents")));
+        let acts_on = Arc::new(ActsOn::default());
         let host = Arc::new(AppHost {
+            acts_on: acts_on.clone(),
             shared,
             ui: ui.clone(),
             data: folder(data_dir).join("data"),
@@ -170,13 +204,41 @@ impl Extensions {
             torrents: torrents.clone(),
         });
         let manager = Manager::new(folder(data_dir), data_dir.join("extensions.json"), host, Site::new(data_dir.join("addons-catalog.json")), move || ui.emit_json("extensions://changed", serde_json::Value::Null));
-        Self { manager, dialogs, shown, torrents }
+        Self { acts_on, manager, dialogs, shown, torrents }
     }
 
     /// Stops every running extension and shuts down the lazy torrent session if started.
     pub fn shutdown(&self) {
         self.manager.shutdown();
         self.torrents.shutdown();
+    }
+
+    /// The player window they act on.
+    pub fn window(&self, shared: &Shared) -> Option<Arc<Session>> {
+        self.acts_on.session(shared)
+    }
+
+    /// Another window may be in front, `before` being the one that was.
+    pub fn window_focused(&self, shared: &Shared, before: Option<String>) {
+        {
+            let mut last = self.acts_on.last();
+            if last.is_none() {
+                *last = before;
+            }
+        }
+        if self.acts_on.moved(shared) {
+            self.manager.input_changed();
+        }
+    }
+
+    /// The user is about to use an extension in window `label`: it's meant
+    /// for that one, though it may have nothing open.
+    pub fn used_in(&self, label: Option<String>) {
+        let Some(label) = label else { return };
+        let before = self.acts_on.last().replace(label.clone());
+        if before.is_some_and(|before| before != label) {
+            self.manager.input_changed();
+        }
     }
 
     /// The dialogs window `label` shows.
@@ -201,6 +263,7 @@ struct DeletedDialog {
 }
 
 struct AppHost {
+    acts_on: Arc<ActsOn>,
     shared: Weak<Shared>,
     ui: Arc<dyn UiEvents>,
     data: PathBuf,
@@ -212,7 +275,7 @@ struct AppHost {
 impl AppHost {
     /// The player window extensions act on.
     fn session(&self) -> Option<Arc<Session>> {
-        self.shared.upgrade()?.target_session()
+        self.acts_on.session(&*self.shared.upgrade()?)
     }
 
     fn with<T: Default>(&self, work: impl FnOnce(&Session) -> T) -> T {
@@ -435,7 +498,7 @@ impl Host for AppHost {
                 .get(&key)
                 .map(|d| d.window.clone())
                 .filter(|w| shared.session(w).is_some())
-                .or_else(|| shared.target_session().map(|s| s.label.clone()))
+                .or_else(|| self.session().map(|s| s.label.clone()))
                 .unwrap_or_default();
             let shown = ShownDialog { window, extension: extension.to_string(), dialog: dialog.clone() };
             dialogs.insert(key, shown.clone());
@@ -637,10 +700,10 @@ pub fn minds(core: &Session, uri: &str) -> bool {
 pub fn link_failed(core: &Arc<Session>) {
     let Some(item) = core.current_item() else { return };
     let Some(extension) = core.links.of(&item.uri).map(|l| l.extension) else { return };
-    // An extension acts on the window in front, and looks at this one once
-    // it is (its input_changed() is called).
+    // An extension acts on one window, and looks at this one once it's that
+    // (its input_changed() is called).
     let tell = |core: &Session, extension: &str, why| {
-        if core.target_session().is_some_and(|s| s.label == core.label) {
+        if core.extensions.window(core).is_some_and(|s| s.label == core.label) {
             core.extensions.link_failed(extension, why);
         }
     };
@@ -662,10 +725,18 @@ pub fn link_failed(core: &Arc<Session>) {
 /// window they act on. `events` is one batch from [`crate::pump_events`].
 pub fn player_events(core: &Session, events: &[EventKind], title_changed: bool) {
     let manager = &core.extensions;
-    if !manager.any_running() || core.target_session().is_none_or(|s| s.label != core.label) {
+    if !manager.any_running() {
         return;
     }
-    if events.contains(&EventKind::MediaChanged) {
+    // Something was opened in the window in front, or closed in the other.
+    let moved = manager.acts_on.moved(core);
+    if moved {
+        manager.input_changed();
+    }
+    if manager.window(core).is_none_or(|s| s.label != core.label) {
+        return;
+    }
+    if events.contains(&EventKind::MediaChanged) && !moved {
         manager.input_changed();
     }
     // VLC's input states, for playing_changed().
@@ -717,10 +788,20 @@ pub async fn extension_set_active(player: Player, name: String, active: bool) ->
     off_shared(player, move |shared| shared.extensions.set_active(&name, active)).await?
 }
 
+/// The label of the player window a command came from.
+fn label(player: &Player) -> Option<String> {
+    player.core().ok().map(|session| session.label.clone())
+}
+
 /// Runs a trigger-only extension once.
 #[tauri::command]
 pub async fn extension_trigger(player: Player, name: String) -> Res {
-    off_shared(player, move |shared| shared.extensions.trigger(&name)).await?
+    let window = label(&player);
+    off_shared(player, move |shared| {
+        shared.extensions.used_in(window);
+        shared.extensions.trigger(&name)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -730,7 +811,12 @@ pub async fn extensions_menus(player: Player) -> Result<Vec<MenuGroup>, String> 
 
 #[tauri::command]
 pub async fn extension_menu_item(player: Player, name: String, id: i64) -> Res {
-    off_shared(player, move |shared| shared.extensions.trigger_menu(&name, id)).await?
+    let window = label(&player);
+    off_shared(player, move |shared| {
+        shared.extensions.used_in(window);
+        shared.extensions.trigger_menu(&name, id)
+    })
+    .await?
 }
 
 /// What the user did in an extension's dialog.
@@ -748,7 +834,12 @@ pub async fn extension_dialog_event(player: Player, extension: String, dialog: u
         DialogInput::Pressed { button, values } => DialogEvent::Pressed { dialog, button, values },
         DialogInput::Closed => DialogEvent::Closed { dialog },
     };
-    off_shared(player, move |shared| shared.extensions.dialog_event(&extension, event)).await?
+    let window = label(&player);
+    off_shared(player, move |shared| {
+        shared.extensions.used_in(window);
+        shared.extensions.dialog_event(&extension, event)
+    })
+    .await?
 }
 
 /// The extensions' dialogs that the calling window shows, for a window
@@ -768,7 +859,12 @@ pub async fn extensions_shown(player: Player) -> Result<ShownState, String> {
 /// The user did something in an extension's page or panel.
 #[tauri::command]
 pub async fn extension_used(player: Player, extension: String, event: Event) -> Res {
-    off_shared(player, move |shared| shared.extensions.used(&extension, event)).await?
+    let window = label(&player);
+    off_shared(player, move |shared| {
+        shared.extensions.used_in(window);
+        shared.extensions.used(&extension, event)
+    })
+    .await?
 }
 
 #[tauri::command]
