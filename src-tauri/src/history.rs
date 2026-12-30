@@ -223,6 +223,18 @@ impl History {
         self.dirty = true;
     }
 
+    /// The file of `from` is at `to` now: the entry goes on as that one's.
+    pub fn moved(&mut self, from: &str, to: &str) {
+        if from == to || !self.entries.iter().any(|e| e.uri == from) {
+            return;
+        }
+        self.entries.retain(|e| e.uri != to);
+        if let Some(entry) = self.find(from) {
+            entry.uri = to.to_string();
+        }
+        self.dirty = true;
+    }
+
     pub fn title(&self, uri: &str) -> Option<String> {
         self.entries.iter().find(|e| e.uri == uri).map(|e| e.title.clone())
     }

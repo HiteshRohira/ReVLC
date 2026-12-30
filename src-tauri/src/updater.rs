@@ -213,7 +213,7 @@ pub async fn install(app: &AppHandle, by_user: bool) {
 }
 
 fn notice(app: &AppHandle, kind: &'static str, text: String) {
-    crate::notify(app, crate::Notice { kind, text });
+    crate::notify(app, crate::Notice { kind, text, title: None });
 }
 
 #[tauri::command]

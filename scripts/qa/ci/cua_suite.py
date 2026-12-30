@@ -1834,8 +1834,8 @@ def stalled_stream(ctx):
 def bad_files(ctx):
     app = ctx.launch(ctx.media / "zero.mp4")
     app.finish_onboarding()
-    ctx.check("empty file: readable error", lambda: app.wait_text("Could not play", timeout=15) and "notice shown", app=app)
-    ctx.check("corrupt file: readable error", lambda: ctx.hand_off(ctx.media / "corrupt.mp4") or app.wait_text("Could not play", timeout=15) and "notice shown", app=app)
+    ctx.check("empty file: readable error", lambda: app.wait_text("The file is empty", timeout=15) and "reason shown", app=app)
+    ctx.check("corrupt file: readable error", lambda: ctx.hand_off(ctx.media / "corrupt.mp4") or app.wait_text("It may be damaged", timeout=15) and "reason shown", app=app)
     # A fresh profile that hasn't played anything yet goes back to the welcome screen.
     ctx.check("still responsive", lambda: ensure(app.alive(), "app exited") and (app.finish_onboarding() or app.wait_text("Home", timeout=10)) and "Home shown", app=app)
 

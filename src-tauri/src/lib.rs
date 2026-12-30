@@ -22,6 +22,7 @@ mod engine;
 mod engine_error;
 mod extension_host;
 mod extensions;
+mod failure;
 mod history;
 mod kept;
 mod keyframes;
@@ -288,8 +289,8 @@ struct Session {
     engine: Arc<dyn Engine>,
     /// What an extension had follow the last in the queue.
     lined_up: Mutex<Option<String>>,
-    /// An extension's link that didn't play, while the player stays on it
-    /// for another to be picked.
+    /// What didn't play, while the player stays on it: to say why, or for
+    /// another of an extension's links to be picked.
     failed_link: Mutex<Option<FailedLink>>,
     saved_place: Mutex<Option<(String, i64)>>,
     /// Bumped when another link is picked and when anything else is played or
@@ -389,10 +390,16 @@ struct Session {
 /// See [`Session::failed_link`].
 struct FailedLink {
     uri: String,
-    /// Where it was, or was to start (ms), for the link that takes its place.
+    /// Where it was, or was to start (ms), for what takes its place.
     at: Option<i64>,
-    /// Empty until it's known, or when it isn't its server's fault.
-    why: String,
+    /// Nothing until it's known, or when it isn't a link's server's fault.
+    why: Option<String>,
+    /// An extension's link, which may have others to the same thing.
+    link: bool,
+    /// Some of it played.
+    played: bool,
+    /// The file isn't where it was.
+    missing: bool,
 }
 
 impl std::ops::Deref for Session {
@@ -756,6 +763,8 @@ struct PlayerState {
     /// What's open is an extension's link that didn't play: why, or nothing
     /// while that isn't known. Another can be picked.
     link_failed: Option<String>,
+    /// Anything else that didn't play, with nothing to go on to.
+    failure: Option<failure::View>,
     /// Another link is being checked, to take over.
     link_trying: bool,
 }
@@ -764,6 +773,9 @@ struct PlayerState {
 struct Notice {
     kind: &'static str,
     text: String,
+    /// What was "skipped", which `text` says why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 /// An offer to continue `uri` from `ms` (the "Ask" setting).
@@ -1187,6 +1199,14 @@ impl Session {
         self.current_item().filter(Item::in_history).map(|it| it.uri)
     }
 
+    /// The names of the formats of what's open.
+    fn formats(&self) -> Vec<String> {
+        let tracks = self.engine.media_info().map(|i| i.tracks).unwrap_or_default();
+        let mut names: Vec<String> = tracks.into_iter().filter(|t| t.kind == "video" || t.kind == "audio").filter_map(|t| t.codec_name).collect();
+        names.dedup();
+        names
+    }
+
     /// The current item's title, for messages.
     fn current_title(&self) -> String {
         self.current_item().map_or_else(|| "this media".into(), |it| it.title)
@@ -1311,7 +1331,8 @@ impl Session {
             let sleep = self.sleep();
             (sleep.at, sleep.after_item)
         };
-        let link_failed = self.failed_link().as_ref().map(|f| f.why.clone());
+        let link_failed = self.failed_link().as_ref().filter(|f| f.link).map(|f| f.why.clone().unwrap_or_default());
+        let failure = self.failure();
         let link_trying = self.link_trying.load(Ordering::Acquire) != 0;
         // Asking libVLC now would wait for it to close what was open.
         let held = e.hold();
@@ -1319,7 +1340,7 @@ impl Session {
             && let Some(last) = self.last_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
         {
             let volume = self.chosen_volume.load(Ordering::Relaxed);
-            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, link_failed, link_trying, ..last };
+            return PlayerState { volume, muted: e.muted(), loop_a, loop_b, sleep_at, sleep_after_item, link_failed, failure, link_trying, ..last };
         }
         PlayerState {
             state: if self.stopping.load(Ordering::Acquire) { State::Stopped } else { e.state() },
@@ -1341,8 +1362,67 @@ impl Session {
             sleep_at,
             sleep_after_item,
             link_failed,
+            failure,
             link_trying,
         }
+    }
+
+    /// What the player shows of a failure that isn't an extension's link's.
+    fn failure(&self) -> Option<failure::View> {
+        let mut view = {
+            let failed = self.failed_link();
+            let f = failed.as_ref().filter(|f| !f.link)?;
+            failure::View {
+                uri: f.uri.clone(),
+                title: String::new(),
+                kind: failure::kind(&f.uri),
+                why: f.why.clone(),
+                played: f.played,
+                missing: f.missing,
+                in_history: false,
+            }
+        };
+        view.title = self.current_title();
+        view.in_history = self.history().entries().iter().any(|e| e.uri == view.uri);
+        Some(view)
+    }
+
+    /// Finds out why `case` didn't play, then says so: in the player if it
+    /// `stays` on it, else in passing, as the queue has gone on.
+    fn explain(self: &Arc<Self>, case: failure::Case, stays: bool) {
+        let core = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let reason = failure::reason(&case).await;
+            messages::own(messages::Level::Error, &format!("{}: {}", case.item.title, reason.text));
+            if !stays {
+                return core.send_notice(Notice { kind: "skipped", text: reason.text, title: Some(case.item.title) });
+            }
+            if let Some(failed) = core.failed_link().as_mut().filter(|f| !f.link && f.uri == case.item.uri) {
+                (failed.why, failed.missing) = (Some(reason.text), reason.missing);
+            }
+            core.emit_state();
+        });
+    }
+
+    /// Plays the file at `path` in place of `from`, which didn't play as it
+    /// isn't where it was: it has its place in the queue and the history,
+    /// its bookmarks and its settings.
+    fn locate(&self, from: &str, path: String) -> Res {
+        let _transition = self.transition();
+        let Some(at) = self.failed_link().as_ref().filter(|f| f.uri == from).map(|f| f.at) else { return Ok(()) };
+        let Some(index) = self.playlist().current else { return Ok(()) };
+        self.history().moved(from, &path);
+        self.save_history();
+        let moved = self.bookmarks().moved(from, &path).and_then(|()| self.kept_store.moved(from, &path));
+        if let Err(e) = moved {
+            self.notice("error", e);
+        }
+        self.change_playlist(|p| {
+            let item = Item { user_options: p.items[index].user_options.clone(), ..Item::new(path) };
+            p.replace(index, vec![item]);
+        });
+        self.emit_playlist();
+        self.play_index_from(index, None, at)
     }
 
     fn failed_link(&self) -> MutexGuard<'_, Option<FailedLink>> {
@@ -1453,12 +1533,16 @@ impl Session {
     }
 
     fn notice(&self, kind: &'static str, text: impl Into<String>) {
-        let notice = Notice { kind, text: text.into() };
+        let notice = Notice { kind, text: text.into(), title: None };
         match kind {
             "error" => messages::own(messages::Level::Error, &notice.text),
             "info" => messages::own(messages::Level::Info, &notice.text),
             _ => {}
         }
+        self.send_notice(notice);
+    }
+
+    fn send_notice(&self, notice: Notice) {
         match self.early().as_mut() {
             Some(early) => early.notices.push(notice),
             None => self.emit("player://notice", notice),
@@ -2902,6 +2986,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             SubitemExpansion::None if (current(EventKind::EndReached) || current(EventKind::Error)) && over != Some(generation) => {
                 over = Some(generation);
                 advanced::closed(&core.label);
+                let mut trouble = None;
                 let did_play = match streams.filter(|s| s.0 == generation) {
                     Some((_, false)) => false,
                     // Over before a time update, as short as it is.
@@ -2919,18 +3004,21 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     }
                 } else {
                     // An error part-way keeps its place in the history, to resume from.
-                    let text = format!("Could not play {}", core.current_title());
+                    let at = if did_play { reached.filter(|r| r.0 == generation).map(|r| r.1) } else { core.place() };
                     // Its extension may have other links to the same thing, so the
                     // player stays for one to be picked, and says so itself.
                     let link = core.current_uri().filter(|uri| !core.play_and_exit && extension_host::minds(&core, uri));
                     match link {
                         Some(uri) => {
-                            messages::own(messages::Level::Error, &text);
-                            let at = if did_play { reached.filter(|r| r.0 == generation).map(|r| r.1) } else { core.place() };
-                            *core.failed_link() = Some(FailedLink { uri, at, why: String::new() });
+                            messages::own(messages::Level::Error, &format!("Could not play {}", core.current_title()));
+                            *core.failed_link() = Some(FailedLink { uri, at, why: None, link: true, played: did_play, missing: false });
                             extension_host::link_failed(&core);
                         }
-                        None => core.notice("error", text),
+                        None => {
+                            let streams = streams.filter(|s| s.0 == generation).map(|s| s.1);
+                            let formats = if streams == Some(false) { core.formats() } else { Vec::new() };
+                            trouble = core.current_item().map(|item| (at, failure::Case { item, played: did_play, streams, formats }));
+                        }
                     }
                     // One that never played at all doesn't belong there.
                     if !did_play && let Some(uri) = core.current_in_history() {
@@ -2957,6 +3045,16 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 }
                 if sleep_now || stop_after_each || next.is_none() {
                     core.kept_end();
+                }
+                if let Some((at, case)) = trouble {
+                    // With nothing to go on to, the player stays on it to say why.
+                    let stays = sleep_now || stop_after_each || next.is_none();
+                    if stays {
+                        let (uri, played) = (case.item.uri.clone(), case.played);
+                        *core.failed_link() = Some(FailedLink { uri, at, why: None, link: false, played, missing: false });
+                        core.emit_state();
+                    }
+                    core.explain(case, stays);
                 }
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
@@ -3840,6 +3938,12 @@ fn toggle_pause_now(core: &Session) -> Res {
 #[tauri::command]
 async fn stop(player: Player) -> Res {
     off_main(player, Session::stop).await
+}
+
+/// Plays `path`, where the file that didn't play has gone.
+#[tauri::command]
+async fn locate_file(player: Player, uri: String, path: String) -> Res {
+    off_main(player, move |core| core.locate(&uri, playlist_file::native_path(path))).await?
 }
 
 /// Runs `work` on a background thread: Tauri runs synchronous commands on
@@ -6970,6 +7074,7 @@ pub fn run() {
             play_index,
             toggle_pause,
             stop,
+            locate_file,
             engine_error::engine_details,
             engine_error::engine_retry,
             history_list,
@@ -8215,7 +8320,7 @@ mod tests {
         mock.time.store(40, Ordering::Release);
         mock.send_event(EventKind::TimeChanged, 100.0, 40);
         mock.send_event(EventKind::EndReached, 100.0, -1);
-        assert!(wait_until(Duration::from_secs(2), || notices() == 1));
+        assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| !f.played)));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
@@ -8240,11 +8345,17 @@ mod tests {
             mock.opened_uris.lock().unwrap().as_slice() == [bad_1.as_str(), bad_2.as_str()]
         }));
 
-        // Item 1 also errors -> wait until its error notice is emitted, then verify
+        // What was skipped says why, once the next is on.
+        assert!(wait_until(Duration::from_secs(2), || {
+            ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "1.mp4" && p["text"].as_str().is_some_and(|t| t.contains("isn't there")))
+        }));
+        assert!(core.state().failure.is_none());
+
+        // Item 1 also errors -> wait until the player says so, then verify
         // every item in the Repeat::All queue failed and it did NOT loop back to item 0.
         mock.send_event(EventKind::Error, 0.0, -1);
         assert!(wait_until(Duration::from_secs(2), || {
-            ui.events().iter().any(|(e, p)| e == "player://notice" && p["text"].as_str().is_some_and(|t| t.contains("2.mp4")))
+            core.state().failure.is_some_and(|f| f.uri == bad_2 && f.missing && f.why.is_some())
         }));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
         // Neither played, so neither stays in the history.
@@ -8252,6 +8363,42 @@ mod tests {
             core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)
         }));
         assert!(ui.events().iter().any(|(e, _)| e == "history://changed"));
+
+        // Stopping leaves it.
+        core.stop();
+        assert!(core.state().failure.is_none());
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_found_elsewhere_goes_on_from_where_it_was() {
+        let (core, mock, _ui, dir) = test_core("located");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let [old, new, other] = ["old.mp4", "new.mp4", "other.mp4"].map(|f| dir.join(f).to_string_lossy().into_owned());
+        std::fs::write(&new, b"x").unwrap();
+        core.history().touch(&old, "Old");
+        core.history().update(&old, 120_000, 600_000);
+        core.bookmarks().add(&old, 5_000, None).unwrap();
+        core.settings().resume = Resume::Always;
+        core.add(vec![other.clone(), old.clone()], true).unwrap();
+        core.play_index(1).unwrap();
+
+        mock.send_event(EventKind::Error, 0.0, -1);
+        assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| f.missing && f.in_history)));
+        core.locate(&old, new.clone()).unwrap();
+        assert!(core.state().failure.is_none());
+        assert_eq!(core.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>(), [other, new.clone()]);
+        assert_eq!((core.current_uri(), mock.opened_uris.lock().unwrap().last().cloned()), (Some(new.clone()), Some(new.clone())));
+        assert_eq!(core.history().resume_point(&new), Some(120_000));
+        assert_eq!(core.history().resume_point(&old), None);
+        assert!(matches!(*core.resume.lock().unwrap(), Some(PendingSeek::Seek { ms: 120_000, .. })));
+        assert_eq!(core.bookmarks().list(&new).len(), 1);
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();

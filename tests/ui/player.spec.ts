@@ -651,3 +651,50 @@ test("the Messages panel shows, filters, pauses and saves the log", async ({ pag
   await expect(panel).toBeHidden();
   expect(await calls(page, "messages_close")).toHaveLength(1);
 });
+
+test("what didn't play says why, and offers what helps", async ({ page }) => {
+  await open(page, "playing");
+  const failure = { uri: "/media/Big Buck Bunny.mp4", title: "Big Buck Bunny", kind: "file" as const, why: null as string | null, played: false, missing: false, inHistory: true };
+  const fail = (more: object) => page.evaluate((f) => window.__mock.setState({ state: "error", time: 0, length: 0, hasVideo: false, failure: f }), { ...failure, ...more });
+  await fail({});
+  await expect(page.getByRole("heading", { name: "This file didn't play" })).toBeVisible();
+  await expect(page.getByText("Finding out why…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Locate…" })).toHaveCount(0);
+  await fail({ why: "The file isn't there.", missing: true });
+  await expect(page.getByRole("alert")).toContainText("The file isn't there.");
+
+  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = "/media/Moved.mp4"));
+  await page.getByRole("button", { name: "Locate…" }).click();
+  await expect.poll(() => calls(page, "locate_file")).toEqual([{ uri: failure.uri, path: "/media/Moved.mp4" }]);
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect.poll(async () => (await calls(page, "toggle_pause")).length).toBe(1);
+
+  await fail({ why: "The file isn't there.", missing: true });
+  await page.getByRole("button", { name: "Remove from history" }).click();
+  await expect.poll(() => calls(page, "history_remove")).toEqual([{ uri: failure.uri }]);
+  await expect(page.locator("aside")).toBeVisible();
+});
+
+test("what the queue skipped stays readable until it's dismissed", async ({ page }) => {
+  await open(page, "playing");
+  await expect.poll(async () => (await calls(page, "menu_ready")).length).toBeGreaterThan(0);
+  const skip = (title: string) => page.evaluate((title) => window.__mock.emit("player://notice", { kind: "skipped", title, text: "The file is empty." }), title);
+  await skip("One");
+  await skip("Two");
+  await skip("One");
+  await expect(page.getByText("Skipped 2 items that didn't play")).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.getByText("Skipped 2 items")).toHaveCount(0);
+});
+
+test("an address that hasn't answered is connecting, not live", async ({ page }) => {
+  await open(page, "playing");
+  await page.evaluate(async () => {
+    await window.__mock.emit("player://playlist", { rev: 30, items: [{ uri: "https://films.example/a.mp4", title: "Trailer" }], current: 0, repeat: "off", shuffle: false });
+    window.__mock.setState({ state: "opening", time: 0, length: 0, hasVideo: false });
+  });
+  const time = page.locator(".time");
+  await expect(time).toHaveText("Connecting…");
+  await page.evaluate(() => window.__mock.setState({ state: "playing", time: 2000 }));
+  await expect(time).toContainText("Live");
+});

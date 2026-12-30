@@ -33,8 +33,24 @@ export interface PlayerState {
   /** What's open is an extension's link that didn't play: why, or "" while
    *  that isn't known. Another can be picked. */
   linkFailed: string | null;
+  /** Anything else that's open and didn't play, with nothing to go on to. */
+  failure: Failure | null;
   /** Another link is being checked, to take over. */
   linkTrying: boolean;
+}
+
+/** What didn't play, and why; mirrors src-tauri/src/failure.rs. */
+export interface Failure {
+  uri: string;
+  title: string;
+  kind: "file" | "link" | "disc" | "device";
+  /** Null while that's being looked into. */
+  why: string | null;
+  /** It stopped part-way. */
+  played: boolean;
+  /** The file isn't where it was. */
+  missing: boolean;
+  inHistory: boolean;
 }
 
 export interface Track {
@@ -382,7 +398,7 @@ interface Snapshot {
   startFullscreen: boolean;
   engine: { Ok: string } | { Err: string };
   /** What was sent before the UI was listening. */
-  early: { notices: { kind: Notice["kind"]; text: string }[]; resume: ResumeOffer | null };
+  early: { notices: Told[]; resume: ResumeOffer | null };
   /** Canonical post-startup settings (reconciles boot hydration after audio-device migration). */
   settings?: Settings | null;
 }
@@ -392,6 +408,9 @@ export interface ResumeOffer {
   uri: string;
   ms: number;
 }
+
+/** A notice from the backend. "skipped": the queue went on without `title`, and `text` says why. */
+type Told = { kind: Notice["kind"]; text: string } | { kind: "skipped"; title: string; text: string };
 
 export interface Notice {
   id: number;
@@ -458,6 +477,7 @@ class Player {
     sleepAt: null,
     sleepAfterItem: false,
     linkFailed: null,
+    failure: null,
     linkTrying: false,
   });
   tracks = $state<Tracks>({ audio: [], audioCurrent: -1, video: [], videoCurrent: -1, subtitles: [], subtitleCurrent: -1, teletext: false, teletextOn: false });
@@ -518,6 +538,8 @@ class Player {
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
+  /** What the queue went on without, and why, until that's dismissed. */
+  skipped = $state<{ title: string; text: string }[]>([]);
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
   /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
@@ -533,6 +555,8 @@ class Player {
   deinterlaceChoice = $state<boolean | null>(null);
   deinterlace = $derived(this.deinterlaceChoice ?? settings.value?.deinterlace === 1);
 
+  /** What's open didn't play, and the player stays on it to say so. */
+  failed = $derived(this.state.linkFailed !== null || this.state.failure !== null);
   active = $derived(ACTIVE.includes(this.state.state));
   playing = $derived(this.state.state === "playing" || this.state.state === "buffering" || this.state.state === "opening");
   /** Waiting for data: opening, or refilling the cache after a seek. */
@@ -683,9 +707,7 @@ class Player {
           this.history = next;
         }
       }),
-      listen<{ kind: "info" | "error"; text: string }>("player://notice", (e) =>
-        this.notify(e.payload.kind, e.payload.text),
-      ),
+      listen<Told>("player://notice", (e) => this.#told(e.payload)),
       listen<ResumeOffer>("player://resume-prompt", (e) => this.offerResume(e.payload)),
       listen("history://changed", () => this.loadHistory()),
       listen("playlists://changed", () => this.loadPlaylists()),
@@ -709,7 +731,7 @@ class Player {
     if (snap.kept) this.#setKept(snap.kept);
     if (snap.picture) this.picture = snap.picture;
     this.startFullscreen = snap.startFullscreen;
-    for (const n of snap.early.notices) this.notify(n.kind, n.text);
+    for (const n of snap.early.notices) this.#told(n);
     if (snap.early.resume) this.offerResume(snap.early.resume);
     this.initialized = true;
     // Skip library & history scans on direct video launches; returning Home loads them.
@@ -952,6 +974,13 @@ class Player {
     if (offer) this.#resumeTimer = setTimeout(() => (this.resumeOffer = null), 12000);
   }
 
+  #told(notice: Told) {
+    if (notice.kind !== "skipped") return this.notify(notice.kind, notice.text);
+    const { title, text } = notice;
+    // Once, though a queue on repeat comes past it again and again.
+    this.skipped = [...this.skipped.filter((s) => s.title !== title || s.text !== text), { title, text }];
+  }
+
   notify(kind: Notice["kind"], text: string) {
     const id = ++this.#noticeId;
     // Only one OSD message at a time; it replaces the previous one.
@@ -978,6 +1007,8 @@ class Player {
   /** Remembers this video's settings as they are and change, or forgets them. */
   keepSettings = (on: boolean, volume = false, options = "") => this.#call("keep_video_settings", { on, volume, options });
   playIndex = (index: number) => this.#call("play_index", { index });
+  /** Plays the file at `path` in place of `uri`, which isn't there any more. */
+  locate = (uri: string, path: string) => this.#call("locate_file", { uri, path });
   togglePause = () => this.#call("toggle_pause");
   stop = async () => {
     await this.#call("stop");

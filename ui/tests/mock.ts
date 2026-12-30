@@ -34,7 +34,7 @@ const playing = scenario === "playing";
 const state: Json = {
   state: playing ? "playing" : "idle", time: playing ? 12_000 : 0, length: playing ? 596_000 : 0, seekable: playing,
   hasVideo: playing, visualising: false, rate: 1, volume: 100, muted: false, buffering: 100, audioDelay: 0, subtitleDelay: 0,
-  title: -1, chapter: playing ? 0 : -1, loopA: null, loopB: null, sleepAt: null, sleepAfterItem: false, linkFailed: null, linkTrying: false,
+  title: -1, chapter: playing ? 0 : -1, loopA: null, loopB: null, sleepAt: null, sleepAfterItem: false, linkFailed: null, failure: null, linkTrying: false,
 };
 const tracks: Json = {
   audio: [{ id: -1, name: "Disable" }, { id: 1, name: "Track 1 - [English]" }, { id: 2, name: "Track 2 - [French]" }],
@@ -243,6 +243,8 @@ const calls: { cmd: string; args: unknown }[] = [];
 const unknown: string[] = [];
 /** Commands made to fail, by name, with the error text. */
 const failing: Record<string, unknown> = {};
+/** Other answers for commands, by name: the file picked in a dialog, say. */
+const answers: Record<string, unknown> = {};
 /** Delays for a command's next replies, in ms, used up in call order: for
  *  answers that arrive late or out of order. */
 const delays: Record<string, number[]> = {};
@@ -477,7 +479,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
     return { ...picture };
   },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
-  stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null }),
+  stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null, failure: null }),
   extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "broken.lua:3: unexpected symbol" }] }),
   extensions_menus: () =>
     extensionList
@@ -561,7 +563,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  */
 const NO_ANSWER = new Set([
   "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
-  "convert_start", "convert_stop", "engine_retry", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
+  "convert_start", "convert_stop", "engine_retry", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "locate_file", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_clear", "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",
   "previous", "radio_play", "record_toggle", "resume_at",
@@ -585,6 +587,7 @@ mockIPC(
     inFlight[cmd]--;
     if (cmd === "plugin:window|set_title") windowTitle = (args as Json).value as string;
     if (cmd in failing) throw failing[cmd];
+    if (cmd in answers) return answers[cmd];
     if (cmd in handlers) return await handlers[cmd]((args ?? {}) as Json);
     // Window, webview and dialog plugin calls: nothing to do here.
     if (cmd.startsWith("plugin:")) return null;
@@ -603,6 +606,7 @@ declare global {
       calls: typeof calls;
       unknown: string[];
       failing: Record<string, unknown>;
+      answers: Record<string, unknown>;
       delays: Record<string, number[]>;
       maxInFlight: Record<string, number>;
       windowTitle(): string;
@@ -627,6 +631,7 @@ window.__mock = {
   history,
   unknown,
   failing,
+  answers,
   delays,
   maxInFlight,
   windowTitle: () => windowTitle,
