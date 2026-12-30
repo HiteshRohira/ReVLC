@@ -1091,7 +1091,7 @@ fn an_extension_that_was_starting_when_the_app_ended_stays_off() {
 #[test]
 fn releases_unwind() {
     let profile = include_str!("../../Cargo.toml").split("[profile.release]").nth(1).unwrap();
-    assert!(profile.contains("\npanic = \"unwind\"\n"));
+    assert!(profile.lines().any(|line| line == "panic = \"unwind\""));
 }
 
 #[test]
