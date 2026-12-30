@@ -242,6 +242,8 @@ test("everything can be reached in a minimum-size window", async ({ page }) => {
   await section(page, "Podcasts").click();
   await page.getByRole("textbox", { name: "Search podcasts" }).fill("space");
   await page.getByRole("textbox", { name: "Search podcasts" }).press("Enter");
+  // The search gives way, not the heading.
+  expect(await page.getByRole("heading", { name: "Podcasts", exact: true }).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
   await page.getByRole("button", { name: "Space Hour", exact: true }).click();
   await page.getByRole("textbox", { name: "Search episodes" }).fill("episode 100");
   const episode = page.getByRole("button", { name: /^Episode 100 / });

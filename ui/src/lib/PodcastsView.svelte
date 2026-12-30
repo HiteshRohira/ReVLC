@@ -436,7 +436,8 @@
     position: relative;
     display: flex;
     align-items: center;
-    width: 260px;
+    /* Gives way before the heading and the button do. */
+    flex: 0 99999 260px;
     min-width: 120px;
     color: var(--muted);
   }
