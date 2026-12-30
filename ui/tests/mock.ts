@@ -467,7 +467,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   }),
   media_stats: () => ({ readBytes: 1_000_000, inputBitrate: 2.5, demuxReadBytes: 900_000, demuxBitrate: 2.4, demuxCorrupted: 0, demuxDiscontinuity: 0,
                         decodedVideo: 300, decodedAudio: 500, displayedPictures: 298, lostPictures: 0, playedAbuffers: 500, lostAbuffers: 0 }),
-  update_state: () => ({ status: "idle", version: "", progress: null, byUser: false }),
+  update_state: () => ({ status: "idle", version: "", receiving: false, progress: null, byUser: false }),
   disc_list: () => [],
   convert_options: () => ({ containers, profiles, saved: savedProfiles, last: null, folder: "/Users/me/Movies" }),
   convert_profile_save: (a) => {

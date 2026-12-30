@@ -392,13 +392,19 @@ test("Add folder shows the folder and plays nothing, and removing one can be und
   await expect(page.getByRole("heading", { name: "Movies" })).toHaveCount(1);
 });
 
-test("the sidebar's button says an update is ready and restarts", async ({ page }) => {
+test("the sidebar's button says how far an update is, and restarts", async ({ page }) => {
   await open(page, "home");
   await expect.poll(() => calls(page, "update_state")).not.toEqual([]);
-  const state = (status: string) => page.evaluate((status) => window.__mock.emit("update://state", { status, version: "9.9.9", progress: null, byUser: false }), status);
+  const state = (status: string, progress: number | null = null) =>
+    page.evaluate(([status, progress]) => window.__mock.emit("update://state", { status, version: "9.9.9", receiving: progress !== null, progress, byUser: true }), [status, progress] as const);
   // A check that was asked for is answered.
   await page.evaluate(() => window.__mock.emit("update://answer", { error: false, text: "ReVLC is up to date" }));
   await expect(page.getByRole("button", { name: /^Up to date/ })).toBeVisible();
+  // Until something comes in, a download only connects.
+  await state("downloading");
+  await expect(page.getByRole("button", { name: "Connecting. Connecting to download ReVLC 9.9.9…" })).toBeVisible();
+  await state("downloading", 0.25);
+  await expect(page.getByRole("button", { name: "Downloading. Downloading ReVLC 9.9.9 (25%)" })).toBeVisible();
   await state("ready");
   await page.getByRole("button", { name: "Update ready. Restart to update to ReVLC 9.9.9" }).click();
   expect(await calls(page, "update_restart")).toHaveLength(1);
