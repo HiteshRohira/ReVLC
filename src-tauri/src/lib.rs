@@ -1802,6 +1802,14 @@ impl Session {
             point.map(|ms| PendingSeek { ms, announce: true, opened_there: false, asked: false });
     }
 
+    /// Whether the file that's open may not be the one its place is from.
+    fn replaced(&self) -> bool {
+        let before = self.played_before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        before.is_some_and(|(uri, at)| {
+            !uri.contains("://") && self.current_uri() == Some(uri.clone()) && meta::replaced_since(Path::new(&uri), at)
+        })
+    }
+
     /// Where what's open is to go once it plays, until it does.
     fn pending_seek(&self) -> Option<PendingSeek> {
         *self.resume.lock().unwrap_or_else(|e| e.into_inner())
@@ -3117,6 +3125,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     let mut prepared = None;
     // The media that started part-way, and where it was to start.
     let mut resumed = None;
+    // The replaced file that started part-way, and where, until its length is
+    // known.
+    let mut replaced: Option<(u64, i64)> = None;
     // The media whose reported title has been looked at.
     let mut titled = None;
     // Whether a new audio output may need this window's volume: from a new
@@ -3364,7 +3375,27 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
             }
             drop(resume);
             if let Some(PendingSeek { ms, announce: true, .. }) = pending {
+                if core.replaced() {
+                    replaced = Some((generation, ms));
+                } else {
+                    core.notice("osd", format!("Resuming from {}", format_time(ms)));
+                }
+            }
+        }
+        // Where the file before it was left can be right at this one's end.
+        if let Some((_, ms)) = replaced.filter(|r| r.0 == generation && !moved_on)
+            && let length @ 1.. = core.engine.length()
+        {
+            replaced = None;
+            if history::worth_resuming(ms, length) {
                 core.notice("osd", format!("Resuming from {}", format_time(ms)));
+            } else if ms < length {
+                let mut sent = core.sent.lock().unwrap_or_else(|e| e.into_inner());
+                // Unless the user has sent it elsewhere.
+                if !sent.is_some_and(|sent| sent.asked) {
+                    *sent = Some(Sent { ms: 0, until: Instant::now() + SEEK_WITHIN, asked: false });
+                    core.engine.set_time(0);
+                }
             }
         }
         drop(transition);
@@ -8752,6 +8783,48 @@ mod tests {
         nothing_plays();
         assert!(wait_until(Duration::from_secs(2), || core.history().list().iter().any(|e| e.entry.finished)));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 4, "once");
+
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The place is before this file's end, but only just.
+    #[test]
+    fn a_replaced_file_nearly_over_at_the_old_place_starts_over() {
+        let (core, mock, ui, dir) = test_core("replaced");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        let file = dir.join("export.mp4").to_string_lossy().into_owned();
+        std::fs::write(&file, b"x").unwrap();
+        let resumes = |length: i64, left_after: u64| {
+            core.stop();
+            ui.events.lock().unwrap().clear();
+            core.history().touch(&file, "export.mp4");
+            core.history().update(&file, 61_000, 120_000);
+            core.history().merge_entries(&[history::MergeEntry {
+                uri: file.clone(),
+                title: String::new(),
+                position: 61.0,
+                length: 120.0,
+                updated: history::now() + left_after,
+                finished: false,
+            }]);
+            mock.length.store(length, Ordering::Release);
+            mock.time.store(61_000, Ordering::Release);
+            core.add(vec![file.clone()], true).unwrap();
+            mock.send_event(EventKind::Playing, 100.0, -1);
+            mock.send_event(EventKind::LengthChanged, 100.0, -1);
+            wait_until(Duration::from_millis(300), || mock.time.load(Ordering::Acquire) == 0);
+            let said = ui.events().iter().any(|(e, p)| e == "player://notice" && p["text"] == "Resuming from 1:01");
+            (mock.time.load(Ordering::Acquire), said)
+        };
+        assert_eq!(resumes(63_000, 0), (0, false));
+        assert_eq!(resumes(100_000, 0), (61_000, true), "with enough left");
+        // Some lengths are only guessed at first, so the same file keeps its place.
+        assert_eq!(resumes(63_000, 60), (61_000, true));
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
