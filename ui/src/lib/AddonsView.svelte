@@ -133,7 +133,7 @@
   {#snippet actions()}
     <div class="search">
       <Search size={15} />
-      <input type="search" aria-label="Search add-ons" placeholder="Search add-ons" bind:value={query} spellcheck="false" />
+      <input type="search" aria-label="Search add-ons" placeholder="Search" bind:value={query} spellcheck="false" />
     </div>
     <button class="btn head" aria-expanded={installOpen} onclick={() => toggleInstaller(!installOpen)}><Plus size={16} />Install…</button>
     <button class="btn head icon" aria-label="Open add-ons folder" data-tip="Open add-ons folder" onclick={() => extensions.openFolder().catch((e) => (controls.error = String(e)))}>
