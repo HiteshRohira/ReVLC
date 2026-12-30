@@ -4084,23 +4084,7 @@ fn run_app_item(app: &AppHandle, id: &str) -> bool {
             tauri::async_runtime::spawn(async move { updater::check(&app, true).await });
         }
         "github" => open_externally("https://github.com/HiteshRohira/ReVLC"),
-        // macOS has its own About panel in the app menu; these are for the
-        // menus the UI draws elsewhere.
-        "about" => {
-            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-            let text = format!(
-                "ReVLC {}\n\nA media player built on libVLC.\nThe licences of ReVLC and the software it includes are under Help → Third-Party Licences.",
-                app.package_info().version
-            );
-            let mut dialog = app.dialog().message(text).title("About ReVLC").kind(MessageDialogKind::Info);
-            // Owned by the window in front, so it stays above it instead of
-            // getting lost behind it.
-            let windows = app.webview_windows();
-            if let Some(window) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN)) {
-                dialog = dialog.parent(window);
-            }
-            dialog.show(|_| {});
-        }
+        // For the About box and Help menu the UI draws where there is no menu bar.
         "licenses" => {
             if let Ok(dir) = app.path().resource_dir() {
                 // The Linux package keeps "../licenses/" under "_up_".

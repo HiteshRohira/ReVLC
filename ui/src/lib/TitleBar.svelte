@@ -50,6 +50,7 @@
     else if (id === "settings") ui.settingsOpen = true;
     // Hidden, the home screen still has them, to show them again.
     else if (id === "playerMenus") settings.set({ playerMenus: settings.value?.playerMenus === false });
+    else if (id === "about") ui.dialog = "about";
     else invoke("app_menu_item", { id });
   }
 

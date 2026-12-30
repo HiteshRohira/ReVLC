@@ -517,7 +517,8 @@
   {:else if ui.dialog === "stream"}{#await import("./lib/StreamDialog.svelte") then { default: StreamDialog }}<StreamDialog />{/await}
   {:else if ui.dialog === "streams"}{#await import("./lib/StreamsDialog.svelte") then { default: StreamsDialog }}<StreamsDialog />{/await}
   {:else if ui.dialog === "jobs"}{#await import("./lib/JobsDialog.svelte") then { default: JobsDialog }}<JobsDialog />{/await}
-  {:else if ui.dialog === "extensions"}{#await import("./lib/ExtensionsPanel.svelte") then { default: ExtensionsPanel }}<ExtensionsPanel />{/await}{/if}
+  {:else if ui.dialog === "extensions"}{#await import("./lib/ExtensionsPanel.svelte") then { default: ExtensionsPanel }}<ExtensionsPanel />{/await}
+  {:else if ui.dialog === "about"}{#await import("./lib/AboutDialog.svelte") then { default: AboutDialog }}<AboutDialog />{/await}{/if}
 
   {#if Object.keys(extensions.dialogs).length}
     {#await import("./lib/ExtensionDialogs.svelte") then { default: ExtensionDialogs }}<ExtensionDialogs />{/await}

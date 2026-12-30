@@ -1,7 +1,7 @@
 /**
  * The menus the title strip shows on Windows, laid out like VLC's. Ids are
- * action ids (see actions.ts) or app items the backend runs ("quit",
- * "checkUpdates", "github", "licenses", "about"); "-" is a separator. Keep the player menus in
+ * action ids (see actions.ts), "about" (the app's own box) or app items the
+ * backend runs ("quit", "checkUpdates", "github", "licenses"); "-" is a separator. Keep the player menus in
  * step with src-tauri/src/menu.rs, which builds the macOS menu bar.
  */
 export interface MenuDef {
