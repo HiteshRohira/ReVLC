@@ -79,7 +79,7 @@
   .dialog {
     box-sizing: border-box;
     width: min(400px, calc(100vw - 48px));
-    max-height: calc(100vh - 32px);
+    max-height: 100%;
     overflow-y: auto;
     padding: 22px;
     border-radius: 16px;

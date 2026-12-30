@@ -26,3 +26,26 @@ export function focusTrap(dialog: HTMLElement) {
   window.addEventListener("keydown", onKey);
   return () => window.removeEventListener("keydown", onKey);
 }
+
+/**
+ * Moves focus into a dialog as it opens, and back where it was after:
+ * `{@attach focusFirst}` on its element. It goes to the first control there
+ * is a use for, or the dialog itself. Buttons that only close it, or that
+ * undo something at a stray key press, are marked `data-not-first`.
+ */
+export function focusFirst(dialog: HTMLElement) {
+  const before = document.activeElement as HTMLElement | null;
+  // Else a field of its own already took it.
+  if (!dialog.contains(before)) {
+    const first = [...dialog.querySelectorAll<HTMLElement>(STOPS)].find((el) => !el.matches(":disabled, [data-not-first]") && el.getClientRects().length > 0);
+    // In a row of choices, the one that's chosen.
+    const chosen = first?.closest("[role=radiogroup], [role=tablist], nav")?.querySelector<HTMLElement>("[aria-checked=true], [aria-selected=true], [aria-current=true]");
+    if (!dialog.hasAttribute("tabindex")) dialog.tabIndex = -1;
+    (chosen ?? first ?? dialog).focus({ preventScroll: true });
+  }
+  return () => {
+    const now = document.activeElement;
+    // Unless something else has it by now.
+    if (!now || now === document.body || dialog.contains(now)) before?.focus();
+  };
+}

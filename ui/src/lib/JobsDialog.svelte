@@ -40,9 +40,9 @@
           <span class="title">{job.title}</span>
           {#if job.state === "running" || job.state === "queued"}
             {#if job.state === "running" && job.progress === null && job.time > 0}
-              <button type="button" class="btn small" onclick={() => stop(job, true)}>Stop and save</button>
+              <button type="button" class="btn small" data-not-first onclick={() => stop(job, true)}>Stop and save</button>
             {/if}
-            <button type="button" class="tool" aria-label="Cancel {job.title}" data-tip="Cancel" onclick={() => stop(job, false)}><X size={15} /></button>
+            <button type="button" class="tool" aria-label="Cancel {job.title}" data-tip="Cancel" data-not-first onclick={() => stop(job, false)}><X size={15} /></button>
           {:else if job.state === "done"}
             <button type="button" class="tool" aria-label="Play {job.title}" data-tip="Play" onclick={() => open(job)}><Play size={15} /></button>
             <button type="button" class="tool" aria-label="Show {job.title} in its folder" data-tip="Show in folder" onclick={() => reveal(job)}><FolderOpen size={15} /></button>

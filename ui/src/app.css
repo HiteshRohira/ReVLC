@@ -90,6 +90,19 @@ kbd {
   font-size: 11px;
 }
 
+/* Behind a dialog, which is centred in what the title strip (or macOS's
+   window buttons) leaves of the window. A dialog's max-height is a part of that. */
+.backdrop {
+  box-sizing: border-box;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: 44px 0 16px;
+}
+
+/* Has the focus when there's nothing in it to give that to. */
+[role="dialog"]:focus-visible {
+  outline: none;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;

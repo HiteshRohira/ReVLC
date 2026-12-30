@@ -5,7 +5,7 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { Captions, Cpu, Keyboard, ListTree, MonitorPlay, Puzzle, RotateCcw, SlidersHorizontal, Volume2, X } from "@lucide/svelte";
   import { ACTIONS, FIXED_SHORTCUTS, MENU_BAR_KEYS, effectiveBindings, eventBinding, formatBinding } from "./actions";
-  import { focusTrap } from "./focusTrap";
+  import { focusFirst, focusTrap } from "./focusTrap";
   import { settings, type Settings, type Wheel } from "./settings.svelte";
   import { ACCENTS, theme, type AccentId } from "./theme.svelte";
   import Row from "./Row.svelte";
@@ -197,7 +197,7 @@
     onchange={(e) => settings.set({ [key]: e.currentTarget.value.trim() } as Partial<Settings>)} />
 {/snippet}
 
-<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined} {@attach modal && focusTrap}>
+<div class="settings" class:modal role={modal ? "dialog" : undefined} aria-modal={modal ? "true" : undefined} aria-label={modal ? "Settings" : undefined} {@attach modal && focusFirst} {@attach modal && focusTrap}>
   {#if !isMac && !modal}<WindowControls />{/if}
   <header data-tauri-drag-region={modal ? undefined : ""}>
     <nav data-tauri-drag-region={modal ? undefined : ""}>
@@ -451,27 +451,27 @@
   .settings.modal {
     position: relative;
     inset: auto;
-    width: min(760px, calc(100vw - 48px));
-    height: min(640px, calc(100vh - 48px));
+    box-sizing: border-box;
+    width: min(762px, calc(100vw - 48px));
+    height: min(642px, 100%);
     border-radius: 16px;
     border: 1px solid var(--border);
     box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
     overflow: hidden;
   }
   header {
-    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
     flex-shrink: 0;
     padding: 30px 16px 8px;
     border-bottom: 1px solid var(--border);
     background: var(--sidebar);
   }
   .settings.modal header {
-    padding: 12px 44px 8px;
+    padding: 12px 12px 8px 16px;
   }
   .close-btn {
-    position: absolute;
-    top: 12px;
-    right: 12px;
     display: grid;
     place-items: center;
     width: 30px;
@@ -485,22 +485,37 @@
   }
   nav {
     display: flex;
-    justify-content: center;
+    flex: 1;
     gap: 4px;
+    flex: none;
   }
   .tab {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    min-width: 82px;
-    padding: 7px 10px;
+    flex: 0 1 100px;
+    min-width: max-content;
+    padding: 7px 6px;
     border-radius: 9px;
     color: var(--muted);
     font-size: 11.5px;
+  /* The tabs get narrower in a small window, and scroll in one too small for that. */
     font-weight: 500;
   }
   .tab:hover {
     color: var(--text);
+    min-width: 0;
+    /* Room for the focus rings, which scrolling cuts off. */
+    margin: -4px;
+    padding: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .tab:first-child {
+    margin-left: auto;
+  }
+  .tab:last-child {
+    margin-right: auto;
   }
   .tab.on {
     color: var(--acc);
