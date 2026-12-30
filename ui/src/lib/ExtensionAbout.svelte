@@ -53,6 +53,7 @@
   }
   .about h2 {
     margin: 0 0 12px;
+    overflow-wrap: anywhere;
   }
   .big {
     font-size: 30px;

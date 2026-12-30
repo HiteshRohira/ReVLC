@@ -321,8 +321,13 @@
     min-width: 0;
   }
   .name {
+    /* A name opens its row as text does, however long: not a wide button. */
+    display: block;
+    max-width: 100%;
     font-size: 13.5px;
     font-weight: 600;
+    text-align: left;
+    overflow-wrap: anywhere;
   }
   small {
     display: block;
@@ -371,6 +376,7 @@
   }
   .sure span {
     margin-right: auto;
+    overflow-wrap: anywhere;
   }
   .sure .btn {
     height: 26px;

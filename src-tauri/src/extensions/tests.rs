@@ -1091,8 +1091,11 @@ fn a_trigger_that_works_again_loses_its_old_error() {
         .replace("FLAG", &flag);
     script(&dir.join("extensions"), "t.lua", &source);
     manager.allow("t.lua", true, None).unwrap();
-    assert!(manager.trigger("t.lua").is_err());
-    assert!(manager.list().extensions[0].error.is_some());
+    // What Lua says about it is only in Messages.
+    let plain = "“T” has a mistake in its code, so it stopped. Look for a newer version, or tell its author. The details are under Messages.";
+    assert_eq!(manager.trigger("t.lua").unwrap_err(), plain);
+    assert_eq!(manager.list().extensions[0].error.as_deref(), Some(plain));
+    assert!(manager.log().iter().any(|l| l.level == Level::Error && l.text.contains("no flag")));
     std::fs::write(dir.join("flag"), "").unwrap();
     manager.trigger("t.lua").unwrap();
     assert_eq!(manager.list().extensions[0].error, None);

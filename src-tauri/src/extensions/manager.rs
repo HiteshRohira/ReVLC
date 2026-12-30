@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::history::Place;
 
 use super::catalog::{self, CatalogItem, CatalogSpec, Official};
-use super::fault::{self, Fault, Kind};
+use super::fault::{self, Fault, Kind, stumbled};
 use super::revlc::saved_file;
 use super::site::{NoFile, Site};
 use super::{
@@ -617,6 +617,9 @@ impl Manager {
     }
 
     fn erase_data(&self, name: &str) -> std::io::Result<()> {
+        if let Some(torrents) = self.host.torrent_manager() {
+            torrents.forget_all_of(name);
+        }
         let mut inner = self.inner();
         // Still in a long call: it could save once more, so again when it ends.
         if inner.stopping.get(name).is_some_and(|e| e.is_alive()) {
@@ -748,8 +751,10 @@ impl Manager {
                 Ok(())
             }
             Err(e) => {
-                let why = e.to_string();
+                let detail = e.to_string();
+                let why = stumbled(&descriptor.title, &detail, false);
                 let mut inner = self.inner();
+                Self::write_down(&mut inner, name, Level::Error, &detail);
                 inner.errors.insert(name.to_string(), why.clone());
                 // Not started again until it has ended.
                 if let NotStarted::Stuck(extension) = e {
@@ -786,11 +791,15 @@ impl Manager {
             return Err(format!("{} is turned on and off rather than run once.", descriptor.title));
         }
         let result = super::trigger(&descriptor, self.relay());
-        match &result {
-            Ok(()) => self.inner().errors.remove(name),
-            Err(e) => self.inner().errors.insert(name.to_string(), e.clone()),
+        let mut inner = self.inner();
+        let Err(detail) = result else {
+            inner.errors.remove(name);
+            return Ok(());
         };
-        result
+        let why = stumbled(&descriptor.title, &detail, true);
+        Self::write_down(&mut inner, name, Level::Error, &detail);
+        inner.errors.insert(name.to_string(), why.clone());
+        Err(why)
     }
 
     /// The allowed extensions, with the menu entries of those that are on.
@@ -938,6 +947,11 @@ impl Manager {
                 scope.spawn(|| extension.quit_within(QUIT_WAIT, QUIT_SEND));
             }
         });
+    }
+
+    /// Why `uri` didn't play, if it's from an add-on's download.
+    pub fn download_trouble(&self, uri: &str) -> Option<&'static str> {
+        self.host.torrent_manager()?.trouble(uri)
     }
 
     pub fn log(&self) -> Vec<LogLine> {
