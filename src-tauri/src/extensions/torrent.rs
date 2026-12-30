@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekEx
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
-use super::torrent_files::{self, CheckedFiles, Folders, unsafe_file, unsafe_name};
+use super::torrent_files::{CheckedFiles, Folders, link_inside, unsafe_file, unsafe_name};
 use crate::web;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -96,6 +96,7 @@ impl From<&str> for Failed {
 }
 
 const GONE: &str = "That download isn't there any more.";
+const NOT_ITS_FOLDER: &str = "This download's folder was moved, deleted or replaced, or there's a link in it. Remove the download from the list, then add it again.";
 const OFF: &str = "The add-on was turned off.";
 const NOT_STARTED: &str = "Downloads couldn't be started. Close ReVLC, open it again and try once more.";
 
@@ -518,15 +519,22 @@ impl TorrentManager {
         let started = match rt.session.get(TorrentIdOrHash::Hash(list.info_hash)) {
             Some(there) => {
                 // Left paused by an add-on that's off now.
-                if !was_owned {
-                    let _ = rt.session.unpause(&there).await;
+                match self.check_folder(&there) {
+                    _ if was_owned => Ok(there),
+                    Ok(()) => {
+                        let _ = rt.session.unpause(&there).await;
+                        Ok(there)
+                    }
+                    Err(why) => Err(Failed::new(NOT_ITS_FOLDER, why)),
                 }
-                Ok(there)
             }
             None => {
                 let name = list.info.name().map(|name| name.into_owned()).unwrap_or_default();
                 match self.folders.take(Path::new(folder), &name, &hash) {
-                    Ok(dir) => start(&rt, list, &dir).await,
+                    Ok(dir) => match link_inside(&dir, list.info.iter_file_details().map(|file| file.filename.to_pathbuf())) {
+                        None => start(&rt, list, &dir).await,
+                        Some(link) => Err(Failed::new("There's a link in the folder this was downloaded to before, so nothing is saved there. Move or delete that folder, then try again.", format!("{} is a link", link.display()))),
+                    },
                     Err(e) => Err(no_folder(&e)),
                 }
             }
@@ -613,6 +621,7 @@ impl TorrentManager {
     pub async fn resume(&self, id: &str, owner: Owner) -> Result<(), Failed> {
         let (rt, handle) = self.managed(id)?;
         check_files(&handle)?;
+        self.check_folder(&handle).map_err(|why| Failed::new(NOT_ITS_FOLDER, why))?;
         if !self.claim(&handle.info_hash().as_string(), &owner) {
             return Err(OFF.into());
         }
@@ -625,18 +634,34 @@ impl TorrentManager {
 
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), Failed> {
         let (rt, handle) = self.managed(id)?;
+        let _changing = self.changing.lock().await;
+        let folder = handle.output_folder().to_path_buf();
+        // The user has deleted them already.
+        let delete_files = delete_files && std::fs::symlink_metadata(&folder).is_ok();
         if delete_files {
             check_files(&handle)?;
+            self.check_folder(&handle).map_err(|why| Failed::new("This download's folder was replaced, or there's a link in it, so its files weren't deleted. Remove it from the list, then delete them yourself.", why))?;
         }
-        let _changing = self.changing.lock().await;
-        let folder = torrent_files::key(handle.output_folder());
         rt.cleanup_torrent(handle.id());
         rt.session.delete(TorrentIdOrHash::Id(handle.id()), delete_files).await.map_err(|e| Failed::new("The download couldn't be removed. Try again in a moment.", format!("{e:#}")))?;
         self.owners().of.remove(&handle.info_hash().as_string());
-        if delete_files && let Ok(folder) = folder {
+        if delete_files {
             self.folders.give_back(&folder);
         }
         Ok(())
+    }
+
+    /// Whether the torrent's folder is still the one that was made for it,
+    /// and none of its files would go or be somewhere else. Why, if not.
+    fn check_folder(&self, handle: &ManagedTorrent) -> Result<(), String> {
+        let folder = handle.output_folder();
+        if !self.folders.has(folder, &handle.info_hash().as_string()) {
+            return Err(format!("{} isn't the folder ReVLC made for it", folder.display()));
+        }
+        match handle.with_metadata(|meta| link_inside(folder, meta.file_infos.iter().map(|file| &file.relative_filename))) {
+            Ok(Some(link)) => Err(format!("{} is a link", link.display())),
+            _ => Ok(()),
+        }
     }
 
     /// Stops the active session and loopback stream server cleanly on app shutdown.
@@ -1437,6 +1462,7 @@ async fn torrent_at(source: &str) -> Result<AddTorrent<'static>, Failed> {
 async fn start(rt: &TorrentRuntime, list: ListOnlyResponse, dir: &Path) -> Result<Arc<ManagedTorrent>, Failed> {
     let opts = AddTorrentOptions {
         output_folder: Some(dir.to_string_lossy().into_owned()),
+        storage_factory: Some(CheckedFiles::within(dir).boxed()),
         only_files: list.only_files,
         initial_peers: Some(list.seen_peers),
         // Its own files, from before.
@@ -1877,6 +1903,74 @@ mod tests {
         assert!(!Path::new(&a.folder).exists());
         assert_eq!(std::fs::read_to_string(own.join("video.mkv")).unwrap(), "mine");
         assert!(has(&b, 30_000));
+        manager.shutdown();
+    }
+
+    /// Only folders ReVLC made are written to and deleted, and no link
+    /// leads its files anywhere else.
+    #[test]
+    fn a_torrent_leaves_the_users_folders_alone() {
+        let dir = Dir::new();
+        let at = |path: &str| dir.0.join("downloads").join(path);
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let wait = |work: &dyn Fn() -> bool| assert!((0..500).any(|_| work() || { std::thread::sleep(Duration::from_millis(10)); false }));
+        let add = |source: &str| tauri::async_runtime::block_on(manager.add(source.into(), dir.downloads(), false, manager.owner("t.lua")));
+        let resume = |t: &TorrentInfo| tauri::async_runtime::block_on(manager.resume(&t.info_hash, manager.owner("t.lua")));
+        let remove = |t: &TorrentInfo| tauri::async_runtime::block_on(manager.remove(&t.info_hash, true));
+
+        // An empty one of the user's stays theirs.
+        std::fs::create_dir(at("Holiday")).unwrap();
+        let holiday = add(&dir.torrent("Holiday", &[(&[b"video.mkv"], 20_000)])).unwrap();
+        assert_ne!(Path::new(&holiday.folder), at("Holiday"));
+        remove(&holiday).unwrap();
+        assert!(at("Holiday").exists() && !Path::new(&holiday.folder).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A link to one elsewhere isn't followed.
+            let away = dir.0.join("away");
+            std::fs::create_dir_all(away.join("sub")).unwrap();
+            let empty = || std::fs::read_dir(away.join("sub")).unwrap().count() == 0;
+            symlink(away.join("sub"), at("Linked")).unwrap();
+            let source = dir.torrent("Linked", &[(&[b"sub", b"video.mkv"], 20_000)]);
+            let linked = add(&source).unwrap();
+            assert_ne!(Path::new(&linked.folder), at("Linked"));
+            wait(&|| Path::new(&linked.files[0].path).exists());
+
+            // Nor is one that takes the place of a folder in the torrent's own.
+            std::fs::write(away.join("sub/video.mkv"), "mine").unwrap();
+            let sub = Path::new(&linked.folder).join("sub");
+            std::fs::remove_dir_all(&sub).unwrap();
+            symlink(away.join("sub"), &sub).unwrap();
+            assert!(resume(&linked).is_err());
+            assert!(remove(&linked).is_err());
+            manager.stopped("t.lua");
+            assert!(add(&source).is_err());
+            assert_eq!(std::fs::read_to_string(away.join("sub/video.mkv")).unwrap(), "mine");
+            std::fs::remove_file(away.join("sub/video.mkv")).unwrap();
+            assert!(empty());
+        }
+
+        // One the user made again isn't the one ReVLC made.
+        let source = dir.torrent("Show", &[(&[b"video.mkv"], 20_000)]);
+        let show = add(&source).unwrap();
+        wait(&|| Path::new(&show.files[0].path).exists());
+        std::fs::remove_dir_all(&show.folder).unwrap();
+        std::fs::create_dir(&show.folder).unwrap();
+        // It was made some time after the first one.
+        let list = dir.0.join("data/folders.json");
+        let mut made: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        for folder in made.as_object_mut().unwrap().values_mut() {
+            folder["at"] = (folder["at"].as_u64().unwrap() - 10_000).into();
+        }
+        std::fs::write(&list, made.to_string()).unwrap();
+        std::fs::write(Path::new(&show.folder).join("video.mkv"), "mine").unwrap();
+        assert!(resume(&show).is_err());
+        assert!(remove(&show).is_err());
+        manager.stopped("t.lua");
+        assert_ne!(add(&source).unwrap().folder, show.folder);
+        assert_eq!(std::fs::read_to_string(Path::new(&show.folder).join("video.mkv")).unwrap(), "mine");
         manager.shutdown();
     }
 
