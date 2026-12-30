@@ -173,7 +173,8 @@
   async function closeForm() {
     form = null;
     await tick();
-    if (!document.activeElement || document.activeElement === document.body) titleInput?.focus();
+    const now = document.activeElement;
+    if (!now || now === document.body || now === dialog) titleInput?.focus();
   }
 
   const count = new Intl.NumberFormat();
