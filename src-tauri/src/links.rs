@@ -241,6 +241,7 @@ pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switc
     let pick = session.link_pick.fetch_add(1, Ordering::AcqRel) + 1;
     session.link_trying.store(pick, Ordering::Release);
     session.emit_state();
+    let owner = session.extensions.owner(extension);
     let extension = extension.to_string();
     tauri::async_runtime::spawn(async move {
         let checked = check(&link.url, &link.headers).await;
@@ -248,6 +249,7 @@ pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switc
         let result = match checked {
             Err(_) if session.link_pick.load(Ordering::Acquire) != pick => Ok(false),
             Err(why) => Err(why),
+            Ok(()) if !session.extensions.is_on(&owner) => Ok(false),
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
                 let same = NewLink {
                     title: if link.title.is_empty() { was.title } else { link.title },

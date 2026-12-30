@@ -42,15 +42,32 @@ pub use dialog::{DialogView, WidgetValue};
 use fault::{Fault, Kind};
 pub use manager::{Info, Listing, LogLine, MAX_INSTALL_BYTES, Manager, MenuGroup};
 pub use site::Site;
-pub use torrent::TorrentManager;
+pub use torrent::{Owner, TorrentManager};
 pub use ui::{Change, Event, View};
 
 /// How often a running script is checked against its limits, in Lua instructions.
 const CHECK_EVERY: u32 = 1_000;
+/// The same for a file that's only looked at, which may be anyone's: with
+/// long texts, one instruction can take a tenth of a second.
+const SCAN_CHECK_EVERY: u32 = 100;
 /// The stack a script's thread has. Lua's own limits on how deep calls may
 /// go hold for each coroutine, so with the most there can be inside each
 /// other (see [`PRELUDE`]) it needs more than a thread usually has.
 const STACK: usize = 64 << 20;
+
+/// The longest text of a script's that's kept, in bytes: what it says of
+/// itself, and each line under Messages.
+const LONGEST: usize = 10_000;
+
+/// `text`, or as much of it as is kept.
+fn clip(mut text: String) -> String {
+    if text.len() > LONGEST {
+        text.truncate(text.floor_char_boundary(LONGEST));
+        text.push('…');
+        text.shrink_to_fit();
+    }
+    text
+}
 
 /// What a script may use before it is stopped.
 #[derive(Clone, Copy)]
@@ -62,13 +79,16 @@ struct Limits {
     /// How much longer than `call` it may take to start before nothing waits
     /// for it: a web request, or a call that doesn't return.
     grace: Duration,
+    /// The longest it may take to start in all, however often it asks for
+    /// more time (`vlc.keep_alive()` and the like).
+    start: Duration,
     /// Bytes of Lua memory.
     memory: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { scan: Duration::from_secs(2), call: Duration::from_secs(10), grace: Duration::from_secs(12), memory: 64 << 20 }
+        Self { scan: Duration::from_secs(2), call: Duration::from_secs(10), grace: Duration::from_secs(12), start: Duration::from_secs(30), memory: 64 << 20 }
     }
 }
 
@@ -354,6 +374,11 @@ impl Watch {
         Instant::now().checked_duration_since(*self.deadline.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// An error once the extension is off.
+    fn on(&self) -> mlua::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) { Err(mlua::Error::runtime("the add-on is off")) } else { Ok(()) }
+    }
+
     fn over(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || Instant::now() > *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -366,11 +391,11 @@ const PRELUDE: &str = r#"
 -- Everything these wrappers use is kept in locals, so a script that replaces
 -- error, string.sub and the like can't change what they check.
 local error_, type_, tostring_, concat_ = error, type, tostring, table and table.concat
+local stopping, off, pcall_, xpcall_ = __revlc_stopping, __revlc_off, pcall, xpcall
+__revlc_stopping, __revlc_off = nil, nil
 -- Once a script is to stop, the error that stops it can't be caught: a
 -- pcall, xpcall or coroutine that caught it raises it again.
 do
-  local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
-  __revlc_stopping = nil
   local function check(...)
     if stopping() then error_("the script took too long and was stopped", 0) end
     return ...
@@ -402,18 +427,140 @@ do
     end
   end
 end
--- What these do for ever isn't Lua code, so the time limit doesn't stop it.
+-- The time limit stops Lua code, and not what these do in one call.
 newproxy = nil
 do
-  local rep, insert, tonumber_, select_ = string.rep, table.insert, tonumber, select
+  -- `f`, but the script stops before and after it if `over()`: each call can
+  -- take a moment, and there can be many before the limit is looked at.
+  local gsub_ = string.gsub
+  local function watched(name, f, over)
+    over = over or stopping
+    local function check()
+      if over() then error_("the script took too long and was stopped", 0) end
+    end
+    local function given(ok, ...)
+      check()
+      if ok then return ... end
+      local why = ...
+      if type_(why) == "string" then why = gsub_(why, "'%?'", "'" .. name .. "'", 1) end
+      error_(why, 3)
+    end
+    return function(...)
+      check()
+      return given(pcall_(f, ...))
+    end
+  end
+  -- One that's turned off while it waits for a program or a file does
+  -- nothing more to either.
+  for _, functions in ipairs({ os or {}, io or {}, io and getmetatable(io.stdout) or {} }) do
+    for name, f in pairs(functions) do
+      if type_(f) == "function" and name:sub(1, 2) ~= "__" then functions[name] = watched(name, f, off) end
+    end
+  end
+  local rep, tonumber_ = watched("rep", string.rep), tonumber
   string.rep = function(s, n)
     if s == "" then return "" end
     return rep(s, n)
   end
+  for _, name in ipairs({ "upper", "lower", "reverse", "format" }) do string[name] = watched(name, string[name]) end
+  for _, name in ipairs({ "concat", "maxn" }) do table[name] = watched(name, table[name]) end
+  collectgarbage, loadstring = watched("collectgarbage", collectgarbage), watched("loadstring", loadstring)
+  tonumber = watched("tonumber", tonumber)
+
+  -- A small table can have a border (`#`) in the hundreds of millions. These
+  -- go up to it, so they're Lua code where that's far.
+  local FAR = 10000
+  local insert, remove, foreach, foreachi, sort = table.insert, table.remove, table.foreach, table.foreachi, table.sort
+  local select_, rawget_, rawset_, next_ = select, rawget, rawset, next
   table.insert = function(t, ...)
-    local at = select_('#', ...) > 1 and tonumber_((...)) or 1
+    local n = select_('#', ...)
+    local at = n > 1 and tonumber_((...)) or 1
     if not (at > -1000 and at < 2^31) then error_("bad argument #2 to 'insert' (position out of bounds)", 2) end
-    return insert(t, ...)
+    if n ~= 2 or type_(t) ~= "table" or #t - at < FAR then return insert(t, ...) end
+    local _, value = ...
+    at = at - at % 1
+    for i = #t + 1, at + 1, -1 do rawset_(t, i, rawget_(t, i - 1)) end
+    rawset_(t, at, value)
+  end
+  table.remove = function(t, ...)
+    local at = tonumber_((...))
+    if type_(t) ~= "table" or not at then return remove(t, ...) end
+    local last = #t
+    at = at - at % 1
+    if not (at >= 1 and at <= last) then return end
+    if last - at < FAR then return remove(t, at) end
+    local value = rawget_(t, at)
+    for i = at, last - 1 do rawset_(t, i, rawget_(t, i + 1)) end
+    rawset_(t, last, nil)
+    return value
+  end
+  table.foreach = function(t, f)
+    if type_(t) ~= "table" or type_(f) ~= "function" then return foreach(t, f) end
+    for key, value in next_, t do
+      local result = f(key, value)
+      if result ~= nil then return result end
+    end
+  end
+  table.foreachi = function(t, f)
+    if type_(t) ~= "table" or type_(f) ~= "function" then return foreachi(t, f) end
+    for i = 1, #t do
+      local result = f(i, rawget_(t, i))
+      if result ~= nil then return result end
+    end
+  end
+  -- The same steps as Lua's own, which gives what's equal the same order.
+  local function sorted(t, from, to, less)
+    local function swap(i, a, j, b)
+      rawset_(t, i, b)
+      rawset_(t, j, a)
+    end
+    while from < to do
+      local a, b = rawget_(t, from), rawget_(t, to)
+      if less(b, a) then swap(from, a, to, b) end
+      if to - from == 1 then return end
+      local middle = (from + to - (from + to) % 2) / 2
+      a, b = rawget_(t, middle), rawget_(t, from)
+      if less(a, b) then
+        swap(middle, a, from, b)
+      else
+        b = rawget_(t, to)
+        if less(b, a) then swap(middle, a, to, b) end
+      end
+      if to - from == 2 then return end
+      local pivot = rawget_(t, middle)
+      swap(middle, pivot, to - 1, rawget_(t, to - 1))
+      local i, j = from, to - 1
+      while true do
+        i = i + 1
+        a = rawget_(t, i)
+        while less(a, pivot) do
+          if i > to then error_("invalid order function for sorting", 0) end
+          i = i + 1
+          a = rawget_(t, i)
+        end
+        j = j - 1
+        b = rawget_(t, j)
+        while less(pivot, b) do
+          if j < from then error_("invalid order function for sorting", 0) end
+          j = j - 1
+          b = rawget_(t, j)
+        end
+        if j < i then break end
+        swap(i, a, j, b)
+      end
+      swap(to - 1, rawget_(t, to - 1), i, rawget_(t, i))
+      if i - from < to - i then
+        sorted(t, from, i - 1, less)
+        from = i + 1
+      else
+        sorted(t, i + 1, to, less)
+        to = i - 1
+      end
+    end
+  end
+  table.sort = function(t, less)
+    if type_(t) ~= "table" or (less ~= nil and type_(less) ~= "function") then return sort(t, less) end
+    sorted(t, 1, #t, less or function(a, b) return a < b end)
   end
 end
 require = function(name)
@@ -468,18 +615,21 @@ fn check_text(source: &[u8]) -> Result<(), Fault> {
 
 /// A Lua state with the given libraries, whose scripts are stopped at
 /// `watch`'s limits.
-fn state(libs: StdLib, memory: usize, watch: &Arc<Watch>) -> Result<Lua, String> {
+fn state(libs: StdLib, memory: usize, check_every: u32, watch: &Arc<Watch>) -> Result<Lua, String> {
     let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
     lua.set_memory_limit(memory).map_err(|e| e.to_string())?;
     let watching = watch.clone();
     // Global, so that coroutines the script makes are watched too.
-    lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
+    lua.set_global_hook(HookTriggers::new().every_nth_instruction(check_every), move |_, _| {
         if watching.over() { Err(mlua::Error::runtime("the script took too long and was stopped")) } else { Ok(VmState::Continue) }
     })
     .map_err(|e| e.to_string())?;
     let watching = watch.clone();
     let stopping = lua.create_function(move |_, ()| Ok(watching.over())).map_err(|e| e.to_string())?;
     lua.globals().set("__revlc_stopping", stopping).map_err(|e| e.to_string())?;
+    let watching = watch.clone();
+    let off = lua.create_function(move |_, ()| Ok(watching.on().is_err())).map_err(|e| e.to_string())?;
+    lua.globals().set("__revlc_off", off).map_err(|e| e.to_string())?;
     patterns::install(&lua, watch, memory).map_err(|e| e.to_string())?;
     lua.load(PRELUDE).set_name("=prelude").exec().map_err(|e| e.to_string())?;
     Ok(lua)
@@ -551,7 +701,7 @@ fn describe_here(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descrip
     let watch = Watch::new(limits.scan);
     let source: Arc<[u8]> = source.into();
     let hash = hash_of(&source);
-    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, &watch).map_err(Fault::broken)?;
+    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, SCAN_CHECK_EVERY, &watch).map_err(Fault::broken)?;
     load(&lua, path, &source).map_err(|e| Fault::new(if source.contains(&0) { Kind::NotLua } else { Kind::Broken }, e))?;
     if !matches!(lua.globals().get("descriptor"), Ok(Value::Function(_))) {
         return Err(Fault::new(Kind::NotAddon, "function descriptor() not found"));
@@ -565,7 +715,7 @@ fn describe_here(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descrip
     {
         return Err(Fault::new(Kind::TooNew, format!("it needs revlc.version {needs}; this is {}", revlc::VERSION)));
     }
-    let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten() };
+    let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten().map(clip) };
     let name = file_name(path);
     let mut capabilities = Capabilities::default();
     if let Ok(Some(list)) = table.get::<Option<Table>>("capabilities") {
@@ -714,6 +864,13 @@ impl Requests {
                 self.told.notify_all();
             }
         });
+    }
+
+    /// The extension is off, though its thread hasn't ended: what waits for
+    /// its turn isn't sent any more.
+    fn end(&self) {
+        self.turns.close();
+        self.last_turns.close();
     }
 
     /// The extension has ended as it should: what it asked for still goes
@@ -883,13 +1040,15 @@ impl Extension {
             })
             .map_err(|e| NotStarted::Failed(e.to_string()))?;
         let extension = Self { commands, watch, alive, ended, requests, thread: Mutex::new(Some(thread)) };
+        let began = Instant::now();
         loop {
             match start.recv_timeout(Duration::from_millis(250)) {
                 Ok(Ok(())) => return Ok(extension),
                 Ok(Err(e)) => return Err(NotStarted::Failed(e)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NotStarted::Failed("the add-on stopped while starting".into())),
-                Err(mpsc::RecvTimeoutError::Timeout) if extension.watch.late().is_some_and(|late| late > limits.grace) => {
+                Err(mpsc::RecvTimeoutError::Timeout) if began.elapsed() > limits.start || extension.watch.late().is_some_and(|late| late > limits.grace) => {
                     extension.cancel();
+                    extension.requests.end();
                     return Err(NotStarted::Stuck(extension));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -906,6 +1065,11 @@ impl Extension {
     /// False once the script has ended, by itself or because it was stopped.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// True once its thread has done all it does.
+    pub fn has_ended(&self) -> bool {
+        self.ended.wait(Duration::ZERO)
     }
 
     /// The entries of the extension's menu, each with the id to pass to
@@ -972,6 +1136,7 @@ impl Extension {
             true
         } else {
             self.watch.cancelled.store(true, Ordering::Relaxed);
+            self.requests.end();
             false
         }
     }
@@ -1033,7 +1198,7 @@ fn prepared(
     commands: Option<Sender<Command>>,
 ) -> Result<Lua, String> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::IO;
-    let lua = state(libs, limits.memory, watch)?;
+    let lua = state(libs, limits.memory, CHECK_EVERY, watch)?;
     let context = api::Context {
         name: descriptor.name.clone(),
         host: host.clone(),

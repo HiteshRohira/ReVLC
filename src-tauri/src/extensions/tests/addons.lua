@@ -69,11 +69,11 @@ local function start(file, saved, more)
 end
 
 -- Answers the oldest request whose address has `part` in it.
-local function answer(part, data, status)
+local function answer(part, data, status, why)
   for i, request in ipairs(asked) do
     if request.url:find(part, 1, true) then
       table.remove(asked, i)
-      request.done(data, not data and "no" or nil, status)
+      request.done(data, not data and (why or "no") or nil, status)
       return request
     end
   end
@@ -274,4 +274,16 @@ for _, address in ipairs({ "HTTPS://example.com/a.torrent", "http://[::1]:8080/a
   answer(address, nil)
   local wrong = block(app.main, "add_form").error
   expect(wrong:find("There's no .torrent file at that address", 1, true), wrong)
+end
+
+-- Why it failed is said as ReVLC says it.
+for _, why in ipairs({
+  "The .torrent file couldn't be read.",
+  "The download couldn't be started. Check that there's space on the disk and that the download folder can be changed.",
+}) do
+  for _, source in ipairs({ "/d/a.torrent", "magnet:?xt=urn:btih:" .. ("c"):rep(40) }) do
+    block(app.main, "add_form").submit(source)
+    answer(source, nil, nil, why)
+    expect(block(app.main, "add_form").error == why, block(app.main, "add_form").error)
+  end
 end

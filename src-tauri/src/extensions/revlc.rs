@@ -17,7 +17,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::api::Context;
+use super::api::{Api, Context};
 use super::ui::{Text, plain, to_lua};
 use super::{Answer, Command, HistoryEntry, NewLink, PlaylistEntry, PlaylistItem, Waiting};
 use crate::history::Place;
@@ -61,6 +61,7 @@ fn object(lua: &Lua, id: u64, methods: &Table) -> mlua::Result<Table> {
 }
 
 pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
+    let lua = &Api::new(lua, cx);
     let revlc = lua.create_table()?;
     revlc.set("version", VERSION)?;
     let platform = if cfg!(target_os = "macos") {
@@ -87,8 +88,9 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
             Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
         }
     })?)?;
-    revlc.set("ipc_connect", lua.create_function(|lua, path: String| {
-        match super::ipc::IpcConn::connect(&path) {
+    let watch = cx.watch.clone();
+    revlc.set("ipc_connect", lua.create_function(move |lua, path: String| {
+        match super::ipc::IpcConn::connect(&path, watch.clone()) {
             Ok(conn) => Ok((Value::UserData(lua.create_userdata(conn)?), Value::Nil)),
             Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e)?))),
         }
@@ -128,7 +130,7 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
     lua.globals().set("revlc", revlc)
 }
 
-fn pages(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn pages(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let views = lua.create_table()?;
     let shown = cx.shown.clone();
     views.set("show", lua.create_function(move |lua, (this, view): (Table, Value)| shown.borrow_mut().show(lua, id_of(&this)?, view))?)?;
@@ -167,7 +169,7 @@ fn pages(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)
 }
 
-fn panels(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn panels(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let methods = lua.create_table()?;
     let shown = cx.shown.clone();
     methods.set("show", lua.create_function(move |lua, (this, view): (Table, Value)| shown.borrow_mut().panel_show(lua, id_of(&this)?, view))?)?;
@@ -223,7 +225,7 @@ fn request(lua: &Lua, t: &Table) -> mlua::Result<web::Request> {
 
 /// `revlc.fetch()` and `revlc.later()`: the script goes on, and its function
 /// is called when it's time.
-fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn waiting(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
     let requests = cx.waiting.borrow().requests.clone();
     revlc.set("fetch", lua.create_function(move |lua, (what, callback): (Value, Function)| {
@@ -261,7 +263,7 @@ pub(super) fn saved_file(data_dir: &Path, name: &str) -> PathBuf {
 
 /// `revlc.save()` and `revlc.load()`: one table each extension keeps, in a
 /// file only the user can read, since it may hold keys.
-fn saved(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn saved(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let file = saved_file(&cx.host.data_dir(), &cx.name);
     let to = file.clone();
     revlc.set("save", lua.create_function(move |lua, table: Table| {
@@ -304,7 +306,7 @@ fn new_link(lua: &Lua, table: Value) -> mlua::Result<NewLink> {
     Ok(NewLink { url: raw.url.0, title: raw.title.0, art: raw.art.0, id: raw.id.0, group: raw.group.0, headers, data: raw.data })
 }
 
-fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn links(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     for (function, play) in [("play", true), ("queue", false)] {
         let (h, name) = (cx.host.clone(), cx.name.clone());
         revlc.set(function, lua.create_function(move |lua, link: Value| {
@@ -382,7 +384,7 @@ struct RawPlaylist {
     items: Vec<RawPlaylistItem>,
 }
 
-fn sync_primitives(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn sync_primitives(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let h = cx.host.clone();
     revlc.set("history", lua.create_function(move |lua, ()| {
         let list = h.history();
@@ -504,7 +506,7 @@ fn list_dir(dir: &Path, endings: &[String]) -> Result<Vec<Json>, String> {
     Ok(listed.into_iter().map(|(_, entry)| entry).collect())
 }
 
-fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn dialogs_and_paths(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
     revlc.set("pick_folder", lua.create_function(move |lua, (title, callback): (Option<String>, Function)| {
         let answer = wait_for(lua, &waiting, &commands, callback)?;
@@ -593,7 +595,7 @@ fn torrent_failed(host: &dyn super::Host, name: &str, failed: super::torrent::Fa
     Answer::Failed(failed.say.as_str().into())
 }
 
-fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn torrents(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let table = lua.create_table()?;
 
     let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());

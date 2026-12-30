@@ -45,11 +45,12 @@ This covers what it kept with `revlc.save()`, not other files it wrote.
 While something plays, open **Add-ons…** (in the player's ⚙ menu, Window →
 Add-ons… on macOS, Tools → Add-ons… on Windows) to turn them on and off and
 to pick their entries. Add-ons that run each time you choose them have a
-**Run** button instead of a switch. An add-on acts on the player window that
-last had the focus, and its dialogs open in that window. With two windows
-open, clicking the other one moves add-ons to it only if something is open
-there, or if you use an add-on there. Then Watch Party shows that window's film
-to the room, and Trakt Sync marks the first film as stopped where it was.
+**Run** button instead of a switch. An add-on acts on the player window in
+front, and its dialogs open in that window. With two windows open and nothing
+open in the one in front, add-ons act on the other one if something is open
+there, until you use an add-on in the empty one. When add-ons move to another
+window, Watch Party shows that window's film to the room, and Trakt Sync marks
+the first film as stopped where it was.
 
 When a file can't be used, the page says why in a sentence. The technical
 reason is under **Messages** at the bottom of the page, with everything
@@ -95,7 +96,8 @@ ReVLC adds a few limits VLC doesn't have:
   runs each script's top level and `descriptor()` to show its title, with
   Lua's string, table and maths functions but no files or programs.)
 - Each hook has 10 seconds, extended by `vlc.keep_alive()` and by waiting
-  on the network. A script that runs past that is stopped and turned off;
+  on the network. Starting may take 30 seconds in all. A script that runs
+  past that is stopped and turned off;
   `pcall` and coroutines can't catch that. A single long call into C (a
   program started with `os.execute`, say) can't be interrupted: an
   add-on turned off during one ends when the call returns, and can't be
@@ -217,7 +219,7 @@ known. The player stays open and says so meanwhile.
 | `revlc.pid()` | Current ReVLC process ID |
 | `revlc.json_encode(value)`, `revlc.json_decode(text)` | Encodes a Lua value to JSON or decodes JSON to Lua; returns `(result, nil)` or `(nil, err)` |
 | `revlc.ipc_connect(path)` | Connects to a Unix domain socket (Unix) or named pipe (Windows). Returns `(conn, nil)` or `(nil, err)` with `conn:write(bytes)`, `conn:read(max_bytes, timeout_ms?)`, `conn:read_exact(n, timeout_ms?)`, and `conn:close()` |
-| `revlc.history()`, `revlc.merge_history(entries)` | Reads live playback history (`{ uri, title, position, length, updated, finished }`, times in seconds) and merges remote entries (last-write-wins by `updated`, with unique basename matching for local files) |
+| `revlc.history()`, `revlc.merge_history(entries)` | Reads live playback history (`{ uri, title, position, length, updated, finished }`, times in seconds) and merges remote entries (last-write-wins by `updated`, local files from another computer are matched by a name and `length` that only one file here has) |
 | `revlc.playlists()`, `revlc.merge_playlists(lists)` | Reads saved playlists (`{ id, name, updated, items = { { uri, title }, ... } }`) and merges remote playlists by `id` or case-insensitive `name` (last-write-wins by `updated`) |
 | `revlc.pick_folder(title, done)`, `revlc.pick_file(opts, done)` | Opens a native folder or file picker asynchronously and calls `done(path_or_nil)`. `opts` may be a title string or `{ title, extensions = { "torrent" } }` |
 | `revlc.list_dir(path, done)`, `revlc.list_dir({ path, extensions = { "torrent" } }, done)` | What's directly in a folder, by name, while the script goes on: `done(entries)` or `done(nil, why)`. Each has `name`, `path`, `is_dir`, `size` and `modified` (as `os.time()` gives it). With `extensions`, only files that end in one of them. 10,000 at most: more is an error. Added in version 3 |

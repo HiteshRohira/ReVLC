@@ -438,6 +438,7 @@ impl History {
                 .position(|e| e.uri == remote.uri)
                 .or_else(|| {
                     // By name only from another computer: here it's another file.
+                    // Many files share a name, so its length has to agree too.
                     if remote.uri.contains("://") || Path::new(&remote.uri).exists() {
                         return None;
                     }
@@ -447,7 +448,7 @@ impl History {
                         if existing.uri.contains("://") {
                             continue;
                         }
-                        let same_length = existing.length <= 0 || len_ms <= 0 || (existing.length - len_ms).abs() <= (len_ms / 50).max(5_000);
+                        let same_length = existing.length > 0 && len_ms > 0 && (existing.length - len_ms).abs() <= (len_ms / 50).max(5_000);
                         if same_length && file_basename(&existing.uri).is_some_and(|b| same_basename(b, base)) {
                             if found.is_some() {
                                 // Ambiguous basename match: skip.
@@ -745,10 +746,17 @@ mod tests {
         assert_eq!(h.entries[2].uri, "/local/Series/Episode01.mkv");
         assert_eq!(h.entries[2].position, 300_000);
 
+        let entry = |uri: String, length| MergeEntry { uri, title: String::new(), position: 9.0, length, updated: 6_000, finished: false };
+        // Without a length on either side, nothing says it's the same one.
+        let without = |h: &mut History, remote| h.merge_entries(&[entry(r"D:\Other\Episode01.mkv".into(), remote)]);
+        assert_eq!(without(&mut h, 0.0), 0);
+        h.entries[2].length = 0;
+        assert_eq!(without(&mut h, 1800.0), 0);
+        h.entries[2].length = 1_800_000;
+
         // The same name elsewhere on this disk, or with another length, is another file.
         let other = dir.join("Episode01.mkv");
         std::fs::write(&other, b"ok").unwrap();
-        let entry = |uri: String, length| MergeEntry { uri, title: String::new(), position: 9.0, length, updated: 6_000, finished: false };
         assert_eq!(h.merge_entries(&[entry(r"D:\Other\Episode01.mkv".into(), 2400.0), entry(other.to_string_lossy().into_owned(), 1800.0)]), 1);
         assert_eq!(h.entries.iter().find(|e| e.uri.starts_with("/local/")).unwrap().position, 300_000);
 

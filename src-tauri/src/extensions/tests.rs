@@ -220,7 +220,7 @@ pub(super) fn script(dir: &Path, name: &str, source: &str) -> PathBuf {
 }
 
 pub(super) fn quick() -> Limits {
-    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), grace: Duration::from_millis(500), memory: 8 << 20 }
+    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), grace: Duration::from_millis(500), start: Duration::from_secs(2), memory: 8 << 20 }
 }
 
 const HELLO: &str = r#"
@@ -320,6 +320,27 @@ fn a_file_that_would_crash_or_hang_is_listed_as_failed() {
     let started = std::time::Instant::now();
     assert_eq!(scan(&dir, &mut known).failed, first.failed);
     assert!(started.elapsed() < Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A handful of keys give a table a border in the hundreds of millions.
+#[test]
+fn the_time_limit_stops_luas_own_functions_on_a_small_table() {
+    let dir = folder("sparse");
+    let table = "local t = {} for i = 1, 64 do t['k' .. i] = 1 end for i = 1, 64 do t['k' .. i] = nil end for i = 0, 28 do t[2 ^ i] = 1 end";
+    for (i, code) in ["table.insert(t, 1, 1)", "table.remove(t, 1)", "table.sort(t, rawequal)", "table.foreachi(t, math.randomseed)"].iter().enumerate() {
+        let path = script(&dir, &format!("{i}.lua"), &format!("function descriptor() return {{}} end {table} {code}"));
+        let error = describe_within(&path, Limits { scan: Duration::from_millis(500), ..quick() }).unwrap_err().detail;
+        assert!(error.contains("took too long and was stopped"), "{code}: {error}");
+    }
+    // They do as Lua's own where it's far, too.
+    let does = |lua: &Lua| {
+        lua.load("local t, s = {}, 1 for i = 1, 12000 do s = s * 16807 % 2147483647 t[i] = { s % 9, i } end
+            table.insert(t, 7, { 0, 'new' }) local gone = table.remove(t, 3) table.sort(t, function(a, b) return a[1] < b[1] end)
+            for i, v in ipairs(t) do t[i] = v[2] end return gone[2] .. ' ' .. table.concat(t, ' ')").eval::<String>().unwrap()
+    };
+    let watch = Watch::new(Duration::from_secs(10));
+    assert_eq!(does(&state(StdLib::TABLE | StdLib::MATH | StdLib::STRING, 64 << 20, CHECK_EVERY, &watch).unwrap()), does(&Lua::new()));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -569,6 +590,16 @@ fn keep_alive_gives_a_long_hook_more_time() {
     let host = Arc::new(Recorder::default());
     Extension::activate_within(&d, host.clone(), quick()).unwrap().deactivate();
     assert_eq!(host.calls(), ["stopped k.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn starting_ends_however_often_more_time_is_asked_for() {
+    let dir = folder("start-forever");
+    let d = describe(&script(&dir, "slow.lua", "function descriptor() return {} end function activate() while true do vlc.keep_alive() end end")).unwrap();
+    let started = Instant::now();
+    assert!(matches!(Extension::activate_within(&d, Arc::new(Recorder::default()), quick()), Err(NotStarted::Stuck(_))));
+    assert!(started.elapsed() < Duration::from_secs(4));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2119,7 +2150,7 @@ fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
           list = function() return live end,
           add = function(opts, done)
             later(0, function()
-              local file = io.open(opts.source)
+              local file = io and io.open(opts.source)
               local name = file and file:read("*a") or "bad"
               if file then file:close() end
               if name == "bad" then return done(nil, "bencode error") end
@@ -2208,5 +2239,55 @@ fn what_an_add_on_sends_as_it_ends_goes_out() {
         assert!(started.elapsed() < Duration::from_millis(if quit { 1800 } else { 700 }), "{:?}", started.elapsed());
         assert_eq!(byes(), 10);
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script that waits for something as it's turned off goes on for a moment
+/// once that comes, and what it does then no longer counts.
+#[test]
+fn nothing_an_add_on_does_counts_once_its_off() {
+    let dir = folder("off");
+    let kept = dir.join("kept.txt");
+    std::fs::write(&kept, "mine").unwrap();
+    let acts = [
+        "vlc.playlist.clear()".to_string(),
+        "revlc.notify('hello')".into(),
+        "revlc.save({ 1 })".into(),
+        "vlc.dialog('d'):show()".into(),
+        format!("os.remove({kept:?})"),
+        "file:write('more') file:flush()".into(),
+    ];
+    let ended: Vec<_> = acts
+        .iter()
+        .enumerate()
+        .map(|(i, act)| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let written = dir.join(format!("{i}.txt"));
+            let address = server.local_addr().unwrap();
+            let code = format!(
+                "local file = io and io.open({written:?}, 'w')
+                function descriptor() return {{ capabilities = {{ 'menu' }} }} end
+                function activate() end
+                function trigger_menu() vlc.stream('http://{address}/a') {act} end"
+            );
+            let d = describe(&script(&dir, &format!("{i}.lua"), &code)).unwrap();
+            let host = Arc::new(Recorder::default());
+            *host.data.lock().unwrap() = Some(dir.join("data"));
+            let extension = Extension::activate(&d, host.clone()).unwrap();
+            extension.trigger_menu(1);
+            let mut asked = server.accept().unwrap().0;
+            assert!(!extension.deactivate_within(Duration::from_millis(20)));
+            let _ = std::io::Read::read(&mut asked, &mut [0; 1024]);
+            std::io::Write::write_all(&mut asked, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na").unwrap();
+            assert!(extension.ended.wait(Duration::from_secs(10)));
+            (act, host.calls(), std::fs::read(written).unwrap())
+        })
+        .collect();
+    for (i, (act, calls, written)) in ended.into_iter().enumerate() {
+        assert_eq!(calls, [format!("stopped {i}.lua")], "{act}");
+        assert!(written.is_empty(), "{act}");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "mine");
+    assert!(!dir.join("data").exists());
     let _ = std::fs::remove_dir_all(dir);
 }

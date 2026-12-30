@@ -62,7 +62,8 @@ fn in_class(c: u8, class: u8) -> bool {
 
 impl<'a> Matcher<'a> {
     fn new(text: &'a [u8], pattern: &'a [u8], watch: &'a Watch) -> Self {
-        Self { text, pattern, captures: Vec::new(), depth: 0, done: 0, watch }
+        // The first work done looks at the time: something may do this over and over.
+        Self { text, pattern, captures: Vec::new(), depth: 0, done: CHECK_EVERY, watch }
     }
 
     /// Counts work done, and ends it once the script's time is over.
@@ -379,27 +380,68 @@ fn gmatch(lua: &Lua, watch: &Arc<Watch>, (text, pattern): (LuaString, LuaString)
     })
 }
 
-/// What `with`, a text, says to put in the place of a match.
-fn fill(lua: &Lua, m: &Matcher, with: &[u8], whole: (usize, usize), out: &mut Vec<u8>) -> mlua::Result<()> {
-    let mut rest = with.iter();
-    while let Some(&c) = rest.next() {
-        if c != b'%' {
-            out.push(c);
-            continue;
-        }
-        match rest.next().copied().unwrap_or(0) {
-            b'0' => out.extend_from_slice(&m.text[whole.0..whole.1]),
-            n if n.is_ascii_digit() => {
-                let value = m.capture(lua, (n - b'1') as usize, whole)?;
-                out.extend_from_slice(&lua.coerce_string(value)?.ok_or_else(|| err("invalid capture index"))?.as_bytes());
-            }
-            other => out.push(other),
-        }
-    }
-    Ok(())
+/// What all the texts of one script that are being put together take. That
+/// isn't in Lua's memory, which has its own limit, and a function that
+/// `gsub` calls can use `gsub` itself.
+struct Memory {
+    taken: Cell<usize>,
+    limit: usize,
 }
 
-fn gsub(lua: &Lua, watch: &Watch, memory: usize, (text, pattern, with, most): (LuaString, LuaString, Value, Option<f64>)) -> mlua::Result<(LuaString, f64)> {
+/// A text that's being put together.
+struct Out<'a> {
+    text: Vec<u8>,
+    memory: &'a Memory,
+}
+
+impl<'a> Out<'a> {
+    fn new(memory: &'a Memory) -> Self {
+        Self { text: Vec::new(), memory }
+    }
+
+    /// Adds `piece`, if there's memory and time left for it.
+    fn add(&mut self, m: &mut Matcher, piece: &[u8]) -> mlua::Result<()> {
+        m.work(1 + piece.len() / 16)?;
+        if piece.len() > self.text.capacity() - self.text.len() {
+            let left = self.memory.limit.saturating_sub(self.memory.taken.get());
+            if piece.len() > left {
+                return Err(err("not enough memory"));
+            }
+            let had = self.text.capacity();
+            self.text.reserve_exact(piece.len().max(had).min(left));
+            self.memory.taken.set(self.memory.taken.get() + self.text.capacity() - had);
+        }
+        self.text.extend_from_slice(piece);
+        Ok(())
+    }
+}
+
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        self.memory.taken.set(self.memory.taken.get() - self.text.capacity());
+    }
+}
+
+/// What `with`, a text, says to put in the place of a match.
+fn fill(lua: &Lua, m: &mut Matcher, with: &[u8], whole: (usize, usize), out: &mut Out) -> mlua::Result<()> {
+    let text = m.text;
+    let mut rest = with;
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        out.add(m, &rest[..at])?;
+        match rest.get(at + 1).copied().unwrap_or(0) {
+            b'0' => out.add(m, &text[whole.0..whole.1])?,
+            n if n.is_ascii_digit() => {
+                let value = m.capture(lua, (n - b'1') as usize, whole)?;
+                out.add(m, &lua.coerce_string(value)?.ok_or_else(|| err("invalid capture index"))?.as_bytes())?;
+            }
+            other => out.add(m, &[other])?,
+        }
+        rest = rest.get(at + 2..).unwrap_or_default();
+    }
+    out.add(m, rest)
+}
+
+fn gsub(lua: &Lua, watch: &Watch, memory: &Memory, (text, pattern, with, most): (LuaString, LuaString, Value, Option<f64>)) -> mlua::Result<(LuaString, f64)> {
     let (text, pattern) = (text.as_bytes(), pattern.as_bytes());
     let with = match with {
         Value::Number(_) | Value::Integer(_) => Value::String(lua.coerce_string(with)?.ok_or_else(|| err("bad argument #3 to 'gsub'"))?),
@@ -409,15 +451,17 @@ fn gsub(lua: &Lua, watch: &Watch, memory: usize, (text, pattern, with, most): (L
     let most = most.unwrap_or(f64::INFINITY).trunc();
     let anchored = usize::from(pattern.first() == Some(&b'^'));
     let mut m = Matcher::new(&text, &pattern, watch);
-    let (mut out, mut s, mut n) = (Vec::with_capacity(text.len()), 0, 0.0);
+    // What's before `kept` is in `out`; what's from there to `s` stays as it is.
+    let (mut out, mut kept, mut s, mut n) = (Out::new(memory), 0, 0, 0.0);
     while n < most {
         let end = m.at(s, anchored)?;
         if let Some(e) = end {
             n += 1.0;
-            let was = out.len();
+            out.add(&mut m, &text[kept..s])?;
+            kept = e;
             let value = match &with {
                 Value::String(with) => {
-                    fill(lua, &m, &with.as_bytes(), (s, e), &mut out)?;
+                    fill(lua, &mut m, &with.as_bytes(), (s, e), &mut out)?;
                     None
                 }
                 Value::Function(f) => Some(f.call::<Value>(MultiValue::from_vec(m.all(lua, (s, e))?))?),
@@ -426,32 +470,24 @@ fn gsub(lua: &Lua, watch: &Watch, memory: usize, (text, pattern, with, most): (L
             };
             match value {
                 None => {}
-                Some(Value::Nil | Value::Boolean(false)) => out.extend_from_slice(&text[s..e]),
+                Some(Value::Nil | Value::Boolean(false)) => out.add(&mut m, &text[s..e])?,
                 Some(v @ (Value::String(_) | Value::Number(_) | Value::Integer(_))) => {
-                    out.extend_from_slice(&lua.coerce_string(v)?.ok_or_else(|| err("invalid replacement value"))?.as_bytes());
+                    out.add(&mut m, &lua.coerce_string(v)?.ok_or_else(|| err("invalid replacement value"))?.as_bytes())?;
                 }
                 Some(v) => return Err(err(&format!("invalid replacement value (a {})", v.type_name()))),
-            }
-            m.work((out.len() - was) / 16)?;
-            // This isn't in Lua's memory, which has its own limit.
-            if out.len() > memory {
-                return Err(err("not enough memory"));
             }
         }
         match end {
             Some(e) if e > s => s = e,
-            _ if s < text.len() => {
-                out.push(text[s]);
-                s += 1;
-            }
+            _ if s < text.len() => s += 1,
             _ => break,
         }
         if anchored == 1 {
             break;
         }
     }
-    out.extend_from_slice(&text[s..]);
-    Ok((lua.create_string(out)?, n))
+    out.add(&mut m, &text[kept..])?;
+    Ok((lua.create_string(&out.text)?, n))
 }
 
 /// Puts these in the place of Lua's own.
@@ -467,7 +503,8 @@ pub(super) fn install(lua: &Lua, watch: &Arc<Watch>, memory: usize) -> mlua::Res
     string.set("gfind", every.clone())?;
     string.set("gmatch", every)?;
     let watch = watch.clone();
-    string.set("gsub", lua.create_function(move |lua, args| gsub(lua, &watch, memory, args))?)
+    let memory = Memory { taken: Cell::new(0), limit: memory };
+    string.set("gsub", lua.create_function(move |lua, args| gsub(lua, &watch, &memory, args))?)
 }
 
 #[cfg(test)]
@@ -524,14 +561,25 @@ mod tests {
 
     #[test]
     fn a_pattern_ends_at_a_depth_at_the_time_limit_and_at_the_memory_limit() {
-        let lua = Lua::new();
-        install(&lua, &Watch::new(Duration::from_millis(200)), 1 << 20).unwrap();
-        let fails = |code: &str| lua.load(code).exec().unwrap_err().to_string();
-        assert!(fails("string.find(string.rep('a', 400000), string.rep('a?', 400000))").contains("too complex"));
-        assert!(fails("string.gsub(string.rep('a', 5000), 'a', string.rep('b', 5000))").contains("memory"));
+        let state = |allowed| {
+            let lua = Lua::new();
+            install(&lua, &Watch::new(Duration::from_millis(allowed)), 1 << 20).unwrap();
+            lua
+        };
+        let fails = |lua: &Lua, code: &str| lua.load(code).exec().unwrap_err().to_string();
+        let lua = state(10_000);
+        assert!(fails(&lua, "string.find(string.rep('a', 400000), string.rep('a?', 400000))").contains("too complex"));
+        assert!(fails(&lua, "string.gsub(string.rep('a', 5000), 'a', string.rep('b', 5000))").contains("memory"));
+        // Within one replacement, and in all those inside each other.
+        assert!(fails(&lua, "string.gsub(string.rep('a', 5e5), '.+', string.rep('%0', 1e6))").contains("memory"));
+        let inside = "local big, deep = string.rep('b', 3e5), 0 local function f() deep = deep + 1 if deep > 5 then return '' end return big .. big:gsub('b$', f) end";
+        assert!(fails(&lua, &format!("{inside} f()")).contains("memory"));
+        // What was taken is given back.
+        lua.load("for i = 1, 20 do string.gsub(string.rep('a', 5e5), '^a', 'b') end").exec().unwrap();
+
         let started = std::time::Instant::now();
-        assert!(fails("string.find(string.rep('a', 20000), '.-.-.-.-.-b')").contains("took too long"));
-        assert!(fails("string.find(string.rep('a', 2e6), string.rep('a', 1e6) .. 'b', 1, true)").contains("took too long"));
+        assert!(fails(&state(200), "string.find(string.rep('a', 20000), '.-.-.-.-.-b')").contains("took too long"));
+        assert!(fails(&state(200), "string.find(string.rep('a', 2e6), string.rep('a', 1e6) .. 'b', 1, true)").contains("took too long"));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

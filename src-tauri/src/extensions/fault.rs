@@ -33,7 +33,7 @@ pub struct Fault {
 
 impl Fault {
     pub fn new(kind: Kind, detail: impl Into<String>) -> Self {
-        Self { kind, detail: detail.into() }
+        Self { kind, detail: super::clip(detail.into()) }
     }
 
     pub fn broken(detail: impl Into<String>) -> Self {

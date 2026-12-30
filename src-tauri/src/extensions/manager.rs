@@ -675,7 +675,15 @@ impl Manager {
     fn end(&self, name: &str, extension: Arc<Extension>) {
         if !extension.deactivate_within(DEACTIVATE_WAIT) {
             self.inner().stopping.insert(name.to_string(), extension);
+            self.gone(name);
         }
+    }
+
+    /// Extension `name` is off, though its thread hasn't ended: what it
+    /// shows and downloads doesn't wait for that.
+    fn gone(&self, name: &str) {
+        self.host.shown_gone(name);
+        self.host.stopped(name);
     }
 
     /// Turns an allowed extension on or off.
@@ -707,7 +715,8 @@ impl Manager {
             if inner.closing {
                 return Err("ReVLC is quitting".into());
             }
-            inner.stopping.retain(|_, e| e.is_alive());
+            // What it does last would end the new one's downloads.
+            inner.stopping.retain(|_, e| !e.has_ended());
             if inner.stopping.contains_key(name) {
                 return Err(format!("{} is still stopping. Try again in a moment.", descriptor.title));
             }
@@ -745,6 +754,8 @@ impl Manager {
                 // Not started again until it has ended.
                 if let NotStarted::Stuck(extension) = e {
                     inner.stopping.insert(name.to_string(), Arc::new(extension));
+                    drop(inner);
+                    self.gone(name);
                 }
                 Err(why)
             }
@@ -876,25 +887,32 @@ impl Manager {
     }
 
     /// Turns on the extensions that were on when ReVLC last quit, if the
-    /// user still allows them as their files are now.
+    /// user still allows them as their files are now. All at once: one can
+    /// take long to start.
     pub fn restore(&self) {
         let names = self.inner().saved.active.clone();
         if names.is_empty() {
             return;
         }
         self.refresh();
-        for name in names {
-            if let Err(e) = self.set_active(&name, true) {
-                let mut inner = self.inner();
-                // Quitting, not failing: it stays on for next time.
-                if inner.closing {
-                    return;
-                }
-                eprintln!("revlc: extension {name} did not start again: {e}");
-                // Not to be tried at every launch from now on.
-                inner.saved.active.retain(|n| n != &name);
-                self.save(&inner);
+        std::thread::scope(|scope| {
+            for name in &names {
+                scope.spawn(|| self.restart(name));
             }
+        });
+    }
+
+    fn restart(&self, name: &str) {
+        if let Err(e) = self.set_active(name, true) {
+            let mut inner = self.inner();
+            // Quitting, not failing: it stays on for next time.
+            if inner.closing {
+                return;
+            }
+            eprintln!("revlc: extension {name} did not start again: {e}");
+            // Not to be tried at every launch from now on.
+            inner.saved.active.retain(|n| n != name);
+            self.save(&inner);
         }
     }
 
@@ -930,14 +948,14 @@ impl Manager {
         if inner.log.len() >= LOG_LINES {
             inner.log.pop_front();
         }
-        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: text.to_string() });
+        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: super::clip(text.to_string()) });
     }
 
     fn note(&self, extension: &str, level: Level, text: &str) {
         let mut inner = self.inner();
         Self::write_down(&mut inner, extension, level, text);
         if level == Level::Error {
-            inner.errors.insert(extension.to_string(), text.to_string());
+            inner.errors.insert(extension.to_string(), super::clip(text.to_string()));
         }
     }
 
