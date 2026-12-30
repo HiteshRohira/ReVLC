@@ -14,6 +14,7 @@
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
+  import { readFullscreen, setFullscreen } from "./lib/fullscreen";
   import { leaveMini } from "./lib/mini.svelte";
   import { settings } from "./lib/settings.svelte";
   import { theme } from "./lib/theme.svelte";
@@ -165,10 +166,7 @@
     fullscreenedFor = uri;
     // The next video in the mini player stays in it.
     if (ui.mini) return;
-    appWindow.isFullscreen().then(async (fs) => {
-      if (!fs) await appWindow.setFullscreen(true);
-      ui.fullscreen = await appWindow.isFullscreen();
-    });
+    void setFullscreen(true);
   });
 
   // Fullscreen entered with a video on goes when that's closed or over; on Home, it stays.
@@ -179,7 +177,7 @@
   $effect(() => {
     if (!ui.fullscreen || showPlayer || !fullscreenForVideo) return;
     // One that ended may have another of the queue after it, on a slow drive not at once.
-    const timer = setTimeout(exitFullscreen, player.state.state === "ended" ? 1000 : 100);
+    const timer = setTimeout(() => setFullscreen(false), player.state.state === "ended" ? 1000 : 100);
     return () => clearTimeout(timer);
   });
 
@@ -215,7 +213,7 @@
 
   async function toggleFullscreen() {
     if (ui.mini) return leaveMini(true);
-    await appWindow.setFullscreen(!(await appWindow.isFullscreen()));
+    await setFullscreen();
   }
 
   async function run(action: Action) {
@@ -227,10 +225,6 @@
     await leaveMini();
     ui.helpOpen = false;
     ui.settingsOpen = true;
-  }
-
-  async function exitFullscreen() {
-    if (await appWindow.isFullscreen()) await appWindow.setFullscreen(false);
   }
 
   // What Tab or an arrow key moved focus to, if that's where focus is.
@@ -291,7 +285,7 @@
       else if (ui.menu) ui.menu = null;
       else if (ui.side !== null) ui.side = null;
       else if (ui.helpOpen) ui.helpOpen = false;
-      else exitFullscreen();
+      else setFullscreen(false);
     } else if (!action && /^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
       player.seekTo((Number(e.key) / 10) * player.state.length);
     } else {
@@ -400,11 +394,9 @@
           }),
           // The native video view eats mouse moves, so the app forwards them.
           listen("native://pointer", wake),
-          appWindow.onResized(async () => (ui.fullscreen = await appWindow.isFullscreen())),
+          appWindow.onResized(readFullscreen),
         );
-        appWindow.isFullscreen().then((fs) => {
-          if (!cancelled) ui.fullscreen = fs;
-        });
+        void readFullscreen();
       }, 60);
     });
     return () => {

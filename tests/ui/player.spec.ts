@@ -223,6 +223,32 @@ test("closing a video leaves the fullscreen it was in, and Home's own has a way 
   }
 });
 
+test("however fullscreen is entered or left, the player knows", async ({ page }) => {
+  // None of these resizes the window (see the mock).
+  const [on, off] = ["Exit fullscreen", "Fullscreen"].map((name) => page.getByRole("button", { name, exact: true }));
+  const ways = [
+    () => page.keyboard.press("f"),
+    () => page.locator(".player").dblclick({ position: { x: 640, y: 400 } }),
+    () => page.evaluate(() => window.__mock.emit("menu://action", "fullscreen")),
+  ];
+  for (const toggle of ways) {
+    await toggle();
+    await expect(on).toBeVisible();
+    await toggle();
+    await expect(off).toBeVisible();
+  }
+  await page.evaluate(() => window.__mock.setSettings({ startFullscreen: true }));
+  await expect(on).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(off).toBeVisible();
+  // From outside, such as the green button on a Mac.
+  await page.evaluate(() => {
+    window.__mock.answers["plugin:window|is_fullscreen"] = true;
+    return window.__mock.emit("tauri://resize", { width: innerWidth, height: innerHeight });
+  });
+  await expect(on).toBeVisible();
+});
+
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
