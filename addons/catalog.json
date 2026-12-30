@@ -33,10 +33,10 @@
     "id": "torrent-downloader",
     "file": "torrent-downloader.lua",
     "title": "Torrent Downloader",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "author": "ReVLC",
     "category": "Downloads",
     "icon": "download",
-    "description": "Download magnets and .torrent files directly into your library with live progress and quick playback."
+    "description": "Watch a folder for new .torrent files and auto-download sequentially into your destination folder with live playback."
   }
 ]

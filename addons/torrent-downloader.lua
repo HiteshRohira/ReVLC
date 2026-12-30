@@ -5,10 +5,10 @@
 function descriptor()
   return {
     title = "Torrent Downloader",
-    version = "1.0.0",
+    version = "1.1.0",
     author = "ReVLC",
-    shortdesc = "Point a folder and download torrent files directly into ReVLC.",
-    description = "Choose a download folder and download torrents from magnet links, .torrent URLs, or local .torrent files. Monitor live speeds and peer counts, browse torrent files, and play or queue media directly in ReVLC.",
+    shortdesc = "Watch a .torrent folder and auto-download files into your destination folder.",
+    description = "Point one folder for incoming .torrent files and a destination folder for downloads. New .torrent files dropped into the watch folder download sequentially into your destination folder so you can stream videos while they download.",
     capabilities = {},
   }
 end
@@ -16,6 +16,7 @@ end
 -- Constants -------------------------------------------------------------------
 
 local POLL_INTERVAL = 1.5
+local WATCH_INTERVAL = 3.0
 
 local FILTER_ALL = 1
 local FILTER_ACTIVE = 2
@@ -61,17 +62,26 @@ local rt = {
 
   poll_token = 0,
   poll_scheduled = false,
+  watch_token = 0,
+  watch_scheduled = false,
+  watch_pending = {},
+  watch_in_flight = {},
+  watch_error = nil,
+  watch_last_count = 0,
 
   -- Maps live torrent id -> original source string
   id_to_source = {},
   -- Persisted settings and saved torrent sources
   prefs = {
+    watch_folder = nil,
     download_folder = nil,
+    auto_watch = true,
     auto_add_library = false,
     auto_resume = true,
     sequential = true,
     library_folders = {},
     saved_torrents = {},
+    watched_seen = {},
   },
 }
 
@@ -425,6 +435,7 @@ local function persist_prefs()
         name = type(entry.name) == "string" and entry.name or "",
         info_hash = type(entry.info_hash) == "string" and entry.info_hash or "",
         paused = entry.paused == true,
+        finished = entry.finished == true,
       }
     end
   end
@@ -436,13 +447,23 @@ local function persist_prefs()
     end
   end
 
+  local seen_map = {}
+  for k, v in pairs(rt.prefs.watched_seen) do
+    if type(k) == "string" and type(v) == "string" and k ~= "" then
+      seen_map[k] = v
+    end
+  end
+
   local payload = {
+    watch_folder = rt.prefs.watch_folder or "",
     download_folder = rt.prefs.download_folder or "",
+    auto_watch = rt.prefs.auto_watch == true,
     auto_add_library = rt.prefs.auto_add_library == true,
     auto_resume = rt.prefs.auto_resume == true,
     sequential = rt.prefs.sequential == true,
     library_folders = lib_list,
     saved_torrents = saved_list,
+    watched_seen = seen_map,
   }
   local ok, err = revlc.save(payload)
   if not ok and err then
@@ -458,10 +479,20 @@ local function load_prefs()
   if not ok or type(data) ~= "table" then
     return
   end
+  if type(data.watch_folder) == "string" and trim(data.watch_folder) ~= "" then
+    rt.prefs.watch_folder = data.watch_folder
+  else
+    rt.prefs.watch_folder = nil
+  end
   if type(data.download_folder) == "string" and trim(data.download_folder) ~= "" then
     rt.prefs.download_folder = data.download_folder
   else
     rt.prefs.download_folder = nil
+  end
+  if type(data.auto_watch) == "boolean" then
+    rt.prefs.auto_watch = data.auto_watch
+  else
+    rt.prefs.auto_watch = true
   end
   rt.prefs.auto_add_library = data.auto_add_library == true
   if type(data.auto_resume) == "boolean" then
@@ -496,7 +527,17 @@ local function load_prefs()
           name = type(item.name) == "string" and item.name or "",
           info_hash = type(item.info_hash) == "string" and item.info_hash or "",
           paused = item.paused == true,
+          finished = item.finished == true,
         }
+      end
+    end
+  end
+
+  rt.prefs.watched_seen = {}
+  if type(data.watched_seen) == "table" then
+    for k, v in pairs(data.watched_seen) do
+      if type(k) == "string" and type(v) == "string" and k ~= "" then
+        rt.prefs.watched_seen[k] = v
       end
     end
   end
@@ -1106,6 +1147,9 @@ local function start_torrent_download(source, folder, opts)
     folder = target_folder,
     sequential = rt.prefs.sequential == true,
   }, function(info, err)
+    if opts.from_watch and opts.watch_key then
+      rt.watch_in_flight[opts.watch_key] = nil
+    end
     if not rt.active then
       return
     end
@@ -1117,6 +1161,8 @@ local function start_torrent_download(source, folder, opts)
       if opts.from_form then
         rt.add_error = msg
         render_main_view(false)
+      elseif opts.from_watch then
+        log_warn("Watch folder failed to add '" .. tostring(opts.watch_name or source) .. "': " .. msg)
       else
         if not opts.silent then
           notify("Couldn't add torrent: " .. msg, true)
@@ -1127,18 +1173,195 @@ local function start_torrent_download(source, folder, opts)
       return
     end
 
+    if opts.from_watch and opts.watch_key and opts.watch_sig then
+      rt.prefs.watched_seen[opts.watch_key] = opts.watch_sig
+    end
+
     if opts.from_form then
       rt.add_error = nil
     end
     record_saved_torrent(source, target_folder, info)
 
-    if not opts.silent then
+    if opts.from_watch then
+      notify("Auto-started '" .. torrent_display_name(info) .. "' from watch folder.")
+    elseif not opts.silent then
       notify("Started downloading '" .. torrent_display_name(info) .. "'.")
     end
     local latest = fetch_torrents()
-    render_main_view(false, latest)
-    ensure_polling(latest)
+    if rt.main_view and rt.main_view:is_open() then
+      render_main_view(false, latest)
+      ensure_polling(latest)
+    end
   end)
+end
+
+local function has_list_dir_api()
+  return revlc ~= nil and type(revlc.list_dir) == "function"
+end
+
+local function normalize_watch_key(path)
+  if type(path) ~= "string" then
+    return ""
+  end
+  if revlc and revlc.platform == "windows" then
+    return string.lower((string.gsub(path, "/", "\\")))
+  end
+  return path
+end
+
+local function is_watchable_torrent_file(entry)
+  if type(entry) ~= "table" or entry.is_dir then
+    return false
+  end
+  local name = type(entry.name) == "string" and entry.name or ""
+  if name == "" or string.sub(name, 1, 1) == "." then
+    return false
+  end
+  local ext = file_extension(name)
+  if ext ~= "torrent" then
+    return false
+  end
+  return safe_number(entry.size) > 0
+end
+
+local function stop_watch_loop()
+  rt.watch_token = rt.watch_token + 1
+  rt.watch_scheduled = false
+end
+
+local ensure_watch_loop
+
+local function scan_watch_folder(immediate)
+  if not rt.active or not has_torrent_api() or not has_list_dir_api() then
+    return 0
+  end
+  local watch_dir = rt.prefs.watch_folder
+  local dest_dir = rt.prefs.download_folder
+  if type(watch_dir) ~= "string" or watch_dir == "" then
+    rt.watch_error = nil
+    return 0
+  end
+  if type(dest_dir) ~= "string" or dest_dir == "" then
+    rt.watch_error = "Choose a destination download folder to start watching."
+    return 0
+  end
+
+  local entries, err = revlc.list_dir(watch_dir)
+  if not entries then
+    rt.watch_error = tostring(err or "Couldn't read watch folder.")
+    return 0
+  end
+  rt.watch_error = nil
+
+  local present = {}
+  local started = 0
+  local torrent_count = 0
+
+  for i = 1, #entries do
+    local item = entries[i]
+    if is_watchable_torrent_file(item) then
+      torrent_count = torrent_count + 1
+      local key = normalize_watch_key(item.path)
+      local sig = tostring(math.floor(safe_number(item.size))) .. ":" .. tostring(math.floor(safe_number(item.modified)))
+      present[key] = true
+
+      if rt.prefs.watched_seen[key] ~= sig and not rt.watch_in_flight[key] then
+        -- Wait one scan cycle for file size/mtime stability unless manually scanned,
+        -- so a browser finishing a .torrent write is never read half-written.
+        if immediate or rt.watch_pending[key] == sig then
+          rt.watch_pending[key] = nil
+          rt.watch_in_flight[key] = true
+          started = started + 1
+          start_torrent_download(item.path, dest_dir, {
+            from_form = false,
+            silent = true,
+            from_watch = true,
+            watch_key = key,
+            watch_sig = sig,
+            watch_name = item.name,
+          })
+        else
+          rt.watch_pending[key] = sig
+        end
+      end
+    end
+  end
+
+  for k, _ in pairs(rt.watch_pending) do
+    if not present[k] then
+      rt.watch_pending[k] = nil
+    end
+  end
+  rt.watch_last_count = torrent_count
+  return started
+end
+
+ensure_watch_loop = function()
+  if not rt.active or not rt.prefs.auto_watch then
+    stop_watch_loop()
+    return
+  end
+  local watch_dir = rt.prefs.watch_folder
+  local dest_dir = rt.prefs.download_folder
+  if type(watch_dir) ~= "string" or watch_dir == "" or type(dest_dir) ~= "string" or dest_dir == "" then
+    stop_watch_loop()
+    return
+  end
+  if not has_torrent_api() or not has_list_dir_api() or not revlc or type(revlc.later) ~= "function" then
+    return
+  end
+  if rt.watch_scheduled then
+    return
+  end
+  rt.watch_scheduled = true
+  local token = rt.watch_token
+  revlc.later(WATCH_INTERVAL, function()
+    if not rt.active or rt.watch_token ~= token then
+      return
+    end
+    rt.watch_scheduled = false
+    scan_watch_folder(false)
+    ensure_watch_loop()
+  end)
+end
+
+local function pick_watch_folder(after_pick)
+  if not revlc or type(revlc.pick_folder) ~= "function" then
+    notify("Folder picker is not available in this version of ReVLC.", true)
+    return
+  end
+  revlc.pick_folder("Choose .torrent watch folder", function(path)
+    if not rt.active then
+      return
+    end
+    if type(path) ~= "string" or trim(path) == "" then
+      return
+    end
+    rt.prefs.watch_folder = path
+    rt.watch_error = nil
+    rt.watch_pending = {}
+    persist_prefs()
+
+    notify("Watching '" .. basename(path) .. "' for new .torrent files.")
+    if rt.prefs.download_folder and rt.prefs.download_folder ~= "" then
+      scan_watch_folder(true)
+      ensure_watch_loop()
+    end
+    render_main_view(false)
+    if type(after_pick) == "function" then
+      after_pick(path)
+    end
+  end)
+end
+
+local function clear_watch_folder()
+  rt.prefs.watch_folder = nil
+  rt.watch_error = nil
+  rt.watch_pending = {}
+  stop_watch_loop()
+  persist_prefs()
+  notify("Stopped watching .torrent folder.")
+  render_main_view(false)
 end
 
 local function pick_download_folder(after_pick)
@@ -1146,7 +1369,7 @@ local function pick_download_folder(after_pick)
     notify("Folder picker is not available in this version of ReVLC.", true)
     return
   end
-  revlc.pick_folder("Choose download folder", function(path)
+  revlc.pick_folder("Choose destination download folder", function(path)
     if not rt.active then
       return
     end
@@ -1159,11 +1382,15 @@ local function pick_download_folder(after_pick)
 
     if rt.prefs.auto_add_library then
       add_folder_to_library(path, true)
-      notify("Download folder set to '" .. basename(path) .. "' and added to Library.")
+      notify("Destination folder set to '" .. basename(path) .. "' and added to Library.")
     else
-      notify("Download folder set to '" .. basename(path) .. "'.")
+      notify("Destination folder set to '" .. basename(path) .. "'.")
     end
 
+    if rt.prefs.watch_folder and rt.prefs.watch_folder ~= "" then
+      scan_watch_folder(true)
+      ensure_watch_loop()
+    end
     render_main_view(false)
     if type(after_pick) == "function" then
       after_pick(path)
@@ -1356,51 +1583,115 @@ local function build_add_form_block()
 end
 
 local function build_folder_card_block()
-  local folder = rt.prefs.download_folder
-  local has_folder = type(folder) == "string" and folder ~= ""
-  local buttons = {
+  local watch_dir = rt.prefs.watch_folder
+  local has_watch = type(watch_dir) == "string" and watch_dir ~= ""
+  local dest_dir = rt.prefs.download_folder
+  local has_dest = type(dest_dir) == "string" and dest_dir ~= ""
+
+  local watch_buttons = {
     {
-      title = has_folder and "Change Folder" or "Choose Folder",
+      title = has_watch and "Change" or "Choose Watch Folder",
+      pressed = function()
+        pick_watch_folder()
+      end,
+    },
+  }
+  if has_watch then
+    watch_buttons[#watch_buttons + 1] = {
+      icon = "refresh",
+      title = "Scan now",
+      tip = "Scan watch folder for new .torrent files now",
+      pressed = function()
+        local found = scan_watch_folder(true)
+        if found == 0 then
+          notify(rt.watch_error or "No new .torrent files found in watch folder.", rt.watch_error ~= nil)
+        end
+        render_main_view(false)
+      end,
+    }
+    watch_buttons[#watch_buttons + 1] = {
+      icon = "folder",
+      title = "Open",
+      tip = "Open .torrent watch folder",
+      pressed = function()
+        open_folder_path(watch_dir)
+      end,
+    }
+    watch_buttons[#watch_buttons + 1] = {
+      icon = "trash",
+      title = "Clear",
+      tip = "Stop watching this folder",
+      pressed = clear_watch_folder,
+    }
+  end
+
+  local watch_status = nil
+  local watch_bad = false
+  if rt.watch_error then
+    watch_status = rt.watch_error
+    watch_bad = true
+  elseif has_watch then
+    if not has_dest then
+      watch_status = "Choose a destination folder to start watching"
+    elseif rt.prefs.auto_watch then
+      watch_status = "Watching automatically for new .torrent files"
+    else
+      watch_status = "Auto-watch paused"
+    end
+  end
+
+  local watch_item = {
+    icon = "search",
+    title = has_watch and ("Watch folder: " .. basename(watch_dir)) or "Watch folder (not set)",
+    sub = has_watch and watch_dir or "Drop .torrent files here to start downloading automatically",
+    status = watch_status,
+    bad = watch_bad,
+    buttons = watch_buttons,
+  }
+
+  local dest_buttons = {
+    {
+      title = has_dest and "Change" or "Choose Destination",
       pressed = function()
         pick_download_folder()
       end,
     },
   }
-  if has_folder then
-    buttons[#buttons + 1] = {
-      title = is_folder_in_library(folder) and "Re-add to Library" or "Add to Library",
+  if has_dest then
+    dest_buttons[#dest_buttons + 1] = {
+      title = is_folder_in_library(dest_dir) and "Re-add to Library" or "Add to Library",
       pressed = function()
-        if add_folder_to_library(folder, false) then
+        if add_folder_to_library(dest_dir, false) then
           render_main_view(false)
         end
       end,
     }
-    buttons[#buttons + 1] = {
+    dest_buttons[#dest_buttons + 1] = {
       icon = "folder",
-      title = "Open Folder",
-      tip = "Open download folder",
+      title = "Open",
+      tip = "Open destination download folder",
       pressed = function()
-        open_folder_path(folder)
+        open_folder_path(dest_dir)
       end,
     }
   end
 
-  local item = {
+  local dest_item = {
     icon = "folder",
-    title = has_folder and basename(folder) or "No download folder selected",
-    sub = has_folder and folder or "Choose a folder where new torrent downloads will be saved",
-    buttons = buttons,
+    title = has_dest and ("Destination folder: " .. basename(dest_dir)) or "Destination folder (not set)",
+    sub = has_dest and dest_dir or "Where downloaded videos and files are saved",
+    buttons = dest_buttons,
   }
-  if has_folder and is_folder_in_library(folder) then
-    item.status = "Added to Library"
+  if has_dest and is_folder_in_library(dest_dir) then
+    dest_item.status = "Added to Library"
   end
 
   return {
     id = "folder_card",
     kind = "list",
     look = "rows",
-    label = "Download folder",
-    items = { item },
+    label = "Folders",
+    items = { watch_item, dest_item },
   }
 end
 
@@ -1704,6 +1995,26 @@ local function build_prefs_list_block()
     label = "Preferences",
     items = {
       {
+        icon = "search",
+        title = "Auto-watch .torrent folder",
+        sub = "Continuously watch your .torrent folder in the background and start new torrents automatically",
+        switch = {
+          on = rt.prefs.auto_watch,
+          tip = "Auto-watch .torrent folder",
+          changed = function(on)
+            rt.prefs.auto_watch = (on == true)
+            persist_prefs()
+            if rt.prefs.auto_watch then
+              scan_watch_folder(false)
+              ensure_watch_loop()
+            else
+              stop_watch_loop()
+            end
+            render_main_view(false)
+          end,
+        },
+      },
+      {
         icon = "play",
         title = "Sequential streaming",
         sub = "Download media pieces in playback order so videos can stream immediately while downloading",
@@ -1773,12 +2084,25 @@ local function build_main_view_spec(live_torrents)
 
   local entries, unrestored = build_entries(live_torrents)
   local has_folder = type(rt.prefs.download_folder) == "string" and rt.prefs.download_folder ~= ""
+  local has_watch = type(rt.prefs.watch_folder) == "string" and rt.prefs.watch_folder ~= ""
 
-  if not has_folder and #entries == 0 then
+  if not has_folder and not has_watch and #entries == 0 then
     return "setup", {
       buttons = {
         {
-          title = "Choose Folder",
+          title = "Choose Watch Folder",
+          icon = "search",
+          tip = "Select the folder containing incoming .torrent files",
+          pressed = function()
+            pick_watch_folder(function()
+              if not rt.prefs.download_folder then
+                pick_download_folder()
+              end
+            end)
+          end,
+        },
+        {
+          title = "Choose Destination Folder",
           icon = "folder",
           tip = "Select where downloaded files will be saved",
           pressed = function()
@@ -1791,13 +2115,17 @@ local function build_main_view_spec(live_torrents)
           id = "setup_empty",
           kind = "empty",
           icon = "folder",
-          title = "Choose a Download Folder",
-          text = "Point ReVLC to a folder where torrent downloads will be saved. You can change it or add it to your Library anytime.",
+          title = "Set Up Your Torrent Folders",
+          text = "Point one folder for incoming .torrent files to watch automatically, and a destination folder where downloaded videos will be saved.",
           button = {
-            title = "Choose Download Folder",
+            title = "Choose .torrent Watch Folder",
             icon = "folder",
             pressed = function()
-              pick_download_folder()
+              pick_watch_folder(function()
+                if not rt.prefs.download_folder then
+                  pick_download_folder()
+                end
+              end)
             end,
           },
         },
@@ -1829,13 +2157,13 @@ local function build_main_view_spec(live_torrents)
       },
     },
     blocks = {
-      { id = "add_heading", kind = "heading", small = true, text = "Add Download" },
-      build_add_form_block(),
-      { id = "folder_heading", kind = "heading", small = true, text = "Download Folder" },
+      { id = "folder_heading", kind = "heading", small = true, text = "Folders" },
       build_folder_card_block(),
       build_downloads_heading_block(entries, unrestored),
       build_filter_chips_block(counts),
       build_downloads_list_block(entries),
+      { id = "add_heading", kind = "heading", small = true, text = "Add Magnet or URL" },
+      build_add_form_block(),
       { id = "prefs_heading", kind = "heading", small = true, text = "Preferences" },
       build_prefs_list_block(),
     },
@@ -2402,6 +2730,11 @@ function activate()
   rt.active = true
   rt.poll_token = rt.poll_token + 1
   rt.poll_scheduled = false
+  rt.watch_token = rt.watch_token + 1
+  rt.watch_scheduled = false
+  rt.watch_pending = {}
+  rt.watch_in_flight = {}
+  rt.watch_error = nil
   rt.main_view = nil
   rt.main_mode = nil
   rt.detail_view = nil
@@ -2439,12 +2772,19 @@ function activate()
   })
 
   auto_restore_on_launch()
+  if rt.prefs.auto_watch and rt.prefs.watch_folder and rt.prefs.download_folder then
+    scan_watch_folder(false)
+    ensure_watch_loop()
+  end
   log_info("Activated Torrent Downloader add-on.")
 end
 
 function deactivate()
   rt.active = false
   stop_polling()
+  stop_watch_loop()
+  rt.watch_pending = {}
+  rt.watch_in_flight = {}
   if has_torrent_api() and type(revlc.torrent.pause) == "function" then
     local live = fetch_torrents()
     for i = 1, #live do

@@ -505,7 +505,41 @@ fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()>
     revlc.set("open_path", lua.create_function(move |lua, path: String| outcome(lua, h.open_path(&path)))?)?;
 
     let h = cx.host.clone();
-    revlc.set("add_library_folder", lua.create_function(move |lua, path: String| outcome(lua, h.add_library_folder(&path)))?)
+    revlc.set("add_library_folder", lua.create_function(move |lua, path: String| outcome(lua, h.add_library_folder(&path)))?)?;
+
+    revlc.set("list_dir", lua.create_function(move |lua, path: String| {
+        let dir = std::path::Path::new(&path);
+        let read = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(e) => return Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+        };
+        let mut entries: Vec<(String, String, bool, u64, u64)> = Vec::new();
+        for entry in read.flatten() {
+            let entry_path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().ok();
+            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            let size = meta.as_ref().map_or(0, |m| if is_dir { 0 } else { m.len() });
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            entries.push((name, entry_path.to_string_lossy().into_owned(), is_dir, size, modified));
+        }
+        entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        let out = lua.create_table_with_capacity(entries.len(), 0)?;
+        for (i, (name, full_path, is_dir, size, modified)) in entries.into_iter().enumerate() {
+            let row = lua.create_table_with_capacity(0, 5)?;
+            row.set("name", name)?;
+            row.set("path", full_path)?;
+            row.set("is_dir", is_dir)?;
+            row.set("size", size as f64)?;
+            row.set("modified", modified as f64)?;
+            out.raw_set(i + 1, row)?;
+        }
+        Ok((Value::Table(out), Value::Nil))
+    })?)
 }
 
 fn torrent_id_arg(lua: &Lua, val: Value) -> mlua::Result<String> {

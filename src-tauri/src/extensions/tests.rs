@@ -1469,6 +1469,11 @@ fn revlc_v2_env_json_sync_paths_and_torrents() {
           local ok4, err4 = revlc.add_library_folder({file_lit:?})
           assert(ok4 == nil and err4 ~= nil)
 
+          local entries, lerr = revlc.list_dir({dir_lit:?})
+          assert(lerr == nil and type(entries) == "table" and #entries == 1 and entries[1].is_dir == false and type(entries[1].path) == "string")
+          local bad_entries, berr = revlc.list_dir("/definitely/does/not/exist-revlc-dir")
+          assert(bad_entries == nil and berr ~= nil)
+
           -- Lazy torrent manager: list/get work without starting a session.
           assert(#revlc.torrent.list() == 0)
           assert(revlc.torrent.get(0) == nil)
