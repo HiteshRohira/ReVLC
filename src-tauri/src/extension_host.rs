@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::extensions::{
     CatalogItem, Change, DialogEvent, DialogView, Event, HistoryEntry, Host, Info, Level, Listing,
-    LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry,
+    LogLine, Manager, MenuGroup, Modes, NewItem, NewLink, OpenLink, Owner, Playing, PlaylistEntry,
     PlaylistItem, Position, Queue, QueueItem, Site, Status, Switched, TorrentManager, View, WidgetValue,
 };
 use crate::history::{MergeEntry, Place};
@@ -280,6 +280,15 @@ impl Extensions {
             }
             self.follow(shared);
         }
+    }
+
+    /// `extension` as it's running now, to see later if it still is.
+    pub fn owner(&self, extension: &str) -> Owner {
+        self.torrents.owner(extension)
+    }
+
+    pub fn is_on(&self, owner: &Owner) -> bool {
+        self.torrents.is_on(owner)
     }
 
     /// The dialogs window `label` shows.
@@ -587,6 +596,10 @@ impl Host for AppHost {
     }
 
     fn shown_gone(&self, extension: &str) {
+        let dialogs: Vec<u64> = self.dialogs.lock().unwrap_or_else(|e| e.into_inner()).keys().filter(|(of, _)| of == extension).map(|(_, id)| *id).collect();
+        for id in dialogs {
+            self.dialog_deleted(extension, id);
+        }
         let mut state = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         let had = state.pages.len() + state.panels.len();
         state.pages.retain(|p| p.extension != extension);

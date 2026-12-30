@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use mlua::{Lua, Table, Value, Variadic};
+use mlua::{FromLuaMulti, IntoLuaMulti, Lua, Table, Value, Variadic};
 
 use super::dialog::{Cell, Dialogs};
 use super::stream::{self, Reader};
@@ -90,7 +90,45 @@ fn mdate() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_micros() as f64
 }
 
+/// A script's Lua state, to make functions for it in. Once the extension is
+/// off they do nothing any more: a script that was waiting for something
+/// then goes on for a moment before it's stopped.
+pub(super) struct Api<'a> {
+    lua: &'a Lua,
+    watch: Arc<Watch>,
+}
+
+impl<'a> Api<'a> {
+    pub fn new(lua: &'a Lua, cx: &Context) -> Self {
+        Self { lua, watch: cx.watch.clone() }
+    }
+
+    pub fn create_function<F, A, R>(&self, function: F) -> mlua::Result<mlua::Function>
+    where
+        F: Fn(&Lua, A) -> mlua::Result<R> + 'static,
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+    {
+        let watch = self.watch.clone();
+        self.lua.create_function(move |lua, args: A| {
+            watch.on()?;
+            let result = function(lua, args)?;
+            // It may have been turned off meanwhile.
+            watch.on()?;
+            Ok(result)
+        })
+    }
+}
+
+impl std::ops::Deref for Api<'_> {
+    type Target = Lua;
+    fn deref(&self) -> &Lua {
+        self.lua
+    }
+}
+
 pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
+    let lua = &Api::new(lua, cx);
     let vlc = lua.create_table()?;
     vlc.set("msg", msg(lua, cx)?)?;
 
@@ -127,7 +165,7 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
     lua.globals().set("vlc", vlc)
 }
 
-fn msg(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn msg(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let msg = lua.create_table()?;
     for (function, level) in [("dbg", Level::Debug), ("info", Level::Info), ("warn", Level::Warning), ("err", Level::Error)] {
         let (host, name) = (cx.host.clone(), cx.name.clone());
@@ -142,7 +180,7 @@ fn msg(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     Ok(msg)
 }
 
-fn input(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn input(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let input = lua.create_table()?;
     let h = cx.host.clone();
     input.set("is_playing", lua.create_function(move |_, ()| Ok(h.playing().is_some()))?)?;
@@ -234,7 +272,7 @@ fn mode_arg(lua: &Lua, value: Value, current: bool) -> mlua::Result<bool> {
     })
 }
 
-fn playlist(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn playlist(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let playlist = lua.create_table()?;
     type Verb = fn(&dyn Host);
     let verbs: [(&str, Verb); 5] = [
@@ -360,7 +398,7 @@ fn playlist(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     Ok(playlist)
 }
 
-fn volume(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn volume(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let volume = lua.create_table()?;
     let h = cx.host.clone();
     volume.set("get", lua.create_function(move |_, ()| Ok(h.volume()))?)?;
@@ -380,7 +418,7 @@ fn volume(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     Ok(volume)
 }
 
-fn osd(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn osd(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let osd = lua.create_table()?;
     let h = cx.host.clone();
     // VLC's channel, position and duration arguments are accepted and ignored.
@@ -403,7 +441,7 @@ fn object_table(lua: &Lua, kind: &str) -> mlua::Result<Table> {
     Ok(t)
 }
 
-fn object(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn object(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let object = lua.create_table()?;
     let h = cx.host.clone();
     // None while nothing is playing, as in VLC.
@@ -435,7 +473,7 @@ fn object_kind(value: &Value) -> mlua::Result<String> {
     }
 }
 
-fn var(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn var(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let var = lua.create_table()?;
     let h = cx.host.clone();
     var.set("get", lua.create_function(move |_, (object, name): (Value, String)| {
@@ -493,7 +531,7 @@ fn var(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     Ok(var)
 }
 
-fn misc(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn misc(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let misc = lua.create_table()?;
     misc.set("version", lua.create_function(|_, ()| Ok(VLC_VERSION))?)?;
     misc.set("copyright", lua.create_function(|_, ()| Ok("Copyright © the ReVLC authors; libVLC © the VideoLAN team"))?)?;
@@ -523,7 +561,7 @@ fn misc(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
     Ok(misc)
 }
 
-fn config(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn config(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let config = lua.create_table()?;
     // VLC's preferences are not ReVLC's.
     config.set("get", lua.create_function(|_, _: Variadic<Value>| Ok(Value::Nil))?)?;
@@ -588,7 +626,7 @@ fn stream_object(lua: &Lua, body: Vec<u8>) -> mlua::Result<Table> {
     Ok(t)
 }
 
-fn streams(lua: &Lua, cx: &Context) -> mlua::Result<(mlua::Function, mlua::Function)> {
+fn streams(lua: &Api, cx: &Context) -> mlua::Result<(mlua::Function, mlua::Function)> {
     let (watch, limits) = (cx.watch.clone(), cx.limits);
     let open = lua.create_function(move |lua, location: String| {
         let body = stream::open(&location);
@@ -604,7 +642,7 @@ fn streams(lua: &Lua, cx: &Context) -> mlua::Result<(mlua::Function, mlua::Funct
 }
 
 /// `vlc.dialog(title)`, and the methods of the dialogs and widgets it makes.
-fn dialog(lua: &Lua, cx: &Context) -> mlua::Result<mlua::Function> {
+fn dialog(lua: &Api, cx: &Context) -> mlua::Result<mlua::Function> {
     let widget_methods = widget_methods(lua, cx)?;
     let widget_meta = lua.create_table()?;
     widget_meta.set("__index", widget_methods)?;
@@ -636,7 +674,7 @@ const ADDERS: [(&str, &str, usize); 10] = [
     ("add_spin_icon", "spin", 0),
 ];
 
-fn dialog_methods(lua: &Lua, cx: &Context, widget_meta: Table) -> mlua::Result<Table> {
+fn dialog_methods(lua: &Api, cx: &Context, widget_meta: Table) -> mlua::Result<Table> {
     let methods = lua.create_table()?;
     for (method, kind, before) in ADDERS {
         let (dialogs, meta) = (cx.dialogs.clone(), widget_meta.clone());
@@ -696,7 +734,7 @@ fn dialog_methods(lua: &Lua, cx: &Context, widget_meta: Table) -> mlua::Result<T
     Ok(methods)
 }
 
-fn widget_methods(lua: &Lua, cx: &Context) -> mlua::Result<Table> {
+fn widget_methods(lua: &Api, cx: &Context) -> mlua::Result<Table> {
     let methods = lua.create_table()?;
     let ids = |this: &Value| -> mlua::Result<(u64, u64)> { Ok((id_of(this, DIALOG)?, id_of(this, ID)?)) };
 

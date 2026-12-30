@@ -42,7 +42,7 @@ pub use dialog::{DialogView, WidgetValue};
 use fault::{Fault, Kind};
 pub use manager::{Info, Listing, LogLine, MAX_INSTALL_BYTES, Manager, MenuGroup};
 pub use site::Site;
-pub use torrent::TorrentManager;
+pub use torrent::{Owner, TorrentManager};
 pub use ui::{Change, Event, View};
 
 /// How often a running script is checked against its limits, in Lua instructions.
@@ -374,6 +374,11 @@ impl Watch {
         Instant::now().checked_duration_since(*self.deadline.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// An error once the extension is off.
+    fn on(&self) -> mlua::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) { Err(mlua::Error::runtime("the add-on is off")) } else { Ok(()) }
+    }
+
     fn over(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || Instant::now() > *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -386,8 +391,8 @@ const PRELUDE: &str = r#"
 -- Everything these wrappers use is kept in locals, so a script that replaces
 -- error, string.sub and the like can't change what they check.
 local error_, type_, tostring_, concat_ = error, type, tostring, table and table.concat
-local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
-__revlc_stopping = nil
+local stopping, off, pcall_, xpcall_ = __revlc_stopping, __revlc_off, pcall, xpcall
+__revlc_stopping, __revlc_off = nil, nil
 -- Once a script is to stop, the error that stops it can't be caught: a
 -- pcall, xpcall or coroutine that caught it raises it again.
 do
@@ -425,18 +430,32 @@ end
 -- The time limit stops Lua code, and not what these do in one call.
 newproxy = nil
 do
-  -- `f`, after which a script whose time is over stops: each call can take a
-  -- moment, and there can be many before the limit is looked at.
+  -- `f`, but the script stops before and after it if `over()`: each call can
+  -- take a moment, and there can be many before the limit is looked at.
   local gsub_ = string.gsub
-  local function watched(name, f)
+  local function watched(name, f, over)
+    over = over or stopping
+    local function check()
+      if over() then error_("the script took too long and was stopped", 0) end
+    end
     local function given(ok, ...)
-      if stopping() then error_("the script took too long and was stopped", 0) end
+      check()
       if ok then return ... end
       local why = ...
       if type_(why) == "string" then why = gsub_(why, "'%?'", "'" .. name .. "'", 1) end
       error_(why, 3)
     end
-    return function(...) return given(pcall_(f, ...)) end
+    return function(...)
+      check()
+      return given(pcall_(f, ...))
+    end
+  end
+  -- One that's turned off while it waits for a program or a file does
+  -- nothing more to either.
+  for _, functions in ipairs({ os or {}, io or {}, io and getmetatable(io.stdout) or {} }) do
+    for name, f in pairs(functions) do
+      if type_(f) == "function" and name:sub(1, 2) ~= "__" then functions[name] = watched(name, f, off) end
+    end
   end
   local rep, tonumber_ = watched("rep", string.rep), tonumber
   string.rep = function(s, n)
@@ -608,6 +627,9 @@ fn state(libs: StdLib, memory: usize, check_every: u32, watch: &Arc<Watch>) -> R
     let watching = watch.clone();
     let stopping = lua.create_function(move |_, ()| Ok(watching.over())).map_err(|e| e.to_string())?;
     lua.globals().set("__revlc_stopping", stopping).map_err(|e| e.to_string())?;
+    let watching = watch.clone();
+    let off = lua.create_function(move |_, ()| Ok(watching.on().is_err())).map_err(|e| e.to_string())?;
+    lua.globals().set("__revlc_off", off).map_err(|e| e.to_string())?;
     patterns::install(&lua, watch, memory).map_err(|e| e.to_string())?;
     lua.load(PRELUDE).set_name("=prelude").exec().map_err(|e| e.to_string())?;
     Ok(lua)
@@ -844,6 +866,13 @@ impl Requests {
         });
     }
 
+    /// The extension is off, though its thread hasn't ended: what waits for
+    /// its turn isn't sent any more.
+    fn end(&self) {
+        self.turns.close();
+        self.last_turns.close();
+    }
+
     /// The extension has ended as it should: what it asked for still goes
     /// out, but not for long.
     fn left(self: &Arc<Self>) {
@@ -1019,6 +1048,7 @@ impl Extension {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NotStarted::Failed("the add-on stopped while starting".into())),
                 Err(mpsc::RecvTimeoutError::Timeout) if began.elapsed() > limits.start || extension.watch.late().is_some_and(|late| late > limits.grace) => {
                     extension.cancel();
+                    extension.requests.end();
                     return Err(NotStarted::Stuck(extension));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1035,6 +1065,11 @@ impl Extension {
     /// False once the script has ended, by itself or because it was stopped.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// True once its thread has done all it does.
+    pub fn has_ended(&self) -> bool {
+        self.ended.wait(Duration::ZERO)
     }
 
     /// The entries of the extension's menu, each with the id to pass to
@@ -1101,6 +1136,7 @@ impl Extension {
             true
         } else {
             self.watch.cancelled.store(true, Ordering::Relaxed);
+            self.requests.end();
             false
         }
     }

@@ -3,10 +3,12 @@
 //! lives here; extensions encode and decode their own frames in Lua.
 
 use std::io::{self, Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mlua::{Lua, UserData, UserDataMethods, Value};
+
+use super::Watch;
 
 /// Maximum bytes readable in a single `read` or `read_exact` call (1 MiB).
 const MAX_READ: usize = 1 << 20;
@@ -23,10 +25,11 @@ type Stream = std::fs::File;
 
 pub(super) struct IpcConn {
     stream: Mutex<Option<Stream>>,
+    watch: Arc<Watch>,
 }
 
 impl IpcConn {
-    pub(super) fn connect(path: &str) -> Result<Self, String> {
+    pub(super) fn connect(path: &str, watch: Arc<Watch>) -> Result<Self, String> {
         if path.is_empty() {
             return Err("IPC path is empty".into());
         }
@@ -43,7 +46,7 @@ impl IpcConn {
             .write(true)
             .open(path)
             .map_err(|e| e.to_string())?;
-        Ok(Self { stream: Mutex::new(Some(stream)) })
+        Ok(Self { stream: Mutex::new(Some(stream)), watch })
     }
 
     fn close(&self) {
@@ -151,6 +154,7 @@ fn lua_err(lua: &Lua, text: impl AsRef<str>) -> mlua::Result<(Value, Value)> {
 impl UserData for IpcConn {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("write", |lua, this, data: mlua::LuaString| {
+            this.watch.on()?;
             let mut guard = this.stream.lock().unwrap_or_else(|e| e.into_inner());
             let Some(stream) = guard.as_mut() else {
                 return lua_err(lua, "closed");
@@ -173,7 +177,9 @@ impl UserData for IpcConn {
                 return lua_err(lua, "closed");
             };
             let mut buf = vec![0u8; cap];
-            match read_some(stream, &mut buf, read_timeout(timeout_ms)) {
+            let read = read_some(stream, &mut buf, read_timeout(timeout_ms));
+            this.watch.on()?;
+            match read {
                 Ok(0) => lua_err(lua, "closed"),
                 Ok(n) => Ok((Value::String(lua.create_string(&buf[..n])?), Value::Nil)),
                 Err(e) => lua_err(lua, read_err(e)),
@@ -192,7 +198,9 @@ impl UserData for IpcConn {
                 return lua_err(lua, "closed");
             };
             let mut buf = vec![0u8; n];
-            match read_exact_within(stream, &mut buf, read_timeout(timeout_ms)) {
+            let read = read_exact_within(stream, &mut buf, read_timeout(timeout_ms));
+            this.watch.on()?;
+            match read {
                 Ok(()) => Ok((Value::String(lua.create_string(&buf)?), Value::Nil)),
                 Err(e) => lua_err(lua, read_err(e)),
             }

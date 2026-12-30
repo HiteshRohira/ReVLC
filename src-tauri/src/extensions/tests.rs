@@ -2150,7 +2150,7 @@ fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
           list = function() return live end,
           add = function(opts, done)
             later(0, function()
-              local file = io.open(opts.source)
+              local file = io and io.open(opts.source)
               local name = file and file:read("*a") or "bad"
               if file then file:close() end
               if name == "bad" then return done(nil, "bencode error") end
@@ -2239,5 +2239,55 @@ fn what_an_add_on_sends_as_it_ends_goes_out() {
         assert!(started.elapsed() < Duration::from_millis(if quit { 1800 } else { 700 }), "{:?}", started.elapsed());
         assert_eq!(byes(), 10);
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script that waits for something as it's turned off goes on for a moment
+/// once that comes, and what it does then no longer counts.
+#[test]
+fn nothing_an_add_on_does_counts_once_its_off() {
+    let dir = folder("off");
+    let kept = dir.join("kept.txt");
+    std::fs::write(&kept, "mine").unwrap();
+    let acts = [
+        "vlc.playlist.clear()".to_string(),
+        "revlc.notify('hello')".into(),
+        "revlc.save({ 1 })".into(),
+        "vlc.dialog('d'):show()".into(),
+        format!("os.remove({kept:?})"),
+        "file:write('more') file:flush()".into(),
+    ];
+    let ended: Vec<_> = acts
+        .iter()
+        .enumerate()
+        .map(|(i, act)| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let written = dir.join(format!("{i}.txt"));
+            let address = server.local_addr().unwrap();
+            let code = format!(
+                "local file = io and io.open({written:?}, 'w')
+                function descriptor() return {{ capabilities = {{ 'menu' }} }} end
+                function activate() end
+                function trigger_menu() vlc.stream('http://{address}/a') {act} end"
+            );
+            let d = describe(&script(&dir, &format!("{i}.lua"), &code)).unwrap();
+            let host = Arc::new(Recorder::default());
+            *host.data.lock().unwrap() = Some(dir.join("data"));
+            let extension = Extension::activate(&d, host.clone()).unwrap();
+            extension.trigger_menu(1);
+            let mut asked = server.accept().unwrap().0;
+            assert!(!extension.deactivate_within(Duration::from_millis(20)));
+            let _ = std::io::Read::read(&mut asked, &mut [0; 1024]);
+            std::io::Write::write_all(&mut asked, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na").unwrap();
+            assert!(extension.ended.wait(Duration::from_secs(10)));
+            (act, host.calls(), std::fs::read(written).unwrap())
+        })
+        .collect();
+    for (i, (act, calls, written)) in ended.into_iter().enumerate() {
+        assert_eq!(calls, [format!("stopped {i}.lua")], "{act}");
+        assert!(written.is_empty(), "{act}");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "mine");
+    assert!(!dir.join("data").exists());
     let _ = std::fs::remove_dir_all(dir);
 }

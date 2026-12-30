@@ -675,7 +675,15 @@ impl Manager {
     fn end(&self, name: &str, extension: Arc<Extension>) {
         if !extension.deactivate_within(DEACTIVATE_WAIT) {
             self.inner().stopping.insert(name.to_string(), extension);
+            self.gone(name);
         }
+    }
+
+    /// Extension `name` is off, though its thread hasn't ended: what it
+    /// shows and downloads doesn't wait for that.
+    fn gone(&self, name: &str) {
+        self.host.shown_gone(name);
+        self.host.stopped(name);
     }
 
     /// Turns an allowed extension on or off.
@@ -707,7 +715,8 @@ impl Manager {
             if inner.closing {
                 return Err("ReVLC is quitting".into());
             }
-            inner.stopping.retain(|_, e| e.is_alive());
+            // What it does last would end the new one's downloads.
+            inner.stopping.retain(|_, e| !e.has_ended());
             if inner.stopping.contains_key(name) {
                 return Err(format!("{} is still stopping. Try again in a moment.", descriptor.title));
             }
@@ -745,6 +754,8 @@ impl Manager {
                 // Not started again until it has ended.
                 if let NotStarted::Stuck(extension) = e {
                     inner.stopping.insert(name.to_string(), Arc::new(extension));
+                    drop(inner);
+                    self.gone(name);
                 }
                 Err(why)
             }

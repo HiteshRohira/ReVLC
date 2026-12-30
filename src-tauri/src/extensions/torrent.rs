@@ -117,6 +117,12 @@ struct Owners {
     of: HashMap<String, HashSet<String>>,
 }
 
+impl Owners {
+    fn is_on(&self, owner: &Owner) -> bool {
+        self.runs.get(&owner.extension).copied().unwrap_or(0) == owner.run
+    }
+}
+
 /// Simple cooperative cancellation signal without extra crate dependencies.
 struct ShutdownSignal {
     flag: AtomicBool,
@@ -468,10 +474,15 @@ impl TorrentManager {
         Owner { extension: extension.into(), run: self.owners().runs.get(extension).copied().unwrap_or(0) }
     }
 
+    /// Whether it hasn't been turned off since.
+    pub fn is_on(&self, owner: &Owner) -> bool {
+        self.owners().is_on(owner)
+    }
+
     /// Makes the torrent the owner's. Not if it was turned off since.
     fn claim(&self, hash: &str, owner: &Owner) -> bool {
         let mut owners = self.owners();
-        let on = owners.runs.get(&owner.extension).copied().unwrap_or(0) == owner.run;
+        let on = owners.is_on(owner);
         if on {
             owners.of.entry(hash.into()).or_default().insert(owner.extension.clone());
         }
