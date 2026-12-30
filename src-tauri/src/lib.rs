@@ -1956,20 +1956,23 @@ impl Session {
     /// [`Core::add`], giving each new item the libVLC `options` the user gave
     /// (on the command line or under More options, like ":start-time=30").
     fn add_with_options(&self, uris: Vec<String>, play: impl Into<Play>, options: &[String]) -> Result<(), String> {
-        let Opened { mut items, subtitles, folders, failed } = opened(uris);
+        let Opened { mut items, subtitles, mut folders, failed } = opened(uris);
         let mut empty = items.is_empty() && subtitles.is_empty() && failed.is_empty();
-        for folder in &folders {
-            if let Some(why) = unreadable(Path::new(folder)) {
+        folders.retain(|folder| {
+            let why = unreadable(Path::new(folder));
+            let readable = why.is_none();
+            if let Some(why) = why {
                 self.notice("error", why);
                 empty = false;
             }
-        }
+            readable
+        });
         match folders.len() {
             1 if empty => self.notice("info", "No videos or music in this folder."),
             2.. if empty => self.notice("info", "No videos or music in these folders."),
             _ => {}
         }
-        // A folder joins the library even if nothing in it, or in the rest, can play.
+        // A folder that can be read joins the library even if nothing in it, or in the rest, can play.
         let mut added_folders = false;
         for folder in folders {
             if let Err(e) = self.library().add(&folder) {
@@ -9408,6 +9411,7 @@ mod tests {
             let refused = std::fs::read_dir(&locked).is_err();
             session.add(vec![locked.to_string_lossy().into_owned()], true).unwrap();
             assert_eq!(told("You don't have permission to open the folder “Locked”."), refused);
+            assert_eq!(session.library().folders.iter().any(|f| f.ends_with("Locked")), !refused);
         }
         assert_eq!(session.current_uri(), Some(film));
         let _ = std::fs::remove_dir_all(&dir);
