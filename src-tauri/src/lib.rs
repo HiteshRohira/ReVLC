@@ -3180,6 +3180,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
     // times its updates carry: a seek into data a truncated file lacks ends
     // it early, which isn't watching it to the end.
     let mut reached: Option<(u64, i64)> = None;
+    // How often libVLC couldn't reach a web server before the current media played.
+    let mut unreached = 0;
     // The media whose end or error has been dealt with, so one that sends
     // both, in the same batch of events or apart, is dealt with once.
     let mut over = None;
@@ -3242,6 +3244,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let generation = core.engine.generation();
         let current = |ty: EventKind| batch.iter().any(|e| e.kind == ty && e.generation == generation);
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
+            if played != Some(generation) {
+                unreached = refused::UNREACHED.load(Ordering::Acquire);
+            }
             played = Some(generation);
             core.timed.store(generation, Ordering::Release);
             // Once it's where it was sent, it goes on from there.
@@ -3317,15 +3322,20 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     Some(_) if (1..500).contains(&length) => true,
                     _ => played == Some(generation),
                 };
+                // libVLC also says it's over when a server stops sending.
+                let so_far = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
+                let broke_off = (length <= 0 || !history::reached_the_end(so_far, length))
+                    && core.current_uri().is_some_and(|uri| {
+                        webcache::lost(&uri) || web::is_http(&uri) && refused::UNREACHED.load(Ordering::Acquire) > unreached
+                    });
                 if start_over {
                     if let Some(uri) = core.current_in_history() {
                         core.history().update(&uri, 0, length);
                         core.save_history();
                     }
-                } else if did_play && !current(EventKind::Error) {
-                    let reached = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
+                } else if did_play && !current(EventKind::Error) && !broke_off {
                     if let Some(uri) = core.current_in_history()
-                        && history::reached_the_end(reached, length)
+                        && history::reached_the_end(so_far, length)
                     {
                         core.history().finish(&uri, length);
                         core.save_history();
@@ -8979,6 +8989,35 @@ mod tests {
         mock.send_event(EventKind::EndReached, 100.0, -1);
         assert!(wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| !f.played)));
 
+        *mock.tx.lock().unwrap() = None;
+        let _ = pump.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_web_film_whose_server_goes_away_says_so() {
+        let (core, mock, _, dir) = test_core("server-gone");
+        let (tx, rx) = mpsc::channel();
+        mock.subscribe(tx);
+        let pump_core = core.clone();
+        let pump = thread::spawn(move || pump_events(pump_core, rx));
+        mock.length.store(120_000, Ordering::Release);
+        mock.time.store(21_000, Ordering::Release);
+        let film = "http://127.0.0.1:9/film.mkv";
+        for gone in [false, true] {
+            core.add(vec![film.into()], true).unwrap();
+            mock.send_event(EventKind::TimeChanged, 100.0, 21_000);
+            let generation = core.engine.generation();
+            assert!(wait_until(Duration::from_secs(2), || core.timed.load(Ordering::Acquire) == generation));
+            if gone {
+                refused::UNREACHED.fetch_add(1, Ordering::AcqRel);
+            }
+            mock.send_event(EventKind::EndReached, 100.0, -1);
+            assert!(wait_until(Duration::from_secs(2), || !core.active_playback.load(Ordering::Acquire)));
+            // A film that's shorter than it says just ends.
+            assert_eq!(core.state().failure.is_some_and(|f| f.uri == film && f.played), gone);
+        }
+        assert_eq!(core.failed_link().as_ref().and_then(|f| f.at), Some(21_000), "to go on from there");
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();
         let _ = std::fs::remove_dir_all(&dir);
