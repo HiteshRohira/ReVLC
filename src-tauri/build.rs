@@ -4,6 +4,12 @@ use std::path::PathBuf;
 fn main() {
     generate_bundled_addons();
     check_vlc();
+    #[cfg(target_os = "macos")]
+    {
+        println!("cargo:rerun-if-changed=src/late_answers.m");
+        cc::Build::new().file("src/late_answers.m").compile("late_answers");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
 
     // The linker adds the manifest, not Tauri, which only gives it to the
     // app: without one the test program gets the old common controls, lacks

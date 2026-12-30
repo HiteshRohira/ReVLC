@@ -26,6 +26,8 @@ mod failure;
 mod history;
 mod kept;
 mod keyframes;
+#[cfg(target_os = "macos")]
+mod late_answers;
 mod library;
 mod links;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -7323,6 +7325,8 @@ pub fn run() {
     let mut boot_slot = boot_rx;
     #[cfg(target_os = "macos")]
     let mut boot_slot: Option<mpsc::Receiver<BootData>> = None;
+    #[cfg(target_os = "macos")]
+    late_answers::ignore();
     let builder = tauri::Builder::default().manage(convert::Jobs::default()).manage(stream::Streams::default());
     // Windows starts a new process for each file opened from Explorer; it
     // hands its files to the running copy and exits. They play where

@@ -14,6 +14,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+# For the little Objective-C there is.
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "protocol-asset", "unstable"] }
 tauri-plugin-dialog = "2"
