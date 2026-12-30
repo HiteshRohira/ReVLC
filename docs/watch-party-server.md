@@ -1316,5 +1316,7 @@ WATCH_PARTY_TOKEN="your-secret-token" HOST="0.0.0.0" PORT="8787" python3 watch_p
   tailscale serve --bg http://127.0.0.1:8787
   ```
 
-- **Two ReVLC windows**: Watch Party follows the window you used last. If another film is open in a second window, clicking that window shows its file name to the room, and playing, pausing or jumping there moves everyone. Clicking it alone doesn't.
+- **Who follows whom**: opening a film doesn't move the others. Whoever opens it later, or joins later, goes to where the first one is: that person's ReVLC sends a `sync` once somebody else has the film open too, unless the server's `state` already says where the room is.
+- **Different films**: films whose lengths differ by more than two minutes, or by more than a tenth for shorter ones, are taken for different films. ReVLC says so and doesn't keep them in time: it neither moves such a film nor tells the room what's done in it.
+- **Two ReVLC windows**: the room stays with the film you have open in it until you close it, it's nearly over, or you choose **Use the film in front** in the Watch Party panel. What you do in another film isn't told to the room, and the others don't move it. Their actions reach your film once its window is in front again.
 - **Privacy**: ReVLC stores your Watch Party server URL, display name, and optional access token privately in its add-on data folder on your computer, never logs secrets, and only sends the movie's **filename** (basename) and **duration** to the room, never full local file paths or media bytes.
