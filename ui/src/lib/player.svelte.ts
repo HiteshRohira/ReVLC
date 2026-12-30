@@ -979,8 +979,9 @@ class Player {
     const id = ++this.#noticeId;
     // Only one OSD message at a time; it replaces the previous one. So does an offer made again.
     this.notices = [...this.notices.filter((n) => (action ? n.text !== text : kind !== "osd" || n.kind !== "osd")), { id, kind, text, action }];
-    // One with a button goes by itself (see NoticeAction).
-    if (!action) setTimeout(() => this.dismiss(id), kind === "error" ? 6000 : 1500);
+    // One with a button goes by itself (see NoticeAction). A long one, such as
+    // where a recording was saved, stays long enough to be read.
+    if (!action) setTimeout(() => this.dismiss(id), kind === "error" ? 6000 : Math.min(6000, Math.max(1500, text.length * 60)));
   }
 
   #told(notice: Told) {

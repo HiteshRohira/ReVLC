@@ -58,7 +58,7 @@
     color: var(--text);
   }
   ul {
-    max-height: 168px;
+    max-height: min(240px, 40vh);
     margin: 4px 0 0;
     padding: 0 6px 0 0;
     overflow-y: auto;
