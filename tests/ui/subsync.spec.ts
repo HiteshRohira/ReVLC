@@ -3,7 +3,7 @@ import type { Page } from "@playwright/test";
 import { test, expect, open, calls } from "./fixtures";
 
 const lastCall = async (page: Page, cmd: string) => (await calls(page, cmd)).at(-1);
-const bar = (page: Page) => page.getByRole("region", { name: "Sync subtitles" });
+const bar = (page: Page) => page.getByRole("region", { name: "Tap to sync subtitles" });
 const track = (page: Page, id: number) =>
   page.evaluate((id) => {
     const subtitles = [{ id: -1, name: "Disable" }, { id: 3, name: "Track 1 - [English]" }];
@@ -197,7 +197,7 @@ for (const accent of ["white", "orange"]) {
 
     const checkAxe = async (label: string) => {
       const { violations } = await new AxeBuilder({ page })
-        .include('[aria-label="Sync subtitles"]')
+        .include('[aria-label="Tap to sync subtitles"]')
         .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
         .analyze();
       const summary = violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);

@@ -214,8 +214,8 @@
   </button>
 {/snippet}
 
-<section aria-label="Sync subtitles" {@attach (el) => untrack(() => show(el))}>
-  <h6>Sync subtitles<span>{shortcut}</span></h6>
+<section aria-label="Tap to sync subtitles" {@attach (el) => untrack(() => show(el))}>
+  <h6>Tap to sync subtitles<span>{shortcut}</span></h6>
   <div class="taps">
     {@render tapButton("heard", "Heard speech", "Tap when you hear the line (1 or H)", AudioLines)}
     {@render tapButton("saw", "Saw subtitle", "Tap when you see the subtitle (2 or S)", Captions)}

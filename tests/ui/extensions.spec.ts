@@ -52,7 +52,7 @@ test.describe("the player's Add-ons panel", () => {
   });
 
   test("it leads to the Add-ons page, which stops what plays", async ({ page }) => {
-    await page.getByRole("button", { name: "Stop and open the Add-ons page" }).click();
+    await page.getByRole("button", { name: "Stop and open Add-ons" }).click();
     expect(await calls(page, "stop")).toHaveLength(1);
     await expect(page.getByRole("heading", { level: 1, name: "Add-ons" })).toBeVisible();
   });

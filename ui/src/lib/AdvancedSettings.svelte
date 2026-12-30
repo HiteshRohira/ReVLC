@@ -97,7 +97,7 @@
     video: "Settings › Video",
     audio: "Settings › Audio",
     subtitles: "Settings › Subtitles",
-    input: "Settings › Input & Codecs",
+    input: "Settings › Input and codecs",
     shortcuts: "Settings › Shortcuts",
     effects: "Effects and filters",
     player: "Player controls",

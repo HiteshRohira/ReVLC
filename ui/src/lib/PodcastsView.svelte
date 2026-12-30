@@ -328,7 +328,7 @@
         <span class="end tnum">{formatTime(e.duration || past!.length)}</span>
       {/if}
     </button>
-    <button class="act" class:on={picked} aria-pressed={picked} aria-label="Queue {e.title}" data-tip={picked ? "Remove from the queue" : "Add to the queue"} onclick={() => podcasts.toggleQueued(e)}>
+    <button class="act" class:on={picked} aria-pressed={picked} aria-label="Queue {e.title}" data-tip={picked ? "Remove from queue" : "Add to queue"} onclick={() => podcasts.toggleQueued(e)}>
       {#if picked}<Check size={16} />{:else}<ListPlus size={16} />{/if}
     </button>
   </li>

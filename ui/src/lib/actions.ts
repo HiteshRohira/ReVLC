@@ -118,7 +118,7 @@ export const ACTIONS: Action[] = [
     run: () => { if (player.active) ui.dialog = "subtitles"; else player.notify("info", "Nothing is playing"); },
   },
   {
-    id: "subSync", label: "Sync subtitles (tap to sync)", group: "Subtitles", keys: "Shift+H",
+    id: "subSync", label: "Tap to sync subtitles", group: "Subtitles", keys: "Shift+H",
     run: () => {
       if (player.active) {
         ui.syncAsked = ui.menu !== "subtitles";
@@ -137,7 +137,7 @@ export const ACTIONS: Action[] = [
   { id: "openUrl", label: "Open network stream", group: "App", keys: "Cmd+N", run: () => (ui.dialog = "url") },
   { id: "openDisc", label: "Open disc", group: "App", keys: "Cmd+D", run: () => (ui.dialog = "disc") },
   { id: "openCapture", label: "Open capture device", group: "App", keys: "", run: () => (ui.dialog = "capture") },
-  { id: "convert", label: "Convert or save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },
+  { id: "convert", label: "Convert / save", group: "App", keys: "Cmd+R", run: () => (ui.dialog = "convert") },
   { id: "conversions", label: "Conversions", group: "App", keys: "", run: () => (ui.dialog = "jobs") },
   { id: "stream", label: "Stream to the network", group: "App", keys: isMac ? "Shift+Cmd+S" : "Cmd+U", run: () => (ui.dialog = "stream") },
   { id: "savePlaylist", label: "Save playlist", group: "App", keys: "Cmd+S", run: () => savePlaylist() },

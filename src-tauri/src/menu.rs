@@ -68,7 +68,7 @@ const SUBTITLES: &[(&str, &str)] = &[
     ("toggleSubtitles", "Subtitles On / Off"),
     ("addSubtitle", "Add Subtitle File…"),
     ("findSubtitles", "Find Subtitles Online…"),
-    ("subSync", "Tap to Sync"),
+    ("subSync", "Tap to Sync Subtitles"),
     ("-", ""),
     ("subtitleDelayUp", "Increase Subtitle Delay"),
     ("subtitleDelayDown", "Decrease Subtitle Delay"),

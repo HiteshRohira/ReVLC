@@ -643,7 +643,11 @@ class App:
         for e in self.read(query="Playback speed|Settings|Subtitles"):
             if "playback speed" in (e.get("label") or "").lower():
                 return True
-            if (e.get("role") or "").lower() in ("menu", "axmenu") and e.get("in_web_content"):
+            role, label = (e.get("role") or "").lower(), e.get("label")
+            if role in ("menu", "axmenu") and e.get("in_web_content"):
+                return True
+            # The subtitles menu: a dialog of that name, so not the button.
+            if label == "Subtitles" and any(r in role for r in ("dialog", "axgroup", "pane", "window")):
                 return True
         return False
 
@@ -2411,7 +2415,7 @@ def settings_persist(ctx):
 
     def find_switch(w, label):
         """Opens each Settings tab until `label` shows."""
-        for tab in ("General", "Video", "Audio", "Subtitles", "Input & Codecs"):
+        for tab in ("General", "Video", "Audio", "Subtitles", "Input and codecs"):
             if [e for e in app.read(w) if e.get("label") == label]:
                 return True
             tabs = [e for e in app.elements if e.get("label") == tab]

@@ -105,7 +105,7 @@ so it plays what VLC plays.
 - [x] Command-line options
 
 ## Settings and extras
-- [x] Simple preferences, with VLC's defaults (General, Video, Audio, Subtitles, Input & Codecs, Shortcuts)
+- [x] Simple preferences, with VLC's defaults (General, Video, Audio, Subtitles, Input and codecs, Shortcuts)
 - [x] Advanced preferences (every libVLC option)
 - [x] Per-file settings
 - [x] Media information and codec details

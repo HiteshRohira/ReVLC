@@ -88,7 +88,7 @@
       </div>
     {/if}
     <div class="buttons">
-      <button class="btn" onclick={openPage}>{player.showing ? "Stop and open the Add-ons page" : "Open the Add-ons page"}</button>
+      <button class="btn" onclick={openPage}>{player.showing ? "Stop and open Add-ons" : "Open Add-ons"}</button>
       <button class="btn primary" data-not-first onclick={close}>Done</button>
     </div>
   </div>
