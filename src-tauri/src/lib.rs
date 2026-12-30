@@ -327,8 +327,8 @@ struct Session {
     /// new output to `chosen_volume` can't interleave.
     volume_lock: Mutex<()>,
     playlist: Mutex<Playlist>,
-    /// The queue as it was before it was cleared, to put back.
-    cleared: Mutex<Option<Playlist>>,
+    /// The queue as it was each time it was cleared lately, to put back.
+    cleared: Mutex<VecDeque<(u64, Playlist)>>,
     /// Monotonic revision bumped under `playlist` on every full or delta emit.
     playlist_rev: AtomicU64,
     /// Playback is being stopped, which can take libVLC seconds with a
@@ -416,6 +416,13 @@ struct Session {
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
     play_and_exit: bool,
+}
+
+/// The queue was cleared: which time, to undo it, and how much that took out.
+#[derive(Serialize)]
+struct Cleared {
+    id: u64,
+    removed: usize,
 }
 
 /// See [`Session::failed_link`].
@@ -1789,9 +1796,11 @@ impl Session {
         self.ui.set_window_memory_low(&self.label, true);
     }
 
-    /// Takes everything but what's open out of the queue, and returns how
-    /// much that was.
-    fn clear_queue(&self) -> usize {
+    /// Takes everything but what's open out of the queue.
+    fn clear_queue(&self) -> Cleared {
+        // Far more than have their Undo on show at once.
+        const KEPT: usize = 20;
+        static IDS: AtomicU64 = AtomicU64::new(1);
         let _transition = self.transition();
         let open = self.has_open() || self.failed_link().is_some();
         let (was, removed) = self.change_playlist(|p| {
@@ -1802,17 +1811,29 @@ impl Session {
             let removed = was.items.len() - p.items.len();
             (was, removed)
         });
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
         if removed > 0 {
-            *self.cleared.lock().unwrap_or_else(|e| e.into_inner()) = Some(was);
+            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
+            cleared.push_back((id, was));
+            if cleared.len() > KEPT {
+                cleared.pop_front();
+            }
         }
         self.emit_playlist();
-        removed
+        Cleared { id, removed }
     }
 
-    /// Puts back what [`Session::clear_queue`] took out.
-    fn restore_queue(&self) {
+    /// Puts back what [`Session::clear_queue`] took out that time.
+    fn restore_queue(&self, id: u64) {
         let _transition = self.transition();
-        let Some(was) = self.cleared.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let was = {
+            let mut cleared = self.cleared.lock().unwrap_or_else(|e| e.into_inner());
+            let was = cleared.iter().position(|c| c.0 == id).and_then(|i| cleared.remove(i));
+            let Some((_, was)) = was else { return };
+            // Undoing a later one then puts these where they belong too.
+            cleared.iter_mut().filter(|c| c.0 > id).for_each(|(_, later)| later.restore(was.clone()));
+            was
+        };
         self.change_playlist(|p| p.restore(was));
         self.emit_playlist();
     }
@@ -5063,16 +5084,16 @@ fn playlist_move(player: Player, from: usize, to: usize) -> Res {
     Ok(())
 }
 
-/// Empties the queue but for what's playing, and returns how many went.
+/// Empties the queue but for what's playing.
 #[tauri::command]
-async fn playlist_clear(player: Player) -> Result<usize, String> {
+async fn playlist_clear(player: Player) -> Result<Cleared, String> {
     off_main(player, Session::clear_queue).await
 }
 
-/// Undoes [`playlist_clear`].
+/// Undoes the [`playlist_clear`] that gave `id`.
 #[tauri::command]
-async fn playlist_restore(player: Player) -> Res {
-    off_main(player, Session::restore_queue).await
+async fn playlist_restore(player: Player, id: u64) -> Res {
+    off_main(player, move |core| core.restore_queue(id)).await
 }
 
 /// Stops, and empties the queue: what `vlc.playlist.clear` does.
@@ -8923,16 +8944,30 @@ mod tests {
         session.add(vec![uri("a.mp4"), uri("b.mp4")], false).unwrap();
         session.play_index(1).unwrap();
         let queue = || session.playlist().items.iter().map(|i| i.uri.clone()).collect::<Vec<_>>();
-        assert_eq!(session.clear_queue(), 2);
+        let first = session.clear_queue();
+        assert_eq!(first.removed, 2);
         assert_eq!((queue(), session.playlist().current), (vec![uri("a.mp4")], Some(0)));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 2, "still the same playback");
         assert!(session.has_open());
-        // Nothing more to take out: the undo is still for the first time.
-        assert_eq!(session.clear_queue(), 0);
-        session.restore_queue();
+        // Nothing more to take out.
+        assert_eq!(session.clear_queue().removed, 0);
+        session.restore_queue(first.id);
         assert_eq!((queue(), session.playlist().current), (vec![film.clone(), uri("a.mp4"), uri("b.mp4")], Some(1)));
-        session.restore_queue();
+        session.restore_queue(first.id);
         assert_eq!(queue().len(), 3);
+        // Cleared twice, each undo brings back its own, whichever comes first.
+        for first_first in [true, false] {
+            let first = session.clear_queue();
+            session.add(vec![uri("c.mp4")], false).unwrap();
+            let second = session.clear_queue();
+            assert_eq!((first.removed, second.removed), (2, 1));
+            let (one, other) = if first_first { (first.id, second.id) } else { (second.id, first.id) };
+            session.restore_queue(one);
+            session.restore_queue(other);
+            assert_eq!(queue(), [film.clone(), uri("a.mp4"), uri("b.mp4"), uri("c.mp4")]);
+            assert_eq!(session.current_uri(), Some(uri("a.mp4")), "still what plays");
+            session.change_playlist(|p| p.remove(3));
+        }
         // Opening one that's there plays it where it is.
         session.add(vec![film.clone()], true).unwrap();
         assert_eq!((queue().len(), session.playlist().current), (3, Some(0)));

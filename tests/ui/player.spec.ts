@@ -285,6 +285,16 @@ test("clearing the queue keeps what's playing, and can be undone", async ({ page
   await expect(queue.getByRole("button", { name: "Clear queue" })).toBeDisabled();
   await page.getByRole("button", { name: "Undo" }).click();
   await expect(queue).toContainText("Sintel");
+  // Cleared twice, each time has its own Undo, even in the same words.
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(1);
+  await page.evaluate(() => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: object) => Promise<unknown> } }).__TAURI_INTERNALS__.invoke("playlist_restore", { id: 2 }));
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(2);
+  await page.getByRole("button", { name: "Undo" }).last().click();
+  expect((await calls(page, "playlist_restore")).at(-1)).toEqual({ id: 3 });
+  await page.getByRole("button", { name: "Undo" }).click();
+  expect((await calls(page, "playlist_restore")).at(-1)).toEqual({ id: 2 });
 });
 
 test("every control has an accessible name", async ({ page }) => {
