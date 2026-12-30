@@ -137,7 +137,10 @@ local function add_problem(source, why)
   local function about(words)
     return string.find(lower, words, 1, true) ~= nil
   end
-  if about("timed out") then
+  -- ReVLC refused it, and its own sentence says why.
+  if about("isn't safe") then
+    return tostring(why)
+  elseif about("timed out") then
     return "Nobody who has these files answered. Check that you're online, or try again later."
   elseif about("read torrent file") then
     return "That .torrent file can't be opened. Check that it's still there."
