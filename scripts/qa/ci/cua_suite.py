@@ -113,7 +113,8 @@ DAEMON_GONE = (
 LOG_PROBLEMS = (
     ("a panic", r"panicked at|thread '[^']*' panicked"),
     ("a crash", r"fatal runtime error|Segmentation fault|EXC_BAD_ACCESS|stack overflow|double free"),
-    ("a WebView2 error", r"\b0x8007[0-9A-Fa-f]{4}\b"),
+    # Not the taskbar preview's, which libVLC sets while its window is still hidden.
+    ("a WebView2 error", r"^(?!.*SetThumbNailClip).*\b0x8007[0-9A-Fa-f]{4}\b"),
     ("no video output", r"video output creation failed"),
 )
 
