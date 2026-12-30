@@ -43,7 +43,13 @@ test("a menu command's shortcut can be recorded, and the menu bar has its keys b
   await mute.click();
   await page.keyboard.press(mac ? "Meta+o" : "Control+o");
   await expect(mute).toHaveText(mac ? "⌘O" : "Ctrl+O");
-  await expect(page.getByText("was used by “Open files”")).toBeVisible();
+  // Said under the shortcut, with a way back.
+  await expect(page.locator(".row", { hasText: /^Mute/ }).locator("+ [role=alert]")).toContainText("was used by “Open files”");
+  await page.getByRole("button", { name: "Undo" }).click();
+  await expect(mute).toHaveText("M");
+  await expect(mute).toBeFocused();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(0);
+  expect((await calls(page, "settings_set")).at(-1)).toMatchObject({ settings: { shortcuts: {} } });
   // Leaving the window ends it too.
   await mute.click();
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
