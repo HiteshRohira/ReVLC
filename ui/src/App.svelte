@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listenHere as listen } from "./lib/events";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -314,7 +314,8 @@
   function holdFocus(el: HTMLElement) {
     const before = document.activeElement as HTMLElement | null;
     el.focus();
-    return () => before?.focus();
+    // Once what's behind isn't inert any more, unless something else has it by then.
+    return () => void tick().then(() => document.activeElement === document.body && before?.focus());
   }
 
   const MENU_KEYS: Record<string, "up" | "down" | "left" | "right" | "activate"> = {
