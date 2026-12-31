@@ -58,6 +58,7 @@ test("holding Space toggles once; holding → keeps seeking", async ({ page }) =
 
 test("media information keeps focus inside, and Escape gives it back", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^More/ }).click();
   await page.getByRole("button", { name: /^Media information/ }).click();
   const dialog = page.getByRole("dialog", { name: "Media information" });
   await expect(dialog).toBeVisible();
@@ -359,6 +360,93 @@ test("the settings menu works from the keyboard", async ({ page }) => {
   expect(await calls(page, "set_volume"), "the arrow keys went to the player").toEqual([]);
 });
 
+test("the settings menu keeps uncommon options behind More and navigates back through nested pages", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  const menu = page.getByRole("dialog", { name: "Settings" });
+
+  // Root stays compact: primary playback options, More, and All settings.
+  for (const name of [/^Playback speed/, /^Audio/, /^Video/, /^Crop and aspect/, /^Chapters/, /^Sleep timer/, /^More$/, /^All settings…/]) {
+    await expect(menu.getByRole("button", { name })).toBeVisible();
+  }
+  for (const hidden of [/^A–B loop/, /^Bookmarks/, /^Remember for this video/, /^Take snapshot/, /^Record/, /^Stop recording/, /^Effects and filters/, /^Media information/, /^Add-ons…/]) {
+    await expect(menu.getByRole("button", { name: hidden })).toHaveCount(0);
+  }
+  await expect(menu.getByRole("switch", { name: "Deinterlace" })).toHaveCount(0);
+
+  // Drill into More via keyboard, then into A–B loop, then step back cleanly.
+  const more = menu.getByRole("button", { name: /^More$/ });
+  await more.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(menu.getByRole("button", { name: /^A–B loop/ })).toBeFocused();
+  for (const name of [/^A–B loop/, /^Bookmarks/, /^Remember for this video/, /^Take snapshot/, /^Record/, /^Effects and filters/, /^Media information/, /^Add-ons…/]) {
+    await expect(menu.getByRole("button", { name })).toBeVisible();
+  }
+  await expect(menu.getByRole("switch", { name: "Deinterlace" })).toBeVisible();
+
+  await page.keyboard.press("ArrowRight");
+  await expect(menu.getByRole("button", { name: "A–B loop", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: /^Set to/ }).first()).toBeFocused();
+  // ArrowLeft returns from A–B loop to More (not root) and restores focus to A–B loop.
+  await page.keyboard.press("ArrowLeft");
+  await expect(menu.getByRole("button", { name: /^A–B loop/ })).toBeFocused();
+  // Escape from More returns to root and restores focus to More; a second Escape closes.
+  await page.keyboard.press("Escape");
+  await expect(menu.getByRole("button", { name: /^More$/ })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  expect([...(await calls(page, "set_volume")), ...(await calls(page, "seek_by"))]).toEqual([]);
+});
+
+test("active states behind More stay discoverable on the root menu", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  const menu = page.getByRole("dialog", { name: "Settings" });
+  const more = menu.getByRole("button", { name: /^More(\s|$)/ });
+  await expect(more).toHaveText("More");
+
+  // Single active option (A–B loop) shows its name on More.
+  await page.evaluate(() => window.__mock.setState({ loopA: 10_000, loopB: 25_000 }));
+  await expect(more).toContainText("A–B loop");
+
+  // Turning on an effect/overlay too shows a count summary and lists all active items in the tooltip.
+  await page.evaluate(() =>
+    window.__mock.emit("player://effects", {
+      equalizer: { enabled: false, preset: 0, preamp: 12, bands: Array(10).fill(0) },
+      stereo: "stereo",
+      adjust: { enabled: false, brightness: 1, contrast: 1, hue: 0, saturation: 1, gamma: 1 },
+      logo: { enabled: false, file: "", position: 6, opacity: 255 },
+      marquee: { enabled: true, text: "Live", position: 5, size: 0, color: 0xffffff, opacity: 255, timeout: 0 },
+      zoom: 0,
+      teletextTransparent: true,
+      transform: "none",
+      filters: {},
+    }),
+  );
+  await expect(more).toContainText("2 active");
+  await expect(more).toHaveAttribute("data-tip", "A–B loop · Effects");
+
+  // Inside More, Effects and filters shows its active state and Deinterlace can be toggled.
+  await more.click();
+  await expect(menu.getByRole("button", { name: /^Effects and filters/ })).toContainText("On");
+  await menu.getByRole("switch", { name: "Deinterlace" }).click();
+  await expect(menu.getByRole("switch", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("Escape");
+  await expect(more).toContainText("3 active");
+  await expect(more).toHaveAttribute("data-tip", "A–B loop · Effects · Deinterlace");
+
+  // Re-entering More while Deinterlace is on still focuses the first row, not the Deinterlace switch.
+  await page.keyboard.press("ArrowRight");
+  await expect(menu.getByRole("button", { name: /^A–B loop/ })).toBeFocused();
+  await page.keyboard.press("Escape");
+
+  // Active recording surfaces Stop recording directly on root for one-click stop.
+  await page.evaluate(() => window.__mock.emit("record://state", { on: true, since: Date.now() - 5000 }));
+  const stopRec = menu.getByRole("button", { name: /^Stop recording/ });
+  await expect(stopRec).toBeVisible();
+  await stopRec.click();
+  await expect.poll(() => calls(page, "record_toggle")).toHaveLength(1);
+  await expect(menu).toHaveCount(0);
+});
+
 test("errors from the backend show as notices", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://notice", { kind: "error", text: "Could not play Sintel.mkv" }));
   await expect(page.getByText("Could not play Sintel.mkv")).toBeVisible();
@@ -382,6 +470,7 @@ test("the arrow keys go through tabs and choices, and leave the video alone", as
 
 test("effects: a filter switch sends the filter", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^More/ }).click();
   await page.getByRole("button", { name: /^Effects and filters/ }).click();
   const panel = page.getByRole("complementary", { name: "Effects and filters" });
   await expect(panel).toBeVisible();
@@ -726,7 +815,7 @@ test("early scrub events buffer during prepare and cancelled prepares are discar
 
 test("a menu command chosen over Settings closes it, so its dialog shows", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByRole("button", { name: "More settings…" }).click();
+  await page.getByRole("button", { name: /^All settings…/ }).click();
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
   // The macOS menu bar (⌘T) runs actions while the modal is open.
   await page.evaluate(() => window.__mock.emit("menu://action", "jumpToTime"));
@@ -737,7 +826,7 @@ test("a menu command chosen over Settings closes it, so its dialog shows", async
 test("a Ctrl shortcut over Settings closes it and runs, as the macOS menu bar does", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "on macOS the menu bar runs ⌘ shortcuts (the test above)");
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByRole("button", { name: "More settings…" }).click();
+  await page.getByRole("button", { name: /^All settings…/ }).click();
   const settings = page.getByRole("dialog", { name: "Settings" });
   await expect(settings).toBeVisible();
   // Other keys stay with Settings: Space doesn't pause.
@@ -834,6 +923,7 @@ test("music has bars that follow the sound, and no seek previews", async ({ page
 test("a video's settings are remembered, shown and forgotten", async ({ page }) => {
   await page.mouse.move(400, 300);
   await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^More/ }).click();
   await page.getByRole("button", { name: /^Remember for this video/ }).click();
   await page.getByRole("switch", { name: "Remember for this video" }).click();
   expect((await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: true, volume: false, options: "" });
@@ -857,8 +947,9 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   // The crop a video was opened with shows in the menu.
   await page.evaluate(() => window.__mock.emit("player://kept", { available: true, on: true, volume: false, options: "", aspect: null, crop: "4:3", deinterlace: true }));
   await menu.getByRole("button", { name: "Remember for this video" }).first().click();
-  await expect(menu.getByRole("button", { name: /^Crop and aspect/ })).toContainText("Crop 4:3");
   await expect(menu.getByRole("switch", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
+  await menu.getByRole("button", { name: "More", exact: true }).click();
+  await expect(menu.getByRole("button", { name: /^Crop and aspect/ })).toContainText("Crop 4:3");
 });
 
 test("the Messages panel shows, filters, pauses and saves the log", async ({ page }) => {

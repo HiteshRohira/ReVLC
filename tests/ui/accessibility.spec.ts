@@ -34,11 +34,47 @@ for (const [name, { rule, bug }] of Object.entries(KNOWN)) {
 test("the player's menus and the effects panel: no accessibility problems", async ({ page }) => {
   await SCREENS.player(page);
   const problems = async () => summary((await axe(page).analyze()).violations);
+  const openMenu = async (name: string) => {
+    // Wake the auto-hiding controls before clicking, since axe runs can exceed 2.5 s on busy machines.
+    const button = page.getByRole("button", { name, exact: true });
+    const box = (await button.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await button.click();
+  };
   for (const name of ["Settings", "Subtitles"]) {
-    await page.getByRole("button", { name, exact: true }).click();
+    await openMenu(name);
     expect(await problems(), name).toEqual([]);
+    if (name === "Settings") {
+      await page.getByRole("button", { name: /^More/ }).click();
+      expect(await problems(), "Settings › More").toEqual([]);
+      await page.keyboard.press("Escape");
+    }
     await page.keyboard.press("Escape");
   }
+  // Active states on Settings root (Stop recording + More active summary) and inside More.
+  await page.evaluate(() => {
+    window.__mock.setState({ loopA: 10_000, loopB: 25_000 });
+    void window.__mock.emit("record://state", { on: true, since: Date.now() - 5000 });
+    void window.__mock.emit("player://effects", {
+      equalizer: { enabled: true, preset: 0, preamp: 12, bands: Array(10).fill(0) },
+      stereo: "stereo",
+      adjust: { enabled: false, brightness: 1, contrast: 1, hue: 0, saturation: 1, gamma: 1 },
+      logo: { enabled: false, file: "", position: 6, opacity: 255 },
+      marquee: { enabled: false, text: "", position: 5, size: 0, color: 0xffffff, opacity: 255, timeout: 0 },
+      zoom: 0,
+      teletextTransparent: true,
+      transform: "none",
+      filters: {},
+    });
+  });
+  await openMenu("Settings");
+  const menuProblems = async () => summary((await axe(page).include('[role="dialog"]').analyze()).violations);
+  expect(await menuProblems(), "Settings (active)").toEqual([]);
+  await page.getByRole("button", { name: /^More/ }).click();
+  expect(await menuProblems(), "Settings › More (active)").toEqual([]);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.__mock.emit("record://state", { on: false, since: null }));
   await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
   for (const name of ["Equaliser", "Colour", "Overlays"]) {
     await page.getByRole("tab", { name }).click();
