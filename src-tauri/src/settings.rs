@@ -123,6 +123,10 @@ pub struct Settings {
 /// What snapshots' file names start with, unless another is chosen.
 pub const SNAPSHOT_PREFIX: &str = "revlc-";
 
+/// VLC's own, the default up to 0.2.17. Saving any setting wrote it down, so
+/// a file with it says nothing about what the user wants.
+const OLD_SNAPSHOT_PREFIX: &str = "vlcsnap-";
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -197,7 +201,13 @@ impl Settings {
         let path = file(data_dir);
         let mut damaged = match crate::store::read_json::<serde_json::Value>(&path) {
             Ok(None) => return (Self::default(), None),
-            Ok(Some(json @ serde_json::Value::Object(_))) => return (Self::from_json(json), None),
+            Ok(Some(json @ serde_json::Value::Object(_))) => {
+                let mut settings = Self::from_json(json);
+                if settings.snapshot_prefix == OLD_SNAPSHOT_PREFIX {
+                    settings.snapshot_prefix = SNAPSHOT_PREFIX.into();
+                }
+                return (settings, None);
+            }
             // JSON, but not a settings object.
             Ok(Some(_)) => crate::store::set_aside(&path),
             Err(damaged) => damaged,
@@ -252,6 +262,17 @@ fn file(data_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_snapshot_name_is_replaced_and_a_chosen_one_kept() {
+        let dir = std::env::temp_dir().join(format!("revlc-settings-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (saved, loaded) in [("vlcsnap-", "revlc-"), ("holiday-", "holiday-"), ("", "")] {
+            std::fs::write(file(&dir), serde_json::json!({ "snapshotPrefix": saved }).to_string()).unwrap();
+            assert_eq!(Settings::load(&dir).0.snapshot_prefix, loaded);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn missing_fields_take_vlc_defaults() {

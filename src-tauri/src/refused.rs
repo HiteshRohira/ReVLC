@@ -1,19 +1,19 @@
 //! Links to a server that's there but takes no connections. Windows needs 2 s
 //! to find that out for each address a server has, and libVLC then tries all
 //! over again in another way. So while a link is slow to open, this asks the
-//! server too, and has libVLC give up once both were refused.
+//! server too, and has libVLC give up once both were refused. It also has it
+//! give up on a video whose server stopped sending it, if it doesn't itself.
 
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
 use crate::Session;
-use crate::engine::State;
+use crate::engine::{Engine, State};
 use crate::failure::Reason;
 
 /// How long a link gets before its server is asked. After libVLC, so that a
@@ -22,9 +22,6 @@ const AFTER: Duration = Duration::from_millis(700);
 /// How long each of a server's addresses gets. One that doesn't answer isn't
 /// refusing.
 const WITHIN: Duration = Duration::from_secs(6);
-
-/// How often libVLC couldn't connect to a web server at any of its addresses.
-pub static UNREACHED: AtomicU64 = AtomicU64::new(0);
 
 /// A link that's being opened.
 pub struct Watch {
@@ -44,7 +41,7 @@ impl Watch {
 pub fn watch(session: &Arc<Session>, generation: u64) -> Option<Watch> {
     let (server, port) = address(&session.current_uri()?)?;
     let session = session.clone();
-    let unreached = UNREACHED.load(Ordering::Acquire);
+    let unreached = session.engine.unreached();
     let (tell, told) = oneshot::channel();
     let opening = move |session: &Session| session.engine.generation() == generation && session.engine.state() == State::Opening;
     let watching = move || {
@@ -55,12 +52,60 @@ pub fn watch(session: &Arc<Session>, generation: u64) -> Option<Watch> {
         let _ = tell.send(reason(&server));
         // Nothing else can be opened meanwhile.
         let _transition = session.transition();
-        if opening(&session) && UNREACHED.load(Ordering::Acquire) > unreached {
+        if opening(&session) && session.engine.unreached() > unreached {
             session.engine.give_up();
         }
     };
     thread::Builder::new().name("refused".into()).spawn(watching).ok()?;
     Some(Watch { generation, since: Instant::now(), told })
+}
+
+/// How long nothing more is shown of a video that stopped coming before it's
+/// ended.
+const STUCK: Duration = Duration::from_secs(3);
+
+/// Ends what `session` plays once its server is lost and libVLC, with nothing
+/// left to show, goes on looking: older ones do in an MKV file, as on Linux.
+pub fn watch_the_rest(session: &Arc<Session>, generation: u64) {
+    let Some(uri) = session.current_uri().filter(|uri| crate::webcache::has(uri)) else { return };
+    let session = Arc::downgrade(session);
+    let watching = move || {
+        let mut stuck = Stuck::default();
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let Some(session) = session.upgrade().filter(|s| s.engine.generation() == generation) else { return };
+            if stuck.now(&*session.engine, &uri) {
+                // Nothing else can be opened meanwhile.
+                let _transition = session.transition();
+                if session.engine.generation() == generation {
+                    session.engine.give_up();
+                }
+                return;
+            }
+        }
+    };
+    let _ = thread::Builder::new().name("the-rest".into()).spawn(watching);
+}
+
+/// How much was shown when that was last more than before, and since when.
+#[derive(Default)]
+pub struct Stuck(Option<(i64, Instant)>);
+
+impl Stuck {
+    pub fn now(&mut self, engine: &dyn Engine, uri: &str) -> bool {
+        if !crate::webcache::lost(uri) || !matches!(engine.state(), State::Playing | State::Buffering) {
+            self.0 = None;
+            return false;
+        }
+        let came = engine.stats().map_or(0, |s| s.came());
+        match self.0 {
+            Some((before, since)) if before == came => since.elapsed() >= STUCK,
+            _ => {
+                self.0 = Some((came, Instant::now()));
+                false
+            }
+        }
+    }
 }
 
 /// As [`crate::failure`] says it.

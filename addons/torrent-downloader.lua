@@ -1283,7 +1283,7 @@ start_torrent_download = function(source, folder, opts)
         -- Its .torrent file may have been cleaned up: go on without it.
         log_warn("Failed to restore from '" .. source .. "', trying its magnet link: " .. why)
         if not opts.silent then
-          notify("Looking for it another way. This can take a moment.")
+          notify("Couldn't open the .torrent file, so trying its magnet link instead. This may take a moment.")
         end
         start_torrent_download("magnet:?xt=urn:btih:" .. opts.info_hash, target_folder, { silent = opts.silent, said = opts.said })
       else
@@ -2260,7 +2260,7 @@ local function build_prefs_list_block()
       {
         icon = "refresh",
         title = "Go on when ReVLC starts",
-        sub = "Downloads that weren't finished go on by themselves",
+        sub = "Unfinished downloads resume automatically when ReVLC starts",
         switch = {
           on = rt.prefs.auto_resume,
           tip = "Go on when ReVLC starts",

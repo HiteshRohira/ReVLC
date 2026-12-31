@@ -903,6 +903,11 @@ impl TorrentManager {
         self.folders.files(handle.output_folder(), &handle.info_hash().as_string()).map(drop)
     }
 
+    /// The app didn't quit after all: a new session starts when one's needed.
+    pub fn go_on(&self) {
+        self.closed.store(false, Ordering::Relaxed);
+    }
+
     /// Stops the active session and loopback stream server cleanly on app shutdown.
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
@@ -2246,6 +2251,21 @@ mod tests {
         manager.shutdown();
     }
 
+    #[test]
+    fn torrents_start_again_if_the_app_didnt_quit() {
+        let dir = Dir::new();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let source = dir.torrent("Show", &[(&[b"one.mkv"], 20_000)]);
+        let add = || tauri::async_runtime::block_on(manager.add(source.clone(), dir.downloads(), false, manager.owner("t.lua")));
+        let first = add().unwrap();
+        manager.stopped("t.lua");
+        manager.shutdown();
+        assert!(add().is_err());
+        manager.go_on();
+        assert_eq!(add().unwrap().folder, first.folder);
+        manager.shutdown();
+    }
+
     /// Names and paths longer than the system takes are shortened, always the
     /// same way: they keep their ending, and what differed still does.
     #[test]
@@ -2282,6 +2302,26 @@ mod tests {
         let failed = |source: &str| add(source).unwrap_err().say;
         assert!(add(&dir.torrent(&"\u{5f71}".repeat(300), &[(&[b"one.mkv"], 10)])).is_ok());
         assert!(failed(&dir.torrent("Deep", &[(&deepest, 10)])).contains("too long"));
+
+        // A number has to fit as well, whatever room the folder leaves.
+        let rt = manager.current().unwrap();
+        let same = dir.torrent("Same", &[(&[b"W.SUBRIP"], 10), (&[b"w.subrip"], 20), (&[b"W.subrip"], 30)]);
+        let list = tauri::async_runtime::block_on(async {
+            let options = AddTorrentOptions { list_only: true, ..Default::default() };
+            rt.session.add_torrent(AddTorrent::from_bytes(std::fs::read(same).unwrap()), Some(options)).await.unwrap()
+        });
+        let AddTorrentResponse::ListOnly(list) = list else { panic!("it was added") };
+        let named = |room: usize| {
+            let folder = PathBuf::from(format!("/{}", "f".repeat(LONGEST_PATH - room - 2)));
+            let names = on_disk(&list.info, &folder).ok()?;
+            assert!(names.iter().all(|name| size(&folder.join(name).to_string_lossy()) <= LONGEST_PATH), "{names:?}");
+            Some(names.iter().map(|name| name.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(named(12).unwrap(), ["W.SUBRIP", "w (2).subrip", "W (3).subrip"]);
+        assert_eq!(named(11).unwrap(), ["W.SUBRIP", "w (2)", "W (3)"]);
+        assert_eq!(named(8).unwrap(), ["W.SUBRIP", "w (2)", "W (3)"]);
+        assert!((0..8).all(|room| named(room).is_none_or(|names| names.iter().all(|name| is_safe_name(name) && !name.starts_with(' ')))));
+        assert_eq!(named(4), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

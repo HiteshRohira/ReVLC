@@ -727,8 +727,10 @@ mod tests {
         for (name, bytes) in files {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
-        let mut names = vec!["a.ts", "b.mts", "c.TS", "d.ts", "e.mkv", "i.ts"];
+        let names = ["a.ts", "b.mts", "c.TS", "d.ts", "e.mkv", "i.ts"];
         // One that can't be read stays, and links are looked through.
+        #[cfg(unix)]
+        let names = [&names[..], &["j.ts", "k.ts"]].concat();
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
@@ -736,7 +738,6 @@ mod tests {
             std::fs::set_permissions(dir.join("j.ts"), std::fs::Permissions::from_mode(0o0)).unwrap();
             symlink(dir.join("a.ts"), dir.join("k.ts")).unwrap();
             symlink(dir.join("f.d.ts"), dir.join("l.ts")).unwrap();
-            names.extend(["j.ts", "k.ts"]);
         }
         let found: Vec<_> = scan(&dir, is_video).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         let _ = std::fs::remove_dir_all(&dir);

@@ -157,12 +157,18 @@
     deinterlaceSetting = now;
   });
 
-  // "Start in fullscreen": once per item, when its video appears.
+  // "Start in fullscreen": once each time an item is opened, when its video appears.
   let fullscreenedFor: string | null = null;
+  $effect(() => {
+    if (showPlayer) return;
+    // One that repeats is over only for a moment, and stays as it is.
+    const timer = setTimeout(() => (fullscreenedFor = null), player.state.state === "ended" ? 1000 : 0);
+    return () => clearTimeout(timer);
+  });
   $effect(() => {
     const uri = currentUri;
     const start = settings.value?.startFullscreen || player.startFullscreen;
-    if (!uri || !player.state.hasVideo || !start || fullscreenedFor === uri) return;
+    if (!uri || !showPlayer || !player.state.hasVideo || !start || fullscreenedFor === uri) return;
     fullscreenedFor = uri;
     // The next video in the mini player stays in it.
     if (ui.mini) return;

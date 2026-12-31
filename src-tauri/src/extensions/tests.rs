@@ -1174,6 +1174,13 @@ fn nothing_starts_once_quitting_and_what_was_on_stays_on() {
     assert!(manager.set_active("a.lua", true).unwrap_err().contains("quitting"));
     manager.restore();
     assert!(!manager.any_running());
+    // It didn't quit after all: the update's installer didn't start.
+    manager.go_on();
+    assert!(manager.list().extensions[0].active);
+    // Quitting twice does no harm.
+    manager.shutdown();
+    manager.shutdown();
+    assert!(!manager.any_running());
     drop(manager);
     let manager = reopen(&dir, &host, &changes);
     manager.restore();

@@ -821,7 +821,7 @@ local function analyze_file_match(members)
     if pb.has_media and m.clientId ~= S.client_id and other_film(tostring(m.clientId or ""), m.file, m.duration, pb) then
       return {
         status = "waiting",
-        summary = "You're not all at the same film. Those who are stay in time.",
+        summary = "Not everyone is watching the same video. People on the same video will stay in sync.",
         mismatches = per_member_mismatch,
       }
     end
@@ -1821,8 +1821,8 @@ local function build_member_items(match)
       icon = icon,
       title = mname .. (is_me and " (you)" or ""),
       sub = sub_text,
-      status = has_mismatch and (lengths_differ(dur, own) and "Another length than yours, so not kept in time" or "Not the same length as yours")
-        or (other and "In another film than you, so not kept in time") or "",
+      status = has_mismatch and (lengths_differ(dur, own) and "Different length from yours, so not synced" or "Not the same length as yours")
+        or (other and "Watching a different video, so not synced") or "",
       bad = has_mismatch or other,
       ["end"] = m.ready and "Ready" or "Not ready",
     }

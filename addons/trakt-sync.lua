@@ -1450,7 +1450,7 @@ local function send_scrobble(sess, action, raw_progress, allow_after_deactivate)
       return
     end
 
-    local err_detail = "Trakt couldn't be told. It's tried again when you pause or stop."
+    local err_detail = "Couldn't update Trakt. ReVLC will try again when you pause or stop."
     sess.status_text = err_detail
     sess.status_bad = true
     -- Allow retry on next state change

@@ -694,6 +694,8 @@ struct SetChain {
 pub struct VlcEngine {
     instance: Arc<Instance>,
     mp: *mut Player,
+    /// See [`Engine::unreached`].
+    unreached: Arc<AtomicU64>,
     /// Hardware decoding turned off; see [`VlcEngine::play_media`].
     software_decoding: AtomicBool,
     /// The filter chains last set, by option name (see [`VlcEngine::set_chain`]).
@@ -884,9 +886,12 @@ impl VlcEngine {
             // The web UI handles all keyboard and mouse input.
             (api.libvlc_video_set_key_input)(mp, 0);
             (api.libvlc_video_set_mouse_input)(mp, 0);
+            let unreached = Arc::<AtomicU64>::default();
+            log::count_unreached(&instance, mp, &unreached);
             Ok(Self {
                 instance,
                 mp,
+                unreached,
                 software_decoding: AtomicBool::new(false),
                 // The player takes the user's own when it's made.
                 chains: Mutex::new(["video-filter", "audio-filter"].map(|o| (o, SetChain { own: String::new(), full: options::with_base_chain(o, "") })).into()),
@@ -1089,7 +1094,7 @@ impl Instance {
                 ));
             }
             if crate::messages::echo(extra_args.iter().chain(user_args.iter().filter(|_| rejected_args.is_empty()))) {
-                log::install(&api, inst);
+                log::install(&api, &core, inst);
             }
             let sp_cfg = crate::perf::Span::start("vlc_put_config");
             for (name, value) in config {
@@ -3432,6 +3437,10 @@ impl Engine for VlcEngine {
 
     /// As closing it begins, which ends all waiting for a server. It isn't
     /// closed yet, so libVLC says that it failed.
+    fn unreached(&self) -> u64 {
+        self.unreached.load(Ordering::Acquire)
+    }
+
     fn give_up(&self) {
         if let Some(stop) = self.core.input_stop {
             self.each_child("input", |input| unsafe { stop(input) });

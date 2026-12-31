@@ -3252,7 +3252,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let current = |ty: EventKind| batch.iter().any(|e| e.kind == ty && e.generation == generation);
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
             if played != Some(generation) {
-                unreached = refused::UNREACHED.load(Ordering::Acquire);
+                unreached = core.engine.unreached();
             }
             played = Some(generation);
             core.timed.store(generation, Ordering::Release);
@@ -3292,6 +3292,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
         if current(EventKind::Opening) {
             watch = refused::watch(&core, generation);
+            refused::watch_the_rest(&core, generation);
         }
         match expansion {
             SubitemExpansion::Followed => {
@@ -3334,7 +3335,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 let so_far = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
                 let broke_off = (length <= 0 || !history::reached_the_end(so_far, length))
                     && core.current_uri().is_some_and(|uri| {
-                        webcache::lost(&uri) || web::is_http(&uri) && refused::UNREACHED.load(Ordering::Acquire) > unreached
+                        webcache::lost(&uri) || web::is_http(&uri) && core.engine.unreached() > unreached
                     });
                 if start_over {
                     if let Some(uri) = core.current_in_history() {
@@ -7746,23 +7747,7 @@ pub fn run() {
     app.run(|handle, event| {
         // The Quit menu item ends the app without asking: only Exit comes.
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Some(shared) = shared_of(handle) {
-                // The window used last saves last, so where two windows have
-                // the same file open, its position is the one kept.
-                for session in shared.sessions() {
-                    session.save_progress(false);
-                    session.quality().close("quit");
-                }
-                // Now, rather than on the history thread, which quitting doesn't wait for.
-                let _ = shared.write_history(true);
-                shared.flush_volume();
-                if matches!(event, RunEvent::Exit) {
-                    shared.extensions.shutdown();
-                }
-            }
-            quit::end(handle);
-            telemetry::flush_on_exit();
-            advanced::started_well();
+            quit::clean_up(handle, if matches!(event, RunEvent::Exit) { quit::Way::Quit } else { quit::Way::Asked });
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
         #[cfg(target_os = "macos")]
@@ -9038,7 +9023,7 @@ mod tests {
             let generation = core.engine.generation();
             assert!(wait_until(Duration::from_secs(2), || core.timed.load(Ordering::Acquire) == generation));
             if gone {
-                refused::UNREACHED.fetch_add(1, Ordering::AcqRel);
+                mock.unreached.fetch_add(1, Ordering::AcqRel);
             }
             mock.send_event(EventKind::EndReached, 100.0, -1);
             assert!(wait_until(Duration::from_secs(2), || !core.active_playback.load(Ordering::Acquire)));
@@ -9193,7 +9178,7 @@ mod tests {
         assert!(core.failed_link().is_none());
         torrents.stopped("t.lua");
         let why = || core.state().failure.and_then(|f| f.why);
-        assert!(wait_until(Duration::from_secs(10), || why().is_some_and(|why| why.starts_with("It came from “T”, which isn't installed, and it isn't downloaded"))), "{:?}", why());
+        assert!(wait_until(Duration::from_secs(10), || why().is_some_and(|why| why.starts_with("This file hasn't finished downloading, and “T” isn't installed."))), "{:?}", why());
         assert_eq!(core.failed_link().as_ref().and_then(|f| f.at), Some(300_000));
 
         // Not running at all, it isn't played from the disk either, as what's
@@ -9220,7 +9205,7 @@ mod tests {
         core.add(vec![stream], true).unwrap();
         assert_eq!(mock.opened_uris.lock().unwrap().last(), Some(&film.path));
         let trouble = |uri: &str| core.extensions.download_trouble(uri, Some("some-loader.lua".into()));
-        assert!(trouble(&film.path).unwrap().starts_with("It may not be downloaded"));
+        assert!(trouble(&film.path).unwrap().starts_with("This file may still be incomplete."));
         assert_eq!(trouble(&source.to_string_lossy()), None);
         torrents.shutdown();
         assert!(trouble(&film.stream_url.unwrap()).unwrap().starts_with("It came from “T”, which isn't installed."));

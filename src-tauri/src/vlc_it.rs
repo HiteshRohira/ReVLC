@@ -206,6 +206,10 @@ fn vlc_it_players_on_one_instance_play_apart() {
     second.stop();
     assert_eq!(first.generation(), generation, "the other player's media changed");
     assert!(first_rx.try_iter().count() > 0 && second_rx.try_iter().count() > 0, "each player sends its own events");
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    second.open(&format!("http://{nobody}/"), &[], true, &[]).unwrap();
+    wait("the server not to be reached", 20, || (second.unreached() > 0).then_some(()));
+    assert_eq!(first.unreached(), 0, "one player's trouble counted for the other");
 
     second.shutdown();
     drop(second);
@@ -1309,4 +1313,42 @@ fn vlc_it_delays_leave_the_picture_and_the_clock_alone() {
     vlc.set_audio_delay(-2000);
     fine("sound earlier", watch(4));
     assert!(vlc.subtitle_files().is_empty(), "what it does for that isn't listed");
+}
+
+/// A link that stops working part-way ends the film: libVLC must neither
+/// hang on it nor ask for it over and over.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_a_web_film_whose_link_expires_ends() {
+    // libVLC reads these two in ways of its own.
+    for name in ["noise.mkv", "noise.mp4"] {
+        // Too much to be fetched ahead before the link expires.
+        let film = media(name, &["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24,noise=alls=80:allf=t", "-t", "60", "-c:v", "mpeg4", "-b:v", "10M"]);
+        let (expired, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (over, count) = (expired.clone(), asked.clone());
+        let refuse = move || {
+            over.load(Ordering::Acquire).then(|| {
+                count.fetch_add(1, Ordering::AcqRel);
+                "403 Forbidden"
+            })
+        };
+        let url = crate::container::source::tests::serve_unless(std::fs::read(film).unwrap(), true, usize::MAX, refuse).replace("video.mp4", name);
+        let vlc = load(&["--no-audio", "--vout=dummy"]);
+        play(&vlc, Path::new(&url));
+        assert!(!crate::webcache::lost(&url));
+        expired.store(true, Ordering::Release);
+        vlc.set_time(48_000);
+        // By itself, or as ReVLC has it end.
+        let (mut stuck, mut ended) = (crate::refused::Stuck::default(), false);
+        wait("the film to end", 15, || {
+            if !ended && stuck.now(&vlc, &url) {
+                Engine::give_up(&vlc);
+                ended = true;
+            }
+            (vlc.state() == State::Ended).then_some(())
+        });
+        assert!(crate::webcache::lost(&url), "{name} ended as if it were over");
+        let asked = asked.load(Ordering::Acquire);
+        assert!(asked < 10, "{asked} requests for {name}");
+    }
 }

@@ -62,6 +62,8 @@ pub(super) struct Delays {
     now: Mutex<Now>,
     /// Empty files that couldn't be deleted yet: Windows doesn't while they're open.
     left: Mutex<Vec<PathBuf>>,
+    /// Loads the plugins that opening one needs.
+    loading: std::sync::Once,
 }
 
 /// About the media that's playing.
@@ -98,7 +100,7 @@ struct Adding {
 
 impl Delays {
     pub(super) fn new(instance: Arc<Instance>, clock: Arc<Clock>) -> Self {
-        Self { instance, clock, now: Mutex::default(), left: Mutex::default() }
+        Self { instance, clock, now: Mutex::default(), left: Mutex::default(), loading: std::sync::Once::new() }
     }
 
     /// Follows the delays of `input`, which plays the media `generation`.
@@ -145,6 +147,10 @@ impl Delays {
         }
         let earliest = self.int(input, c"audio-delay").min(self.int(input, c"spu-delay"));
         let early = (-earliest).max(0);
+        if early > 0 {
+            // An empty file is only added once this is taken back.
+            self.loading.call_once(|| self.instance.load_for_delays());
+        }
         // How far ahead it'll say it reads, and how far it does.
         let says = now.files.max(now.added) + early;
         let (mut origin, mut ahead) = (0i64, 0i64);
@@ -199,7 +205,9 @@ impl Delays {
         // var_Inherit writes any kind of value there.
         unsafe { (self.instance.core.inherit_psz)(input, c"file-caching".as_ptr(), VAR_INTEGER, (&raw mut caching).cast()) };
         self.instance.set_var(input, "file-caching", &Var::Int((ahead + 999) / 1000));
-        let uri = cstr(&crate::playlist_file::file_uri(&file.to_string_lossy()));
+        // Says what's in it: left to find out, libVLC tries some thirty plugins
+        // first, and gives no new time meanwhile.
+        let uri = cstr(&crate::playlist_file::file_uri(&file.to_string_lossy()).replacen("file://", "file/ts://", 1));
         // As a subtitle file, not chosen, without a notice or a look at its name.
         unsafe {
             control(input, ADD_SLAVE, 0 as c_int, uri.as_ptr(), 0 as c_int, 0 as c_int, 0 as c_int);

@@ -182,7 +182,7 @@ pub async fn check(app: &AppHandle, manual: bool) {
             eprintln!("revlc: update check failed: {e}");
             updater.set(app, |s| s.status = Status::Error);
             if asked() {
-                answer(app, true, format!("Could not check for updates: {e}"));
+                answer(app, true, "Couldn't check for updates. Check your internet connection, or try again later.".into());
             }
         }
     }
@@ -237,8 +237,8 @@ async fn finish_install(app: &AppHandle, update: Update, by_user: bool) {
             updater.set(app, |s| s.status = Status::Available);
             if by_user {
                 let text = match e {
-                    Error::Reqwest(_) => "Could not download the update. Check your internet connection and try again.".into(),
-                    e => format!("Could not install the update: {e}"),
+                    Error::Reqwest(_) => "Couldn't download the update. Check your internet connection and try again.".into(),
+                    _ => "Couldn't install the update. Try again later.".into(),
                 };
                 answer(app, true, text);
             }
@@ -312,22 +312,10 @@ pub async fn update_restart(app: AppHandle) {
     if !crate::quit::may_restart(&app).await {
         return;
     }
-    // Off the main thread, like the player's own Stop: stopping can wait
-    // for the event thread, which can be waiting for the main thread.
-    let player = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        // The Windows installer ends the app without the usual exit, so
-        // everything that does on the way out happens here.
-        crate::quit::end(&player);
-        if let Some(shared) = crate::shared_of(&player) {
-            for session in shared.sessions() {
-                session.stop();
-            }
-            let _ = shared.write_history(true);
-            shared.freeze_volume();
-        }
-    })
-    .await;
+    // The Windows installer ends the app without the usual exit, so
+    // everything that does on the way out happens here.
+    let leaving = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || crate::quit::clean_up(&leaving, crate::quit::Way::Update)).await;
     // Runs the installer, which closes the app and opens the new version.
     #[cfg(windows)]
     {
@@ -338,12 +326,9 @@ pub async fn update_restart(app: AppHandle) {
             && let Err(e) = update.install(installer)
         {
             eprintln!("revlc: update install failed: {e}");
-            // Still running: volume changes are saved again.
-            if let Some(shared) = crate::shared_of(&app) {
-                shared.volume_frozen.store(false, std::sync::atomic::Ordering::Release);
-            }
+            crate::quit::stay(&app);
             updater.set(&app, |s| s.status = Status::Available);
-            answer(&app, true, format!("Could not install the update: {e}"));
+            answer(&app, true, "Couldn't install the update. Try again later.".into());
             return;
         }
     }

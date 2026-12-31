@@ -249,6 +249,31 @@ test("however fullscreen is entered or left, the player knows", async ({ page })
   await expect(on).toBeVisible();
 });
 
+test("\"Start in fullscreen\" also applies to a video opened again, but not each time it repeats", async ({ page }) => {
+  const asked = async () => (await calls(page, "plugin:window|set_fullscreen")).map((c) => (c as { value: boolean }).value);
+  const state = (state: string) => page.evaluate((state) => window.__mock.setState({ state, hasVideo: true }), state);
+  await page.evaluate(() => window.__mock.setSettings({ startFullscreen: true }));
+  await expect.poll(asked).toEqual([true]);
+  await page.keyboard.press("Escape");
+  await expect.poll(asked).toEqual([true, false]);
+  await state("ended");
+  await state("playing");
+  await page.waitForTimeout(300);
+  expect(await asked()).toEqual([true, false]);
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(page.getByRole("complementary").getByRole("button", { name: "Home", exact: true })).toBeVisible();
+  await state("playing");
+  await expect.poll(asked).toEqual([true, false, true]);
+});
+
+test("the seek bar leaves shortcuts with Alt to the player", async ({ page }) => {
+  await page.getByRole("slider", { name: "Seek" }).focus();
+  const seeks = (await calls(page, "seek_by")).length;
+  await page.keyboard.press("Alt+ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(async () => (await calls(page, "seek_by")).length).toBe(seeks + 1);
+});
+
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
