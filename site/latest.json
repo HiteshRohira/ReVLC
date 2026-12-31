@@ -1,15 +1,15 @@
 {
-  "version": "0.2.17",
-  "notes": "Find subtitles online, follow podcasts, convert files, record or stream what's playing, and shrink the player to a small window. Also new: visualisations for music, media keys, settings kept for one video, and every libVLC option under Settings > Advanced. Fixed: scrolling a list no longer changes the volume, DVD menus can be clicked, and many smaller things.",
-  "pub_date": "2026-12-25T16:24:19Z",
+  "version": "1.0.0",
+  "notes": "The first stable release: experimental add-ons, subtitle sync by tapping, bigger controls on bigger screens, and fixes from a full check on macOS and Windows.",
+  "pub_date": "2026-12-31T12:44:06Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBeitTakVNWHJBSlBJb2JzditlVVlReWh2SDY3eHNicmN4UGEvR1d6dEMwUFdJWjFEWkpBelRlZ09PK0l0Z0JJQ2RXY2NJVjZOUnhqYS9OWUZzandKNlFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjE1NzM4CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjAuMi4xNwoxSmc3MkdReVFoSEYxaDZmallBbThXU01DdktuRUZMRU4rOFpNeUFNczdqQTNuNXIvekFCaXlidXhRNFBtWEg1VkQvK3BwWjRYSm5MRkNlYTZvKy9DQT09Cg==",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.17-alpha/ReVLC-0.2.17-alpha-arm64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejNGK0MvSnFZa2xDWFA3S0JSM1M2N1hxemt4cEptbk9QTnlHRnJ2NitYb1ZhWTlEeGpGYWRMR0RiaHQxcWpUcXg2dnkxQWk1SXZ6MW1VTmordGNXVlFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzIwOTU2CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjEuMC4wCkdGYXR6eDFSYXpBTkY0RWkxaWZsS3czMGdrZUFrV01XNWlRMmwza1RnSFM4UDlSbURkSXJMNTY5YXc1bk9wVE0vOUFFMExsbDBlc3gwcDVPaDNmWEJRPT0K",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v1.0.0/ReVLC-1.0.0-arm64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBenoxZTNxYlFhbEV3cmUzdk9Sbk8xcWhjVEFKRFFYbUY1Q0tIMCtrNm5PL25nbklXRmxJMERHVFRKTldMRitPWGlQVm14WEhPYUlnK1hCQmpXblRBK3dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjE1NzY3CWZpbGU6UmVWTENfMC4yLjE3X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMTcKam9IMEZ4R0x1UEk1QldoTlNiZ2kwb2RrcldKSUNNNUU5MzJQZTN5M0tyYU95R3hiV2J4YjlzL1hzQmxCTnFKNXgxNklkTlpDZWZsNVFCYjRLSmJHREE9PQo=",
-      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v0.2.17-alpha/ReVLC-0.2.17-alpha-x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejdpSmNPQmIveFN1NHlRYjY5dUM4S0tGcHRtNDhKZWJCaU9kczFhNmNHTXNPY0dCeWhITHhsNWhaR2lGTDJlb3drTTY5aTVtb0VIcGNRUE1PcjlrdGd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzIwOTg5CWZpbGU6UmVWTENfMS4wLjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4wCmkvNTVINVhMelRWd0I4MG5iSUd4VytYc21HZ3pyakZXZ0VMN3Rybm9SMEpONldOOHVIS0ViZUh3VDdvUmh2ZGdsMXBFR0JIVzlFcGxKVVlqS2J3Y0JBPT0K",
+      "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v1.0.0/ReVLC-1.0.0-x64-setup.exe"
     }
   }
 }
