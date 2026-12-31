@@ -582,8 +582,8 @@ fn keep_alive_gives_a_long_hook_more_time() {
     let dir = folder("keep-alive");
     let source = "function descriptor() return { title = 'K' } end\n\
         function activate()\n\
-          local started = os.clock()\n\
-          while os.clock() - started < 0.5 do vlc.keep_alive() end\n\
+          local started = vlc.misc.mdate()\n\
+          while vlc.misc.mdate() - started < 500000 do vlc.keep_alive() end\n\
         end\n\
         function deactivate() end";
     let d = describe(&script(&dir, "k.lua", source)).unwrap();
