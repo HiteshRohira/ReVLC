@@ -1,14 +1,14 @@
 {
   "version": "1.0.0",
   "notes": "The first stable release: experimental add-ons, subtitle sync by tapping, bigger controls on bigger screens, and fixes from a full check on macOS and Windows.",
-  "pub_date": "2026-12-31T12:44:06Z",
+  "pub_date": "2026-12-31T13:51:37Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejNGK0MvSnFZa2xDWFA3S0JSM1M2N1hxemt4cEptbk9QTnlHRnJ2NitYb1ZhWTlEeGpGYWRMR0RiaHQxcWpUcXg2dnkxQWk1SXZ6MW1VTmordGNXVlFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzIwOTU2CWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjEuMC4wCkdGYXR6eDFSYXpBTkY0RWkxaWZsS3czMGdrZUFrV01XNWlRMmwza1RnSFM4UDlSbURkSXJMNTY5YXc1bk9wVE0vOUFFMExsbDBlc3gwcDVPaDNmWEJRPT0K",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejNxc0NoMnFYUjZIZElOUjh3MkFNb0RPZkZDdnpJaXpYYXpVVFhtZDR6cmM0aUUySXRkMHlpdkF1MDRKOHRoS3ZsQXA3VlQ3bW8xck5peCtnNFBzN1EwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzI1MDAzCWZpbGU6UmVWTEMuYXBwLnRhci5negl2ZXJzaW9uOjEuMC4wCjJqSEdSK3ljUWcrcDZDNWNja2JjMFpndGhVYUR6dmo1aENib1Ywd0E1OFN6QnBjYm1Td1hXb1d2TGR3VFRZdHNHRit4Y3BDeSsyZFUyWkFBbDNtWkFBPT0K",
       "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v1.0.0/ReVLC-1.0.0-arm64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejdpSmNPQmIveFN1NHlRYjY5dUM4S0tGcHRtNDhKZWJCaU9kczFhNmNHTXNPY0dCeWhITHhsNWhaR2lGTDJlb3drTTY5aTVtb0VIcGNRUE1PcjlrdGd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzIwOTg5CWZpbGU6UmVWTENfMS4wLjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4wCmkvNTVINVhMelRWd0I4MG5iSUd4VytYc21HZ3pyakZXZ0VMN3Rybm9SMEpONldOOHVIS0ViZUh3VDdvUmh2ZGdsMXBFR0JIVzlFcGxKVVlqS2J3Y0JBPT0K",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVlR1Wml6L0lBejVLS1pTeFAxSk1uMzdQbGpTaUo4V0pOOHlSOUFoWSswNHljc2pUekFGL2FucURNY3RGT2c2OWY5Y3RnLzBnRDh6VlE2a2lHaExJM0FyRW5VcHU5cUFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzI1MDUxCWZpbGU6UmVWTENfMS4wLjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4wCnJoU1l0SGdNOThENllzRVNta3hIUC9CdjQ5SDZ1TWg4MmVrSVI0U0k2TXRqMzNMN1JId0NmcTJBSHpVOVUzclNwNHlpdkhyaHpHQ1l3bDhXK2R0Z0JBPT0K",
       "url": "https://github.com/HiteshRohira/ReVLC/releases/download/v1.0.0/ReVLC-1.0.0-x64-setup.exe"
     }
   }
