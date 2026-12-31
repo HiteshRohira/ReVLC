@@ -335,6 +335,8 @@
     stripDrag = null;
   }
   function onKey(e: KeyboardEvent) {
+    // Shortcuts, such as Alt and an arrow to look around a zoomed picture.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.stopPropagation();
     const step = e.shiftKey ? 30_000 : 5000;
     if (e.key === "ArrowLeft") player.seekBy(-step);
