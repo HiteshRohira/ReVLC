@@ -3252,7 +3252,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         let current = |ty: EventKind| batch.iter().any(|e| e.kind == ty && e.generation == generation);
         if current(EventKind::TimeChanged) && core.engine.time() > 0 {
             if played != Some(generation) {
-                unreached = refused::UNREACHED.load(Ordering::Acquire);
+                unreached = core.engine.unreached();
             }
             played = Some(generation);
             core.timed.store(generation, Ordering::Release);
@@ -3334,7 +3334,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 let so_far = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
                 let broke_off = (length <= 0 || !history::reached_the_end(so_far, length))
                     && core.current_uri().is_some_and(|uri| {
-                        webcache::lost(&uri) || web::is_http(&uri) && refused::UNREACHED.load(Ordering::Acquire) > unreached
+                        webcache::lost(&uri) || web::is_http(&uri) && core.engine.unreached() > unreached
                     });
                 if start_over {
                     if let Some(uri) = core.current_in_history() {
@@ -9038,7 +9038,7 @@ mod tests {
             let generation = core.engine.generation();
             assert!(wait_until(Duration::from_secs(2), || core.timed.load(Ordering::Acquire) == generation));
             if gone {
-                refused::UNREACHED.fetch_add(1, Ordering::AcqRel);
+                mock.unreached.fetch_add(1, Ordering::AcqRel);
             }
             mock.send_event(EventKind::EndReached, 100.0, -1);
             assert!(wait_until(Duration::from_secs(2), || !core.active_playback.load(Ordering::Acquire)));

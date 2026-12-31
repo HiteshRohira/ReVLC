@@ -8,17 +8,31 @@ use crate::messages::{self, Level};
 /// Longer messages are cut: they're formatted on the stack.
 const LONGEST: usize = 2048;
 
+/// The variable of a player that holds where it counts the web servers it
+/// couldn't reach. What it plays inherits it.
+const UNREACHED: &CStr = c"revlc-unreached";
+
 /// Has libVLC's messages come here instead of its console logger.
-pub(super) fn install(api: &Api, inst: *mut Inst) {
+pub(super) fn install(api: &Api, core: &CoreApi, inst: *mut Inst) {
+    // Of no player, for what belongs to none. As in `put_config`.
+    unsafe { (core.var_create)(*(inst as *mut *mut c_void), UNREACHED.as_ptr(), VAR_INTEGER) };
     // Never freed: a message can come at any time.
-    let about = Box::leak(Box::new(About { context: api.libvlc_log_get_context, object: api.libvlc_log_get_object }));
+    let about = Box::leak(Box::new(About { context: api.libvlc_log_get_context, object: api.libvlc_log_get_object, inherit: core.inherit_psz }));
     unsafe { (api.libvlc_log_set)(inst, on_message, about as *mut About as *mut c_void) }
+}
+
+/// Has `count` go up whenever the player `mp` can't reach a web server. It
+/// must outlive the player.
+pub(super) fn count_unreached(instance: &Instance, mp: *mut Player, count: &AtomicU64) {
+    instance.set_var(mp.cast(), &UNREACHED.to_string_lossy(), &Var::Int(count as *const AtomicU64 as i64));
 }
 
 /// The functions that say where a message comes from.
 struct About {
     context: unsafe extern "C" fn(*const c_void, *mut *const c_char, *mut *const c_char, *mut c_uint),
     object: unsafe extern "C" fn(*const c_void, *mut *const c_char, *mut *const c_char, *mut usize),
+    /// var_Inherit.
+    inherit: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_char) -> c_int,
 }
 
 /// libvlc_log_cb. `args` is a `va_list`: on the 64-bit systems ReVLC runs on
@@ -32,7 +46,16 @@ unsafe extern "C" fn on_message(data: *mut c_void, level: c_int, context: *const
     };
     // Its web access says this once every address of a server has failed.
     if matches!(level, Level::Error) && !format.is_null() && unsafe { CStr::from_ptr(format) } == c"HTTP connection failure" {
-        crate::refused::UNREACHED.fetch_add(1, Ordering::AcqRel);
+        let (mut object, mut count) = (0usize, 0i64);
+        // SAFETY: as below. The id is the address of the object that says it,
+        // which is there meanwhile, and so is the player it belongs to.
+        unsafe {
+            let about = &*(data as *const About);
+            (about.object)(context, std::ptr::null_mut(), std::ptr::null_mut(), &mut object);
+            if object != 0 && (about.inherit)(object as *mut c_void, UNREACHED.as_ptr(), VAR_INTEGER, (&raw mut count).cast()) == 0 && count != 0 {
+                (*(count as *const AtomicU64)).fetch_add(1, Ordering::AcqRel);
+            }
+        }
     }
     if !messages::wanted(level) || format.is_null() {
         return;

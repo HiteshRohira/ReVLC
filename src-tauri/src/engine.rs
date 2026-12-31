@@ -359,6 +359,10 @@ pub trait Engine: Send + Sync {
     fn stop(&self);
     /// Has what's being opened fail at once, rather than after trying more.
     fn give_up(&self) {}
+    /// How often it couldn't connect to a web server at any of its addresses.
+    fn unreached(&self) -> u64 {
+        0
+    }
     /// Keeps what's open from being closed for as long as the answer lives, or
     /// `None` while it's being closed. libVLC makes everyone who asks about
     /// it wait for that, which takes as long as the drive it's on, and
@@ -713,6 +717,9 @@ impl Engine for LazyEngine {
         if let Some(e) = self.live.get() {
             e.give_up();
         }
+    }
+    fn unreached(&self) -> u64 {
+        self.live.get().map_or(0, |e| e.unreached())
     }
     fn hold(&self) -> Option<Hold<'_>> {
         self.live.get().map_or(Some(Hold(None)), |e| e.hold())
@@ -1106,6 +1113,7 @@ pub mod mock {
         pub stats: Mutex<Option<Stats>>,
         pub version: String,
         pub generation: AtomicU64,
+        pub unreached: AtomicU64,
         pub state: Mutex<State>,
         pub time: AtomicI64,
         pub length: AtomicI64,
@@ -1157,6 +1165,7 @@ pub mod mock {
                 stats: Mutex::default(),
                 version: "3.0.24-mock".into(),
                 generation: AtomicU64::new(0),
+                unreached: AtomicU64::new(0),
                 state: Mutex::new(State::Idle),
                 time: AtomicI64::new(0),
                 length: AtomicI64::new(120_000),
@@ -1232,6 +1241,9 @@ pub mod mock {
         }
         fn generation(&self) -> u64 {
             self.generation.load(Ordering::Acquire)
+        }
+        fn unreached(&self) -> u64 {
+            self.unreached.load(Ordering::Acquire)
         }
         fn fail(&self) {
             self.send_event(EventKind::Error, 0.0, -1);

@@ -206,6 +206,10 @@ fn vlc_it_players_on_one_instance_play_apart() {
     second.stop();
     assert_eq!(first.generation(), generation, "the other player's media changed");
     assert!(first_rx.try_iter().count() > 0 && second_rx.try_iter().count() > 0, "each player sends its own events");
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    second.open(&format!("http://{nobody}/"), &[], true, &[]).unwrap();
+    wait("the server not to be reached", 20, || (second.unreached() > 0).then_some(()));
+    assert_eq!(first.unreached(), 0, "one player's trouble counted for the other");
 
     second.shutdown();
     drop(second);

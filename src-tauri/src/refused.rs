@@ -6,7 +6,6 @@
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,9 +21,6 @@ const AFTER: Duration = Duration::from_millis(700);
 /// How long each of a server's addresses gets. One that doesn't answer isn't
 /// refusing.
 const WITHIN: Duration = Duration::from_secs(6);
-
-/// How often libVLC couldn't connect to a web server at any of its addresses.
-pub static UNREACHED: AtomicU64 = AtomicU64::new(0);
 
 /// A link that's being opened.
 pub struct Watch {
@@ -44,7 +40,7 @@ impl Watch {
 pub fn watch(session: &Arc<Session>, generation: u64) -> Option<Watch> {
     let (server, port) = address(&session.current_uri()?)?;
     let session = session.clone();
-    let unreached = UNREACHED.load(Ordering::Acquire);
+    let unreached = session.engine.unreached();
     let (tell, told) = oneshot::channel();
     let opening = move |session: &Session| session.engine.generation() == generation && session.engine.state() == State::Opening;
     let watching = move || {
@@ -55,7 +51,7 @@ pub fn watch(session: &Arc<Session>, generation: u64) -> Option<Watch> {
         let _ = tell.send(reason(&server));
         // Nothing else can be opened meanwhile.
         let _transition = session.transition();
-        if opening(&session) && UNREACHED.load(Ordering::Acquire) > unreached {
+        if opening(&session) && session.engine.unreached() > unreached {
             session.engine.give_up();
         }
     };
