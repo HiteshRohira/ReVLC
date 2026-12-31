@@ -1900,6 +1900,10 @@ mod tests {
         let local = wrap(&url).unwrap();
         let block = |n: u64| get(&local, Some(&format!("bytes={}-{}", n * BLOCK, (n + 1) * BLOCK - 1))).1;
         let same = |n: u64, got: Vec<u8>| got == data[(n * BLOCK) as usize..((n + 1) * BLOCK) as usize];
+        // One that's being read isn't forgotten for the videos of other tests.
+        let remote = server().unwrap().sources.lock().unwrap().values().find(|s| s.url == url).cloned().unwrap();
+        let reader = Reader::new(&remote);
+        reader.at(0);
         assert!(same(0, block(0)));
         expired.store(true, Ordering::Relaxed);
 
