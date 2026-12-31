@@ -153,10 +153,24 @@ impl std::fmt::Display for Unusable {
 
 impl std::error::Error for Unusable {}
 
+fn too_long(folder: &Path, parts: &[String]) -> Unusable {
+    Unusable::TooLong(folder.join(parts.join("/")).display().to_string())
+}
+
+/// `name` with a number, in no more than `most`. The number and something of
+/// the name have to be there; the ending goes if it leaves no room for them.
+fn numbered(name: &str, number: usize, most: usize) -> Option<String> {
+    let (stem, ending) = split_ending(name, LONGEST_ENDING);
+    [ending, ""].iter().find_map(|ending| {
+        let extra = format!(" ({number}){ending}");
+        let start = start_of(stem, most.checked_sub(size(&extra))?);
+        (!start.trim().is_empty()).then(|| format!("{start}{extra}"))
+    })
+}
+
 /// Shortens the names that are too long for a file in `folder`. Returns how
 /// long each file's own name can be.
 fn fit(files: &mut [Vec<String>], folder: &Path) -> Result<Vec<usize>, Unusable> {
-    let too_long = |parts: &[String]| Unusable::TooLong(folder.join(parts.join("/")).display().to_string());
     let room = LONGEST_PATH.saturating_sub(size(&folder.to_string_lossy()) + 1);
     let length = |parts: &[String]| parts.iter().map(|part| size(part) + 1).sum::<usize>();
     // One limit for all folders, as files share them.
@@ -164,7 +178,7 @@ fn fit(files: &mut [Vec<String>], folder: &Path) -> Result<Vec<usize>, Unusable>
         files.iter_mut().try_for_each(|parts| {
             let count = parts.len() - 1;
             let short: Option<Vec<_>> = parts[..count].iter().map(|part| shortened(part, most)).collect();
-            parts.splice(..count, short.ok_or_else(|| too_long(parts))?);
+            parts.splice(..count, short.ok_or_else(|| too_long(folder, parts))?);
             Ok(())
         })
     };
@@ -175,7 +189,7 @@ fn fit(files: &mut [Vec<String>], folder: &Path) -> Result<Vec<usize>, Unusable>
     }
     let own = |parts: &mut Vec<String>| {
         let left = room.saturating_sub(length(&parts[..parts.len() - 1])).min(LONGEST_NAME);
-        let name = parts.last().and_then(|name| shortened(name, left)).ok_or_else(|| too_long(parts))?;
+        let name = parts.last().and_then(|name| shortened(name, left)).ok_or_else(|| too_long(folder, parts))?;
         parts.pop();
         parts.push(name);
         Ok(left)
@@ -200,15 +214,13 @@ pub(super) fn on_disk<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>, fold
     let place = |(mut parts, most): (Vec<String>, usize)| {
         let first = key(&parts);
         let name = parts.last().cloned().unwrap_or_default();
-        let (stem, ending) = split_ending(&name, LONGEST_ENDING);
         let mut number = wanted.get(&first).copied().unwrap_or(0);
         let path = loop {
             number += 1;
-            if number > 1
-                && let Some(last) = parts.last_mut()
-            {
-                let extra = format!(" ({number}){ending}");
-                *last = format!("{}{extra}", start_of(stem, most.saturating_sub(size(&extra))));
+            if number > 1 {
+                let name = numbered(&name, number, most).ok_or_else(|| too_long(folder, &parts))?;
+                parts.pop();
+                parts.push(name);
             }
             let path = key(&parts);
             if number == 1 || !wanted.contains_key(&path) {
@@ -217,9 +229,9 @@ pub(super) fn on_disk<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>, fold
         };
         wanted.insert(path, 1);
         wanted.insert(first, number);
-        parts.iter().collect()
+        Ok(parts.iter().collect())
     };
-    Ok(files.into_iter().zip(room).map(place).collect())
+    files.into_iter().zip(room).map(place).collect()
 }
 
 /// The first link (a junction too, on Windows) on the way to one of the

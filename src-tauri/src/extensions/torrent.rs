@@ -2302,6 +2302,26 @@ mod tests {
         let failed = |source: &str| add(source).unwrap_err().say;
         assert!(add(&dir.torrent(&"\u{5f71}".repeat(300), &[(&[b"one.mkv"], 10)])).is_ok());
         assert!(failed(&dir.torrent("Deep", &[(&deepest, 10)])).contains("too long"));
+
+        // A number has to fit as well, whatever room the folder leaves.
+        let rt = manager.current().unwrap();
+        let same = dir.torrent("Same", &[(&[b"W.SUBRIP"], 10), (&[b"w.subrip"], 20), (&[b"W.subrip"], 30)]);
+        let list = tauri::async_runtime::block_on(async {
+            let options = AddTorrentOptions { list_only: true, ..Default::default() };
+            rt.session.add_torrent(AddTorrent::from_bytes(std::fs::read(same).unwrap()), Some(options)).await.unwrap()
+        });
+        let AddTorrentResponse::ListOnly(list) = list else { panic!("it was added") };
+        let named = |room: usize| {
+            let folder = PathBuf::from(format!("/{}", "f".repeat(LONGEST_PATH - room - 2)));
+            let names = on_disk(&list.info, &folder).ok()?;
+            assert!(names.iter().all(|name| size(&folder.join(name).to_string_lossy()) <= LONGEST_PATH), "{names:?}");
+            Some(names.iter().map(|name| name.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(named(12).unwrap(), ["W.SUBRIP", "w (2).subrip", "W (3).subrip"]);
+        assert_eq!(named(11).unwrap(), ["W.SUBRIP", "w (2)", "W (3)"]);
+        assert_eq!(named(8).unwrap(), ["W.SUBRIP", "w (2)", "W (3)"]);
+        assert!((0..8).all(|room| named(room).is_none_or(|names| names.iter().all(|name| is_safe_name(name) && !name.starts_with(' ')))));
+        assert_eq!(named(4), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
