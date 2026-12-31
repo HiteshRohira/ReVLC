@@ -3327,7 +3327,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     Some((_, false)) => false,
                     // Over before a time update, as short as it is.
                     Some(_) if (1..500).contains(&length) => true,
-                    _ => played == Some(generation),
+                    // In a part of the file that isn't there, only the clock runs.
+                    _ => played == Some(generation) && !core.engine.stats().is_some_and(|s| s.nothing_came()),
                 };
                 // libVLC also says it's over when a server stops sending.
                 let so_far = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
@@ -3389,10 +3390,12 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 }
                 let stop_after_each = !start_over && core.settings().stop_after_each;
                 let sleep_now = !start_over && std::mem::take(&mut core.sleep().after_item);
+                // What someone chose to play says why it doesn't, rather than going on.
+                let chosen = chained != Some(generation) && !core.play_and_exit;
                 // Not what just failed again, and not round and round a queue where nothing plays.
                 let next = if start_over {
                     core.playlist().current
-                } else if core.failed_link().is_some() {
+                } else if core.failed_link().is_some() || (chosen && !did_play) {
                     None
                 } else {
                     core.playlist().next_after(&failed)
@@ -3405,7 +3408,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     core.kept_end();
                 }
                 if let Some((at, case)) = trouble {
-                    // With nothing to go on to, the player stays on it to say why.
+                    // Not going on, the player stays on it to say why.
                     let stays = sleep_now || stop_after_each || next.is_none();
                     if stays {
                         // libVLC may still wait for more of a download.
@@ -9056,30 +9059,44 @@ mod tests {
         let pump_core = core.clone();
         let pump = thread::spawn(move || pump_events(pump_core, rx));
 
-        let bad_1 = dir.join("1.mp4").to_string_lossy().into_owned();
-        let bad_2 = dir.join("2.mp4").to_string_lossy().into_owned();
+        let [good, bad_1, bad_2] = ["0.mp4", "1.mp4", "2.mp4"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        let opened = |uris: &[&String]| wait_until(Duration::from_secs(2), || mock.opened_uris.lock().unwrap().iter().eq(uris.iter().copied()));
+        let skipped = |title: &str| ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == title && p["text"].as_str().is_some_and(|t| t.contains("isn't there")));
+        let says_why = |uri: &String| wait_until(Duration::from_secs(2), || core.state().failure.is_some_and(|f| &f.uri == uri && !f.played && f.missing && f.why.is_some()));
         core.playlist().repeat = Repeat::All;
-        core.add(vec![bad_1.clone(), bad_2.clone()], true).unwrap();
-        // Item 0 errors without ever advancing time > 0 -> advances to item 1.
+        core.add(vec![good.clone(), bad_1.clone(), bad_2.clone()], true).unwrap();
+        // Once the first is over, the queue goes on past what doesn't play,
+        // which says why once the next is on.
+        mock.time.store(1_000, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 100.0, 1_000);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
+        assert!(opened(&[&good, &bad_1]));
+        mock.time.store(0, Ordering::Release);
         mock.send_event(EventKind::Error, 0.0, -1);
-        assert!(wait_until(Duration::from_secs(2), || {
-            mock.opened_uris.lock().unwrap().as_slice() == [bad_1.as_str(), bad_2.as_str()]
-        }));
-
-        // What was skipped says why, once the next is on.
-        assert!(wait_until(Duration::from_secs(2), || {
-            ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "1.mp4" && p["text"].as_str().is_some_and(|t| t.contains("isn't there")))
-        }));
+        assert!(opened(&[&good, &bad_1, &bad_2]));
+        assert!(wait_until(Duration::from_secs(2), || skipped("1.mp4")));
         assert!(core.state().failure.is_none());
-
-        // Item 1 also errors -> wait until the player says so, then verify
-        // every item in the Repeat::All queue failed and it did NOT loop back to item 0.
         mock.send_event(EventKind::Error, 0.0, -1);
-        assert!(wait_until(Duration::from_secs(2), || {
-            core.state().failure.is_some_and(|f| f.uri == bad_2 && f.missing && f.why.is_some())
-        }));
-        assert_eq!(mock.opened_uris.lock().unwrap().len(), 2);
-        assert!(!ui.events().iter().any(|(e, p)| e == "player://notice" && p["kind"] == "skipped" && p["title"] == "2.mp4"));
+        assert!(opened(&[&good, &bad_1, &bad_2, &good]));
+
+        // With nothing left that plays it doesn't go round again.
+        mock.send_event(EventKind::Error, 0.0, -1);
+        assert!(says_why(&good));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 4);
+        assert!(!skipped("0.mp4"));
+
+        // What's chosen isn't gone past: the player stays on it.
+        core.play_index(1).unwrap();
+        mock.send_event(EventKind::Error, 0.0, -1);
+        assert!(says_why(&bad_1));
+        // Also if only its clock ran, as in a part of a file that isn't there.
+        *mock.stats.lock().unwrap() = Some(engine::Stats { demux_read_bytes: 1, ..Default::default() });
+        core.play_index(2).unwrap();
+        mock.time.store(1_000, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 100.0, 1_000);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
+        assert!(says_why(&bad_2));
+        assert_eq!(mock.opened_uris.lock().unwrap().len(), 6);
         // Neither played, so neither stays in the history.
         assert!(wait_until(Duration::from_secs(2), || {
             core.history().list().iter().all(|e| e.entry.uri != bad_1 && e.entry.uri != bad_2)
