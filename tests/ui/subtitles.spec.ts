@@ -156,3 +156,22 @@ test("Settings and the shortcut list over the search have the keys to themselves
   await page.keyboard.press("Escape");
   await expect(d).toBeHidden();
 });
+
+test("opening Find online from the Subtitles menu by mouse and closing it leaves Space pausing without focusing Subtitles", async ({ page }) => {
+  await open(page, "playing");
+  await expect(page.getByRole("button", { name: "Pause" })).toBeVisible();
+  const subtitlesBtn = page.locator(".player").getByRole("button", { name: "Subtitles", exact: true });
+  await subtitlesBtn.click();
+  await page.getByRole("dialog", { name: "Subtitles" }).getByRole("button", { name: /^Find online/ }).click();
+  const d = dialog(page);
+  await expect(d).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(d).toBeHidden();
+
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+  await expect(page.getByRole("dialog", { name: "Subtitles" })).toHaveCount(0);
+  await expect(subtitlesBtn).not.toBeFocused();
+  expect(await subtitlesBtn.evaluate((el) => el.matches(":focus-visible"))).toBe(false);
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+});

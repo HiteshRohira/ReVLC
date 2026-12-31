@@ -10,6 +10,7 @@
   import { X } from "@lucide/svelte";
   import Select from "./Select.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import { rememberFocus } from "./focusTrap";
   import { player } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
@@ -118,7 +119,7 @@
   const close = () => (ui.side = null);
 
   onMount(() => {
-    const before = document.activeElement as HTMLElement | null;
+    const restore = rememberFocus();
     log?.focus({ preventScroll: true });
     let timer: ReturnType<typeof setTimeout>;
     const next = async () => {
@@ -130,7 +131,7 @@
       stopped = true;
       clearTimeout(timer);
       invoke("messages_close").catch(() => {});
-      if (before?.isConnected) before.focus({ preventScroll: true });
+      restore();
     };
   });
 </script>

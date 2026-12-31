@@ -11,6 +11,7 @@
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
   import { choiceKeys } from "./lib/choiceKeys";
+  import { blurActiveElement, isKeyboardFocus, noteFocusIn, noteKeyDown, notePointerDown, notePointerUp, rememberFocus } from "./lib/focusTrap";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
@@ -233,17 +234,62 @@
     ui.settingsOpen = true;
   }
 
-  // What Tab or an arrow key moved focus to, if that's where focus is.
-  // (Not :focus-visible: once any key is down, the browser counts a
-  // clicked button as keyboard-focused too.)
-  let keyboardFocus: EventTarget | null = null;
-  let moving = false;
-  const FOCUS_KEYS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
-  function onFocusIn(e: FocusEvent) {
-    keyboardFocus = moving ? e.target : null;
+  // Clicking a player control mustn't leave DOM focus parked on it, or the next
+  // shortcut key (such as Space) lights up :focus-visible on that button or gets
+  // swallowed by a range input. Keyboard navigation (Tab / arrows) is unaffected.
+  const PLAYER_POINTER_BUTTON = 'button, [role="button"], [role="switch"], [role="radio"], [role="tab"]';
+  const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], .ext';
+  let pointerRange: HTMLInputElement | null = null;
+  let pendingRangeBlur: (() => boolean) | null = null;
+
+  function onWindowMouseDown(e: MouseEvent) {
+    if (e.button !== 0 || !showPlayer || ui.dialog || ui.settingsOpen || ui.helpOpen) return;
+    if (!(e.target instanceof Element) || e.target.closest(MODAL_SELECTOR)) return;
+    const control = e.target.closest(PLAYER_POINTER_BUTTON);
+    if (!control || control.matches('[role="combobox"]')) return;
+    // Blur any previously focused element (e.g. a search or options input that
+    // saves on blur) before preventing focus from landing on the clicked button.
+    blurActiveElement();
+    e.preventDefault();
+  }
+
+  function onWindowPointerDownCapture(e: PointerEvent) {
+    notePointerDown();
+    if (showPlayer && !ui.dialog && !ui.settingsOpen && !ui.helpOpen && e.target instanceof HTMLInputElement && e.target.type === "range" && !e.target.closest(MODAL_SELECTOR)) {
+      pointerRange = e.target;
+    } else {
+      pointerRange = null;
+    }
+  }
+
+  function onWindowPointerUp() {
+    notePointerUp();
+    const range = pointerRange;
+    pointerRange = null;
+    if (!range) return;
+    let done = false;
+    const finish = () => {
+      if (done) return false;
+      done = true;
+      pendingRangeBlur = null;
+      if (document.activeElement === range) {
+        range.blur();
+        return true;
+      }
+      return false;
+    };
+    pendingRangeBlur = finish;
+    // Run after mouseup/change/click so range onchange handlers still fire first.
+    setTimeout(finish, 0);
+  }
+
+  function onWindowBlur() {
+    notePointerUp();
+    pointerRange = null;
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    const blurredRange = pendingRangeBlur?.() ?? false;
     // The player's menus have the arrow keys for their rows.
     if (!ui.menu && choiceKeys(e)) return wake();
     if (ui.settingsOpen) {
@@ -271,12 +317,12 @@
       }
       return;
     }
-    const target = e.target as HTMLElement | null;
+    const target = (blurredRange ? document.body : e.target) as HTMLElement | null;
     if (target?.closest("input, select, textarea")) return;
     // Space and Return press the button the keyboard is on (a favourite's
     // star, say) rather than play or pause. A button that was only clicked
     // doesn't keep them: Space after clicking Mute still pauses.
-    if ((e.key === " " || e.key === "Enter") && !e.metaKey && !e.ctrlKey && !e.altKey && target === keyboardFocus && target?.matches("button, a[href], [role=button]")) return;
+    if ((e.key === " " || e.key === "Enter") && !e.metaKey && !e.ctrlKey && !e.altKey && isKeyboardFocus(target) && target?.matches("button, a[href], [role=button]")) return;
     // The shortcut list and the log scroll with these, not the player.
     if (target?.closest(".help, .messages [role=log]") && SCROLL_KEYS.has(e.key)) return;
     const menuKey = MENU_KEYS[e.key];
@@ -313,10 +359,10 @@
   // Settings and the shortcut list take the focus, here until they've
   // loaded, and give it back after.
   function holdFocus(el: HTMLElement) {
-    const before = document.activeElement as HTMLElement | null;
+    const restore = rememberFocus();
     el.focus();
     // Once what's behind isn't inert any more, unless something else has it by then.
-    return () => void tick().then(() => document.activeElement === document.body && before?.focus());
+    return () => void tick().then(() => restore(() => document.activeElement === document.body));
   }
 
   const MENU_KEYS: Record<string, "up" | "down" | "left" | "right" | "activate"> = {
@@ -418,7 +464,18 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeyDown} onkeydowncapture={(e) => (moving = FOCUS_KEYS.has(e.key))} onpointerdowncapture={() => (moving = false)} onfocusin={onFocusIn} onpointermove={wake} onpointerdown={wake} />
+<svelte:window
+  onkeydown={onKeyDown}
+  onkeydowncapture={noteKeyDown}
+  onmousedown={onWindowMouseDown}
+  onpointerdowncapture={onWindowPointerDownCapture}
+  onpointerup={onWindowPointerUp}
+  onpointercancel={onWindowPointerUp}
+  onblur={onWindowBlur}
+  onfocusin={noteFocusIn}
+  onpointermove={wake}
+  onpointerdown={wake}
+/>
 <svelte:document onvisibilitychange={onVisibility} />
 
 <div class="app" class:home={!showPlayer && !expectingPlayer} class:video={expectingPlayer || (showPlayer && player.showsVideo)} class:hide-cursor={controlsHidden && !ui.mini} class:pannable={player.pannable && !ui.mini} class:fullscreen={ui.fullscreen} class:mini={ui.mini} class:beside={showPlayer && !ui.mini && ui.side !== null && ui.side !== "messages"}>
