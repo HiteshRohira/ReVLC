@@ -9195,13 +9195,15 @@ mod tests {
         let why = || core.state().failure.and_then(|f| f.why);
         assert!(wait_until(Duration::from_secs(10), || why().is_some_and(|why| why.starts_with("It came from “T”, which isn't installed, and it isn't downloaded"))), "{:?}", why());
         assert_eq!(core.failed_link().as_ref().and_then(|f| f.at), Some(300_000));
-        drop(player);
 
         // Not running at all, it isn't played from the disk either, as what's
         // missing could be anything. It waits for its torrent.
         add();
         torrents.stopped("t.lua");
         assert_eq!(core.extensions.torrents().unwrap().list().len(), 0);
+        // It's kept for the player until that has hung up.
+        drop(player);
+        assert!(wait_until(Duration::from_secs(10), || extensions::torrent::kept(&stream, 1).is_none()));
         core.add(vec![film.path.clone()], true).unwrap();
         assert_eq!((core.current_uri(), known()), (Some(stream.clone()), vec![film.path.clone()]));
         assert_eq!(get(stream.clone()).join().unwrap().0, "503");
@@ -9317,10 +9319,14 @@ mod tests {
             count: 200,
             queue: Arc::default(),
         };
-        core.scrub_fill(grid, &HashSet::new(), cancel);
-        // Four workers take jobs at once, so its place among the first is theirs to say.
+        // Held here, each of the four workers waits on the first job it took.
         let calls = mock.thumbnail_calls.lock().unwrap();
-        assert!(calls.iter().take(4).any(|(_, at, ..)| *at == 274_000));
+        let queue = Arc::clone(&grid.queue);
+        let fill = thread::spawn(move || core.scrub_fill(grid, &HashSet::new(), cancel));
+        assert!(wait_until(Duration::from_secs(20), || queue.lock().unwrap().len() == 196));
+        assert!(!queue.lock().unwrap().iter().any(|job| job.k == 137));
+        drop(calls);
+        fill.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
