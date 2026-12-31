@@ -93,14 +93,18 @@ pub async fn ask(request: Request, limit: usize) -> Result<Vec<u8>, Failure> {
 /// this address for an hour, other programs' requests included.
 const A_MINUTE: usize = 240;
 
+/// Requests in the last minute from which on those for playback come one at
+/// a time, `APART`, so the rest of [`A_MINUTE`] lasts for as long as it has
+/// to: playback waits a little for each instead of a minute for one.
+const MANY: usize = 140;
+const APART: Duration = Duration::from_millis(60_000 / (A_MINUTE - MANY) as u64);
+
 /// What a part of a file is for. The less it's needed, the sooner it waits,
 /// so playback always finds room for what it can't go on without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// Playback, or someone, waits for it.
+    /// Playback, or someone, waits for it; or it's much in one request.
     Now,
-    /// Much in one request, for later.
-    Far,
     /// Playback may get to it soon.
     Soon,
     /// The seek bar picture being pointed at.
@@ -110,15 +114,16 @@ pub enum Need {
 }
 
 impl Need {
-    /// How many requests the last minute may have had for one more.
-    fn most(self) -> usize {
-        match self {
-            Self::Now => A_MINUTE,
-            Self::Far => 200,
-            Self::Soon => 140,
+    /// Whether a server asked at the times `asked` in the last minute may be
+    /// asked for this `now`.
+    fn may(self, asked: &VecDeque<Instant>, now: Instant) -> bool {
+        let most = match self {
+            Self::Now if asked.back().is_none_or(|last| now.duration_since(*last) >= APART) => A_MINUTE,
+            Self::Now | Self::Soon => MANY,
             Self::Picture => 120,
             Self::Idle => 60,
-        }
+        };
+        asked.len() < most
     }
 }
 
@@ -139,8 +144,9 @@ pub fn turn(url: &str, need: &dyn Fn() -> Option<Need>) -> bool {
                 !times.is_empty()
             });
             let times = asked.entry(server.clone()).or_default();
-            if times.len() < need.most() {
-                times.push_back(Instant::now());
+            let now = Instant::now();
+            if need.may(times, now) {
+                times.push_back(now);
                 return true;
             }
         }
@@ -152,33 +158,50 @@ pub fn turn(url: &str, need: &dyn Fn() -> Option<Need>) -> bool {
 mod tests {
     use super::*;
 
+    /// Asks for `need` every 100 ms from `from` for `secs`, as [`turn`] does,
+    /// and returns the longest wait for an answer.
+    fn ask(asked: &mut VecDeque<Instant>, need: Need, from: Instant, secs: u64) -> Duration {
+        let (mut last, mut longest) = (from, Duration::ZERO);
+        for step in 0..secs * 10 {
+            let now = from + Duration::from_millis(100 * step);
+            while asked.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60)) {
+                asked.pop_front();
+            }
+            while need.may(asked, now) {
+                asked.push_back(now);
+                last = now;
+            }
+            assert!(asked.len() <= A_MINUTE);
+            longest = longest.max(now - last);
+        }
+        longest
+    }
+
     #[test]
     fn a_server_is_asked_only_so_often() {
-        let once = |url: &str, need| {
-            let first = std::cell::Cell::new(true);
-            turn(url, &|| first.replace(false).then_some(need))
-        };
-        // Each in turn uses up what it may, which leaves room for the next.
-        let mut asked = 0;
-        for need in [Need::Idle, Need::Picture, Need::Soon, Need::Far, Need::Now] {
-            assert!((asked..need.most()).all(|_| once("https://a.example/1", need)), "{need:?}");
-            assert!(!once("https://a.example/2", need), "{need:?}");
-            asked = need.most();
+        // Each uses up what it may, which leaves room for the next.
+        let (mut asked, start) = (VecDeque::new(), Instant::now());
+        for (need, most) in [(Need::Idle, 60), (Need::Picture, 120), (Need::Soon, MANY)] {
+            ask(&mut asked, need, start, 1);
+            assert_eq!(asked.len(), most, "{need:?}");
         }
-        assert_eq!(asked, A_MINUTE);
-        assert!(once("https://b.example/1", Need::Idle));
+        // However much playback asks for, it's never kept waiting long.
+        let longest = ask(&mut asked, Need::Now, start + Duration::from_secs(1), 300);
+        assert!(longest <= APART + Duration::from_millis(100), "{longest:?}");
     }
 
     #[test]
     fn what_is_needed_after_all_no_longer_waits() {
-        for _ in 0..Need::Soon.most() {
-            assert!(turn("https://c.example/1", &|| Some(Need::Now)));
+        for _ in 0..MANY {
+            assert!(turn("https://c.example/1", &|| Some(Need::Soon)));
         }
+        assert!(turn("https://d.example/1", &|| Some(Need::Idle)));
+        assert!(!turn("https://c.example/1", &|| None));
         let asked = std::cell::Cell::new(0);
         assert!(turn("https://c.example/1", &|| {
             asked.set(asked.get() + 1);
             Some(if asked.get() < 3 { Need::Soon } else { Need::Now })
         }));
-        assert_eq!(asked.get(), 3);
+        assert!(asked.get() >= 3);
     }
 }
