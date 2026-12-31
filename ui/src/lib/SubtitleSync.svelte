@@ -195,9 +195,9 @@
   const hint = $derived.by(() => {
     // How long ago it was shows next to this, not in it: a screen reader
     // would read every change.
-    if (pending) return pending.kind === "heard" ? "Now tap Saw subtitle" : "Now tap Heard speech";
+    if (pending) return pending.kind === "heard" ? "Now click Saw subtitle" : "Now click Heard speech";
     if (tuning) return moved;
-    return feedback ?? "Tap each for the same line, in either order. Or press 1 and 2.";
+    return feedback ?? "Click when you hear a line and when you see its subtitle, in either order (or press 1 and 2).";
   });
 
   // Asked for by its shortcut or menu command: into view, where the menu is taller than the window.
@@ -217,8 +217,8 @@
 <section aria-label="Tap to sync subtitles" {@attach (el) => untrack(() => show(el))}>
   <h6>Tap to sync subtitles<span>{shortcut}</span></h6>
   <div class="taps">
-    {@render tapButton("heard", "Heard speech", "Tap when you hear the line (1 or H)", AudioLines)}
-    {@render tapButton("saw", "Saw subtitle", "Tap when you see the subtitle (2 or S)", Captions)}
+    {@render tapButton("heard", "Heard speech", "Click when you hear the line (1 or H)", AudioLines)}
+    {@render tapButton("saw", "Saw subtitle", "Click when you see the subtitle (2 or S)", Captions)}
   </div>
   <!-- Under the two buttons, which stay put under the pointer. -->
   <div class="below">

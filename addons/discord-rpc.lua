@@ -1186,7 +1186,7 @@ local function build_activity(media)
   local is_paused = media.status == "paused"
   if is_paused and not settings.show_when_paused then
     return nil, {
-      suppressed_reason = "It's paused, and that isn't shown.",
+      suppressed_reason = "Hidden while paused. Turn on “Also when it's paused” below to show it.",
     }, "paused-hidden"
   end
 

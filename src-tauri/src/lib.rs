@@ -9178,7 +9178,7 @@ mod tests {
         assert!(core.failed_link().is_none());
         torrents.stopped("t.lua");
         let why = || core.state().failure.and_then(|f| f.why);
-        assert!(wait_until(Duration::from_secs(10), || why().is_some_and(|why| why.starts_with("It came from “T”, which isn't installed, and it isn't downloaded"))), "{:?}", why());
+        assert!(wait_until(Duration::from_secs(10), || why().is_some_and(|why| why.starts_with("This file hasn't finished downloading, and “T” isn't installed."))), "{:?}", why());
         assert_eq!(core.failed_link().as_ref().and_then(|f| f.at), Some(300_000));
 
         // Not running at all, it isn't played from the disk either, as what's
@@ -9205,7 +9205,7 @@ mod tests {
         core.add(vec![stream], true).unwrap();
         assert_eq!(mock.opened_uris.lock().unwrap().last(), Some(&film.path));
         let trouble = |uri: &str| core.extensions.download_trouble(uri, Some("some-loader.lua".into()));
-        assert!(trouble(&film.path).unwrap().starts_with("It may not be downloaded"));
+        assert!(trouble(&film.path).unwrap().starts_with("This file may still be incomplete."));
         assert_eq!(trouble(&source.to_string_lossy()), None);
         torrents.shutdown();
         assert!(trouble(&film.stream_url.unwrap()).unwrap().starts_with("It came from “T”, which isn't installed."));

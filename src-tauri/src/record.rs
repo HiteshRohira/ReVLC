@@ -264,7 +264,10 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
             session.notice("error", "Nothing was recorded: it was stopped before the recording could begin. This video can only be recorded from certain points.");
         }
         Some(Ok(path)) => session.notice("info", format!("Recording saved: {} in {}", name_of(&path), name_of(path.parent().unwrap_or(folder)))),
-        Some(Err(e)) => session.notice("error", format!("The recording is in {}: {e}", dir.display())),
+        Some(Err(e)) => {
+            eprintln!("revlc: moving a recording failed: {e}");
+            session.notice("error", format!("The recording couldn't be moved to its folder, so it's in {}.", dir.display()));
+        }
         None if problem.is_some() => {}
         None if stopped && started.elapsed() < Duration::from_secs(5) => session.notice("error", "Nothing was recorded: it was stopped too soon"),
         None if !stopped && !plays_on => session.notice("error", "Nothing was recorded: what was playing ended before the recording could begin"),

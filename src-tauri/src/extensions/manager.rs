@@ -1026,7 +1026,7 @@ impl Manager {
         let (trouble, of) = self.torrents()?.trouble(uri)?;
         match trouble {
             Trouble::Downloading => return Some("It's still downloading, and this part of it isn't there yet. Try again in a moment.".into()),
-            Trouble::Unknown => return Some("It may not be downloaded to the end. Look at it in your downloads, and go on with it there if it isn't finished.".into()),
+            Trouble::Unknown => return Some("This file may still be incomplete. Check it in your downloads and resume it if it hasn't finished.".into()),
             _ => {}
         }
         let half = matches!(trouble, Trouble::Stopped);
@@ -1034,7 +1034,7 @@ impl Manager {
         let (titles, mut of) = (self.titles(), of.into_iter().chain(from).collect::<Vec<_>>());
         if of.iter().any(|name| on(&name)) {
             return Some(if half {
-                "It isn't downloaded to the end yet, and its download isn't running. Go on with it in your downloads, then try again.".into()
+                "This file hasn't finished downloading and is paused. Resume it in your downloads, then try again.".into()
             } else {
                 "It was played while it was still downloading. Play it from your downloads again.".into()
             });
@@ -1043,9 +1043,9 @@ impl Manager {
         let Some(name) = of.first() else { return Some("It came from an add-on's download that isn't there any more.".into()) };
         let title = self.title_of(name);
         Some(match (titles.contains_key(name), half) {
-            (true, true) => format!("It came from “{title}”, which is off, and it isn't downloaded to the end yet. Turn it on, then try again."),
+            (true, true) => format!("This file hasn't finished downloading, and “{title}” is turned off. Turn it on to resume the download, then try again."),
             (true, false) => format!("It came from “{title}”, which is off. Turn it on, then play it from your downloads again."),
-            (false, true) => format!("It came from “{title}”, which isn't installed, and it isn't downloaded to the end yet. Install it to go on with the download."),
+            (false, true) => format!("This file hasn't finished downloading, and “{title}” isn't installed. Install it to resume the download."),
             (false, false) => format!("It came from “{title}”, which isn't installed. Install it to download this again."),
         })
     }

@@ -182,7 +182,7 @@ pub async fn check(app: &AppHandle, manual: bool) {
             eprintln!("revlc: update check failed: {e}");
             updater.set(app, |s| s.status = Status::Error);
             if asked() {
-                answer(app, true, format!("Could not check for updates: {e}"));
+                answer(app, true, "Couldn't check for updates. Check your internet connection, or try again later.".into());
             }
         }
     }
@@ -237,8 +237,8 @@ async fn finish_install(app: &AppHandle, update: Update, by_user: bool) {
             updater.set(app, |s| s.status = Status::Available);
             if by_user {
                 let text = match e {
-                    Error::Reqwest(_) => "Could not download the update. Check your internet connection and try again.".into(),
-                    e => format!("Could not install the update: {e}"),
+                    Error::Reqwest(_) => "Couldn't download the update. Check your internet connection and try again.".into(),
+                    _ => "Couldn't install the update. Try again later.".into(),
                 };
                 answer(app, true, text);
             }
@@ -328,7 +328,7 @@ pub async fn update_restart(app: AppHandle) {
             eprintln!("revlc: update install failed: {e}");
             crate::quit::stay(&app);
             updater.set(&app, |s| s.status = Status::Available);
-            answer(&app, true, format!("Could not install the update: {e}"));
+            answer(&app, true, "Couldn't install the update. Try again later.".into());
             return;
         }
     }

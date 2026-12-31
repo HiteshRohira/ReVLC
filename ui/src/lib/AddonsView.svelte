@@ -123,7 +123,7 @@
             <button class="btn small" type="button" onclick={() => extensions.openFolder().catch(controls.fail)}><FolderOpen size={14} />Open add-ons folder</button>
           </form>
           {#if installFailed && controls.error}<p class="banner inside" role="alert">{controls.error}</p>{/if}
-          <p class="installer-note">It stays off until you allow it.</p>
+          <p class="installer-note">ReVLC will ask for your permission before turning it on.</p>
         </div>
       {/if}
 

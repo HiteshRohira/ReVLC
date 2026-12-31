@@ -40,7 +40,7 @@ test("Heard-first then Saw-second shifts subtitle delay earlier", async ({ page 
   await expect(syncBar.getByRole("button", { name: "Cancel" })).toBeVisible();
   // The button to tap next hasn't moved from under the pointer.
   expect(await second.boundingBox()).toEqual(before);
-  await expect(syncBar.getByRole("status")).toContainText("Now tap Saw subtitle");
+  await expect(syncBar.getByRole("status")).toContainText("Now click Saw subtitle");
 
   // Subtitle arrives 1.50 s after the spoken line -> shift 1.50 s earlier (-1500 ms).
   await page.evaluate(() => window.__mock.setState({ time: 13_500 }));
@@ -74,7 +74,7 @@ test("Saw-first then Heard-second shifts subtitle delay later via 1 and 2 keys w
 
   await page.keyboard.press("2");
   await expect(syncBar.getByRole("button", { name: /Saw subtitle/ })).toHaveAttribute("aria-pressed", "true");
-  await expect(syncBar.getByRole("status")).toContainText("Now tap Heard speech");
+  await expect(syncBar.getByRole("status")).toContainText("Now click Heard speech");
 
   // Spoken line arrives 2.25 s after the subtitle -> shift 2.25 s later (+2250 ms).
   await page.evaluate(() => window.__mock.setState({ time: 14_250 }));
