@@ -241,6 +241,14 @@ pub struct Stats {
     pub lost_abuffers: i64,
 }
 
+impl Stats {
+    /// Media was read, but no picture was shown and no sound played, nor lost
+    /// on the way there (as without a sound device).
+    pub fn nothing_came(&self) -> bool {
+        self.demux_read_bytes > 0 && self.displayed_pictures + self.lost_pictures + self.played_abuffers + self.lost_abuffers == 0
+    }
+}
+
 /// Why an engine couldn't start. `stage` is safe to send with analytics; the
 /// message names paths, so it stays on the machine.
 #[derive(Clone, Debug)]
@@ -1095,6 +1103,7 @@ pub mod mock {
 
     /// Configurable in-memory [`Engine`] for unit-testing `Core` and `Quality`.
     pub struct MockEngine {
+        pub stats: Mutex<Option<Stats>>,
         pub version: String,
         pub generation: AtomicU64,
         pub state: Mutex<State>,
@@ -1145,6 +1154,7 @@ pub mod mock {
     impl Default for MockEngine {
         fn default() -> Self {
             Self {
+                stats: Mutex::default(),
                 version: "3.0.24-mock".into(),
                 generation: AtomicU64::new(0),
                 state: Mutex::new(State::Idle),
@@ -1426,7 +1436,7 @@ pub mod mock {
             None
         }
         fn stats(&self) -> Option<Stats> {
-            None
+            self.stats.lock().unwrap().clone()
         }
         fn parse(&self, path: &str, _timeout_ms: i32) -> Result<MediaMeta, String> {
             self.parse_calls.lock().unwrap().push(path.to_string());

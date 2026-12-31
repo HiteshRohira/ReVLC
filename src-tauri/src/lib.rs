@@ -3327,7 +3327,8 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                     Some((_, false)) => false,
                     // Over before a time update, as short as it is.
                     Some(_) if (1..500).contains(&length) => true,
-                    _ => played == Some(generation),
+                    // In a part of the file that isn't there, only the clock runs.
+                    _ => played == Some(generation) && !core.engine.stats().is_some_and(|s| s.nothing_came()),
                 };
                 // libVLC also says it's over when a server stops sending.
                 let so_far = reached.filter(|r| r.0 == generation).map_or(0, |r| r.1);
@@ -9088,8 +9089,12 @@ mod tests {
         core.play_index(1).unwrap();
         mock.send_event(EventKind::Error, 0.0, -1);
         assert!(says_why(&bad_1));
+        // Also if only its clock ran, as in a part of a file that isn't there.
+        *mock.stats.lock().unwrap() = Some(engine::Stats { demux_read_bytes: 1, ..Default::default() });
         core.play_index(2).unwrap();
-        mock.send_event(EventKind::Error, 0.0, -1);
+        mock.time.store(1_000, Ordering::Release);
+        mock.send_event(EventKind::TimeChanged, 100.0, 1_000);
+        mock.send_event(EventKind::EndReached, 100.0, -1);
         assert!(says_why(&bad_2));
         assert_eq!(mock.opened_uris.lock().unwrap().len(), 6);
         // Neither played, so neither stays in the history.
