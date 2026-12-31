@@ -374,6 +374,11 @@ impl Session {
         self.kept_changed();
     }
 
+    /// The subtitle delay currently kept for this video (0 unless set/remembered).
+    pub fn kept_subtitle_delay(&self) -> i64 {
+        self.kept().look.subtitle_delay
+    }
+
     /// The user changed the volume: whether it's this video's own, and so
     /// not the one to start with next time.
     pub fn kept_volume(&self) -> bool {

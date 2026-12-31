@@ -47,6 +47,7 @@ export interface Settings {
   subtitleLanguage: string | null;
   subAutodetect: boolean;
   subAutodetectFuzzy: number;
+  subAutoSync: boolean;
   subEncoding: string;
   font: string;
   fontSize: number;

@@ -44,7 +44,7 @@ impl CancelToken {
         }
     }
 
-    fn register(&self, slot: Arc<Mutex<Option<Child>>>) -> bool {
+    pub(crate) fn register(&self, slot: Arc<Mutex<Option<Child>>>) -> bool {
         let mut guard = self.children.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
             if let Some(child) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -56,7 +56,7 @@ impl CancelToken {
         true
     }
 
-    fn unregister(&self, slot: &Arc<Mutex<Option<Child>>>) {
+    pub(crate) fn unregister(&self, slot: &Arc<Mutex<Option<Child>>>) {
         let mut guard = self.children.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| !Arc::ptr_eq(s, slot));
     }
@@ -241,7 +241,7 @@ fn video_stream(track: usize) -> String {
 /// An FFmpeg command. On Windows, without a console window flashing up, and
 /// below normal priority so it gives way to playback (elsewhere, see
 /// [`lower_priority`]).
-fn command(ffmpeg: &Path) -> Command {
+pub(crate) fn command(ffmpeg: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(ffmpeg);
     #[cfg(windows)]

@@ -384,6 +384,13 @@ type PlaylistDelta =
   | { op: "remove"; base: number; rev: number; index: number; current: number | null }
   | { op: "move"; base: number; rev: number; from: number; to: number; current: number | null };
 
+/** Mirrors `SubSyncStatus` in src-tauri/src/subsync.rs. */
+export type SubSyncStatus =
+  | { status: "idle" }
+  | { status: "syncing"; auto: boolean }
+  | { status: "synced"; offsetMs: number; previousDelayMs: number; applied: boolean; confidence: number; auto: boolean }
+  | { status: "failed"; reason: string; auto: boolean };
+
 interface Snapshot {
   state: PlayerState | null;
   tracks: Tracks | null;
@@ -395,6 +402,7 @@ interface Snapshot {
   effects: Effects;
   kept: Kept | null;
   picture?: { magnify: number; pannable: boolean } | null;
+  subSync?: SubSyncStatus;
   /** `--fullscreen` was given on the command line. */
   startFullscreen: boolean;
   engine: { Ok: string } | { Err: string };
@@ -496,6 +504,8 @@ class Player {
   /** Whether to show the picture rather than the audio screen. */
   showsVideo = $derived(this.hasPicture || this.state.visualising);
   effects = $state<Effects>(structuredClone(DEFAULT_EFFECTS));
+  /** Live state of automatic subtitle synchronization. */
+  subSync = $state<SubSyncStatus>({ status: "idle" });
   /** The settings remembered for what's playing. */
   kept = $state<Kept>({ available: false, on: false, volume: false, options: "", aspect: null, crop: null, deinterlace: null });
   /** `--fullscreen` was given on the command line. */
@@ -701,6 +711,21 @@ class Player {
       }),
       listen<{ magnify: number; pannable: boolean }>("player://picture", (e) => (this.picture = e.payload)),
       listen<Effects>("player://effects", (e) => (this.effects = e.payload)),
+      listen<SubSyncStatus>("player://subsync", (e) => {
+        const next = e.payload;
+        this.subSync = next;
+        if (next.status === "synced" && next.applied && next.auto) {
+          const delta = next.offsetMs - next.previousDelayMs;
+          const sec = (Math.abs(delta) / 1000).toFixed(2);
+          const dir = delta < 0 ? "earlier" : "later";
+          const prev = next.previousDelayMs;
+          this.notify("info", `Subtitles synced (${sec} s ${dir})`, {
+            label: "Undo",
+            run: () => this.setSubtitleDelay(prev, true),
+            own: true,
+          });
+        }
+      }),
       listen<Kept>("player://kept", (e) => this.#setKept(e.payload)),
       listen<string>("library://thumb", (e) => {
         if (e.payload) {
@@ -744,6 +769,7 @@ class Player {
     this.effects = snap.effects;
     if (snap.kept) this.#setKept(snap.kept);
     if (snap.picture) this.picture = snap.picture;
+    if (snap.subSync) this.subSync = snap.subSync;
     this.startFullscreen = snap.startFullscreen;
     for (const n of snap.early.notices) this.#told(n);
     this.initialized = true;
@@ -1090,6 +1116,8 @@ class Player {
   };
   setSubtitleTrack = (id: number) => this.#call("set_subtitle_track", { id });
   addSubtitle = (uri: string) => this.#call("add_subtitle", { uri });
+  autoSyncSubtitles = () => this.#call("subtitle_auto_sync");
+  cancelAutoSync = () => this.#call("subtitle_auto_sync_cancel");
 
   setAudioDelay(ms: number) {
     this.notify("osd", `Audio delay ${ms} ms`);
