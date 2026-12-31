@@ -1310,3 +1310,33 @@ fn vlc_it_delays_leave_the_picture_and_the_clock_alone() {
     fine("sound earlier", watch(4));
     assert!(vlc.subtitle_files().is_empty(), "what it does for that isn't listed");
 }
+
+/// A link that stops working part-way ends the film: libVLC must neither
+/// hang on it nor ask for it over and over.
+#[test]
+#[ignore = "needs libVLC and FFmpeg; see the module docs"]
+fn vlc_it_a_web_film_whose_link_expires_ends() {
+    // libVLC reads these two in ways of its own.
+    for name in ["noise.mkv", "noise.mp4"] {
+        // Too much to be fetched ahead before the link expires.
+        let film = media(name, &["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24,noise=alls=80:allf=t", "-t", "60", "-c:v", "mpeg4", "-b:v", "10M"]);
+        let (expired, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (over, count) = (expired.clone(), asked.clone());
+        let refuse = move || {
+            over.load(Ordering::Acquire).then(|| {
+                count.fetch_add(1, Ordering::AcqRel);
+                "403 Forbidden"
+            })
+        };
+        let url = crate::container::source::tests::serve_unless(std::fs::read(film).unwrap(), true, usize::MAX, refuse).replace("video.mp4", name);
+        let vlc = load(&["--no-audio", "--vout=dummy"]);
+        play(&vlc, Path::new(&url));
+        assert!(!crate::webcache::lost(&url));
+        expired.store(true, Ordering::Release);
+        vlc.set_time(48_000);
+        wait("the film to end", 10, || (vlc.state() == State::Ended).then_some(()));
+        assert!(crate::webcache::lost(&url), "{name} ended as if it were over");
+        let asked = asked.load(Ordering::Acquire);
+        assert!(asked < 10, "{asked} requests for {name}");
+    }
+}

@@ -70,6 +70,12 @@ const SILENT: Duration = Duration::from_secs(3);
 /// be slow or away for a moment.
 const GONE: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How often it asks a server that says no (a link that has expired), with a
+/// pause in between: some say that once, to too many requests at a time.
+const NOES: u32 = 3;
+/// How long nothing is fetched ahead after a no. What playback needs now is
+/// still asked for, and says whether the link works.
+const HOLD_OFF: Duration = Duration::from_secs(30);
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// libVLC was started with HTTP options (a referrer, a user agent, a proxy)
@@ -285,7 +291,9 @@ enum Failure {
     Refused,
     /// It ends connections without an answer.
     Reset,
-    /// Anything else (a dropped connection, a 503): try again later.
+    /// It says to come back later (a 429, a 503).
+    Busy,
+    /// Anything else (a dropped connection): try again later.
     #[allow(dead_code, reason = "says why when debugging")]
     Other(String),
 }
@@ -491,6 +499,8 @@ struct Remote {
     silent: Mutex<Option<Instant>>,
     /// When a playing video gave up on the server, if nothing came since.
     lost: Mutex<Option<Instant>>,
+    /// When the server last said no, or to come back later, if nothing came since.
+    denied: Mutex<Option<Instant>>,
     /// Blocks to ask for ahead so the connection is never idle: one, or more
     /// when waiting for the server's answer takes longer than the block.
     depth: AtomicU64,
@@ -517,6 +527,7 @@ impl Remote {
             store: Mutex::default(),
             silent: Mutex::default(),
             lost: Mutex::default(),
+            denied: Mutex::default(),
             depth: AtomicU64::new(1),
             used: AtomicU64::new(tick()),
             keyframes: OnceLock::new(),
@@ -526,6 +537,15 @@ impl Remote {
 
     fn lost(&self) -> MutexGuard<'_, Option<Instant>> {
         self.lost.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn denied(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.denied.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether to leave the server alone but for what's needed now.
+    fn holds_off(&self) -> bool {
+        self.denied().is_some_and(|at| at.elapsed() < HOLD_OFF)
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -646,6 +666,9 @@ impl Remote {
             }
             Block { from: fetch.from, bytes: Arc::new(bytes) }
         });
+        if matches!(end, Err(Failure::NoRanges(_) | Failure::Busy)) {
+            *self.denied() = Some(Instant::now());
+        }
         let mut store = self.store();
         if store.fetching.get(&index).is_some_and(|f| Arc::ptr_eq(f, fetch)) {
             store.fetching.remove(&index);
@@ -679,6 +702,9 @@ impl Remote {
     fn read_ahead(self: &Arc<Self>, index: u64, len: u64, ahead: u64) {
         let last = (len - 1) / BLOCK;
         for next in index + 1..=(index + ahead).min(last) {
+            if self.holds_off() {
+                return;
+            }
             {
                 let store = self.store();
                 if store.fetching.values().filter(|f| !f.queued.load(Ordering::Relaxed)).count() >= FETCHES {
@@ -698,7 +724,7 @@ impl Remote {
         self.read_ahead(index, len, ahead);
         let mut store = self.store();
         store.at = index;
-        while store.fetchers < FAR_FETCHES {
+        while store.fetchers < FAR_FETCHES && !self.holds_off() {
             store.fetchers += 1;
             let me = Arc::clone(self);
             if thread::Builder::new().name("webcache-far".into()).spawn(move || me.fetch_far(len)).is_err() {
@@ -720,6 +746,9 @@ impl Remote {
                 (s.at, s.readers.len(), s.settled())
             };
             if connections == 0 {
+                break;
+            }
+            if self.holds_off() {
                 break;
             }
             // Two at once is a skip under way, or two windows playing this:
@@ -839,7 +868,7 @@ impl Remote {
         match self.request(resolved.as_deref().unwrap_or(&self.url), start, end, fetch) {
             // Once more, from the original address: a connection can drop,
             // and a redirect's target can expire (often as a 403 or 410).
-            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_) | Failure::Refused)) => {
+            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_) | Failure::Refused | Failure::Busy)) => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.request(&self.url, start, end, fetch)
             }
@@ -911,7 +940,7 @@ impl Remote {
             return Err(if !passing && (status.is_success() || status.is_client_error()) {
                 Failure::NoRanges(format!("no range answer ({status})"))
             } else {
-                Failure::Other(status.to_string())
+                Failure::Busy
             });
         }
         let (got_from, got_to, total) = response
@@ -959,6 +988,7 @@ impl Remote {
             }
             got += read;
             *self.lost() = None;
+            *self.denied() = None;
             let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.bytes.capacity() == 0 {
                 state.bytes.reserve_exact(room);
@@ -1172,14 +1202,17 @@ pub(crate) async fn player_kept(player: super::Player) -> Result<Option<Kept>, S
     .await
 }
 
-/// Whether libVLC closed its connection (a seek, or it stopped).
+/// Whether libVLC closed its connection (a seek, or it stopped). That's an
+/// error if it hadn't read all it was sent.
 fn gone(out: &TcpStream) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     let _ = out.set_read_timeout(Some(Duration::from_millis(1)));
-    matches!(out.peek(&mut [0]), Ok(0))
+    out.peek(&mut [0]).map_or_else(|e| ![Interrupted, TimedOut, WouldBlock].contains(&e.kind()), |n| n == 0)
 }
 
 /// Sends the bytes from `pos` up to `end` (inclusive) of a block as they come
-/// in, moving `pos` along. `Ok(false)` if the server's answer ended early.
+/// in, moving `pos` along. `Ok(false)` if the server's answer ended early, an
+/// error only if libVLC closed the connection.
 fn send_coming(
     out: &mut TcpStream,
     fetch: &Fetch,
@@ -1194,7 +1227,6 @@ fn send_coming(
     loop {
         let at = (*pos - base) as usize;
         let bytes = match &state.end {
-            Some(Err(Failure::NoRanges(e))) => return Err(std::io::Error::other(e.clone())),
             Some(Err(_)) if state.bytes.len() <= at => return Ok(false),
             Some(Ok(block)) => &block.bytes[..],
             _ => &state.bytes[..],
@@ -1250,7 +1282,7 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
     // Tried again for a while: the connection to libVLC already promised the
     // bytes, and closing it early reads as the end.
     const FIRST_WAIT: Duration = Duration::from_millis(500);
-    let (mut wait, mut last) = (FIRST_WAIT, Instant::now());
+    let (mut wait, mut last, mut noes) = (FIRST_WAIT, Instant::now(), 0);
     while pos <= end {
         let index = pos / BLOCK;
         let block_start = index * BLOCK;
@@ -1263,7 +1295,7 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
         if remote.lost().is_some_and(|at| at.elapsed() < GONE) && !here() {
             return;
         }
-        let mut gone = false;
+        let mut failure = None;
         let sent = match remote.piece(index, from) {
             Piece::Here(block) => {
                 let from = (pos - block_start) as usize - block.from;
@@ -1278,7 +1310,7 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
                 // Waiting until enough bytes have reached libVLC to resume playback.
                 let mut waiting = (pos - start < ENOUGH_SENT).then(|| Waiting::new(remote));
                 let sent = send_coming(out, &fetch, block_start, start, &mut pos, block_end, &mut waiting);
-                gone = matches!(fetch.state.lock().unwrap_or_else(|e| e.into_inner()).end, Some(Err(Failure::Refused | Failure::Reset)));
+                failure = fetch.state.lock().unwrap_or_else(|e| e.into_inner()).end.as_ref().and_then(|end| end.as_ref().err().cloned());
                 sent
             }
         };
@@ -1287,18 +1319,32 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
             Err(_) => return,
             Ok(true) if pos > block_end => {
                 remote.read_on(index, len, place.ahead(true));
-                (wait, last) = (FIRST_WAIT, Instant::now());
+                (wait, last, noes) = (FIRST_WAIT, Instant::now(), 0);
             }
             Ok(_) => {
                 if pos > before {
-                    (wait, last) = (FIRST_WAIT, Instant::now());
+                    (wait, last, noes) = (FIRST_WAIT, Instant::now(), 0);
                 }
-                if last.elapsed() >= if gone { GONE } else { PATIENCE } {
+                let lost = match failure {
+                    Some(Failure::NoRanges(_)) => {
+                        noes += 1;
+                        noes >= NOES
+                    }
+                    Some(Failure::Refused | Failure::Reset) => last.elapsed() >= GONE,
+                    _ => last.elapsed() >= PATIENCE,
+                };
+                if !lost {
+                    thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_secs(4));
+                }
+                // It may have moved on meanwhile, which says nothing of the server.
+                if gone(out) {
+                    return;
+                }
+                if lost {
                     *remote.lost() = Some(Instant::now());
                     return;
                 }
-                thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_secs(4));
             }
         }
     }
@@ -1837,6 +1883,55 @@ mod tests {
         let (head, body) = get(&first, Some("bytes=10-"));
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert_eq!(body, vec![3; 8990]);
+    }
+
+    #[test]
+    fn a_link_that_expires_ends_the_film_once_what_is_kept_runs_out() {
+        let data = some_bytes(12);
+        let (expired, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (over, count) = (Arc::clone(&expired), Arc::clone(&asked));
+        let refuse = move || {
+            over.load(Ordering::Relaxed).then(|| {
+                count.fetch_add(1, Ordering::Relaxed);
+                "403 Forbidden"
+            })
+        };
+        let url = crate::container::source::tests::serve_unless(data.clone(), true, usize::MAX, refuse).replace("video.mp4", "expires.mkv");
+        let local = wrap(&url).unwrap();
+        let block = |n: u64| get(&local, Some(&format!("bytes={}-{}", n * BLOCK, (n + 1) * BLOCK - 1))).1;
+        let same = |n: u64, got: Vec<u8>| got == data[(n * BLOCK) as usize..((n + 1) * BLOCK) as usize];
+        assert!(same(0, block(0)));
+        expired.store(true, Ordering::Relaxed);
+
+        // Fetching ahead fails, which neither ends it nor goes on and on.
+        for _ in 0..30 {
+            assert!(same(0, block(0)));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!lost(&url));
+        let ahead = asked.load(Ordering::Relaxed);
+        assert!(ahead <= AHEAD, "{ahead} requests ahead");
+
+        // libVLC leaving while the server is asked again is only a seek.
+        let (host, path) = local.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut seek = TcpStream::connect(host).unwrap();
+        write!(seek, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes={}-\r\n\r\n", 9 * BLOCK).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop(seek);
+        thread::sleep(Duration::from_secs(2));
+        assert!(!lost(&url));
+
+        let before = asked.load(Ordering::Relaxed);
+        assert!(block(9).is_empty());
+        assert!(lost(&url));
+        // libVLC connects again at once, and is told the same.
+        assert!(block(9).is_empty());
+        assert_eq!(asked.load(Ordering::Relaxed) - before, NOES as u64);
+
+        // Trying again asks the server, which may have changed its mind.
+        expired.store(false, Ordering::Relaxed);
+        wrap(&url).unwrap();
+        assert!(!lost(&url) && same(9, block(9)));
     }
 
     #[test]

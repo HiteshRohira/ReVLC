@@ -286,13 +286,19 @@ pub(crate) mod tests {
 
     /// Like [`serve`], answering each range with at most `cap` bytes, as some CDNs do.
     pub(crate) fn serve_capped(data: Vec<u8>, ranges: bool, cap: usize) -> String {
+        serve_unless(data, ranges, cap, || None)
+    }
+
+    /// Like [`serve_capped`], but a request for which `refuse` gives a status
+    /// ("403 Forbidden") gets only that.
+    pub(crate) fn serve_unless(data: Vec<u8>, ranges: bool, cap: usize, refuse: impl Fn() -> Option<&'static str> + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let data = Arc::new(data);
+        let (data, refuse) = (Arc::new(data), Arc::new(refuse));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let data = Arc::clone(&data);
+                let (data, refuse) = (Arc::clone(&data), Arc::clone(&refuse));
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     loop {
@@ -317,13 +323,14 @@ pub(crate) mod tests {
                                 range = Some((a, b));
                             }
                         }
-                        let (status, body, extra) = match range.filter(|_| ranges) {
-                            Some((a, b)) => (
+                        let (status, body, extra) = match (refuse(), range.filter(|_| ranges)) {
+                            (Some(status), _) => (status, &[][..], String::new()),
+                            (None, Some((a, b))) => (
                                 "206 Partial Content",
                                 &data[a as usize..=b as usize],
                                 format!("Content-Range: bytes {a}-{b}/{}\r\n", data.len()),
                             ),
-                            None => ("200 OK", &data[..], String::new()),
+                            (None, None) => ("200 OK", &data[..], String::new()),
                         };
                         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}\r\n", body.len());
                         if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body).is_err() {
