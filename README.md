@@ -2,7 +2,7 @@
 
 A modern, lightweight media player built on libVLC.
 
-**[revlc.vercel.app](https://revlc.vercel.app)** · [Download](https://github.com/HiteshRohira/ReVLC/releases/tag/v0.2.17-alpha) · [Discussions](https://github.com/HiteshRohira/ReVLC/discussions) · [Issues](https://github.com/HiteshRohira/ReVLC/issues)
+**[revlc.vercel.app](https://revlc.vercel.app)** · [Download](https://github.com/HiteshRohira/ReVLC/releases/tag/v1.0.0) · [Discussions](https://github.com/HiteshRohira/ReVLC/discussions) · [Issues](https://github.com/HiteshRohira/ReVLC/issues)
 
 ReVLC pairs VLC's playback engine with a faster, cleaner interface. It is ready
 for everyday use on macOS and Windows, with experimental Linux builds available
@@ -63,7 +63,7 @@ Click any screenshot for full size, or browse [docs/screenshots](docs/screenshot
 
 ### macOS (Apple Silicon, macOS 11+)
 
-Download `ReVLC-0.2.17-alpha-arm64.dmg` from [Releases](../../releases) and drag
+Download `ReVLC-1.0.0-arm64.dmg` from [Releases](../../releases) and drag
 ReVLC to Applications.
 
 Builds are not notarised yet; notarised builds will follow once the project
@@ -79,7 +79,7 @@ After that, ReVLC updates itself (**Settings → General → Updates**).
 
 ### Windows (10 and 11, 64-bit)
 
-Download `ReVLC-0.2.17-alpha-x64-setup.exe` from [Releases](../../releases) and
+Download `ReVLC-1.0.0-x64-setup.exe` from [Releases](../../releases) and
 run it. It installs for the current user with no admin rights required, and
 updates itself automatically.
 
@@ -88,11 +88,11 @@ takes off. If SmartScreen warns you, choose **More info → Run anyway**.
 
 ### Linux (experimental, Mint 22.x / Ubuntu 24.04 x64)
 
-Download `ReVLC-0.2.17-alpha-amd64.deb` from [Releases](../../releases) and
+Download `ReVLC-1.0.0-amd64.deb` from [Releases](../../releases) and
 install it with APT (which pulls in your distribution's libVLC 3 and plugins):
 
 ```sh
-sudo apt install ./ReVLC-0.2.17-alpha-amd64.deb
+sudo apt install ./ReVLC-1.0.0-amd64.deb
 ```
 
 Launch ReVLC from your application menu or run `revlc`. Experimental Linux
