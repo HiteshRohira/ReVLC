@@ -130,6 +130,12 @@ jobs:
 
       - run: npm ci
 
+      - name: Cache libVLC
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vlc
+          key: vlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/prepare-libvlc.sh') }}
+
       - name: Download libVLC
         run: bash scripts/prepare-libvlc.sh
 

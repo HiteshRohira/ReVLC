@@ -4109,9 +4109,14 @@ Apache License 2.0 (Apache-2.0)
 Used by:
   crc32fast 1.5.2 (https://github.com/srijs/rust-crc32fast)
   foreign-types-macros 0.2.4 (https://github.com/sfackler/foreign-types)
+  foreign-types-shared 0.1.1 (https://github.com/sfackler/foreign-types)
   foreign-types-shared 0.3.1 (https://github.com/sfackler/foreign-types)
+  foreign-types 0.3.2 (https://github.com/sfackler/foreign-types)
   foreign-types 0.5.0 (https://github.com/sfackler/foreign-types)
+  hex 0.3.2 (https://github.com/KokaKiwi/rust-hex)
   hex 0.4.3 (https://github.com/KokaKiwi/rust-hex)
+  openssl-macros 0.1.2 (https://github.com/rust-openssl/rust-openssl)
+  openssl 0.10.83 (https://github.com/rust-openssl/rust-openssl)
   toml_edit 0.19.15 (https://github.com/toml-rs/toml)
   toml_edit 0.20.2 (https://github.com/toml-rs/toml)
 --------------------------------------------------------------------------------
@@ -10518,7 +10523,6 @@ Used by:
   allocator-api2 0.2.22 (https://github.com/zakarumych/allocator-api2)
   anyhow 1.0.104 (https://github.com/dtolnay/anyhow)
   async-trait 0.1.92 (https://github.com/dtolnay/async-trait)
-  aws-lc-sys 0.48.0 (https://github.com/aws/aws-lc-rs)
   directories 6.0.0 (https://github.com/soc/directories-rs)
   dirs-sys 0.5.0 (https://github.com/dirs-dev/dirs-sys-rs)
   dirs 7.0.0 (https://codeberg.org/dirs/dirs-rs)
@@ -11098,7 +11102,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 Used by:
   alloc-stdlib 0.3.0 (https://github.com/dropbox/rust-alloc-no-stdlib)
-  aws-lc-sys 0.48.0 (https://github.com/aws/aws-lc-rs)
 --------------------------------------------------------------------------------
 
 Copyright (c) <year> <owner>. 
@@ -11233,7 +11236,6 @@ pub fn eddsa_digest(signature_r: &[u8], public_key: &[u8], msg: &[u8]) -> digest
 ================================================================================
 ISC License (ISC)
 Used by:
-  untrusted 0.7.1 (https://github.com/briansmith/untrusted)
   untrusted 0.9.0 (https://github.com/briansmith/untrusted)
 --------------------------------------------------------------------------------
 
@@ -11738,23 +11740,6 @@ third-party/chromium/LICENSE.
 
 
 ================================================================================
-ISC License (ISC)
-Used by:
-  aws-lc-rs 1.20.0 (https://github.com/aws/aws-lc-rs)
-  aws-lc-sys 0.48.0 (https://github.com/aws/aws-lc-rs)
---------------------------------------------------------------------------------
-
-ISC License:
-
-Copyright (c) 2004-2010 by Internet Systems Consortium, Inc. ("ISC")
-Copyright (c) 1995-2003 by Internet Software Consortium
-
-Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL ISC BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
-
-================================================================================
 MIT License (MIT)
 Used by:
   uds_windows 1.2.1 (https://github.com/haraldh/rust_uds_windows)
@@ -11847,6 +11832,44 @@ fn is_meta_character(c: char) -> bool {
 ================================================================================
 MIT License (MIT)
 Used by:
+  commoncrypto 0.2.0 (https://github.com/malept/rust-commoncrypto)
+--------------------------------------------------------------------------------
+
+// Copyright (c) 2016 Mark Lee
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+//! Idiomatic Rust wrappers for `CommonCrypto` structs.
+
+#![warn(missing_docs)]
+
+extern crate commoncrypto_sys;
+
+#[warn(missing_docs)]
+pub mod hash;
+#[warn(missing_docs)]
+pub mod pbkdf2;
+
+
+================================================================================
+MIT License (MIT)
+Used by:
   quanta 0.12.6 (https://github.com/metrics-rs/quanta)
 --------------------------------------------------------------------------------
 
@@ -11929,6 +11952,39 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+Used by:
+  openssl-sys 0.9.119 (https://github.com/rust-openssl/rust-openssl)
+--------------------------------------------------------------------------------
+
+Copyright (c) 2014 Alex Crichton
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 
 ================================================================================
@@ -12057,6 +12113,33 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+Used by:
+  crypto-hash 0.3.4 (https://github.com/malept/crypto-hash)
+--------------------------------------------------------------------------------
+
+Copyright (c) 2015, 2016 Mark Lee
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 
 ================================================================================
@@ -13246,6 +13329,7 @@ Used by:
   async-stream 0.3.6 (https://github.com/tokio-rs/async-stream)
   block2 0.6.2 (https://github.com/madsmtm/objc2)
   brotli-decompressor 6.0.1 (https://github.com/dropbox/rust-brotli-decompressor)
+  commoncrypto-sys 0.2.0 (https://github.com/malept/rust-commoncrypto)
   dlopen2 0.8.2 (https://github.com/OpenByteDev/dlopen2)
   dlopen2_derive 0.4.3 (https://github.com/OpenByteDev/dlopen2)
   dpi 0.1.2 (https://github.com/rust-windowing/winit)
@@ -13764,36 +13848,6 @@ The MIT License (MIT)
 
 Copyright (c) 2015-2020 Julien Cretin
 Copyright (c) 2017-2020 Google Inc.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================================
-MIT License (MIT)
-Used by:
-  aws-lc-sys 0.48.0 (https://github.com/aws/aws-lc-rs)
---------------------------------------------------------------------------------
-
-The MIT License (MIT)
-
-Copyright (c) 2015-2020 the fiat-crypto authors (see
-https://github.com/mit-plv/fiat-crypto/blob/master/AUTHORS).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

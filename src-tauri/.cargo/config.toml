@@ -1,0 +1,10 @@
+# Portable Cargo defaults shared across macOS, Windows, and Linux.
+# Keep this free of optional external tools (like lld-link or sccache) so clean
+# machines always build out of the box.
+
+[env]
+# Match bundle.macOS.minimumSystemVersion in tauri.conf.json so plain `cargo`
+# commands and `tauri build` share the same C/ObjC compilation cache on macOS
+# instead of invalidating crates like `ring`, `mlua-sys`, and `objc2`.
+# Ignored on Windows and Linux; explicit environment overrides still take effect.
+MACOSX_DEPLOYMENT_TARGET = "11.0"

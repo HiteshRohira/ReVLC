@@ -136,8 +136,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: coverage
-          # Its instrumented build is 700 MB of cache nobody waits for.
+          shared-key: linux-debug
+          # Its instrumented build is 700 MB of cache nobody waits for, but
+          # restoring linux-debug reuses compiled build scripts and proc-macros.
           save-if: false
       - uses: taiki-e/install-action@v2
         with:

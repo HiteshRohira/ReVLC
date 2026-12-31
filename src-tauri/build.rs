@@ -92,5 +92,8 @@ fn generate_bundled_addons() {
     out.push_str("];\n");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    fs::write(out_dir.join("bundled_addons.rs"), out).expect("failed to write bundled_addons.rs");
+    let dest = out_dir.join("bundled_addons.rs");
+    if fs::read_to_string(&dest).ok().as_deref() != Some(out.as_str()) {
+        fs::write(&dest, out).expect("failed to write bundled_addons.rs");
+    }
 }
