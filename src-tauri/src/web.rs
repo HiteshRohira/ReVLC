@@ -103,8 +103,10 @@ const APART: Duration = Duration::from_millis(60_000 / (A_MINUTE - MANY) as u64)
 /// so playback always finds room for what it can't go on without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// Playback, or someone, waits for it; or it's much in one request.
+    /// Playback, or someone, waits for it.
     Now,
+    /// Much in one request, for later. Lets what's waited for go first.
+    Far,
     /// Playback may get to it soon.
     Soon,
     /// The seek bar picture being pointed at.
@@ -117,9 +119,11 @@ impl Need {
     /// Whether a server asked at the times `asked` in the last minute may be
     /// asked for this `now`.
     fn may(self, asked: &VecDeque<Instant>, now: Instant) -> bool {
+        let since = asked.back().map_or(Duration::MAX, |last| now.duration_since(*last));
         let most = match self {
-            Self::Now if asked.back().is_none_or(|last| now.duration_since(*last) >= APART) => A_MINUTE,
-            Self::Now | Self::Soon => MANY,
+            Self::Now if since >= APART => A_MINUTE,
+            Self::Far if since >= 2 * APART => A_MINUTE,
+            Self::Now | Self::Far | Self::Soon => MANY,
             Self::Picture => 120,
             Self::Idle => 60,
         };
@@ -188,6 +192,11 @@ mod tests {
         // However much playback asks for, it's never kept waiting long.
         let longest = ask(&mut asked, Need::Now, start + Duration::from_secs(1), 300);
         assert!(longest <= APART + Duration::from_millis(100), "{longest:?}");
+        // Reading far ahead doesn't get in between.
+        let (mut asked, now) = (VecDeque::from(vec![start; MANY]), start + APART);
+        assert!(!Need::Far.may(&asked, now) && Need::Now.may(&asked, now));
+        asked.push_back(now);
+        assert!(!Need::Far.may(&asked, now + APART) && Need::Far.may(&asked, now + 2 * APART));
     }
 
     #[test]

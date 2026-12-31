@@ -824,7 +824,8 @@ impl Remote {
         let (start, end) = (first * BLOCK, ((last + 1) * BLOCK).min(len) - 1);
         let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let wanted = || !fetch.dropped.load(Ordering::Relaxed);
-        let need = || wanted().then_some(Need::Now);
+        // Playback can get to the first two while this waits (see `queue`).
+        let need = || wanted().then(|| if self.reading(*first) || self.reading(first + 1) { Need::Now } else { Need::Far });
         let mut answer = match self.ask(resolved.as_deref().unwrap_or(&self.url), start, end, &need) {
             // As in `download`.
             Err(_) if resolved.is_some() && wanted() => {
