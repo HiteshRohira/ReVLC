@@ -48,8 +48,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::container::source::Needed;
 use crate::container::{self, PacketReader, VideoTrackIndex};
 use crate::scrub;
+use crate::web::Need;
 
 /// A single warm hardware decode session for one `(file, video_track)`.
 pub struct WarmSession {
@@ -84,13 +86,13 @@ impl WarmSession {
     }
 
     /// Like [`WarmSession::open`], for a local path or an `http(s)://` URL,
-    /// which is read with range requests.
-    pub fn open_uri(uri: &str, track_index: usize) -> Result<Self, String> {
+    /// which is read with range requests as they're needed.
+    pub fn open_uri(uri: &str, track_index: usize, need: Needed) -> Result<Self, String> {
         if !container::source::is_http(uri) {
             return Self::open(Path::new(uri), track_index);
         }
-        let indexed = container::index_video_uri(uri)?;
-        Self::start(indexed, track_index, || PacketReader::open(uri))
+        let indexed = container::index_video_uri_for(uri, Arc::clone(&need))?;
+        Self::start(indexed, track_index, || PacketReader::from_source(container::Source::open_for(uri, need)?))
     }
 
     fn start(
@@ -216,6 +218,8 @@ struct QueueInner {
     background: VecDeque<i64>,
     done: HashSet<i64>,
     count: i64,
+    /// The slot being made was pointed at, or none is yet.
+    hurry: bool,
     /// The slots last asked for, for a fallback that starts later.
     asked: Option<(i64, i64)>,
 }
@@ -230,6 +234,7 @@ impl PriorityQueue {
                 background,
                 done: HashSet::new(),
                 count: capped,
+                hurry: true,
                 asked: None,
             }),
             wake: Condvar::new(),
@@ -273,6 +278,16 @@ impl PriorityQueue {
         self.wake.notify_all();
     }
 
+    /// How much a part of the video is needed for the slot being made, or
+    /// for one pointed at since, which waits for it.
+    pub fn need(&self) -> Option<Need> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Some(if inner.hurry || !inner.focus.is_empty() { Need::Picture } else { Need::Idle })
+    }
+
     pub fn asked(&self) -> Option<(i64, i64)> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).asked
     }
@@ -286,11 +301,13 @@ impl PriorityQueue {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(k) = inner.focus.pop_front() {
             if inner.done.insert(k) {
+                inner.hurry = true;
                 return Some(k);
             }
         }
         while let Some(k) = inner.background.pop_front() {
             if inner.done.insert(k) {
+                inner.hurry = false;
                 return Some(k);
             }
         }
@@ -485,7 +502,7 @@ mod tests {
 
         // The same file over HTTP, read with range requests.
         let url = crate::container::source::tests::serve(std::fs::read(&mp4).unwrap(), true);
-        let mut web = WarmSession::open_uri(&url, 0).expect("open H.264 MP4 over HTTP");
+        let mut web = WarmSession::open_uri(&url, 0, Arc::new(|| Some(Need::Now))).expect("open H.264 MP4 over HTTP");
         let (_, jpg_web) = web.decode_nearest(3000, scrub::WIDTH).expect("decode blue frame over HTTP");
         let im_web = image::load_from_memory(&jpg_web).unwrap().to_rgb8();
         let p_web = im_web.get_pixel(im_web.width() / 2, im_web.height() / 2);
@@ -519,7 +536,7 @@ mod tests {
         assert!(p1[2] > 150 && p1[0] < 80, "track 1 should be blue, got {p1:?}");
 
         let url = crate::container::source::tests::serve(std::fs::read(&mkv).unwrap(), true);
-        let mut web1 = WarmSession::open_uri(&url, 1).expect("open MKV track 1 over HTTP");
+        let mut web1 = WarmSession::open_uri(&url, 1, Arc::new(|| Some(Need::Now))).expect("open MKV track 1 over HTTP");
         let (_, jw) = web1.decode_nearest(1000, scrub::WIDTH).expect("decode MKV track 1 over HTTP");
         let imw = image::load_from_memory(&jw).unwrap().to_rgb8();
         let pw = imw.get_pixel(imw.width() / 2, imw.height() / 2);

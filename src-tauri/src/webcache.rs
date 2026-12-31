@@ -30,6 +30,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::web::Need;
+
 /// Bytes per cached block, and per request for what's needed soon.
 const BLOCK: u64 = 2 * 1024 * 1024;
 /// Blocks fetched at once ahead of the one being served.
@@ -558,6 +560,13 @@ impl Remote {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether libVLC waits for block `index`: it's at it, or only opening
+    /// the video.
+    fn reading(&self, index: u64) -> bool {
+        let store = self.store();
+        store.readers.is_empty() || store.readers.values().any(|at| *at == index)
+    }
+
     fn forget(&self) {
         let mut store = self.store();
         store.generation += 1;
@@ -815,11 +824,13 @@ impl Remote {
         let (start, end) = (first * BLOCK, ((last + 1) * BLOCK).min(len) - 1);
         let resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let wanted = || !fetch.dropped.load(Ordering::Relaxed);
-        let mut answer = match self.ask(resolved.as_deref().unwrap_or(&self.url), start, end, true, &wanted) {
+        // Playback can get to the first two while this waits (see `queue`).
+        let need = || wanted().then(|| if self.reading(*first) || self.reading(first + 1) { Need::Now } else { Need::Far });
+        let mut answer = match self.ask(resolved.as_deref().unwrap_or(&self.url), start, end, &need) {
             // As in `download`.
             Err(_) if resolved.is_some() && wanted() => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.ask(&self.url, start, end, true, &wanted)?
+                self.ask(&self.url, start, end, &need)?
             }
             other => other?,
         };
@@ -843,7 +854,7 @@ impl Remote {
         if self.store().since.elapsed() > SETTLED && !self.keyframes_asked.swap(true, Ordering::Relaxed) {
             let me = Arc::clone(self);
             let _ = thread::Builder::new().name("webcache-index".into()).spawn(move || {
-                let index = crate::container::index_video_uri(&me.url).unwrap_or_default();
+                let index = crate::container::index_video_uri_for(&me.url, Arc::new(|| Some(Need::Soon))).unwrap_or_default();
                 let mut frames: Vec<(i64, u64)> = Vec::new();
                 for k in index.video_tracks.first().map_or(&[][..], |t| &t.keyframes) {
                     if frames.last().is_none_or(|(ms, offset)| k.pts_ms > *ms && k.offset > *offset) {
@@ -907,7 +918,10 @@ impl Remote {
     /// One range request, adding the bytes it gives (from `from`) to `fetch`
     /// as they come. Returns the file's size.
     fn request_part(&self, url: &str, from: u64, end: u64, fetch: &Fetch) -> Result<u64, Failure> {
-        let mut answer = self.ask(url, from, end, false, &|| !fetch.dropped.load(Ordering::Relaxed))?;
+        let mut answer = self.ask(url, from, end, &|| {
+            let wanted = !fetch.dropped.load(Ordering::Relaxed);
+            wanted.then(|| if self.reading(from / BLOCK) { Need::Now } else { Need::Soon })
+        })?;
         let answered = Instant::now();
         let size = answer.size;
         self.receive(&mut answer, size, (end - from + 1) as usize, &mut vec![0u8; STEP], fetch)?;
@@ -919,9 +933,9 @@ impl Remote {
     }
 
     /// Asks the server for bytes `from..=end`: its answer, and how many of
-    /// those and of the whole file there are. `far`: they aren't needed yet.
-    fn ask(&self, url: &str, from: u64, end: u64, far: bool, wanted: &dyn Fn() -> bool) -> Result<Answer, Failure> {
-        if !crate::web::turn(url, far, wanted) {
+    /// those and of the whole file there are. `need`: see [`crate::web::turn`].
+    fn ask(&self, url: &str, from: u64, end: u64, need: &dyn Fn() -> Option<Need>) -> Result<Answer, Failure> {
+        if !crate::web::turn(url, need) {
             return Err(Failure::Other("no longer needed".into()));
         }
         let asked = Instant::now();
