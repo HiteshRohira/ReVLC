@@ -74,9 +74,9 @@
         {#if x.picture || x.icon}<div class="logo"><WebPicture url={x.picture}><ExtensionIcon name={x.icon} size={18} /></WebPicture></div>{/if}
         <div class="info">
           {#if list.open !== null}<button class="name" onclick={() => open(i)}>{x.title}</button>{:else}<div class="name">{x.title}</div>{/if}
-          {#if x.sub}<small>{x.sub}</small>{/if}
+          {#if x.sub}<small class:whole={x.switch}>{x.sub}</small>{/if}
           {#if x.text}<p class="said">{x.text}</p>{/if}
-          {#if x.status}<small class:bad={x.bad}>{x.status}</small>{/if}
+          {#if x.status}<small class="whole" class:bad={x.bad}>{x.status}</small>{/if}
           {@render sure(x, i)}
         </div>
         {#if x.busy}<span class="spin"></span>{/if}
@@ -346,6 +346,12 @@
     overflow-wrap: anywhere;
     -webkit-user-select: text;
     user-select: text;
+  }
+  /* A sentence, such as what a setting does or what went wrong: not cut off. */
+  small.whole {
+    white-space: normal;
+    text-wrap: pretty;
+    overflow-wrap: anywhere;
   }
   small.bad {
     color: #ff8f96;

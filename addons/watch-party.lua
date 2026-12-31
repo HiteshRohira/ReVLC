@@ -2176,8 +2176,7 @@ local function build_room_items(match)
     {
       icon = (match.status == "mismatch") and "warning" or "film",
       title = S.last_reported_file ~= "" and S.last_reported_file or "No film open",
-      sub = (match.status ~= "mismatch") and match.summary or "",
-      status = (match.status == "mismatch") and match.summary or "",
+      status = match.summary,
       bad = (match.status == "mismatch"),
       ["end"] = (S.last_reported_file ~= "" and S.last_reported_duration > 0) and format_duration(S.last_reported_duration) or "",
     },
