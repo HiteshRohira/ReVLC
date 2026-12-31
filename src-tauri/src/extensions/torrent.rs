@@ -903,6 +903,11 @@ impl TorrentManager {
         self.folders.files(handle.output_folder(), &handle.info_hash().as_string()).map(drop)
     }
 
+    /// The app didn't quit after all: a new session starts when one's needed.
+    pub fn go_on(&self) {
+        self.closed.store(false, Ordering::Relaxed);
+    }
+
     /// Stops the active session and loopback stream server cleanly on app shutdown.
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
@@ -2243,6 +2248,21 @@ mod tests {
         }
         tauri::async_runtime::block_on(manager.remove(&info.info_hash, true)).unwrap();
         assert!(!folder.exists());
+        manager.shutdown();
+    }
+
+    #[test]
+    fn torrents_start_again_if_the_app_didnt_quit() {
+        let dir = Dir::new();
+        let manager = TorrentManager::new(dir.0.join("data"));
+        let source = dir.torrent("Show", &[(&[b"one.mkv"], 20_000)]);
+        let add = || tauri::async_runtime::block_on(manager.add(source.clone(), dir.downloads(), false, manager.owner("t.lua")));
+        let first = add().unwrap();
+        manager.stopped("t.lua");
+        manager.shutdown();
+        assert!(add().is_err());
+        manager.go_on();
+        assert_eq!(add().unwrap().folder, first.folder);
         manager.shutdown();
     }
 

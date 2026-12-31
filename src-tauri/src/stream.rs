@@ -285,6 +285,11 @@ impl Streams {
         let _ = self.inner.1.wait_timeout_while(self.list(), Duration::from_secs(3), |list| list.iter().any(Stream::live));
     }
 
+    /// The app didn't quit after all.
+    pub fn go_on(&self) {
+        self.quitting.store(false, Ordering::Release);
+    }
+
     /// Runs a stream until its source ends or it's stopped.
     fn run(&self, shared: &Shared, id: u64, work: &Work) {
         let Work { item, plan, options } = work;

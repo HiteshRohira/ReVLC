@@ -7746,23 +7746,7 @@ pub fn run() {
     app.run(|handle, event| {
         // The Quit menu item ends the app without asking: only Exit comes.
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Some(shared) = shared_of(handle) {
-                // The window used last saves last, so where two windows have
-                // the same file open, its position is the one kept.
-                for session in shared.sessions() {
-                    session.save_progress(false);
-                    session.quality().close("quit");
-                }
-                // Now, rather than on the history thread, which quitting doesn't wait for.
-                let _ = shared.write_history(true);
-                shared.flush_volume();
-                if matches!(event, RunEvent::Exit) {
-                    shared.extensions.shutdown();
-                }
-            }
-            quit::end(handle);
-            telemetry::flush_on_exit();
-            advanced::started_well();
+            quit::clean_up(handle, if matches!(event, RunEvent::Exit) { quit::Way::Quit } else { quit::Way::Asked });
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
         #[cfg(target_os = "macos")]

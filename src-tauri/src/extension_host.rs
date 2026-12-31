@@ -247,10 +247,20 @@ impl Extensions {
         Self { acts_on, manager, dialogs, shown, torrents }
     }
 
-    /// Stops every running extension and shuts down the lazy torrent session if started.
-    pub fn shutdown(&self) {
+    /// Stops every running extension, as ReVLC quits.
+    pub fn end_add_ons(&self) {
         self.manager.shutdown();
+    }
+
+    /// Shuts down the lazy torrent session, if started. After [`Self::end_add_ons`].
+    pub fn end_torrents(&self) {
         self.torrents.shutdown();
+    }
+
+    /// ReVLC didn't quit after all: the extensions that were on start again.
+    pub fn go_on(&self) {
+        self.torrents.go_on();
+        self.manager.go_on();
     }
 
     /// The player window they act on, but for those that stay with one.
@@ -1171,7 +1181,7 @@ mod tests {
         let c = play("c.mp4");
         focus(&c);
         assert_eq!(told(2), ["follows now playing c.mp4", "follows opened c.mp4"]);
-        shared.extensions.shutdown();
+        shared.extensions.end_add_ons();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

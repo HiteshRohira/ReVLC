@@ -60,9 +60,8 @@ struct Queue {
     /// The last day (Unix days, UTC) an event was sent on, so one that
     /// stays open overnight still counts as active the next day.
     day: u64,
-    exiting: bool,
-    /// Set by the sender once it's done for good.
-    done: bool,
+    /// Someone waits for what's queued to go, or fail, now.
+    flush: bool,
 }
 
 /// What's kept between launches.
@@ -175,14 +174,15 @@ pub fn capture(event: &str, properties: Value) {
     }
 }
 
-/// Sends what's queued before the app quits, waiting a moment at most.
-pub fn flush_on_exit() {
+/// Sends what's queued before the app quits, waiting a moment at most. It may
+/// go on after all, and so does the sending.
+pub fn flush() {
     let Some(t) = TELEMETRY.get() else { return };
     let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.exiting = true;
+    state.flush = true;
     t.wake.notify_all();
     let deadline = Instant::now() + EXIT_WAIT;
-    while !state.done {
+    while state.flush {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -202,23 +202,23 @@ fn send_loop() {
     });
     let client = client.flatten();
     loop {
-        let (batch, exiting) = {
+        let (batch, flush) = {
             let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.exiting && state.events.len() < BATCH {
+            if !state.flush && state.events.len() < BATCH {
                 state = t.wake.wait_timeout(state, SEND_EVERY).unwrap_or_else(|e| e.into_inner()).0;
             }
             let today = crate::unix_ms() / DAY_MS;
-            if state.day != today && t.enabled.load(Ordering::Acquire) && !state.exiting {
+            if state.day != today && t.enabled.load(Ordering::Acquire) && !state.flush {
                 drop(state);
                 capture("app_active", json!({}));
                 state = t.state.lock().unwrap_or_else(|e| e.into_inner());
             }
-            (std::mem::take(&mut state.events), state.exiting)
+            (std::mem::take(&mut state.events), state.flush)
         };
         if !batch.is_empty()
             && let Some(client) = &client
-            && !send(client, &batch, exiting)
-            && !exiting
+            && !send(client, &batch, flush)
+            && !flush
         {
             // Offline: try again next time, ahead of newer events. Not if
             // analytics was turned off meanwhile: checked under the lock
@@ -232,18 +232,17 @@ fn send_loop() {
             let excess = state.events.len().saturating_sub(MAX_QUEUED);
             state.events.drain(..excess);
         }
-        if exiting {
-            t.state.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+        if flush {
+            t.state.lock().unwrap_or_else(|e| e.into_inner()).flush = false;
             t.wake.notify_all();
-            return;
         }
     }
 }
 
-fn send(client: &reqwest::Client, batch: &[Value], exiting: bool) -> bool {
+fn send(client: &reqwest::Client, batch: &[Value], flush: bool) -> bool {
     let body = json!({ "api_key": KEY, "batch": batch });
     let request = client.post(format!("{HOST}/batch/")).json(&body);
-    let request = if exiting { request.timeout(EXIT_WAIT) } else { request };
+    let request = if flush { request.timeout(EXIT_WAIT) } else { request };
     // send() sets up its timeout as it's called, which needs Tokio's runtime.
     match tauri::async_runtime::block_on(async move { request.send().await }) {
         Ok(response) if response.status().is_success() => {

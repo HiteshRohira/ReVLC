@@ -179,9 +179,69 @@ fn busy(app: &AppHandle, leaving: &str) -> Vec<String> {
     converting.into_iter().chain(streaming).collect()
 }
 
+/// How far ReVLC is on its way out.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    /// It was asked to quit.
+    Asked,
+    /// It quits now.
+    Quit,
+    /// It may end at any moment after this, to be updated, unless [`stay`]
+    /// is called. Not for the main thread: stopping can wait for the event
+    /// thread, which can be waiting for that one.
+    Update,
+}
+
+/// All there is to do before ReVLC ends. Can run more than once.
+pub fn clean_up(app: &AppHandle, way: Way) {
+    let shared = crate::shared_of(app);
+    if let Some(shared) = &shared {
+        // The window used last saves last, so where two windows have
+        // the same file open, its position is the one kept.
+        for session in shared.sessions() {
+            session.save_progress(false);
+            session.quality().close("quit");
+        }
+        // Now, rather than on the history thread, which quitting doesn't wait for.
+        let _ = shared.write_history(true);
+        shared.flush_volume();
+        if way != Way::Asked {
+            // While what plays is still open: they tell others where it got to.
+            shared.extensions.end_add_ons();
+        }
+    }
+    end(app);
+    if let Some(shared) = &shared {
+        if way == Way::Update {
+            for session in shared.sessions() {
+                session.stop();
+            }
+            let _ = shared.write_history(true);
+            shared.freeze_volume();
+        }
+        if way != Way::Asked {
+            // Last, as what plays or is recorded can come from one.
+            shared.extensions.end_torrents();
+        }
+    }
+    crate::telemetry::flush();
+    crate::advanced::started_well();
+}
+
+/// ReVLC goes on after [`Way::Update`]: the volume is saved again, and the
+/// add-ons that were on start again, as at launch. Doesn't wait for them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn stay(app: &AppHandle) {
+    app.state::<crate::stream::Streams>().go_on();
+    if let Some(shared) = crate::shared_of(app) {
+        shared.volume_frozen.store(false, Ordering::Release);
+        let _ = std::thread::Builder::new().name("extensions".into()).spawn(move || shared.extensions.go_on());
+    }
+}
+
 /// Stops it all as the app quits, leaving no unfinished files behind.
 /// Recordings are finished and saved.
-pub fn end(app: &AppHandle) {
+fn end(app: &AppHandle) {
     if let Some(shared) = crate::shared_of(app) {
         for session in shared.sessions() {
             crate::record::stop(&session);
