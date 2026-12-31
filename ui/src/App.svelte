@@ -590,6 +590,7 @@
     border-radius: 9px;
     background: rgb(20 20 22 / 0.88);
     font-size: 13px;
+    overflow-wrap: anywhere;
   }
   .notice.acting {
     display: flex;

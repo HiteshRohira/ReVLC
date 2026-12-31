@@ -394,7 +394,7 @@
         {:else}
           <Row label="Video rendering" help="This experimental Linux build uses software decoding and displays video at up to 1080p.">Software</Row>
         {/if}
-        <Row label="Skip H.264 loop filter" help="Helps slower computers play H.264 video smoothly, with slightly lower picture quality.">{@render choice("skipLoopFilter", LOOP_FILTER)}</Row>
+        <Row label="Skip H.264 loop filter" help="Speeds up software decoding of H.264 at some cost in quality.">{@render choice("skipLoopFilter", LOOP_FILTER)}</Row>
       </div>
       <h3>Caching</h3>
       <div class="group">

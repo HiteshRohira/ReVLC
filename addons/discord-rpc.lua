@@ -1669,7 +1669,7 @@ local function build_preview_block()
       {
         icon = "info",
         title = "Nothing shown now",
-        sub = reason,
+        status = reason,
         dim = true,
       },
     },

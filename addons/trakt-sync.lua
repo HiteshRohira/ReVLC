@@ -1450,13 +1450,13 @@ local function send_scrobble(sess, action, raw_progress, allow_after_deactivate)
       return
     end
 
-    local err_detail = "Couldn't update Trakt. ReVLC will try again when you pause or stop."
-    sess.status_text = err_detail
+    sess.status_text = "Couldn't update Trakt. ReVLC will try again when you pause or stop."
     sess.status_bad = true
     -- Allow retry on next state change
     sess.last_sent = nil
     log_warn("Could not send " .. action .. ": " .. tostring(why) .. " " .. tostring(status or ""))
-    log_activity("warning", label, err_detail, true)
+    -- Without that, as it's here for good, and nothing is tried again after a stop.
+    log_activity("warning", label, "Couldn't update Trakt.", true)
     if state.session == sess then render_main() end
   end)
 end

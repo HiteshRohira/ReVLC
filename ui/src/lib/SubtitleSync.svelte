@@ -197,6 +197,8 @@
     // would read every change.
     if (pending) return pending.kind === "heard" ? "Now click Saw subtitle" : "Now click Heard speech";
     if (tuning) return moved;
+    // Beside Undo there's only room for a short one.
+    if (undoDelay !== null) return feedback ?? moved;
     return feedback ?? "Click when you hear a line and when you see its subtitle, in either order (or press 1 and 2).";
   });
 
