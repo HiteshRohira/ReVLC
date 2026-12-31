@@ -3965,7 +3965,11 @@ impl Session {
         let mut need_fallback = true;
         let sp_scrub = perf::Span::start("scrub_warm_session_total");
         let sp_open = perf::Span::start("scrub_warm_session_open");
-        if let Ok(mut session) = preview::WarmSession::open_uri(&grid.uri, grid.track) {
+        let need = {
+            let priority = Arc::clone(&priority);
+            Arc::new(move || priority.need())
+        };
+        if let Ok(mut session) = preview::WarmSession::open_uri(&grid.uri, grid.track, need) {
             sp_open.end();
             let mut consecutive_errors = 0usize;
             let mut aborted_by_errors = false;

@@ -15,6 +15,7 @@ pub mod ts;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::engine::{Chapter, MediaMeta};
@@ -132,11 +133,6 @@ pub struct PacketReader {
 }
 
 impl PacketReader {
-    /// Opens a local path or an `http(s)://` URL (see [`Source::open`]).
-    pub fn open(uri: &str) -> Result<Self, String> {
-        Self::from_source(Source::open(uri)?)
-    }
-
     pub fn from_source(file: Source) -> Result<Self, String> {
         let file_len = file.len();
         Ok(Self { file, file_len })
@@ -207,6 +203,11 @@ pub fn index_video(path: &Path) -> Result<IndexedMedia, String> {
 
 /// Like [`index_video`], for a local path or an `http(s)://` URL.
 pub fn index_video_uri(uri: &str) -> Result<IndexedMedia, String> {
+    index_video_uri_for(uri, Arc::new(|| Some(crate::web::Need::Now)))
+}
+
+/// Like [`index_video_uri`], for what may have to wait (see [`Source::open_for`]).
+pub fn index_video_uri_for(uri: &str, need: source::Needed) -> Result<IndexedMedia, String> {
     if !source::is_http(uri) {
         return index_video(Path::new(uri));
     }
@@ -214,7 +215,7 @@ pub fn index_video_uri(uri: &str) -> Result<IndexedMedia, String> {
     let path = uri.split(['?', '#']).next().unwrap_or(uri);
     let name = path.rsplit('/').next().unwrap_or("");
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    index_source(Source::open(uri)?, ext.as_deref())
+    index_source(Source::open_for(uri, need)?, ext.as_deref())
 }
 
 fn index_source(mut source: Source, ext: Option<&str>) -> Result<IndexedMedia, String> {

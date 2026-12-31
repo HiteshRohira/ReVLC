@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::web::Need;
+
 /// Bytes fetched per range request for small reads (box headers, MKV element
 /// headers); bigger reads (an `moov`, a keyframe) are fetched whole.
 const BLOCK: u64 = 256 * 1024;
@@ -20,6 +22,10 @@ pub fn is_http(uri: &str) -> bool {
     let lower = uri.get(..8).unwrap_or(uri).to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
+
+/// How much what's read is needed, or `None` once it isn't (see
+/// [`crate::web::turn`]).
+pub type Needed = Arc<dyn Fn() -> Option<Need> + Send + Sync>;
 
 /// A local file or an HTTP(S) URL, readable and seekable like a file.
 pub struct Source {
@@ -36,8 +42,14 @@ impl Source {
     /// Opens a local path, or an `http://`/`https://` URL whose server answers
     /// range requests (without them, seeking would mean downloading it all).
     pub fn open(uri: &str) -> Result<Self, String> {
+        Self::open_for(uri, Arc::new(|| Some(Need::Now)))
+    }
+
+    /// Like [`Source::open`], for what may have to wait while the server is
+    /// asked for much else.
+    pub fn open_for(uri: &str, need: Needed) -> Result<Self, String> {
         if is_http(uri) {
-            let reader = HttpReader::open(uri)?;
+            let reader = HttpReader::open(uri, need)?;
             let len = reader.len;
             return Ok(Self { inner: Inner::Http(reader), len });
         }
@@ -110,17 +122,18 @@ struct HttpReader {
     pos: u64,
     /// Most recently used last: `(block index, bytes)`.
     blocks: Vec<(u64, Arc<Vec<u8>>)>,
+    need: Needed,
 }
 
 impl HttpReader {
-    fn open(url: &str) -> Result<Self, String> {
-        let (body, total, landed) = fetch(url, 0, BLOCK - 1)?;
+    fn open(url: &str, need: Needed) -> Result<Self, String> {
+        let (body, total, landed) = fetch(url, 0, BLOCK - 1, &*need)?;
         let total = total.ok_or("the server didn't give the file's size")?;
         if total == 0 {
             return Err("empty response".into());
         }
         // Where a redirect landed, so each later range skips it.
-        let mut reader = Self { origin: url.to_string(), url: landed, len: total, pos: 0, blocks: Vec::new() };
+        let mut reader = Self { origin: url.to_string(), url: landed, len: total, pos: 0, blocks: Vec::new(), need };
         // Kept only if whole: a server may answer a range in part.
         if body.len() as u64 == BLOCK.min(total) {
             reader.remember(0, Arc::new(body));
@@ -135,10 +148,10 @@ impl HttpReader {
         let mut body = Vec::with_capacity((end - start + 1).min(64 * 1024 * 1024) as usize);
         while start + (body.len() as u64) <= end.min(self.len.saturating_sub(1)) {
             let from = start + body.len() as u64;
-            let part = match fetch(&self.url, from, end) {
+            let part = match fetch(&self.url, from, end, &*self.need) {
                 Ok(part) => part,
                 Err(_) if self.url != self.origin => {
-                    let part = fetch(&self.origin, from, end).map_err(io::Error::other)?;
+                    let part = fetch(&self.origin, from, end, &*self.need).map_err(io::Error::other)?;
                     self.url = part.2.clone();
                     part
                 }
@@ -226,8 +239,10 @@ impl Seek for HttpReader {
 /// Bytes from `start` up to `end` of `url` (a server may answer with fewer),
 /// the whole file's size if the server says, and the address they came from
 /// after any redirects.
-fn fetch(url: &str, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>, String), String> {
-    crate::web::turn(url, false, &|| true);
+fn fetch(url: &str, start: u64, end: u64, need: &dyn Fn() -> Option<Need>) -> Result<(Vec<u8>, Option<u64>, String), String> {
+    if !crate::web::turn(url, need) {
+        return Err("no longer needed".into());
+    }
     let response = client()?
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
