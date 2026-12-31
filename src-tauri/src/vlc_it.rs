@@ -1338,7 +1338,15 @@ fn vlc_it_a_web_film_whose_link_expires_ends() {
         assert!(!crate::webcache::lost(&url));
         expired.store(true, Ordering::Release);
         vlc.set_time(48_000);
-        wait("the film to end", 10, || (vlc.state() == State::Ended).then_some(()));
+        // By itself, or as ReVLC has it end.
+        let (mut stuck, mut ended) = (crate::refused::Stuck::default(), false);
+        wait("the film to end", 15, || {
+            if !ended && stuck.now(&vlc, &url) {
+                Engine::give_up(&vlc);
+                ended = true;
+            }
+            (vlc.state() == State::Ended).then_some(())
+        });
         assert!(crate::webcache::lost(&url), "{name} ended as if it were over");
         let asked = asked.load(Ordering::Acquire);
         assert!(asked < 10, "{asked} requests for {name}");

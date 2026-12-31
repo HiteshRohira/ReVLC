@@ -216,6 +216,12 @@ pub fn original(location: &str) -> Option<String> {
     server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|s| s.url.clone())
 }
 
+/// Whether the video at `uri` plays, or played, through the cache.
+pub fn has(uri: &str) -> bool {
+    let Some(server) = SERVER.get().and_then(|s| s.as_ref()) else { return false };
+    server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().any(|s| s.url == uri && !s.follow)
+}
+
 /// Whether the video at `uri` ended because its server stopped sending it.
 pub fn lost(uri: &str) -> bool {
     let Some(server) = SERVER.get().and_then(|s| s.as_ref()) else { return false };

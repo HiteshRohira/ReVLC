@@ -3292,6 +3292,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
         if current(EventKind::Opening) {
             watch = refused::watch(&core, generation);
+            refused::watch_the_rest(&core, generation);
         }
         match expansion {
             SubitemExpansion::Followed => {

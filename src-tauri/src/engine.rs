@@ -245,7 +245,12 @@ impl Stats {
     /// Media was read, but no picture was shown and no sound played, nor lost
     /// on the way there (as without a sound device).
     pub fn nothing_came(&self) -> bool {
-        self.demux_read_bytes > 0 && self.displayed_pictures + self.lost_pictures + self.played_abuffers + self.lost_abuffers == 0
+        self.demux_read_bytes > 0 && self.came() == 0
+    }
+
+    /// How many pictures and pieces of sound came through so far.
+    pub fn came(&self) -> i64 {
+        self.displayed_pictures + self.lost_pictures + self.played_abuffers + self.lost_abuffers
     }
 }
 
