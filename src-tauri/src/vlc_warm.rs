@@ -36,7 +36,18 @@ const PLUGINS: &[&str] = &[
     "directory_demux", "nsv", "rawvid", "mod", "gme", "xa", "aiff", "h26x", "ty", "mpgv", "mjpeg", "demux_cdg", "nsc", "rawdv",
 ];
 
+/// What libVLC tries to open the empty file of `vlc_delay.rs`.
+const FOR_DELAYS: &[&str] = &["demux_cdg", "demux_stl", "vobsub", "subtitle", "ts"];
+
 impl Instance {
+    /// Loads the plugins that taking back a delay needs, on a thread of its
+    /// own. libVLC would on the one that reads what's playing, whose clock
+    /// stands still meanwhile: for a second if the system checks them first.
+    pub(super) fn load_for_delays(&self) {
+        let Some(dir) = self.plugins.clone() else { return };
+        let _ = std::thread::Builder::new().name("vlc-plugins".into()).spawn(move || load_plugins(&dir, FOR_DELAYS, || false));
+    }
+
     /// Loads the plugins that common files need, on a thread of its own, if
     /// their files are new since the last launch. Only loads the files: libVLC
     /// still picks and starts them itself.
