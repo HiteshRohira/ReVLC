@@ -8,6 +8,7 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { ChevronLeft, FileDown, ListMusic, Pencil, Play, Plus, Trash2, X } from "@lucide/svelte";
   import { comesFrom } from "./comesFrom.svelte";
+  import { contextMenu, playMenu } from "./menus.svelte";
   import Dialog from "./Dialog.svelte";
   import Page from "./Page.svelte";
   import VirtualList from "./VirtualList.svelte";
@@ -99,7 +100,9 @@
         <VirtualList items={open.items} keyOf={(item, i) => `${i}\u0000${item.uri}`} ariaLabel="Items in {open.name}">
           {#snippet children(item, i)}
             {@const label = cleanTitle(item.title)}
-            <li class="row">
+            {@const key = `${open.id} ${i}`}
+            <li class="row" class:picked={contextMenu.isFor(key)}
+              {...contextMenu.on(key, label, () => playMenu(() => player.playPlaylist(open.id, i), () => player.queuePlaylist(open, i), item.uri))}>
               <button class="main" data-tip={comesFrom(item.uri)} onclick={() => player.playPlaylist(open.id, i)}>
                 <span class="num tnum">{i + 1}</span>
                 <span class="t">{label}</span>
@@ -116,7 +119,8 @@
     <div class="scroll">
       <ul class="rows" aria-label="Playlists">
         {#each player.playlists as list (list.id)}
-          <li class="row">
+          <li class="row" class:picked={contextMenu.isFor(list.id)}
+            {...list.items.length ? contextMenu.on(list.id, list.name, () => playMenu(() => player.playPlaylist(list.id), () => player.queuePlaylist(list))) : {}}>
             <button class="main" onclick={() => (at.open = list.id)}>
               <ListMusic size={17} />
               <span class="t">{list.name}</span>

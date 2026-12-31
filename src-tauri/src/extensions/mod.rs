@@ -6,17 +6,23 @@
 //! [`Manager`] is what the app uses: it finds the extensions in a folder,
 //! remembers which ones the user allowed, and starts and stops them.
 
+// Lua leaves a failed call with longjmp, which on Windows unwinds the stack.
+#[cfg(panic = "abort")]
+compile_error!("With panic = \"abort\", any error in an add-on ends the app on Windows. Build with panic = \"unwind\".");
+
 mod api;
 pub mod catalog;
 mod dialog;
 mod fault;
 mod ipc;
 mod manager;
+mod patterns;
 mod revlc;
 mod site;
 mod stream;
 mod strings;
 pub mod torrent;
+mod torrent_files;
 mod ui;
 
 use std::cell::RefCell;
@@ -40,11 +46,32 @@ pub use dialog::{DialogView, WidgetValue};
 use fault::{Fault, Kind};
 pub use manager::{Info, Listing, LogLine, MAX_INSTALL_BYTES, Manager, MenuGroup};
 pub use site::Site;
-pub use torrent::TorrentManager;
+pub use torrent::{Owner, TorrentManager};
 pub use ui::{Change, Event, View};
 
 /// How often a running script is checked against its limits, in Lua instructions.
-const CHECK_EVERY: u32 = 10_000;
+const CHECK_EVERY: u32 = 1_000;
+/// The same for a file that's only looked at, which may be anyone's: with
+/// long texts, one instruction can take a tenth of a second.
+const SCAN_CHECK_EVERY: u32 = 100;
+/// The stack a script's thread has. Lua's own limits on how deep calls may
+/// go hold for each coroutine, so with the most there can be inside each
+/// other (see [`PRELUDE`]) it needs more than a thread usually has.
+const STACK: usize = 64 << 20;
+
+/// The longest text of a script's that's kept, in bytes: what it says of
+/// itself, and each line under Messages.
+const LONGEST: usize = 10_000;
+
+/// `text`, or as much of it as is kept.
+fn clip(mut text: String) -> String {
+    if text.len() > LONGEST {
+        text.truncate(text.floor_char_boundary(LONGEST));
+        text.push('…');
+        text.shrink_to_fit();
+    }
+    text
+}
 
 /// What a script may use before it is stopped.
 #[derive(Clone, Copy)]
@@ -53,13 +80,19 @@ struct Limits {
     scan: Duration,
     /// For any other hook. VLC asks the user after 10 seconds.
     call: Duration,
+    /// How much longer than `call` it may take to start before nothing waits
+    /// for it: a web request, or a call that doesn't return.
+    grace: Duration,
+    /// The longest it may take to start in all, however often it asks for
+    /// more time (`vlc.keep_alive()` and the like).
+    start: Duration,
     /// Bytes of Lua memory.
     memory: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { scan: Duration::from_secs(2), call: Duration::from_secs(10), memory: 64 << 20 }
+        Self { scan: Duration::from_secs(2), call: Duration::from_secs(10), grace: Duration::from_secs(12), start: Duration::from_secs(30), memory: 64 << 20 }
     }
 }
 
@@ -244,6 +277,13 @@ pub trait Host: Send + Sync + 'static {
     fn stopped(&self, extension: &str);
     fn playing(&self) -> Option<Playing>;
     fn status(&self) -> Status;
+    /// The host for one extension, which is about to start, if each has its own.
+    fn for_extension(&self, _extension: &str) -> Option<Arc<dyn Host>> {
+        None
+    }
+    /// Has the extension stay with the window it acts on now, whatever is in
+    /// front, or go with the others again.
+    fn stay(&self, _on: bool) {}
     fn play(&self);
     /// Pauses or resumes, as VLC's `playlist.pause()` does.
     fn toggle_pause(&self);
@@ -292,6 +332,9 @@ pub trait Host: Send + Sync + 'static {
     fn left_elsewhere(&self, extension: &str, places: HashMap<String, Place>);
     /// What's open, if it's one of the extension's links.
     fn link(&self, extension: &str) -> Option<OpenLink>;
+    /// The extension is uninstalled with what it saved: what's remembered of
+    /// its links goes too.
+    fn forget_links(&self, _extension: &str) {}
     /// Plays a link in the place of the extension's one that's open, and
     /// from where it was, once the new one's server has answered.
     fn switch_link(&self, extension: &str, link: NewLink, done: Switched);
@@ -340,6 +383,16 @@ impl Watch {
         *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + allowed;
     }
 
+    /// How long ago its time was over, if it is.
+    fn late(&self) -> Option<Duration> {
+        Instant::now().checked_duration_since(*self.deadline.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// An error once the extension is off.
+    fn on(&self) -> mlua::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) { Err(mlua::Error::runtime("the add-on is off")) } else { Ok(()) }
+    }
+
     fn over(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || Instant::now() > *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -352,11 +405,11 @@ const PRELUDE: &str = r#"
 -- Everything these wrappers use is kept in locals, so a script that replaces
 -- error, string.sub and the like can't change what they check.
 local error_, type_, tostring_, concat_ = error, type, tostring, table and table.concat
+local stopping, off, pcall_, xpcall_ = __revlc_stopping, __revlc_off, pcall, xpcall
+__revlc_stopping, __revlc_off = nil, nil
 -- Once a script is to stop, the error that stops it can't be caught: a
 -- pcall, xpcall or coroutine that caught it raises it again.
 do
-  local stopping, pcall_, xpcall_ = __revlc_stopping, pcall, xpcall
-  __revlc_stopping = nil
   local function check(...)
     if stopping() then error_("the script took too long and was stopped", 0) end
     return ...
@@ -364,8 +417,164 @@ do
   pcall = function(...) return check(pcall_(...)) end
   xpcall = function(...) return check(xpcall_(...)) end
   if coroutine then
-    local resume = coroutine.resume
-    coroutine.resume = function(...) return check(resume(...)) end
+    -- Lua counts calls inside each other for each coroutine apart, so
+    -- coroutines that resume others without end would fill the stack.
+    local create, resume, depth = coroutine.create, coroutine.resume, 0
+    local function back(...)
+      depth = depth - 1
+      return check(...)
+    end
+    local function go(co, ...)
+      if type_(co) ~= "thread" then error_("bad argument #1 to 'resume' (coroutine expected)", 3) end
+      if depth >= 50 then return false, "too many coroutines inside each other" end
+      depth = depth + 1
+      return back(resume(co, ...))
+    end
+    local function given(ok, ...)
+      if ok then return ... end
+      error_((...), type_((...)) == "string" and 3 or 0)
+    end
+    coroutine.resume = function(...) return go(...) end
+    coroutine.wrap = function(f)
+      local co = create(f)
+      return function(...) return given(go(co, ...)) end
+    end
+  end
+end
+-- The time limit stops Lua code, and not what these do in one call.
+newproxy = nil
+do
+  -- `f`, but the script stops before and after it if `over()`: each call can
+  -- take a moment, and there can be many before the limit is looked at.
+  local gsub_ = string.gsub
+  local function watched(name, f, over)
+    over = over or stopping
+    local function check()
+      if over() then error_("the script took too long and was stopped", 0) end
+    end
+    local function given(ok, ...)
+      check()
+      if ok then return ... end
+      local why = ...
+      if type_(why) == "string" then why = gsub_(why, "'%?'", "'" .. name .. "'", 1) end
+      error_(why, 3)
+    end
+    return function(...)
+      check()
+      return given(pcall_(f, ...))
+    end
+  end
+  -- One that's turned off while it waits for a program or a file does
+  -- nothing more to either.
+  for _, functions in ipairs({ os or {}, io or {}, io and getmetatable(io.stdout) or {} }) do
+    for name, f in pairs(functions) do
+      if type_(f) == "function" and name:sub(1, 2) ~= "__" then functions[name] = watched(name, f, off) end
+    end
+  end
+  local rep, tonumber_ = watched("rep", string.rep), tonumber
+  string.rep = function(s, n)
+    if s == "" then return "" end
+    return rep(s, n)
+  end
+  for _, name in ipairs({ "upper", "lower", "reverse", "format" }) do string[name] = watched(name, string[name]) end
+  for _, name in ipairs({ "concat", "maxn" }) do table[name] = watched(name, table[name]) end
+  collectgarbage, loadstring = watched("collectgarbage", collectgarbage), watched("loadstring", loadstring)
+  tonumber = watched("tonumber", tonumber)
+
+  -- A small table can have a border (`#`) in the hundreds of millions. These
+  -- go up to it, so they're Lua code where that's far.
+  local FAR = 10000
+  local insert, remove, foreach, foreachi, sort = table.insert, table.remove, table.foreach, table.foreachi, table.sort
+  local select_, rawget_, rawset_, next_ = select, rawget, rawset, next
+  table.insert = function(t, ...)
+    local n = select_('#', ...)
+    local at = n > 1 and tonumber_((...)) or 1
+    if not (at > -1000 and at < 2^31) then error_("bad argument #2 to 'insert' (position out of bounds)", 2) end
+    if n ~= 2 or type_(t) ~= "table" or #t - at < FAR then return insert(t, ...) end
+    local _, value = ...
+    at = at - at % 1
+    for i = #t + 1, at + 1, -1 do rawset_(t, i, rawget_(t, i - 1)) end
+    rawset_(t, at, value)
+  end
+  table.remove = function(t, ...)
+    local at = tonumber_((...))
+    if type_(t) ~= "table" or not at then return remove(t, ...) end
+    local last = #t
+    at = at - at % 1
+    if not (at >= 1 and at <= last) then return end
+    if last - at < FAR then return remove(t, at) end
+    local value = rawget_(t, at)
+    for i = at, last - 1 do rawset_(t, i, rawget_(t, i + 1)) end
+    rawset_(t, last, nil)
+    return value
+  end
+  table.foreach = function(t, f)
+    if type_(t) ~= "table" or type_(f) ~= "function" then return foreach(t, f) end
+    for key, value in next_, t do
+      local result = f(key, value)
+      if result ~= nil then return result end
+    end
+  end
+  table.foreachi = function(t, f)
+    if type_(t) ~= "table" or type_(f) ~= "function" then return foreachi(t, f) end
+    for i = 1, #t do
+      local result = f(i, rawget_(t, i))
+      if result ~= nil then return result end
+    end
+  end
+  -- The same steps as Lua's own, which gives what's equal the same order.
+  local function sorted(t, from, to, less)
+    local function swap(i, a, j, b)
+      rawset_(t, i, b)
+      rawset_(t, j, a)
+    end
+    while from < to do
+      local a, b = rawget_(t, from), rawget_(t, to)
+      if less(b, a) then swap(from, a, to, b) end
+      if to - from == 1 then return end
+      local middle = (from + to - (from + to) % 2) / 2
+      a, b = rawget_(t, middle), rawget_(t, from)
+      if less(a, b) then
+        swap(middle, a, from, b)
+      else
+        b = rawget_(t, to)
+        if less(b, a) then swap(middle, a, to, b) end
+      end
+      if to - from == 2 then return end
+      local pivot = rawget_(t, middle)
+      swap(middle, pivot, to - 1, rawget_(t, to - 1))
+      local i, j = from, to - 1
+      while true do
+        i = i + 1
+        a = rawget_(t, i)
+        while less(a, pivot) do
+          if i > to then error_("invalid order function for sorting", 0) end
+          i = i + 1
+          a = rawget_(t, i)
+        end
+        j = j - 1
+        b = rawget_(t, j)
+        while less(pivot, b) do
+          if j < from then error_("invalid order function for sorting", 0) end
+          j = j - 1
+          b = rawget_(t, j)
+        end
+        if j < i then break end
+        swap(i, a, j, b)
+      end
+      swap(to - 1, rawget_(t, to - 1), i, rawget_(t, i))
+      if i - from < to - i then
+        sorted(t, from, i - 1, less)
+        from = i + 1
+      else
+        sorted(t, i + 1, to, less)
+        to = i - 1
+      end
+    end
+  end
+  table.sort = function(t, less)
+    if type_(t) ~= "table" or (less ~= nil and type_(less) ~= "function") then return sort(t, less) end
+    sorted(t, 1, #t, less or function(a, b) return a < b end)
   end
 end
 require = function(name)
@@ -420,18 +629,22 @@ fn check_text(source: &[u8]) -> Result<(), Fault> {
 
 /// A Lua state with the given libraries, whose scripts are stopped at
 /// `watch`'s limits.
-fn state(libs: StdLib, memory: usize, watch: &Arc<Watch>) -> Result<Lua, String> {
+fn state(libs: StdLib, memory: usize, check_every: u32, watch: &Arc<Watch>) -> Result<Lua, String> {
     let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
     lua.set_memory_limit(memory).map_err(|e| e.to_string())?;
     let watching = watch.clone();
     // Global, so that coroutines the script makes are watched too.
-    lua.set_global_hook(HookTriggers::new().every_nth_instruction(CHECK_EVERY), move |_, _| {
+    lua.set_global_hook(HookTriggers::new().every_nth_instruction(check_every), move |_, _| {
         if watching.over() { Err(mlua::Error::runtime("the script took too long and was stopped")) } else { Ok(VmState::Continue) }
     })
     .map_err(|e| e.to_string())?;
     let watching = watch.clone();
     let stopping = lua.create_function(move |_, ()| Ok(watching.over())).map_err(|e| e.to_string())?;
     lua.globals().set("__revlc_stopping", stopping).map_err(|e| e.to_string())?;
+    let watching = watch.clone();
+    let off = lua.create_function(move |_, ()| Ok(watching.on().is_err())).map_err(|e| e.to_string())?;
+    lua.globals().set("__revlc_off", off).map_err(|e| e.to_string())?;
+    patterns::install(&lua, watch, memory).map_err(|e| e.to_string())?;
     lua.load(PRELUDE).set_name("=prelude").exec().map_err(|e| e.to_string())?;
     Ok(lua)
 }
@@ -470,17 +683,39 @@ pub fn describe(path: &Path) -> Result<Descriptor, Fault> {
 }
 
 fn describe_within(path: &Path, limits: Limits) -> Result<Descriptor, Fault> {
-    let source = std::fs::read(path).map_err(|e| Fault::new(Kind::Unreadable, e.to_string()))?;
-    describe_source(path, source, limits)
+    describe_source(path, read(path)?, limits)
 }
 
-/// [`describe`] for a file that holds, or is to hold, `source`.
+fn read(path: &Path) -> Result<Vec<u8>, Fault> {
+    std::fs::read(path).map_err(|e| Fault::new(Kind::Unreadable, e.to_string()))
+}
+
+fn hash_of(source: &[u8]) -> String {
+    Sha256::digest(source).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`describe`] for a file that holds, or is to hold, `source`. On a thread
+/// of its own, which isn't waited for if it doesn't end: whoever asks for
+/// the list must get it, whatever is in the folder.
 fn describe_source(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descriptor, Fault> {
+    let (reply, answer) = mpsc::channel();
+    let path = path.to_path_buf();
+    thread::Builder::new()
+        .name("add-on file".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let _ = reply.send(describe_here(&path, source, limits));
+        })
+        .map_err(|e| Fault::broken(e.to_string()))?;
+    answer.recv_timeout(limits.scan * 2).unwrap_or_else(|_| Err(Fault::broken("the script took too long and didn't stop")))
+}
+
+fn describe_here(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descriptor, Fault> {
     check_text(&source)?;
     let watch = Watch::new(limits.scan);
     let source: Arc<[u8]> = source.into();
-    let hash = Sha256::digest(&source).iter().map(|b| format!("{b:02x}")).collect();
-    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, &watch).map_err(Fault::broken)?;
+    let hash = hash_of(&source);
+    let lua = state(StdLib::TABLE | StdLib::STRING | StdLib::MATH, limits.memory, SCAN_CHECK_EVERY, &watch).map_err(Fault::broken)?;
     load(&lua, path, &source).map_err(|e| Fault::new(if source.contains(&0) { Kind::NotLua } else { Kind::Broken }, e))?;
     if !matches!(lua.globals().get("descriptor"), Ok(Value::Function(_))) {
         return Err(Fault::new(Kind::NotAddon, "function descriptor() not found"));
@@ -494,7 +729,7 @@ fn describe_source(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descr
     {
         return Err(Fault::new(Kind::TooNew, format!("it needs revlc.version {needs}; this is {}", revlc::VERSION)));
     }
-    let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten() };
+    let text = |key: &str| -> Option<String> { table.get::<Option<String>>(key).ok().flatten().map(clip) };
     let name = file_name(path);
     let mut capabilities = Capabilities::default();
     if let Ok(Some(list)) = table.get::<Option<Table>>("capabilities") {
@@ -526,21 +761,42 @@ fn describe_source(path: &Path, source: Vec<u8>, limits: Limits) -> Result<Descr
     })
 }
 
+/// What files were found to be, by name and hash, so that one that's known
+/// isn't run again each time the folder is read.
+type Described = HashMap<(String, String), (Instant, Result<Descriptor, Fault>)>;
+
+/// How long a file that couldn't be used isn't tried again: the computer may
+/// only have been too busy.
+const USELESS: Duration = Duration::from_secs(60);
+
 /// Every `.lua` file directly in `dir`, in name order. A missing folder is
 /// an empty one.
-pub fn scan(dir: &Path) -> Scan {
+fn scan(dir: &Path, known: &mut Described) -> Scan {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     paths.retain(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua")));
     paths.sort();
     let mut scan = Scan::default();
+    let mut there = Described::new();
     for path in paths {
-        match describe(&path) {
+        let name = file_name(&path);
+        let described = read(&path).and_then(|source| {
+            let key = (name.clone(), hash_of(&source));
+            let before = known.remove(&key).filter(|(at, described)| described.is_ok() || at.elapsed() < USELESS);
+            let (at, described) = before.unwrap_or_else(|| {
+                let described = describe_source(&path, source, Limits::default());
+                (Instant::now(), described)
+            });
+            there.insert(key, (at, described.clone()));
+            described
+        });
+        match described {
             Ok(descriptor) => scan.found.push(descriptor),
-            Err(e) => scan.failed.push((file_name(&path), e)),
+            Err(e) => scan.failed.push((name, e)),
         }
     }
+    *known = there;
     scan
 }
 
@@ -580,24 +836,88 @@ enum Answer {
 
 /// Web requests one extension has under way at once. Others wait.
 const FETCHES: usize = 16;
+/// How long the requests of an extension that ended still go out.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// The web requests of one extension.
+struct Requests {
+    /// Whose turn it is.
+    turns: tokio::sync::Semaphore,
+    /// The same for what it sends in its `deactivate()`, which doesn't wait
+    /// for what was asked before.
+    last_turns: tokio::sync::Semaphore,
+    /// It's in its `deactivate()`, or past it.
+    leaving: AtomicBool,
+    /// How many are on their way that tell a server something, which
+    /// quitting waits for a moment. One that only asks can be cut off.
+    telling: Mutex<usize>,
+    told: Condvar,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self { turns: tokio::sync::Semaphore::new(FETCHES), last_turns: tokio::sync::Semaphore::new(FETCHES), leaving: AtomicBool::new(false), telling: Mutex::new(0), told: Condvar::new() }
+    }
+}
+
+impl Requests {
+    /// Sends `request` when it's its turn, and gives what comes of it to
+    /// `answer`. Not at all if the extension is gone by then.
+    fn send(self: Arc<Self>, request: crate::web::Request, limit: usize, answer: impl FnOnce(Result<Vec<u8>, crate::web::Failure>) + Send + 'static) {
+        let last = self.leaving.load(Ordering::Relaxed);
+        let tells = last || request.method != reqwest::Method::GET;
+        if tells {
+            *self.telling.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        }
+        tauri::async_runtime::spawn(async move {
+            if let Ok(_turn) = if last { &self.last_turns } else { &self.turns }.acquire().await {
+                answer(crate::web::ask(request, limit).await);
+            }
+            if tells {
+                *self.telling.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                self.told.notify_all();
+            }
+        });
+    }
+
+    /// The extension is off, though its thread hasn't ended: what waits for
+    /// its turn isn't sent any more.
+    fn end(&self) {
+        self.turns.close();
+        self.last_turns.close();
+    }
+
+    /// The extension has ended as it should: what it asked for still goes
+    /// out, but not for long.
+    fn left(self: &Arc<Self>) {
+        let requests = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(LAST_WORDS).await;
+            requests.turns.close();
+            requests.last_turns.close();
+        });
+    }
+
+    /// Waits up to `limit` for what the extension tells a server.
+    fn told_within(&self, limit: Duration) {
+        let telling = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.told.wait_timeout_while(telling, limit, |telling| *telling > 0);
+    }
+}
 
 /// The script's functions that are called when an answer comes.
+#[derive(Default)]
 struct Waiting {
     last: u64,
     functions: HashMap<u64, RegistryKey>,
-    /// Whose turn it is to fetch something.
-    turns: Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for Waiting {
-    fn default() -> Self {
-        Self { last: 0, functions: HashMap::new(), turns: Arc::new(tokio::sync::Semaphore::new(FETCHES)) }
-    }
+    requests: Arc<Requests>,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.turns.close();
+        if !self.requests.leaving.load(Ordering::Relaxed) {
+            self.requests.turns.close();
+        }
     }
 }
 
@@ -676,6 +996,28 @@ impl Ended {
     }
 }
 
+/// Why an extension isn't on.
+pub enum NotStarted {
+    Failed(String),
+    /// Its `activate()` hasn't returned: it ends once it does.
+    Stuck(Extension),
+}
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Failed(why) => why,
+            Self::Stuck(_) => "the add-on took too long to start",
+        })
+    }
+}
+
+impl std::fmt::Debug for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
 /// An activated extension. Dropping it ends the script without calling its
 /// `deactivate()`.
 pub struct Extension {
@@ -683,41 +1025,65 @@ pub struct Extension {
     watch: Arc<Watch>,
     alive: Arc<AtomicBool>,
     ended: Arc<Ended>,
+    requests: Arc<Requests>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Extension {
     /// Starts the extension on its own thread and waits for its
     /// `activate()` to return.
-    pub fn activate(descriptor: &Descriptor, host: Arc<dyn Host>) -> Result<Self, String> {
+    pub fn activate(descriptor: &Descriptor, host: Arc<dyn Host>) -> Result<Self, NotStarted> {
         Self::activate_within(descriptor, host, Limits::default())
     }
 
-    fn activate_within(descriptor: &Descriptor, host: Arc<dyn Host>, limits: Limits) -> Result<Self, String> {
+    fn activate_within(descriptor: &Descriptor, host: Arc<dyn Host>, limits: Limits) -> Result<Self, NotStarted> {
         let (commands, inbox) = mpsc::channel();
         let (started, start) = mpsc::channel();
         let watch = Watch::new(limits.call);
         let alive = Arc::new(AtomicBool::new(true));
         let ended = Arc::new(Ended::default());
         let (descriptor, watching, living, ending) = (descriptor.clone(), watch.clone(), alive.clone(), ended.clone());
-        let own = commands.clone();
+        let requests = Arc::new(Requests::default());
+        let (own, asking) = (commands.clone(), requests.clone());
         let thread = thread::Builder::new()
             .name(format!("extension {}", descriptor.name))
+            .stack_size(STACK)
             .spawn(move || {
-                run(&descriptor, host, &watching, limits, (own, &inbox), &started, &living);
+                run(&descriptor, host, &watching, limits, (own, &inbox, asking), &started, &living);
                 ending.set();
             })
-            .map_err(|e| e.to_string())?;
-        match start.recv() {
-            Ok(Ok(())) => Ok(Self { commands, watch, alive, ended, thread: Mutex::new(Some(thread)) }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("the add-on stopped while starting".into()),
+            .map_err(|e| NotStarted::Failed(e.to_string()))?;
+        let extension = Self { commands, watch, alive, ended, requests, thread: Mutex::new(Some(thread)) };
+        let began = Instant::now();
+        loop {
+            match start.recv_timeout(Duration::from_millis(250)) {
+                Ok(Ok(())) => return Ok(extension),
+                Ok(Err(e)) => return Err(NotStarted::Failed(e)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NotStarted::Failed("the add-on stopped while starting".into())),
+                Err(mpsc::RecvTimeoutError::Timeout) if began.elapsed() > limits.start || extension.watch.late().is_some_and(|late| late > limits.grace) => {
+                    extension.cancel();
+                    extension.requests.end();
+                    return Err(NotStarted::Stuck(extension));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
+    }
+
+    /// Has the script stop at its next instruction.
+    fn cancel(&self) {
+        self.watch.cancelled.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Wake);
     }
 
     /// False once the script has ended, by itself or because it was stopped.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// True once its thread has done all it does.
+    pub fn has_ended(&self) -> bool {
+        self.ended.wait(Duration::ZERO)
     }
 
     /// The entries of the extension's menu, each with the id to pass to
@@ -784,24 +1150,43 @@ impl Extension {
             true
         } else {
             self.watch.cancelled.store(true, Ordering::Relaxed);
+            self.requests.end();
             false
+        }
+    }
+}
+
+impl Extension {
+    /// [`Extension::deactivate_within`] when quitting. What the script tells a
+    /// server then gets a moment to arrive: up to `sending`, if that's left
+    /// of `limit`.
+    pub fn quit_within(&self, limit: Duration, sending: Duration) {
+        let by = Instant::now() + limit;
+        if self.deactivate_within(limit) {
+            self.requests.told_within(sending.min(by.saturating_duration_since(Instant::now())));
         }
     }
 }
 
 impl Drop for Extension {
     fn drop(&mut self) {
-        self.watch.cancelled.store(true, Ordering::Relaxed);
-        let _ = self.commands.send(Command::Wake);
+        self.cancel();
     }
 }
 
-/// Runs a trigger-only extension's `trigger()` once, on this thread.
+/// Runs a trigger-only extension's `trigger()` once, and waits for it.
 pub fn trigger(descriptor: &Descriptor, host: Arc<dyn Host>) -> Result<(), String> {
     trigger_within(descriptor, host, Limits::default())
 }
 
 fn trigger_within(descriptor: &Descriptor, host: Arc<dyn Host>, limits: Limits) -> Result<(), String> {
+    let descriptor = descriptor.clone();
+    let work = move || trigger_here(&descriptor, host, limits);
+    let thread = thread::Builder::new().name("extension once".into()).stack_size(STACK).spawn(work).map_err(|e| e.to_string())?;
+    thread.join().unwrap_or_else(|_| Err("the add-on stopped".into()))
+}
+
+fn trigger_here(descriptor: &Descriptor, host: Arc<dyn Host>, limits: Limits) -> Result<(), String> {
     let watch = Watch::new(limits.call);
     let kept = Kept::default();
     let result = prepared(descriptor, &host, &watch, limits, &Arc::new(AtomicBool::new(false)), &kept, None).and_then(|lua| {
@@ -827,7 +1212,7 @@ fn prepared(
     commands: Option<Sender<Command>>,
 ) -> Result<Lua, String> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::IO;
-    let lua = state(libs, limits.memory, watch)?;
+    let lua = state(libs, limits.memory, CHECK_EVERY, watch)?;
     let context = api::Context {
         name: descriptor.name.clone(),
         host: host.clone(),
@@ -851,18 +1236,21 @@ fn run(
     host: Arc<dyn Host>,
     watch: &Arc<Watch>,
     limits: Limits,
-    (commands, inbox): (Sender<Command>, &Receiver<Command>),
+    (commands, inbox, requests): (Sender<Command>, &Receiver<Command>, Arc<Requests>),
     started: &Sender<Result<(), String>>,
     alive: &AtomicBool,
 ) {
     let name = descriptor.name.as_str();
     let leaving = Arc::new(AtomicBool::new(false));
     let kept = Kept::default();
+    kept.waiting.borrow_mut().requests = requests.clone();
     let dialogs = &kept.dialogs;
     let lua = prepared(descriptor, &host, watch, limits, &leaving, &kept, Some(commands)).and_then(|lua| {
         watch.allow(limits.call);
         call::<()>(&lua, "activate", ()).map(|()| lua)
     });
+    // Given up on meanwhile: it shows nothing any more.
+    let lua = lua.and_then(|lua| if watch.cancelled.load(Ordering::Relaxed) { Err("the add-on took too long to start".into()) } else { Ok(lua) });
     let lua = match lua {
         Ok(lua) => lua,
         Err(e) => {
@@ -955,9 +1343,11 @@ fn run(
     }
     if orderly {
         watch.allow(limits.call);
+        requests.leaving.store(true, Ordering::Relaxed);
         if let Err(e) = call::<()>(&lua, "deactivate", ()) {
             host.log(name, Level::Warning, &e);
         }
+        requests.left();
     }
     kept.end(name, host.as_ref());
     drop(lua);

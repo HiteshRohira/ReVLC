@@ -92,11 +92,16 @@
     const file = await openDialog({ multiple: false, title: "Add subtitles", filters: [{ name: "Subtitles", extensions: SUBTITLE_EXTENSIONS }] });
     if (typeof file === "string") player.addSubtitle(file);
   }
+  // A delay slider reaches further for a longer delay, but not while it's
+  // dragged: its range would change under the pointer.
+  let draggedLimit = $state<number | null>(null);
+  const delayLimit = (ms: number) => Math.max(5000, Math.ceil(Math.abs(ms) / 5000) * 5000);
+
   const fmtDelay = (ms: number) => `${ms > 0 ? "+" : ""}${(ms / 1000).toFixed(2)} s`;
 
   const hasChapters = $derived(player.chapters.length > 1 || player.titles.length > 1);
   const chapterLabel = $derived(
-    player.chapters.length > 1 && s.chapter >= 0 ? `${s.chapter + 1} of ${player.chapters.length}` : player.titles[s.title]?.name ?? "",
+    player.chapters.length > 1 && player.chapterIndex >= 0 ? `${player.chapterIndex + 1} of ${player.chapters.length}` : player.titles[s.title]?.name ?? "",
   );
   const loopLabel = $derived(
     s.loopA === null ? "Off" : s.loopB === null ? `From ${formatTime(s.loopA)}` : `${formatTime(s.loopA)}–${formatTime(s.loopB)}`,
@@ -126,30 +131,30 @@
 {/snippet}
 
 {#snippet choice(label: string, selected: boolean, onclick: () => void, detail?: string)}
-  <button class="it choice" class:sel={selected} role="menuitemradio" aria-checked={selected} {onclick}>
+  <button class="it choice" class:sel={selected} role="radio" aria-checked={selected} {onclick}>
     <span class="ck">{#if selected}<Check size={16} />{/if}</span><span class="lab">{label}</span>{#if detail}<em>{detail}</em>{/if}
   </button>
 {/snippet}
 
 {#snippet delay(label: string, ms: number, set: (v: number) => void, bare = false)}
-  {@const limit = Math.max(5000, Math.ceil(Math.abs(ms) / 5000) * 5000)}
+  {@const limit = draggedLimit ?? delayLimit(ms)}
   {@const pct = Math.max(0, Math.min(100, ((ms + limit) / (limit * 2)) * 100))}
   <div class="delay" {@attach (el) => { if (bare) el.scrollIntoView({ block: "nearest" }); }}>
     {#if !bare}<div class="row"><span>{label}</span><button class="val tnum" data-tip="Reset" aria-label="Reset {label}, now {fmtDelay(ms)}" onclick={() => set(0)}>{fmtDelay(ms)}</button></div>{/if}
     <input type="range" min={-limit} max={limit} step={ms % 50 === 0 ? 50 : 10} value={ms} style="--progress: {pct}%"
-      aria-label={label} oninput={(e) => set(Number(e.currentTarget.value))} />
+      aria-label={label} onpointerdown={() => (draggedLimit = delayLimit(ms))} oninput={(e) => set(Number(e.currentTarget.value))} onchange={() => (draggedLimit = null)} />
     <div class="ends"><span>Earlier</span>{#if bare}<button class="mini" disabled={ms === 0} onclick={() => set(0)}>Reset</button>{/if}<span>Later</span></div>
   </div>
 {/snippet}
 
-<svelte:window onkeydowncapture={onKey} />
+<svelte:window onkeydowncapture={onKey} onpointerup={() => (draggedLimit = null)} onpointercancel={() => (draggedLimit = null)} />
 
-<div class="menu" role="menu" tabindex="-1" aria-label={kind === "subtitles" ? "Subtitles" : "Settings"} bind:this={el} {@attach takeFocus}>
+<div class="menu" role="dialog" tabindex="-1" aria-label={kind === "subtitles" ? "Subtitles" : "Settings"} bind:this={el} {@attach takeFocus}>
   {#if page === "root"}
     {@render item("Playback speed", speedLabel, "speed", Gauge)}
     {@render item("Audio", name(t.audio, t.audioCurrent), "audio", AudioLines)}
     {#if s.hasVideo || t.video.length > 1}{@render item("Video", videoLabel, "video", Film)}{/if}
-    {@render item("Crop & aspect", cropLabel, "crop", Crop)}
+    {@render item("Crop and aspect", cropLabel, "crop", Crop)}
     <hr />
     {#if hasChapters}{@render item("Chapters", chapterLabel, "chapters", ListTree)}{/if}
     {@render item("A–B loop", loopLabel, "loop", Repeat)}
@@ -157,7 +162,7 @@
     {@render item("Sleep timer", sleepLabel, "sleep", Moon)}
     {#if player.kept.available}{@render item("Remember for this video", player.kept.on ? "On" : "Off", "keep", Save)}{/if}
     <hr />
-    <button class="it" role="menuitemcheckbox" aria-checked={player.deinterlace} onclick={() => player.setDeinterlace(!player.deinterlace)}>
+    <button class="it" role="switch" aria-checked={player.deinterlace} onclick={() => player.setDeinterlace(!player.deinterlace)}>
       <Rows3 size={18} /><span class="lab">Deinterlace</span><span class="tog" class:on={player.deinterlace}></span>
     </button>
     <button class="it" onclick={() => { player.snapshot(); onclose(); }}>
@@ -181,26 +186,32 @@
     </button>
   {:else if page === "speed"}
     {@render header("Playback speed")}
-    {#each SPEEDS as speed}
-      {@render choice(speed === 1 ? "Normal" : `${speed}×`, Math.abs(s.rate - speed) < 0.01, () => player.setRate(speed))}
-    {/each}
+    <div role="radiogroup" aria-label="Playback speed">
+      {#each SPEEDS as speed}
+        {@render choice(speed === 1 ? "Normal" : `${speed}×`, Math.abs(s.rate - speed) < 0.01, () => player.setRate(speed))}
+      {/each}
+    </div>
   {:else if page === "audio"}
     {@render header("Audio")}
-    {#each t.audio as track (track.id)}
-      {@render choice(trackName(track.name), track.id === t.audioCurrent, () => player.setAudioTrack(track.id))}
+    {#if t.audio.length}
+      <div role="radiogroup" aria-label="Audio track">
+        {#each t.audio as track (track.id)}
+          {@render choice(trackName(track.name), track.id === t.audioCurrent, () => player.setAudioTrack(track.id))}
+        {/each}
+      </div>
     {:else}
       <p class="empty">No audio tracks</p>
-    {/each}
+    {/if}
     <hr />
     <h6>Stereo mode</h6>
-    <div class="cols">
+    <div class="cols" role="radiogroup" aria-label="Stereo mode">
       {#each STEREO_MODES as [mode, label]}{@render choice(label, player.effects.stereo === mode, () => player.setStereoMode(mode))}{/each}
     </div>
     <hr />
     <!-- On Linux they come in a package of their own, which may be missing. -->
     {#if visualisations.available.length > 1}
       <h6>Visualisation</h6>
-      <div class="cols" role="group" aria-label="Visualisation">
+      <div class="cols" role="radiogroup" aria-label="Visualisation">
         {#each visualisations.available as v}{@render choice(VISUALISATIONS[v], (settings.value?.visualisation ?? "off") === v, () => settings.set({ visualisation: v }))}{/each}
       </div>
       {#if s.hasVideo}<p class="note">Shows when what's playing has no video.</p>{/if}
@@ -211,15 +222,19 @@
     {@render header("Video")}
     {#if t.video.length > 1}
       <h6>Track</h6>
-      {#each t.video as track (track.id)}
-        {@render choice(trackName(track.name), track.id === t.videoCurrent, () => player.setVideoTrack(track.id))}
-      {/each}
+      <div role="radiogroup" aria-label="Video track">
+        {#each t.video as track (track.id)}
+          {@render choice(trackName(track.name), track.id === t.videoCurrent, () => player.setVideoTrack(track.id))}
+        {/each}
+      </div>
       <hr />
     {/if}
     <h6>Zoom</h6>
-    {#each ZOOMS as [zoom, label]}
-      {@render choice(label, !magnified && player.effects.zoom === zoom, () => player.setZoom(zoom), zoom === 0 ? key("resetZoom") : undefined)}
-    {/each}
+    <div role="radiogroup" aria-label="Zoom">
+      {#each ZOOMS as [zoom, label]}
+        {@render choice(label, !magnified && player.effects.zoom === zoom, () => player.setZoom(zoom), zoom === 0 ? key("resetZoom") : undefined)}
+      {/each}
+    </div>
     <div class="zoom">
       <span class="lab">Zoom in or out</span>
       <button class="mini" aria-label="Zoom out" data-tip={key("zoomOut")} onclick={() => player.zoomStep(-1)}><Minus size={14} /></button>
@@ -229,18 +244,20 @@
   {:else if page === "subtitles"}
     <h5>Subtitles</h5>
     <hr />
-    <div class="scroll">
-      {#each t.subtitles as track (track.id)}
-        {@render choice(trackName(track.name), track.id === t.subtitleCurrent, () => player.setSubtitleTrack(track.id))}
-      {:else}
-        <p class="empty">No subtitles in this file</p>
-      {/each}
-    </div>
+    {#if t.subtitles.length}
+      <div class="scroll" role="radiogroup" aria-label="Subtitle track">
+        {#each t.subtitles as track (track.id)}
+          {@render choice(trackName(track.name), track.id === t.subtitleCurrent, () => player.setSubtitleTrack(track.id))}
+        {/each}
+      </div>
+    {:else}
+      <p class="empty">No subtitles in this file</p>
+    {/if}
     <button class="it" onclick={loadSubtitle}><FileUp size={18} /><span class="lab">Add from file…</span></button>
     <button class="it" onclick={() => { ui.dialog = "subtitles"; onclose(); }}><Search size={18} /><span class="lab">Find online…</span><em>{key("findSubtitles")}</em></button>
     {#if t.teletext}
       <hr />
-      <button class="it" role="menuitemcheckbox" aria-checked={t.teletextOn} onclick={() => player.setTeletext(t.teletextOn ? 0 : 100)}>
+      <button class="it" role="switch" aria-checked={t.teletextOn} onclick={() => player.setTeletext(t.teletextOn ? 0 : 100)}>
         <span class="lab">Teletext</span><span class="tog" class:on={t.teletextOn}></span>
       </button>
       {#if t.teletextOn}
@@ -252,7 +269,7 @@
           {/each}
           <button class="mini" onclick={() => player.setTeletext(TELETEXT_INDEX)}>Index</button>
         </div>
-        <button class="it" role="menuitemcheckbox" aria-checked={player.effects.teletextTransparent} onclick={() => player.setTeletextTransparent(!player.effects.teletextTransparent)}>
+        <button class="it" role="switch" aria-checked={player.effects.teletextTransparent} onclick={() => player.setTeletextTransparent(!player.effects.teletextTransparent)}>
           <span class="lab">Transparent background</span><span class="tog" class:on={player.effects.teletextTransparent}></span>
         </button>
       {/if}
@@ -272,16 +289,20 @@
     <div class="scroll tall">
       {#if player.titles.length > 1}
         <h6>Titles</h6>
-        {#each player.titles as t, i}
-          {@render choice(t.name, i === s.title, () => player.setTitle(i), t.duration > 0 ? formatTime(t.duration) : undefined)}
-        {/each}
+        <div role="radiogroup" aria-label="Titles">
+          {#each player.titles as t, i}
+            {@render choice(t.name, i === s.title, () => player.setTitle(i), t.duration > 0 ? formatTime(t.duration) : undefined)}
+          {/each}
+        </div>
         {#if player.chapters.length > 1}<hr />{/if}
       {/if}
       {#if player.chapters.length > 1}
         {#if player.titles.length > 1}<h6>Chapters</h6>{/if}
-        {#each player.chapters as c, i}
-          {@render choice(c.name, i === s.chapter, () => player.setChapter(i), formatTime(c.start))}
-        {/each}
+        <div role="radiogroup" aria-label="Chapters">
+          {#each player.chapters as c, i}
+            {@render choice(c.name, i === player.chapterIndex, () => player.setChapter(i), formatTime(c.start))}
+          {/each}
+        </div>
       {/if}
     </div>
     {#if player.titles.some((t) => t.menu)}
@@ -319,7 +340,7 @@
               onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") rename(b.time, e.currentTarget.value); if (e.key === "Escape") editing = null; }}
               onblur={(e) => rename(b.time, e.currentTarget.value)} />
           {:else}
-            <button class="it" data-tip="Jump here · double-click to rename" onclick={() => player.seek(b.time)} ondblclick={() => (editing = b.time)}>
+            <button class="it" data-tip="Jump here · double-click to rename" onclick={() => player.seekTo(b.time)} ondblclick={() => (editing = b.time)}>
               <span class="lab">{b.name}</span><em class="tnum">{formatTime(b.time)}</em>
             </button>
           {/if}
@@ -331,21 +352,23 @@
     </div>
   {:else if page === "sleep"}
     {@render header("Sleep timer")}
-    {#each SLEEP_PRESETS as p}
-      {@render choice(sleepName(p), sleepOn(p), () => player.setSleepTimer(p))}
-    {/each}
+    <div role="radiogroup" aria-label="Sleep timer">
+      {#each SLEEP_PRESETS as p}
+        {@render choice(sleepName(p), sleepOn(p), () => player.setSleepTimer(p))}
+      {/each}
+    </div>
     {#if s.sleepAt !== null}<p class="note">Pauses in {sleepLabel.replace(" left", "")}.</p>{/if}
   {:else if page === "keep"}
     {@render header("Remember for this video")}
     <KeepSettings />
   {:else if page === "crop"}
-    {@render header("Crop & aspect")}
+    {@render header("Crop and aspect")}
     <div class="cols">
-      <div>
+      <div role="radiogroup" aria-label="Aspect ratio">
         <h6>Aspect ratio</h6>
         {#each ASPECT_RATIOS as r}{@render choice(r ?? "Auto", player.aspect === r, () => player.setAspect(r))}{/each}
       </div>
-      <div>
+      <div role="radiogroup" aria-label="Crop">
         <h6>Crop</h6>
         {#each CROPS as c}{@render choice(c ?? "None", player.crop === c, () => player.setCrop(c))}{/each}
       </div>

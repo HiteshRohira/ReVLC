@@ -33,7 +33,7 @@ pub struct Fault {
 
 impl Fault {
     pub fn new(kind: Kind, detail: impl Into<String>) -> Self {
-        Self { kind, detail: detail.into() }
+        Self { kind, detail: super::clip(detail.into()) }
     }
 
     pub fn broken(detail: impl Into<String>) -> Self {
@@ -59,6 +59,20 @@ impl Fault {
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.detail)
+    }
+}
+
+/// What to tell the user when an add-on didn't start, or `ran` but failed.
+/// `detail` is what Lua says about it, which is for Messages.
+pub fn stumbled(title: &str, detail: &str, ran: bool) -> String {
+    if detail.contains("took too long") {
+        let long = if ran { "took too long" } else { "took too long to start" };
+        format!("“{title}” {long}, so it was stopped.")
+    } else if detail.contains("not enough memory") {
+        format!("“{title}” used too much memory, so it was stopped.")
+    } else {
+        let end = if ran { "it stopped" } else { "it couldn't start" };
+        format!("“{title}” has a mistake in its code, so {end}. Look for a newer version, or tell its author. The details are under Messages.")
     }
 }
 

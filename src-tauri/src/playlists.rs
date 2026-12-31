@@ -167,7 +167,12 @@ impl Playlists {
     pub fn merge_lists(&mut self, incoming: &[Saved]) -> Result<usize, String> {
         let mut next = self.lists.clone();
         let mut merged = 0usize;
+        let latest = now().saturating_add(86_400);
         for remote in incoming {
+            // Dated so far ahead, no change made here would ever count again.
+            if remote.updated > latest {
+                continue;
+            }
             let name = remote.name.split_whitespace().collect::<Vec<_>>().join(" ");
             if name.is_empty() || name.chars().count() > MAX_NAME {
                 continue;
@@ -186,7 +191,14 @@ impl Playlists {
                     if !name_taken_by_other {
                         next[idx].name = name;
                     }
-                    next[idx].items = remote.items.clone();
+                    let mut items = remote.items.clone();
+                    // Other devices don't send an item's options.
+                    for item in items.iter_mut().filter(|item| item.options.is_empty()) {
+                        if let Some(own) = next[idx].items.iter().find(|own| own.uri == item.uri) {
+                            item.options = own.options.clone();
+                        }
+                    }
+                    next[idx].items = items;
                     next[idx].updated = remote.updated;
                     merged += 1;
                 }

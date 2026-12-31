@@ -32,7 +32,7 @@
   class:open={pill}
   class:active={status === "available" || status === "downloading" || status === "ready"}
   aria-disabled={busy || undefined}
-  aria-label={pill ? `${pill.label}. ${updater.tip}` : updater.tip}
+  aria-label={pill ? `${pill.label.replace("…", "")}. ${updater.tip}` : updater.tip}
   data-tip={updater.tip}
   onclick={() => {
     if (status === "idle" || status === "error") spinning = true;
@@ -227,17 +227,6 @@
     }
     to {
       transform: rotate(270deg);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .upd,
-    .bar {
-      transition: none;
-    }
-    .text,
-    .spin,
-    .ring.indeterminate {
-      animation: none;
     }
   }
 </style>

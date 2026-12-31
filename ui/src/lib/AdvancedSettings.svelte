@@ -97,7 +97,7 @@
     video: "Settings › Video",
     audio: "Settings › Audio",
     subtitles: "Settings › Subtitles",
-    input: "Settings › Input & Codecs",
+    input: "Settings › Input and codecs",
     shortcuts: "Settings › Shortcuts",
     effects: "Effects and filters",
     player: "Player controls",
@@ -569,13 +569,6 @@
     .about {
       height: 76px;
       padding: 8px 20px;
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .group :global(svg),
-    .switch,
-    .switch::after {
-      transition: none;
     }
   }
 </style>

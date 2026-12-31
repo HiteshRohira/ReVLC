@@ -30,9 +30,13 @@ const JUNK: &[&str] = &[
 ];
 
 /// Splits a name into words: dots and underscores count as spaces when
-/// the name has no real spaces ("The.Matrix.1999" → "The Matrix 1999").
+/// the name has no real spaces ("The.Matrix.1999" → "The Matrix 1999"), and
+/// dots also around an episode's number or a release-name word in one that
+/// has ("Dark S01E02.Lies.1080p").
 fn words(name: &str) -> String {
-    let name: String = if name.contains(' ') { name.replace('_', " ") } else { name.replace(['.', '_'], " ") };
+    let dotted = |word: &str| word.split('.').any(|part| !part.is_empty() && (cut_junk(part).is_empty() || find_episode(part).is_some()));
+    let spaced = |word: &str| if dotted(word) { word.replace('.', " ") } else { word.to_string() };
+    let name: String = if name.contains(' ') { name.replace('_', " ").split(' ').map(spaced).collect::<Vec<_>>().join(" ") } else { name.replace(['.', '_'], " ") };
     // Drop [bracketed] tags such as release groups or hashes.
     let mut out = String::new();
     let mut depth = 0;
@@ -364,6 +368,19 @@ pub fn modified_in(metadata: &std::fs::Metadata) -> u64 {
     metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
+/// Whether the file may have been replaced since `then` (seconds since 1970).
+/// One put in another's place can keep its old modification time, so when it
+/// was put there counts too.
+pub fn replaced_since(path: &Path, then: u64) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else { return false };
+    #[cfg(unix)]
+    let put_there = std::os::unix::fs::MetadataExt::ctime(&metadata).max(0) as u64;
+    #[cfg(not(unix))]
+    let put_there =
+        metadata.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    modified_in(&metadata).max(put_there) >= then
+}
+
 /// Where the resized copy of an artwork file is cached (named after the
 /// source and its modification time, so edits make a new copy).
 pub fn art_cache_path(thumbs: &Path, src: &Path) -> PathBuf {
@@ -529,6 +546,10 @@ mod tests {
     fn episodes_from_file_names() {
         let e = parse("/tv/Dark.S01E02.Lies.1080p.WEB.mkv");
         assert_eq!(e, NameInfo { title: "Lies".into(), year: None, show: Some("Dark".into()), season: Some(1), episode: Some(2) });
+        for (file, title) in [("Dark S01E02.1080p.WEB.mkv", ""), ("Dark - S01E02.All.Lies.1080p.WEB.mkv", "All Lies"), ("Dark - S01E02 - eps1.0_lies.mkv", "eps1.0 lies")] {
+            let e = parse(&format!("/tv/{file}"));
+            assert_eq!((e.show.as_deref(), e.season, e.episode, e.title.as_str()), (Some("Dark"), Some(1), Some(2), title), "{file}");
+        }
         let e = parse("/tv/The Office - 2x05 - Halloween.avi");
         assert_eq!((e.show.as_deref(), e.season, e.episode, e.title.as_str()), (Some("The Office"), Some(2), Some(5), "Halloween"));
         let e = parse("/tv/Suits/Season 01/Suits (2011) - S01E09 - Undefeated (1080p BluRay x265 ImE).mkv");

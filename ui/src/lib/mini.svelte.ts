@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { readFullscreen } from "./fullscreen";
 import { player } from "./player.svelte";
 import { ui } from "./ui.svelte";
 
@@ -30,6 +31,7 @@ export function enterMini() {
     ui.mini = true;
     try {
       await invoke("mini_enter", { aspect: chosenAspect() });
+      await readFullscreen();
     } catch (e) {
       ui.mini = false;
       player.notify("error", `The mini player couldn't open: ${e}`);
@@ -43,6 +45,7 @@ export function leaveMini(fullscreen = false) {
     if (!ui.mini) return;
     try {
       await invoke("mini_exit", { fullscreen });
+      await readFullscreen();
     } catch (e) {
       player.notify("error", String(e));
     }

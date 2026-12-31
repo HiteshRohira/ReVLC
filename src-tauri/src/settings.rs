@@ -120,6 +120,9 @@ pub struct Settings {
     pub shortcuts: BTreeMap<String, String>,
 }
 
+/// What snapshots' file names start with, unless another is chosen.
+pub const SNAPSHOT_PREFIX: &str = "revlc-";
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -141,7 +144,7 @@ impl Default for Settings {
             deinterlace: -1,
             deinterlace_mode: "auto".into(),
             snapshot_path: String::new(),
-            snapshot_prefix: "vlcsnap-".into(),
+            snapshot_prefix: SNAPSHOT_PREFIX.into(),
             snapshot_format: "png".into(),
             snapshot_sequential: false,
             record_path: String::new(),

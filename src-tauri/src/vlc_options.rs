@@ -210,6 +210,25 @@ fn text(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().trim().to_string() }
 }
 
+/// What an option says of itself, speaking of ReVLC, the app it's shown in.
+/// Only whole words: names such as VLC_PLUGIN_PATH stay.
+fn ours(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let names = [("VLC media player", "ReVLC"), ("libVLC", "the playback engine"), ("LibVLC", "The playback engine"), ("VLC", "ReVLC")];
+    names.iter().fold(text.to_string(), |text, (theirs, ours)| {
+        let (mut out, mut from) = (String::new(), 0);
+        for (at, _) in text.match_indices(theirs) {
+            let end = at + theirs.len();
+            if !text[..at].ends_with(word) && !text[end..].starts_with(word) {
+                out.push_str(&text[from..at]);
+                out.push_str(ours);
+                from = end;
+            }
+        }
+        out + &text[from..]
+    })
+}
+
 /// A C float as its shortest decimal: 0.1, not 0.10000000149.
 fn float(bits: u64) -> f64 {
     let f = f32::from_bits(bits as u32);
@@ -257,7 +276,8 @@ impl Instance {
     /// main thread.
     pub fn options(&self) -> Result<Vec<VlcOption>, String> {
         let Some(api) = self.core.options.as_ref().filter(|api| api.layout_holds()) else {
-            return Err(format!("this version of libVLC ({}) doesn't describe its options the way ReVLC reads them", self.version));
+            eprintln!("revlc: libVLC {} doesn't describe its options the way ReVLC reads them", self.version);
+            return Err("ReVLC can't read them from this version of the playback engine".into());
         };
         let mut found: Vec<VlcOption> = Vec::new();
         // Options that choose from the plugins: filled in once all are known.
@@ -271,13 +291,13 @@ impl Instance {
             let mut count = 0;
             let modules = (api.module_list_get)(&mut count);
             if modules.is_null() {
-                return Err("libVLC has no modules".into());
+                return Err("the playback engine didn't list any".into());
             }
             for i in 0..count {
                 let module: *const c_void = *modules.add(i);
                 let name = text((api.module_get_object)(module));
-                let module_name = text((api.module_get_name)(module, false));
-                let mut plugin = Plugin { ptr: module, name: name.clone(), long_name: text((api.module_get_name)(module, true)), subcategories: Vec::new() };
+                let module_name = ours(&text((api.module_get_name)(module, false)));
+                let mut plugin = Plugin { ptr: module, name: name.clone(), long_name: ours(&text((api.module_get_name)(module, true))), subcategories: Vec::new() };
                 let mut items = 0;
                 let config = (api.module_config_get)(module, &mut items);
                 let (mut category, mut subcategory) = (0, 0);
@@ -306,7 +326,7 @@ impl Instance {
                                 Kind::Bool | Kind::Float => break,
                                 _ => Value::Str(text(*(c.list as *const *const c_char).add(k))),
                             };
-                            let label = if c.list_text.is_null() { String::new() } else { text(*c.list_text.add(k)) };
+                            let label = if c.list_text.is_null() { String::new() } else { ours(&text(*c.list_text.add(k))) };
                             let label = match (&value, label.is_empty()) {
                                 (_, false) => label,
                                 (Value::Int(i), _) => i.to_string(),
@@ -329,8 +349,8 @@ impl Instance {
                         category,
                         subcategory,
                         kind,
-                        label: text(c.text),
-                        help: text(c.long_text),
+                        label: ours(&text(c.text)),
+                        help: ours(&text(c.long_text)),
                         default: read(kind, c.default),
                         min,
                         max,
@@ -443,5 +463,14 @@ pub(super) fn with_base_chain(option: &str, chain: &str) -> String {
 impl VlcEngine {
     pub fn instance(&self) -> Arc<Instance> {
         self.instance.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn options_speak_of_revlc() {
+        assert_eq!(super::ours("Use VLC's own font (VLC media player)."), "Use ReVLC's own font (ReVLC).");
+        assert_eq!(super::ours("LibVLC reads VLC_PLUGIN_PATH, as libVLC does."), "The playback engine reads VLC_PLUGIN_PATH, as the playback engine does.");
     }
 }

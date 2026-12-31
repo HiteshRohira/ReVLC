@@ -17,7 +17,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::api::Context;
+use super::api::{Api, Context};
 use super::ui::{Text, plain, to_lua};
 use super::{Answer, Command, HistoryEntry, NewLink, PlaylistEntry, PlaylistItem, Waiting};
 use crate::history::Place;
@@ -61,6 +61,7 @@ fn object(lua: &Lua, id: u64, methods: &Table) -> mlua::Result<Table> {
 }
 
 pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
+    let lua = &Api::new(lua, cx);
     let revlc = lua.create_table()?;
     revlc.set("version", VERSION)?;
     let platform = if cfg!(target_os = "macos") {
@@ -87,8 +88,9 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
             Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
         }
     })?)?;
-    revlc.set("ipc_connect", lua.create_function(|lua, path: String| {
-        match super::ipc::IpcConn::connect(&path) {
+    let watch = cx.watch.clone();
+    revlc.set("ipc_connect", lua.create_function(move |lua, path: String| {
+        match super::ipc::IpcConn::connect(&path, watch.clone()) {
             Ok(conn) => Ok((Value::UserData(lua.create_userdata(conn)?), Value::Nil)),
             Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e)?))),
         }
@@ -105,6 +107,11 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
     revlc.set("notify", lua.create_function(move |lua, (text, kind): (Value, Option<String>)| {
         let text = lua.coerce_string(text)?.map(|s| s.to_string_lossy()).unwrap_or_default();
         h.notify(&text, kind.as_deref() == Some("error"));
+        Ok(())
+    })?)?;
+    let h = cx.host.clone();
+    revlc.set("stay", lua.create_function(move |_, on: bool| {
+        h.stay(on);
         Ok(())
     })?)?;
     let (h, name) = (cx.host.clone(), cx.name.clone());
@@ -128,7 +135,7 @@ pub(super) fn install(lua: &Lua, cx: &Context) -> mlua::Result<()> {
     lua.globals().set("revlc", revlc)
 }
 
-fn pages(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn pages(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let views = lua.create_table()?;
     let shown = cx.shown.clone();
     views.set("show", lua.create_function(move |lua, (this, view): (Table, Value)| shown.borrow_mut().show(lua, id_of(&this)?, view))?)?;
@@ -167,7 +174,7 @@ fn pages(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)
 }
 
-fn panels(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn panels(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let methods = lua.create_table()?;
     let shown = cx.shown.clone();
     methods.set("show", lua.create_function(move |lua, (this, view): (Table, Value)| shown.borrow_mut().panel_show(lua, id_of(&this)?, view))?)?;
@@ -223,9 +230,9 @@ fn request(lua: &Lua, t: &Table) -> mlua::Result<web::Request> {
 
 /// `revlc.fetch()` and `revlc.later()`: the script goes on, and its function
 /// is called when it's time.
-fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn waiting(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
-    let turns = cx.waiting.borrow().turns.clone();
+    let requests = cx.waiting.borrow().requests.clone();
     revlc.set("fetch", lua.create_function(move |lua, (what, callback): (Value, Function)| {
         let (request, json) = match what {
             Value::Table(t) => (request(lua, &t)?, t.get::<Option<bool>>("json")?.unwrap_or(false)),
@@ -233,11 +240,8 @@ fn waiting(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             _ => return Err(err("revlc.fetch: an address was expected")),
         };
         let answer = wait_for(lua, &waiting, &commands, callback)?;
-        let turns = turns.clone();
-        tauri::async_runtime::spawn(async move {
-            // Closed once the extension has ended: nobody waits for it then.
-            let Ok(_turn) = turns.acquire_owned().await else { return };
-            answer(match web::ask(request, MAX_ANSWER).await {
+        requests.clone().send(request, MAX_ANSWER, move |came| {
+            answer(match came {
                 Err(failure) => Answer::Failed(failure),
                 Ok(body) if json => serde_json::from_slice(&body).map_or_else(|_| Answer::Failed("sent something unexpected".into()), Answer::Json),
                 Ok(body) => Answer::Bytes(body),
@@ -264,7 +268,7 @@ pub(super) fn saved_file(data_dir: &Path, name: &str) -> PathBuf {
 
 /// `revlc.save()` and `revlc.load()`: one table each extension keeps, in a
 /// file only the user can read, since it may hold keys.
-fn saved(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn saved(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let file = saved_file(&cx.host.data_dir(), &cx.name);
     let to = file.clone();
     revlc.set("save", lua.create_function(move |lua, table: Table| {
@@ -307,7 +311,7 @@ fn new_link(lua: &Lua, table: Value) -> mlua::Result<NewLink> {
     Ok(NewLink { url: raw.url.0, title: raw.title.0, art: raw.art.0, id: raw.id.0, group: raw.group.0, headers, data: raw.data })
 }
 
-fn links(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn links(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     for (function, play) in [("play", true), ("queue", false)] {
         let (h, name) = (cx.host.clone(), cx.name.clone());
         revlc.set(function, lua.create_function(move |lua, link: Value| {
@@ -385,7 +389,7 @@ struct RawPlaylist {
     items: Vec<RawPlaylistItem>,
 }
 
-fn sync_primitives(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn sync_primitives(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let h = cx.host.clone();
     revlc.set("history", lua.create_function(move |lua, ()| {
         let list = h.history();
@@ -507,7 +511,7 @@ fn list_dir(dir: &Path, endings: &[String]) -> Result<Vec<Json>, String> {
     Ok(listed.into_iter().map(|(_, entry)| entry).collect())
 }
 
-fn dialogs_and_paths(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+fn dialogs_and_paths(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let (waiting, commands) = (cx.waiting.clone(), cx.commands.clone());
     revlc.set("pick_folder", lua.create_function(move |lua, (title, callback): (Option<String>, Function)| {
         let answer = wait_for(lua, &waiting, &commands, callback)?;
@@ -588,7 +592,15 @@ fn torrent_id_arg(lua: &Lua, val: Value) -> mlua::Result<String> {
     }
 }
 
-fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
+/// What to tell the script, and the user. The rest is for Messages.
+fn torrent_failed(host: &dyn super::Host, name: &str, failed: super::torrent::Failed) -> Answer {
+    if let Some(detail) = failed.detail {
+        host.log(name, super::Level::Warning, &detail);
+    }
+    Answer::Failed(failed.say.as_str().into())
+}
+
+fn torrents(lua: &Api, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     let table = lua.create_table()?;
 
     let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
@@ -601,14 +613,14 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             answer(Answer::Failed("torrent engine is not available".into()));
             return Ok(());
         };
-        let owner = ext_name.clone();
+        let (owner, h, name) = (manager.owner(&ext_name), h.clone(), ext_name.clone());
         tauri::async_runtime::spawn(async move {
-            match manager.add(source, folder, sequential, Some(owner)).await {
+            match manager.add(source, folder, sequential, owner).await {
                 Ok(info) => match serde_json::to_value(info) {
                     Ok(v) => answer(Answer::Json(v)),
                     Err(e) => answer(Answer::Failed(e.to_string().as_str().into())),
                 },
-                Err(e) => answer(Answer::Failed(e.as_str().into())),
+                Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
             }
         });
         Ok(())
@@ -632,7 +644,7 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
     })?)?;
 
     for (name, is_pause) in [("pause", true), ("resume", false)] {
-        let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+        let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
         table.set(name, lua.create_function(move |lua, (id, callback): (Value, Function)| {
             let id = torrent_id_arg(lua, id)?;
             let answer = wait_for(lua, &waiting, &commands, callback)?;
@@ -640,18 +652,19 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
                 answer(Answer::Failed("torrent engine is not available".into()));
                 return Ok(());
             };
+            let (owner, h, name) = (manager.owner(&ext_name), h.clone(), ext_name.clone());
             tauri::async_runtime::spawn(async move {
-                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id).await };
+                let res = if is_pause { manager.pause(&id).await } else { manager.resume(&id, owner).await };
                 match res {
                     Ok(()) => answer(Answer::Json(Json::Bool(true))),
-                    Err(e) => answer(Answer::Failed(e.as_str().into())),
+                    Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
                 }
             });
             Ok(())
         })?)?;
     }
 
-    let (h, waiting, commands) = (cx.host.clone(), cx.waiting.clone(), cx.commands.clone());
+    let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
     table.set("remove", lua.create_function(move |lua, (id, delete_or_done, maybe_done): (Value, Value, Option<Function>)| {
         let id = torrent_id_arg(lua, id)?;
         let (delete_files, callback) = match (delete_or_done, maybe_done) {
@@ -665,10 +678,37 @@ fn torrents(lua: &Lua, cx: &Context, revlc: &Table) -> mlua::Result<()> {
             answer(Answer::Failed("torrent engine is not available".into()));
             return Ok(());
         };
+        let (h, name) = (h.clone(), ext_name.clone());
         tauri::async_runtime::spawn(async move {
             match manager.remove(&id, delete_files).await {
                 Ok(()) => answer(Answer::Json(Json::Bool(true))),
-                Err(e) => answer(Answer::Failed(e.as_str().into())),
+                Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
+            }
+        });
+        Ok(())
+    })?)?;
+
+    let h = cx.host.clone();
+    table.set("files", lua.create_function(move |lua, (hash, folder): (String, String)| {
+        let Some(files) = h.torrent_manager().and_then(|m| m.files(&hash, &folder)) else {
+            return Ok(Value::Nil);
+        };
+        let val = serde_json::to_value(files).map_err(|e| err(e.to_string()))?;
+        to_lua(lua, &val)
+    })?)?;
+
+    let (h, ext_name, waiting, commands) = (cx.host.clone(), cx.name.clone(), cx.waiting.clone(), cx.commands.clone());
+    table.set("delete_files", lua.create_function(move |lua, (hash, folder, callback): (String, String, Function)| {
+        let answer = wait_for(lua, &waiting, &commands, callback)?;
+        let Some(manager) = h.torrent_manager() else {
+            answer(Answer::Failed("torrent engine is not available".into()));
+            return Ok(());
+        };
+        let (h, name) = (h.clone(), ext_name.clone());
+        tauri::async_runtime::spawn(async move {
+            match manager.delete_files(&hash, &folder).await {
+                Ok(()) => answer(Answer::Json(Json::Bool(true))),
+                Err(e) => answer(torrent_failed(h.as_ref(), &name, e)),
             }
         });
         Ok(())

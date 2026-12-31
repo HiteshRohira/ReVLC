@@ -113,7 +113,8 @@ DAEMON_GONE = (
 LOG_PROBLEMS = (
     ("a panic", r"panicked at|thread '[^']*' panicked"),
     ("a crash", r"fatal runtime error|Segmentation fault|EXC_BAD_ACCESS|stack overflow|double free"),
-    ("a WebView2 error", r"\b0x8007[0-9A-Fa-f]{4}\b"),
+    # Not the taskbar preview's, which libVLC sets while its window is still hidden.
+    ("a WebView2 error", r"^(?!.*SetThumbNailClip).*\b0x8007[0-9A-Fa-f]{4}\b"),
     ("no video output", r"video output creation failed"),
 )
 
@@ -587,8 +588,9 @@ class App:
 
     def click_el(self, e, window_id=None):
         """Clicks an element through accessibility, or at its centre when
-        it has no action (WebKitGTK menu items have none)."""
-        if e.get("actions"):
+        it has no action that presses it (WebKitGTK menu items have none, and
+        its radio buttons can only be selected, which isn't a click)."""
+        if [a for a in e.get("actions") or [] if a.lower() != "select"]:
             return cua("click", {"element_token": e["element_token"]})
         f = e.get("frame")
         ensure(f, f'"{e.get("label")}" has no action and no position')
@@ -643,7 +645,11 @@ class App:
         for e in self.read(query="Playback speed|Settings|Subtitles"):
             if "playback speed" in (e.get("label") or "").lower():
                 return True
-            if (e.get("role") or "").lower() in ("menu", "axmenu") and e.get("in_web_content"):
+            role, label = (e.get("role") or "").lower(), e.get("label")
+            if role in ("menu", "axmenu") and e.get("in_web_content"):
+                return True
+            # The subtitles menu: a dialog of that name, so not the button.
+            if label == "Subtitles" and any(r in role for r in ("dialog", "axgroup", "pane", "window")):
                 return True
         return False
 
@@ -2263,10 +2269,10 @@ def playback_controls(ctx):
         app.click_el(app.find(contains="Sleep timer")[0])
         choice = wait_for(lambda: [e for e in app.read() if (e.get("label") or "").endswith("minutes")], "sleep timer choices", 5)[0]
         app.click_el(choice)
-        # On the Sleep timer sub-page, Escape closes the gear menu.
+        # On the Sleep timer sub-page, Escape goes back to the gear menu's start.
         app.key("escape")
         app.wait_gone(choice["label"], timeout=5)
-        badge = wait_for(lambda: app.find(contains="Turn off", button=True), "the sleep timer badge", 5)[0]
+        badge = wait_for(lambda: app.find(contains="Turn off", button=True), f"the sleep timer badge (choice's actions: {choice.get('actions')})", 5)[0]
         app.click_el(badge)
         wait_for(lambda: not app.find(contains="Turn off", button=True), "the badge to clear", 5)
         return f"{choice['label']}, shown and turned off"
@@ -2336,13 +2342,13 @@ def streams(ctx):
     app.finish_onboarding()
 
     def dialog():
-        app.command(("File", "Open Network Stream…"), "n")
+        app.command(("File", "Open URL…"), "n")
         app.type_into(app.text_field("Stream address"), url)
         app.key("return")
         app.wait_playing(30)
         return "opened from the dialog and playing"
 
-    ctx.check("Open network stream dialog", dialog, app=app)
+    ctx.check("Open URL dialog", dialog, app=app)
 
 
 @scenario
@@ -2411,7 +2417,7 @@ def settings_persist(ctx):
 
     def find_switch(w, label):
         """Opens each Settings tab until `label` shows."""
-        for tab in ("General", "Video", "Audio", "Subtitles", "Input & Codecs"):
+        for tab in ("General", "Video", "Audio", "Subtitles", "Input and codecs"):
             if [e for e in app.read(w) if e.get("label") == label]:
                 return True
             tabs = [e for e in app.elements if e.get("label") == tab]

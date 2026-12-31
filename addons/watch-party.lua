@@ -5,7 +5,7 @@
 function descriptor()
   return {
     title = "Watch Party",
-    version = "1.1.0",
+    version = "1.2.0",
     author = "ReVLC",
     shortdesc = "Watch the same film in time with friends",
     description = "Watch the same film in time with friends, on your own server, with a chat beside the video.",
@@ -26,6 +26,9 @@ local C = {
   REMOTE_SEEK_THRESHOLD = 0.75,
   ECHO_SUPPRESS_SECONDS = 1.8,
   DURATION_MISMATCH_SECONDS = 3.0,
+  OPENING_SECONDS = 2.0,
+  ENDING_SECONDS = 5.0,
+  APART_SECONDS = 5.0,
   MAX_CHAT_MESSAGES = 50,
   MAX_ROOM_LOG = 30,
   MAX_ROOM_NAME_LEN = 64,
@@ -33,12 +36,12 @@ local C = {
   MAX_CHAT_LEN = 500,
   WORDS_A = {
     "amber", "cedar", "cinema", "cobalt", "comet", "coral", "crimson", "dusk",
-    "ember", "frost", "harbor", "indigo", "lantern", "lunar", "maple", "midnight",
+    "ember", "frost", "harbour", "indigo", "lantern", "lunar", "maple", "midnight",
     "nebula", "nova", "onyx", "orchid", "prism", "quartz", "silver", "velvet",
   },
   WORDS_B = {
     "beacon", "fox", "frame", "horizon", "lounge", "meadow", "owl", "reel",
-    "river", "screen", "signal", "spark", "stage", "star", "studio", "theater",
+    "river", "screen", "signal", "spark", "stage", "star", "studio", "theatre",
     "tiger", "trail", "wave", "wolf",
   },
 }
@@ -63,6 +66,7 @@ local S = {
   connection_state = "idle", -- "idle" | "connecting" | "connected" | "reconnecting" | "error"
   last_error = "",
   last_detail = "",
+  needs_password = false,
   reconnect_attempts = 0,
   poll_gen = 0,
   heartbeat_gen = 0,
@@ -70,7 +74,11 @@ local S = {
 
   -- Room data from server
   room_seq = 0,
-  room_state = nil, -- { playing, time, rate, updatedAt, updatedBy, updatedByName }
+  room_state = nil, -- { playing, time, rate, updatedAt, updatedBy, updatedByName, length }
+  seen_state = "", -- which of the server's states was looked at last
+  room_behind = false, -- the server doesn't know where the films like yours are
+  opened = {}, -- client id -> { file, seq }: who has had their film open the longest
+  alone = false, -- joined with a code, and nobody else has been here
   room_members = {},
   chat = {},
   chat_seen = {},
@@ -87,14 +95,22 @@ local S = {
   last_obs_playing = false,
   last_obs_rate = 1.0,
   last_obs_has_media = false,
+  last_obs_uri = "",
   last_reported_file = "",
   last_reported_duration = 0,
+  had = {}, -- client id -> the names of the films they had open in this room
+  opening_gen = 0,
+  opening = false, -- a film was just opened: where it starts isn't a jump
+  told_apart = false,
+  apart_since = nil,
 
   -- UI transient banners & form errors
   url_error = "",
   room_error = "",
   name_error = "",
   chat_error = "",
+  chat_busy = false,
+  saved_forms = {}, -- settings form id -> how often it was saved
   test_busy = false,
   test_banner = nil, -- { text = "...", is_error = bool }
 }
@@ -108,6 +124,19 @@ local function trim(s)
   local out = string.gsub(s, "^%s+", "")
   out = string.gsub(out, "%s+$", "")
   return out
+end
+
+-- The first `max` characters of UTF-8 text.
+local function shorten(s, max)
+  local count = 0
+  for i = 1, #s do
+    local b = string.byte(s, i)
+    if b < 128 or b > 191 then
+      count = count + 1
+      if count > max then return string.sub(s, 1, i - 1) end
+    end
+  end
+  return s
 end
 
 local function round2(n)
@@ -252,22 +281,23 @@ local function extract_filename(uri, fallback_name)
     clean = string.match(clean, "([^/]+)$") or clean
     candidate = trim(clean)
   end
-  if #candidate > 200 then
-    candidate = string.sub(candidate, 1, 200)
-  end
-  return candidate
+  return shorten(candidate, 200)
 end
 
 local function format_duration(seconds)
-  local s = math.floor((tonumber(seconds) or 0) + 0.5)
-  if s < 0 then s = 0 end
+  local s = math.max(0, math.floor(tonumber(seconds) or 0))
   local hrs = math.floor(s / 3600)
   local mins = math.floor((s % 3600) / 60)
   local secs = s % 60
   if hrs > 0 then
     return string.format("%d:%02d:%02d", hrs, mins, secs)
   end
-  return string.format("%02d:%02d", mins, secs)
+  return string.format("%d:%02d", mins, secs)
+end
+
+-- A speed as the player shows it: 1.25×, 1.5×, 2×.
+local function format_speed(rate)
+  return tostring(math.floor(rate * 100 + 0.5) / 100) .. "×"
 end
 
 local function format_clock_time(ts)
@@ -371,10 +401,7 @@ local function default_display_name()
     elseif p == "linux" then name = "Linux Viewer"
     else name = "Viewer" end
   end
-  if #name > C.MAX_NAME_LEN then
-    name = string.sub(name, 1, C.MAX_NAME_LEN)
-  end
-  return name
+  return shorten(name, C.MAX_NAME_LEN)
 end
 
 --------------------------------------------------------------------------------
@@ -413,7 +440,7 @@ local function load_config()
   if parsed then out.server_url = parsed.base_url end
   out.name = trim(tostring(out.name or ""))
   if out.name == "" then out.name = default_display_name() end
-  if #out.name > C.MAX_NAME_LEN then out.name = string.sub(out.name, 1, C.MAX_NAME_LEN) end
+  out.name = shorten(out.name, C.MAX_NAME_LEN)
   out.room = normalize_room_code(tostring(out.room or ""))
   out.token = tostring(out.token or "")
   out.client_id = trim(tostring(out.client_id or ""))
@@ -529,6 +556,7 @@ local function read_local_playback()
   local has_media = (status ~= "stopped") and (item ~= nil or filename ~= "")
   return {
     has_media = has_media,
+    uri = uri,
     status = status,
     playing = (status == "playing"),
     time = round2(time_sec),
@@ -545,6 +573,14 @@ local function record_local_observation(pb)
   S.last_obs_playing = pb.playing
   S.last_obs_rate = pb.rate
   S.last_obs_has_media = pb.has_media
+  S.last_obs_uri = pb.uri
+end
+
+-- Whether `pb` is a film that input_changed() hasn't seen yet. What ReVLC says
+-- arrives a little later than it happens, and in any order, so whoever looks
+-- first leaves the film to input_changed().
+local function just_opened(pb)
+  return pb.has_media and (not S.last_obs_has_media or pb.uri ~= S.last_obs_uri)
 end
 
 local function compute_room_position(st)
@@ -563,10 +599,85 @@ local function compute_room_position(st)
   return round2(base_time)
 end
 
+-- Whether two lengths are another film's, not another copy's of the same one.
+local function lengths_differ(a, b)
+  a, b = tonumber(a) or 0, tonumber(b) or 0
+  return a > 0 and b > 0 and math.abs(a - b) > math.min(120, math.max(a, b) * 0.1)
+end
+
+-- The name and length of the film someone has open.
+local function film_of(client_id)
+  for _, m in ipairs(S.room_members) do
+    if tostring(m.clientId or "") == client_id then
+      local file = trim(tostring(m.file or ""))
+      return file, file ~= "" and tonumber(m.duration) or 0
+    end
+  end
+  return "", 0
+end
+
+local function had(client_id, file)
+  if file == "" then return end
+  S.had[client_id] = S.had[client_id] or {}
+  S.had[client_id][file] = true
+end
+
+-- Whether someone with `file` open, `length` seconds long, is in another film
+-- than yours: a clearly longer or shorter one, or one that either of you had
+-- open before going on to the next.
+local function other_film(client_id, file, length, pb)
+  if lengths_differ(length, pb.duration) then return true end
+  file = trim(tostring(file or ""))
+  if file == "" or file == pb.file then return false end
+  return (S.had[S.client_id] or {})[file] or (S.had[client_id] or {})[pb.file] or false
+end
+
+-- Whether others have a film open, and every one of those is another than yours.
+local function others_differ(pb)
+  local found = false
+  for _, m in ipairs(S.room_members) do
+    local id = tostring(m.clientId or "")
+    if id ~= S.client_id and trim(tostring(m.file or "")) ~= "" then
+      if not other_film(id, m.file, m.duration, pb) then return false end
+      found = true
+    end
+  end
+  return found
+end
+
+-- Whether the film that's open can go where `st` says the room is: not when
+-- the room is in another film, or past the end of this one or `margin` before it.
+local function can_follow(st, pb, margin)
+  if S.connection_state ~= "connected" or not pb.has_media then return false end
+  if type(st) ~= "table" or (tonumber(st.updatedAt) or 0) <= 0 then return false end
+  if other_film(tostring(st.updatedBy or ""), st.file, st.length, pb) or others_differ(pb) then return false end
+  -- Until its length is known, a film that was just opened could be any.
+  if pb.duration <= 0 and S.opening then return false end
+  local ends = pb.duration
+  if (tonumber(st.length) or 0) > 0 then ends = math.min(ends, st.length) end
+  return ends <= 1 or compute_room_position(st) <= ends - margin
+end
+
+-- Remembers where the server says the room is, and how long that film is.
+local function take_state(state, joined)
+  if type(state) ~= "table" then return end
+  local which = tostring(state.updatedBy or "") .. " " .. tostring(state.updatedAt or 0)
+  if which == S.seen_state and not joined then return end
+  S.seen_state = which
+  state.file, state.length = film_of(tostring(state.updatedBy or ""))
+  if joined then
+    -- Whoever moved the room may have opened something else since.
+    for _, m in ipairs(S.room_members) do
+      if lengths_differ(m.duration, state.length) then state.length = 0 end
+    end
+  end
+  S.room_state = state
+  S.room_behind = false
+end
+
 local function apply_remote_playback(st, seek_threshold, apply_play_state)
-  if type(st) ~= "table" then return false end
   local pb = read_local_playback()
-  if not pb.has_media then return false end
+  if just_opened(pb) or not can_follow(st, pb, 0.5) then return false end
 
   local inp = nil
   if vlc and vlc.object and vlc.object.input then
@@ -576,9 +687,6 @@ local function apply_remote_playback(st, seek_threshold, apply_play_state)
   if not inp then return false end
 
   local target_time = compute_room_position(st)
-  if pb.duration > 1 and target_time > pb.duration - 0.5 then
-    target_time = pb.duration - 0.5
-  end
   local target_rate = tonumber(st.rate) or 1.0
   target_rate = clamp(target_rate, 0.25, 4.0)
   local target_playing = st.playing == true
@@ -589,7 +697,7 @@ local function apply_remote_playback(st, seek_threshold, apply_play_state)
   if apply_play_state ~= false then
     S.expected_remote_playing = target_playing
   else
-    S.expected_remote_playing = nil
+    S.expected_remote_playing = pb.playing
   end
 
   if math.abs(pb.time - target_time) > thresh then
@@ -631,6 +739,7 @@ local function apply_remote_playback(st, seek_threshold, apply_play_state)
   end
   S.last_obs_rate = target_rate
   S.last_obs_has_media = true
+  S.last_obs_uri = pb.uri
   return changed
 end
 
@@ -697,11 +806,25 @@ local function analyze_file_match(members)
   if has_dur_mismatch then
     local diff = format_duration(max_dur - min_dur)
     local extra = (#missing_names > 0) and (" Still waiting for " .. table.concat(missing_names, ", ") .. ".") or ""
+    local so = lengths_differ(min_dur, max_dur) and ". Only films of about the same length are kept in time."
+      or ", so they may be different versions."
     return {
       status = "mismatch",
-      summary = "The films differ in length by " .. diff .. ", so they may be different versions." .. extra,
+      summary = "The films differ in length by " .. diff .. so .. extra,
       mismatches = per_member_mismatch,
     }
+  end
+
+  local pb = read_local_playback()
+  for i = 1, total do
+    local m = list[i]
+    if pb.has_media and m.clientId ~= S.client_id and other_film(tostring(m.clientId or ""), m.file, m.duration, pb) then
+      return {
+        status = "waiting",
+        summary = "You're not all at the same film. Those who are stay in time.",
+        mismatches = per_member_mismatch,
+      }
+    end
   end
 
   if #missing_names > 0 then
@@ -790,15 +913,24 @@ local function api_request(opts, done)
   end)
 end
 
-local function friendly_http_error(why, status)
+-- `here` is where the password goes: "below" where there's a field for it.
+local function password_error(here)
+  here = here or "in Settings on the Watch Party page"
+  if S.cfg.token == "" then return "The Watch Party server wants a password. Type it " .. here .. "." end
+  return "The Watch Party server doesn't accept the password saved here. Type the right one " .. here .. "."
+end
+
+local function friendly_http_error(why, status, here)
   -- Once each: a lost server is tried again and again.
   local detail = "Server: " .. sanitize_text(tostring(why)) .. " " .. tostring(status or "")
   if detail ~= S.last_detail then
     S.last_detail = detail
     log_msg("warn", detail)
   end
-  if status == 401 or status == 403 then
-    return "The server wants a password, or another one. Set it in Settings."
+  if status == 401 then
+    return password_error(here)
+  elseif status == 403 then
+    return "The Watch Party server didn't let you in. The room may be full, or the password may be wrong."
   elseif status == 404 then
     return "There's no Watch Party server at that address. Check it in Settings."
   elseif status == 429 then
@@ -820,6 +952,7 @@ test_server_connection = function()
   end
   S.test_busy = true
   S.test_banner = nil
+  local token = S.cfg.token
   refresh_ui(true)
 
   api_request({
@@ -829,12 +962,12 @@ test_server_connection = function()
   }, function(data, why, status)
     if not S.active then return end
     S.test_busy = false
-    -- Another address was saved meanwhile.
-    if S.cfg.server_url ~= parsed.base_url then return test_server_connection() end
+    -- Another address or password was saved meanwhile.
+    if S.cfg.server_url ~= parsed.base_url or S.cfg.token ~= token then return test_server_connection() end
     if data then
       S.test_banner = { text = "", is_error = false }
     else
-      S.test_banner = { text = friendly_http_error(why, status), is_error = true }
+      S.test_banner = { text = friendly_http_error(why, status, "below"), is_error = true, needs_password = (status == 401) }
     end
     refresh_ui(true)
   end)
@@ -851,6 +984,21 @@ local function handle_incoming_events(events)
       local from_self = (tostring(ev.clientId or "") == S.client_id)
       local actor = trim(tostring(ev.name or "Someone"))
       if actor == "" then actor = "Someone" end
+      local ev_client = tostring(ev.clientId or "")
+
+      -- Who opened their film first: the same for everyone, as the server counts.
+      if ev_type == "leave" then
+        S.opened[ev_client] = nil
+      elseif ev_type == "file" or ev_type == "join" then
+        local file = trim(tostring(ev.file or ""))
+        local before = S.opened[ev_client]
+        had(ev_client, file)
+        if file == "" then
+          S.opened[ev_client] = nil
+        elseif ev_type == "join" or not before or before.file ~= file or before.seq == math.huge then
+          S.opened[ev_client] = { file = file, seq = tonumber(ev.seq) or 0 }
+        end
+      end
 
       if ev_type == "chat" then
         if add_chat_message(ev) then
@@ -925,12 +1073,19 @@ local function handle_incoming_events(events)
             updatedBy = tostring(ev.clientId or ""),
             updatedByName = actor,
           }
+          target_state.file, target_state.length = film_of(ev_client)
           S.room_state = target_state
+          S.room_behind = false
+          local pb = read_local_playback()
+          local followed = not other_film(ev_client, target_state.file, target_state.length, pb)
+          if followed then
+            local seek_thresh = (ev_type == "seek" or ev_type == "sync") and 0.5 or C.REMOTE_SEEK_THRESHOLD
+            apply_remote_playback(target_state, seek_thresh, true)
+          end
 
-          local seek_thresh = (ev_type == "seek" or ev_type == "sync") and 0.5 or C.REMOTE_SEEK_THRESHOLD
-          apply_remote_playback(target_state, seek_thresh, true)
-
-          if ev_type == "play" then
+          if not followed then
+            log_msg("dbg", actor .. " has another film open, so this one stays where it is")
+          elseif ev_type == "play" then
             append_room_log("play", actor .. " resumed at " .. t_str, "")
             show_osd(actor .. " played (" .. t_str .. ")")
           elseif ev_type == "pause" then
@@ -940,11 +1095,10 @@ local function handle_incoming_events(events)
             append_room_log("seek", actor .. " jumped to " .. t_str, "")
             show_osd(actor .. " jumped to " .. t_str)
           elseif ev_type == "rate" then
-            local r_str = string.format("%.2gx", target_state.rate)
+            local r_str = format_speed(target_state.rate)
             append_room_log("rate", actor .. " set the speed to " .. r_str, "")
             show_osd(actor .. " set the speed to " .. r_str)
           elseif ev_type == "sync" then
-            local verb = target_state.playing and "playing" or "paused"
             append_room_log("sync", actor .. " took everyone to " .. t_str, "")
             show_osd("Synced to " .. actor .. " (" .. t_str .. ")")
           end
@@ -967,6 +1121,13 @@ send_event = function(payload, done)
     return
   end
   payload.clientId = S.client_id
+  -- A server that dropped you while you were away takes you back with these.
+  payload.name = S.cfg.name
+  if payload.file == nil then
+    payload.file = S.last_reported_file
+    payload.duration = S.last_reported_duration
+  end
+  if payload.ready == nil then payload.ready = S.is_ready end
   local my_gen = S.poll_gen
 
   api_request({
@@ -977,12 +1138,10 @@ send_event = function(payload, done)
   }, function(data, why, status)
     if not S.active or my_gen ~= S.poll_gen then return end
     if data then
-      if type(data.state) == "table" then
-        S.room_state = data.state
-      end
       if type(data.members) == "table" then
         S.room_members = data.members
       end
+      take_state(data.state)
       if done then done(data, nil) end
     else
       local msg = friendly_http_error(why, status)
@@ -992,11 +1151,102 @@ send_event = function(payload, done)
   end)
 end
 
-local function rejoin_room_silent(my_gen)
+-- Tells the room what you did in the film, but not those who have another one
+-- open, and not a server that turned you away.
+local function tell_room(kind, pb, done)
+  -- What was about to catch up with the room no longer has to.
+  S.input_sync_gen = S.input_sync_gen + 1
+  if S.connection_state == "error" or others_differ(pb) then
+    S.room_behind = true
+    if done then done(nil, S.last_error) end
+    return
+  end
+  S.room_behind = false
+  S.room_state = {
+    playing = pb.playing,
+    time = pb.time,
+    rate = pb.rate,
+    updatedAt = estimate_server_now(),
+    updatedBy = S.client_id,
+    updatedByName = S.cfg.name,
+    file = pb.file,
+    length = pb.duration,
+  }
+  send_event({ type = kind, time = pb.time, playing = pb.playing, rate = pb.rate }, done)
+end
+
+-- Opening a film doesn't move the room, so whoever had theirs open first says
+-- where they are once someone else has it too, if the server doesn't know.
+local function lead_the_others()
+  local pb = read_local_playback()
+  if not pb.has_media or S.opening or just_opened(pb) or not S.opened[S.client_id] then return end
+  if can_follow(S.room_state, pb, C.ENDING_SECONDS) and not S.room_behind then return end
+  local mine = S.opened[S.client_id].seq
+  local found = false
+  for _, m in ipairs(S.room_members) do
+    local id = tostring(m.clientId or "")
+    local theirs = S.opened[id]
+    if id ~= S.client_id and theirs and trim(tostring(m.file or "")) ~= "" and not other_film(id, m.file, m.duration, pb) then
+      if theirs.seq < mine or (theirs.seq == mine and id < S.client_id) then return end
+      found = true
+    end
+  end
+  if found then
+    record_local_observation(pb)
+    tell_room("sync", pb)
+  end
+end
+
+-- Who has a film open already, on joining: they all had it before you.
+local function note_who_was_first(seq)
+  for _, m in ipairs(S.room_members) do
+    local id, file = tostring(m.clientId or ""), trim(tostring(m.file or ""))
+    had(id, file)
+    if id == S.client_id then
+      if file == "" then
+        S.opened[id] = nil
+      elseif not S.opened[id] or S.opened[id].seq == math.huge then
+        S.opened[id] = { file = file, seq = seq }
+      end
+    elseif file ~= "" and not S.opened[id] then
+      S.opened[id] = { file = file, seq = 0 }
+    end
+  end
+end
+
+-- Says so, once, when your film isn't the others'.
+local function tell_apart(pb)
+  local apart = pb.has_media and others_differ(pb)
+  -- Going on to the next film, you're apart for a moment.
+  S.apart_since = apart and (S.apart_since or now_mono()) or nil
+  if apart and now_mono() - S.apart_since < C.APART_SECONDS then return false end
+  if apart and not S.told_apart then
+    append_room_log("info", "You and the others have different films open, so they aren't kept in time", "")
+    show_osd("You and the others have different films open, so they aren't kept in time")
+  end
+  local changed = apart ~= S.told_apart
+  S.told_apart = apart
+  return changed
+end
+
+-- The server refused you: trying again wouldn't help until something changes.
+local function turned_away(why, status)
+  S.connection_state = "error"
+  S.needs_password = (status == 401)
+  S.last_error = friendly_http_error(why, status, "below")
+  append_room_log("error", "The server turned you away", "")
+  notify_user(friendly_http_error(why, status, "on the Watch Party page, or in its panel beside the video"), true)
+  refresh_ui(true)
+end
+
+-- `room_gone`: the server didn't know the room any more, so this makes it anew.
+local function rejoin_room_silent(my_gen, room_gone)
   if not S.active or not S.in_room or my_gen ~= S.poll_gen then return end
   local url = room_endpoint(S.active_room, "/join")
   if not url then return end
   local pb = read_local_playback()
+  S.last_reported_file = pb.file
+  S.last_reported_duration = pb.duration
   api_request({
     url = url,
     method = "POST",
@@ -1014,18 +1264,25 @@ local function rejoin_room_silent(my_gen)
       S.reconnect_attempts = 0
       S.connection_state = "connected"
       S.last_error = ""
-      S.room_seq = tonumber(data.seq) or 0
-      if type(data.state) == "table" then S.room_state = data.state end
+      S.needs_password = false
+      local seq = tonumber(data.seq) or 0
+      -- A new room counts from the start again.
+      if room_gone or seq < S.room_seq then S.chat_seen, S.opened = {}, {} end
+      S.room_seq = seq
       if type(data.members) == "table" then S.room_members = data.members end
-      if S.cfg.auto_sync and type(S.room_state) == "table" and (tonumber(S.room_state.updatedAt) or 0) > 0 then
-        local cur_pb = read_local_playback()
-        if cur_pb.has_media then
-          apply_remote_playback(S.room_state, 0.8, true)
+      note_who_was_first(seq)
+      take_state(data.state, true)
+      if type(data.messages) == "table" then
+        for i = 1, #data.messages do
+          add_chat_message(data.messages[i])
         end
       end
+      if S.cfg.auto_sync then apply_remote_playback(S.room_state, 0.8, true) end
       append_room_log("info", "Reconnected", "")
       refresh_ui(true)
       start_long_poll(my_gen)
+    elseif status == 401 or status == 403 then
+      turned_away(why, status)
     else
       S.reconnect_attempts = S.reconnect_attempts + 1
       S.connection_state = "reconnecting"
@@ -1033,10 +1290,17 @@ local function rejoin_room_silent(my_gen)
       refresh_ui(true)
       local delay = clamp(2 + S.reconnect_attempts * 2, 2, 15)
       if revlc and revlc.later then
-        revlc.later(delay, function() rejoin_room_silent(my_gen) end)
+        revlc.later(delay, function() rejoin_room_silent(my_gen, room_gone) end)
       end
     end
   end)
+end
+
+local function is_member(members)
+  for i = 1, #members do
+    if type(members[i]) == "table" and tostring(members[i].clientId or "") == S.client_id then return true end
+  end
+  return false
 end
 
 local function members_equal(a, b)
@@ -1094,29 +1358,31 @@ start_long_poll = function(my_gen)
         S.room_members = data.members
       end
 
-      local events_dirty = handle_incoming_events(data.events)
+      if #S.room_members > 1 then S.alone = false end
 
-      if type(data.state) == "table" then
-        S.room_state = data.state
-      end
+      local events_dirty = handle_incoming_events(data.events)
+      take_state(data.state)
+      lead_the_others()
 
       if recovered or members_changed or events_dirty then
         refresh_ui(true)
       end
 
       if revlc and revlc.later then
-        revlc.later(0.05, function() start_long_poll(my_gen) end)
+        -- The server drops whoever it hasn't heard from for a while.
+        local dropped = type(data.members) == "table" and not is_member(data.members)
+        revlc.later(0.05, function()
+          if not dropped then return start_long_poll(my_gen) end
+          S.opened[S.client_id] = nil
+          rejoin_room_silent(my_gen)
+        end)
       end
       return
     end
 
     -- Handle errors cleanly.
     if status == 401 or status == 403 then
-      S.connection_state = "error"
-      S.last_error = friendly_http_error(why, status)
-      append_room_log("error", "The server turned you away", S.last_error)
-      notify_user(S.last_error, true)
-      refresh_ui(true)
+      turned_away(why, status)
       return
     end
 
@@ -1125,7 +1391,7 @@ start_long_poll = function(my_gen)
       S.last_error = "The room was closed, so you're joining it again."
       refresh_ui(true)
       if revlc and revlc.later then
-        revlc.later(1.5, function() rejoin_room_silent(my_gen) end)
+        revlc.later(1.5, function() rejoin_room_silent(my_gen, true) end)
       end
       return
     end
@@ -1145,7 +1411,8 @@ start_long_poll = function(my_gen)
   end)
 end
 
-join_room = function(optional_room)
+-- `is_new`: a room of your own, where nobody can be yet.
+join_room = function(optional_room, is_new)
   if S.joining then return end
   local parsed, perr = parse_server_url(S.cfg.server_url)
   if not parsed then
@@ -1172,15 +1439,19 @@ join_room = function(optional_room)
   S.url_error = ""
   S.room_error = ""
   S.chat_error = ""
+  S.chat_busy = false
   S.joining = true
   S.connection_state = "connecting"
   S.last_error = ""
   S.poll_gen = S.poll_gen + 1
   local my_gen = S.poll_gen
+  -- The room is about this window from now on, whichever is in front.
+  if revlc.stay then revlc.stay(true) end
   refresh_ui(true)
 
   local pb = read_local_playback()
   record_local_observation(pb)
+  S.opening = false
   S.last_reported_file = pb.file
   S.last_reported_duration = pb.duration
   S.is_ready = false
@@ -1202,6 +1473,7 @@ join_room = function(optional_room)
     S.joining = false
 
     if type(data) ~= "table" then
+      if revlc.stay then revlc.stay(false) end
       S.connection_state = "error"
       S.last_error = friendly_http_error(why, status)
       notify_user("You couldn't join. " .. S.last_error, true)
@@ -1214,15 +1486,18 @@ join_room = function(optional_room)
     S.connection_state = "connected"
     S.last_error = ""
     S.reconnect_attempts = 0
+    S.needs_password = false
     S.room_seq = tonumber(data.seq) or 0
-    S.room_state = type(data.state) == "table" and data.state or {
-      playing = false,
-      time = 0,
-      rate = 1.0,
-      updatedAt = 0,
-      updatedBy = "",
-    }
     S.room_members = type(data.members) == "table" and data.members or {}
+    S.alone = not is_new and #S.room_members <= 1
+    S.room_state = nil
+    S.seen_state = ""
+    S.room_behind = false
+    S.told_apart = false
+    S.apart_since = nil
+    S.opened, S.had = {}, {}
+    note_who_was_first(S.room_seq)
+    take_state(data.state, true)
     S.chat = {}
     S.chat_seen = {}
     S.room_log = {}
@@ -1240,21 +1515,12 @@ join_room = function(optional_room)
     local cur_pb = read_local_playback()
     record_local_observation(cur_pb)
     if cur_pb.has_media then
-      local has_remote_state = (tonumber(S.room_state.updatedAt) or 0) > 0
-        and tostring(S.room_state.updatedBy or "") ~= ""
-        and tostring(S.room_state.updatedBy or "") ~= S.client_id
-      if has_remote_state then
+      local alone = #S.room_members <= 1
+      if can_follow(S.room_state, cur_pb, C.ENDING_SECONDS) and not (alone and S.room_state.updatedBy == S.client_id) then
         apply_remote_playback(S.room_state, 0.6, true)
-        local t_str = format_duration(compute_room_position(S.room_state))
-        append_room_log("sync", "Caught up with the room at " .. t_str, "")
-      elseif #S.room_members <= 1 then
-        -- First member in room with a video loaded: seed room state.
-        send_event({
-          type = "sync",
-          time = cur_pb.time,
-          playing = cur_pb.playing,
-          rate = cur_pb.rate,
-        })
+        append_room_log("sync", "Caught up with the room at " .. format_duration(compute_room_position(S.room_state)), "")
+      elseif alone then
+        tell_room("sync", cur_pb)
       end
     end
 
@@ -1276,12 +1542,15 @@ leave_room = function(silent)
   S.active_room = ""
   S.connection_state = "idle"
   S.last_error = ""
+  S.needs_password = false
+  S.alone = false
   S.reconnect_attempts = 0
   S.room_seq = 0
   S.room_state = nil
   S.room_members = {}
   S.chat = {}
   S.chat_seen = {}
+  S.chat_busy = false
   S.is_ready = false
 
   if S.panel then
@@ -1299,10 +1568,15 @@ leave_room = function(silent)
       }, function() end)
     end
     if not silent then
-      notify_user("You left " .. prev_room)
+      notify_user("You left " .. prev_room .. ".")
     end
   end
 
+  -- What's in front can be another film.
+  if revlc.stay then
+    revlc.stay(false)
+    record_local_observation(read_local_playback())
+  end
   if not silent then
     refresh_ui(true)
   end
@@ -1319,23 +1593,13 @@ local function broadcast_sync_to_me()
     notify_user("Open your copy of the film first.", true)
     return
   end
+  if others_differ(pb) then
+    notify_user("The others have another film open, so they can't be taken to where you are.", true)
+    return
+  end
   record_local_observation(pb)
   local t_str = format_duration(pb.time)
-  local verb = pb.playing and "playing" or "paused"
-  S.room_state = {
-    playing = pb.playing,
-    time = pb.time,
-    rate = pb.rate,
-    updatedAt = estimate_server_now(),
-    updatedBy = S.client_id,
-    updatedByName = S.cfg.name,
-  }
-  send_event({
-    type = "sync",
-    time = pb.time,
-    playing = pb.playing,
-    rate = pb.rate,
-  }, function(ok, err)
+  tell_room("sync", pb, function(ok, err)
     if ok then
       append_room_log("sync", "You took everyone to " .. t_str, "")
       show_osd("Everyone is at " .. t_str .. " now")
@@ -1378,14 +1642,16 @@ local function send_chat_message(raw_text)
     refresh_ui(true)
     return
   end
-  if #text > C.MAX_CHAT_LEN then
-    text = string.sub(text, 1, C.MAX_CHAT_LEN)
-  end
+  text = shorten(text, C.MAX_CHAT_LEN)
   S.chat_error = ""
+  -- The form empties once this is over.
+  S.chat_busy = true
+  refresh_ui(true)
   send_event({
     type = "chat",
     text = text,
   }, function(data, err)
+    S.chat_busy = false
     if data then
       add_chat_message({
         seq = data.seq,
@@ -1395,8 +1661,8 @@ local function send_chat_message(raw_text)
         at = (os and os.time) and os.time() or 0,
       })
       refresh_ui(true)
-    elseif err then
-      S.chat_error = "That wasn't sent. " .. err
+    else
+      S.chat_error = "That wasn't sent. " .. tostring(err)
       refresh_ui(true)
     end
   end)
@@ -1408,6 +1674,16 @@ local function report_file_if_changed(pb)
   local dur_changed = (pb.file ~= "" and pb.duration > 0 and math.abs(pb.duration - S.last_reported_duration) > 2.0)
   if not file_changed and not dur_changed then
     return false
+  end
+  if file_changed then
+    -- Its place among the others' is known once the server has counted it.
+    S.opened[S.client_id] = pb.file ~= "" and { file = pb.file, seq = math.huge } or nil
+    -- Going on to the next one while the last one ends: the room is there still.
+    local st, before = S.room_state, S.had[S.client_id]
+    if pb.file ~= "" and before and not before[pb.file] and st and (st.length or 0) > 0 and compute_room_position(st) > st.length * 0.9 then
+      S.room_state, S.room_behind = nil, true
+    end
+    had(S.client_id, pb.file)
   end
   S.last_reported_file = pb.file
   S.last_reported_duration = pb.duration
@@ -1426,100 +1702,72 @@ local function report_file_if_changed(pb)
   return true
 end
 
+-- Tells the room if you set another speed or jumped, which ReVLC doesn't say by itself.
+local function tell_changes(pb)
+  -- Another film is somewhere else without anyone having jumped, and one that
+  -- was just opened goes to where you stopped, at the speed you had.
+  if not pb.has_media or S.opening then return false end
+  if just_opened(pb) then return false end
+
+  local kind, what
+  local dt = math.max(0, now_mono() - S.last_obs_mono)
+  if math.abs(pb.rate - S.last_obs_rate) > 0.04 then
+    kind, what = "rate", "You set the speed to " .. format_speed(pb.rate)
+  elseif pb.playing == S.last_obs_playing and dt < 15.0 then
+    local expected = S.last_obs_time + (pb.playing and dt * S.last_obs_rate or 0)
+    if math.abs(pb.time - expected) > C.LOCAL_SEEK_THRESHOLD then
+      kind, what = "seek", "You jumped to " .. format_duration(pb.time)
+    end
+  end
+  if not kind then return false end
+  tell_room(kind, pb)
+  append_room_log(kind, what, "")
+  record_local_observation(pb)
+  refresh_ui(true)
+  return true
+end
+
 local function heartbeat_tick(my_gen)
   if not S.active or not S.in_room or my_gen ~= S.heartbeat_gen then return end
 
   local pb = read_local_playback()
+  if just_opened(pb) then
+    input_changed()
+    return schedule_heartbeat()
+  end
   local now = now_mono()
   local file_updated = report_file_if_changed(pb)
+  if tell_apart(pb) then file_updated = true end
+  if file_updated then refresh_ui(true) end
 
-  if pb.has_media and now >= S.suppress_until then
-    local dt = now - S.last_obs_mono
-    if dt < 0 then dt = 0 end
+  -- What someone else just did is still settling. What you do meanwhile is
+  -- told right after, so the last observation stays as it is.
+  if now < S.suppress_until and pb.uri == S.last_obs_uri and not S.opening then
+    return schedule_heartbeat(S.suppress_until - now + 0.1)
+  end
 
-    if S.last_obs_has_media then
-      -- 1. Detect local playback rate change.
-      if math.abs(pb.rate - S.last_obs_rate) > 0.04 then
-        local r_str = string.format("%.2gx", pb.rate)
-        S.room_state = {
-          playing = pb.playing,
-          time = pb.time,
-          rate = pb.rate,
-          updatedAt = estimate_server_now(),
-          updatedBy = S.client_id,
-          updatedByName = S.cfg.name,
-        }
-        send_event({
-          type = "rate",
-          time = pb.time,
-          playing = pb.playing,
-          rate = pb.rate,
-        })
-        append_room_log("rate", "You set the speed to " .. r_str, "")
-        record_local_observation(pb)
-        refresh_ui(true)
-        schedule_heartbeat()
-        return
-      end
-
-      -- 2. Detect local user seek (libVLC does not have a dedicated seek hook).
-      if pb.playing == S.last_obs_playing and dt < 15.0 then
-        local expected = S.last_obs_time
-        if pb.playing then
-          expected = expected + dt * S.last_obs_rate
-        end
-        if math.abs(pb.time - expected) > C.LOCAL_SEEK_THRESHOLD then
-          local t_str = format_duration(pb.time)
-          S.room_state = {
-            playing = pb.playing,
-            time = pb.time,
-            rate = pb.rate,
-            updatedAt = estimate_server_now(),
-            updatedBy = S.client_id,
-            updatedByName = S.cfg.name,
-          }
-          send_event({
-            type = "seek",
-            time = pb.time,
-            playing = pb.playing,
-            rate = pb.rate,
-          })
-          append_room_log("seek", "You jumped to " .. t_str, "")
-          record_local_observation(pb)
-          refresh_ui(true)
-          schedule_heartbeat()
-          return
-        end
-      end
-    end
-
-    -- 3. Periodic drift correction while playing.
-    if S.cfg.auto_sync and pb.playing and type(S.room_state) == "table" and S.room_state.playing then
+  if not tell_changes(pb) then
+    if S.cfg.auto_sync and pb.playing and now >= S.suppress_until and can_follow(S.room_state, pb, C.ENDING_SECONDS) and S.room_state.playing then
       local target = compute_room_position(S.room_state)
       local drift = math.abs(pb.time - target)
       if drift > C.DRIFT_THRESHOLD then
         log_msg("dbg", string.format("Drift %.2fs detected (local=%.2f, room=%.2f); re-syncing", drift, pb.time, target))
         apply_remote_playback(S.room_state, C.DRIFT_THRESHOLD, false)
         append_room_log("sync", "Caught up " .. string.format("%.1f", drift) .. " seconds", "")
-        schedule_heartbeat()
-        return
+        return schedule_heartbeat()
       end
     end
-  end
-
-  record_local_observation(pb)
-  if file_updated then
-    refresh_ui(true)
+    record_local_observation(pb)
   end
   schedule_heartbeat()
 end
 
-schedule_heartbeat = function()
+schedule_heartbeat = function(seconds)
   if not S.active or not S.in_room then return end
   S.heartbeat_gen = S.heartbeat_gen + 1
   local my_gen = S.heartbeat_gen
   if revlc and revlc.later then
-    revlc.later(C.HEARTBEAT_SECONDS, function()
+    revlc.later(seconds or C.HEARTBEAT_SECONDS, function()
       heartbeat_tick(my_gen)
     end)
   end
@@ -1530,19 +1778,29 @@ end
 --------------------------------------------------------------------------------
 
 local function playback_summary()
-  if type(S.room_state) ~= "table" or ((tonumber(S.room_state.updatedAt) or 0) <= 0 and not S.room_state.playing) then
+  local pb = read_local_playback()
+  local st = S.room_state
+  local open = false
+  for _, m in ipairs(S.room_members) do
+    if trim(tostring(m.file or "")) ~= "" then open = true end
+  end
+  if not open then return "Nothing is playing yet" end
+  -- Your own film, where the room has nothing to say about it.
+  if pb.has_media and not can_follow(st, pb, 0) then st = pb end
+  if type(st) ~= "table" or (st ~= pb and (tonumber(st.updatedAt) or 0) <= 0) then
     return "Nothing is playing yet"
   end
-  local pos = format_duration(compute_room_position(S.room_state))
-  local prefix = S.room_state.playing and "Playing" or "Paused"
-  local rate = tonumber(S.room_state.rate) or 1.0
-  local rate_str = (math.abs(rate - 1.0) > 0.03) and string.format(" · %.2gx", rate) or ""
-  return prefix .. " · " .. pos .. rate_str
+  local rate = tonumber(st.rate) or 1.0
+  -- Without the time while it plays, which would stand still here.
+  return (st.playing and "Playing" or "Paused · " .. format_duration(st.time))
+    .. (math.abs(rate - 1.0) > 0.03 and " · " .. format_speed(rate) or "")
 end
 
 local function build_member_items(match)
   local items = {}
   local list = type(S.room_members) == "table" and S.room_members or {}
+  local _, own = film_of(S.client_id)
+  local pb = read_local_playback()
   for i = 1, #list do
     local m = list[i]
     local is_me = (tostring(m.clientId or "") == S.client_id)
@@ -1557,13 +1815,15 @@ local function build_member_items(match)
     local has_mismatch = match.mismatches[tostring(m.clientId or i)] == true
     local icon = m.ready and "check" or "film"
     if has_mismatch then icon = "warning" end
+    local other = not is_me and pb.has_media and other_film(tostring(m.clientId or ""), m.file, dur, pb)
 
     items[#items + 1] = {
       icon = icon,
       title = mname .. (is_me and " (you)" or ""),
       sub = sub_text,
-      status = has_mismatch and "Not the same length as yours" or "",
-      bad = has_mismatch,
+      status = has_mismatch and (lengths_differ(dur, own) and "Another length than yours, so not kept in time" or "Not the same length as yours")
+        or (other and "In another film than you, so not kept in time") or "",
+      bad = has_mismatch or other,
       ["end"] = m.ready and "Ready" or "Not ready",
     }
   end
@@ -1603,7 +1863,7 @@ local function build_server_item(button)
   if S.test_busy then
     sub = "Checking that it answers…"
   elseif open then
-    sub = "Its address starts with http, so others could read what you send. Ask for an https one."
+    sub = "Its address isn't encrypted (http://), so others on your network could read what you send. Ask for an https:// address."
   elseif S.test_banner and not failed then
     sub = "It answers"
   end
@@ -1642,6 +1902,32 @@ local function build_preferences_items()
   }
 end
 
+-- A form keeps what was typed for as long as it has the same id.
+local function form_id(id)
+  return id .. "_" .. tostring(S.saved_forms[id] or 0)
+end
+
+local function empty_form(id)
+  S.saved_forms[id] = (S.saved_forms[id] or 0) + 1
+end
+
+local function try_again()
+  S.connection_state = "reconnecting"
+  S.reconnect_attempts = 0
+  refresh_ui(true)
+  rejoin_room_silent(S.poll_gen)
+end
+
+-- What was wrong with the server before its address or password changed is no longer known.
+local function check_changed_server()
+  if not S.in_room then S.last_error = "" end
+  S.test_banner = nil
+  save_config()
+  refresh_ui(true)
+  test_server_connection()
+  if S.in_room and S.connection_state == "error" then try_again() end
+end
+
 local function on_save_server_url(raw)
   local parsed, perr = parse_server_url(raw)
   if not parsed then
@@ -1651,9 +1937,8 @@ local function on_save_server_url(raw)
   end
   S.cfg.server_url = parsed.base_url
   S.url_error = ""
-  S.test_banner = nil
-  save_config()
-  test_server_connection()
+  empty_form("settings_url_form")
+  check_changed_server()
 end
 
 local function on_save_name(raw)
@@ -1663,27 +1948,26 @@ local function on_save_name(raw)
     refresh_ui(true)
     return
   end
-  if #clean > C.MAX_NAME_LEN then
-    clean = string.sub(clean, 1, C.MAX_NAME_LEN)
-  end
+  clean = shorten(clean, C.MAX_NAME_LEN)
   S.cfg.name = clean
   S.name_error = ""
+  empty_form("settings_name_form")
   save_config()
-  notify_user("The others now see you as " .. clean)
+  notify_user("The others now see you as " .. clean .. ".")
   refresh_ui(true)
 end
 
 local function on_save_token(raw)
   local clean = trim(raw)
   S.cfg.token = clean
-  save_config()
+  empty_form("settings_token_form")
   notify_user(clean == "" and "Password forgotten" or "Password saved")
-  refresh_ui(true)
+  check_changed_server()
 end
 
 -- A new room with a code of its own, for others to join.
 local function on_start_room()
-  join_room(generate_room_code())
+  join_room(generate_room_code(), true)
 end
 
 local function open_settings_view()
@@ -1700,7 +1984,7 @@ local function open_settings_view()
       items = { build_server_item({ title = S.test_busy and "Checking…" or "Check it", disabled = S.test_busy, pressed = test_server_connection }) },
     }
     blocks[#blocks + 1] = {
-      id = "settings_url_form",
+      id = form_id("settings_url_form"),
       kind = "form",
       label = "Use another server",
       placeholder = "https://party.example.com",
@@ -1709,7 +1993,7 @@ local function open_settings_view()
       submit = on_save_server_url,
     }
     blocks[#blocks + 1] = {
-      id = "settings_token_form",
+      id = form_id("settings_token_form"),
       kind = "form",
       label = (S.cfg.token ~= "") and "Change its password" or "Its password, if it has one",
       placeholder = "Password",
@@ -1728,7 +2012,7 @@ local function open_settings_view()
 
     blocks[#blocks + 1] = { id = "settings_you_heading", kind = "heading", text = "You", small = true }
     blocks[#blocks + 1] = {
-      id = "settings_name_form",
+      id = form_id("settings_name_form"),
       kind = "form",
       label = "Your name, as the others see it",
       placeholder = S.cfg.name,
@@ -1830,7 +2114,7 @@ local function build_lobby_view()
     button = "Join",
     busy = S.joining == true,
     error = S.room_error,
-    submit = join_room,
+    submit = function(code) join_room(code) end,
   }
   blocks[#blocks + 1] = { id = "lobby_ways", kind = "list", look = "rows", label = "Rooms", items = ways }
 
@@ -1846,11 +2130,15 @@ local function build_lobby_view()
       {
         icon = "film",
         title = pb.has_media and pb.file or "No film open yet",
-        sub = pb.has_media and "The others see its name and length, never the film itself" or "Open your copy now or once you're in the room",
+        sub = pb.has_media and "The others see its name and length, never the film itself" or "Open your copy once you're in the room",
         ["end"] = (pb.has_media and pb.duration > 0) and format_duration(pb.duration) or "",
       },
     },
   }
+
+  if S.test_banner and S.test_banner.needs_password then
+    blocks[#blocks + 1] = { id = "lobby_password", kind = "form", label = "Server password", placeholder = "Password", button = "Save", secret = true, submit = on_save_token }
+  end
 
   return {
     buttons = { { title = "Settings", icon = "settings", tip = "Server, your name and more", pressed = open_settings_view } },
@@ -1858,33 +2146,26 @@ local function build_lobby_view()
   }
 end
 
--- What's wrong with the connection, if anything.
-local function connection_block(id)
+-- What's wrong with the connection, if anything, and that nobody else is here.
+local function connection_blocks(id)
   if S.connection_state == "reconnecting" then
-    return { id = id, kind = "note", text = "Reconnecting… " .. S.last_error, busy = true }
+    return { { id = id, kind = "note", text = "Reconnecting… " .. S.last_error, busy = true } }
   elseif S.connection_state == "error" and S.last_error ~= "" then
-    return {
-      id = id,
-      kind = "note",
-      text = S.last_error,
-      error = true,
-      button = {
-        title = "Try again",
-        icon = "refresh",
-        pressed = function()
-          S.connection_state = "reconnecting"
-          S.reconnect_attempts = 0
-          refresh_ui(true)
-          rejoin_room_silent(S.poll_gen)
-        end,
-      },
+    local blocks = {
+      { id = id, kind = "note", text = S.last_error, error = true, button = { title = "Try again", icon = "refresh", pressed = try_again } },
     }
+    if S.needs_password then
+      blocks[2] = { id = id .. "_password", kind = "form", label = "Server password", placeholder = "Password", button = "Save", secret = true, submit = on_save_token }
+    end
+    return blocks
+  elseif S.alone and #S.room_members <= 1 then
+    return { { id = id .. "_alone", kind = "note", text = "You're the only one here. Check the code if your friends are already in." } }
   end
+  return {}
 end
 
 -- The room, the film and whether you're ready: the same on the page and in the panel.
 local function build_room_items(match)
-  local pb = read_local_playback()
   return {
     {
       icon = "sync",
@@ -1894,11 +2175,11 @@ local function build_room_items(match)
     },
     {
       icon = (match.status == "mismatch") and "warning" or "film",
-      title = pb.has_media and pb.file or "No film open",
+      title = S.last_reported_file ~= "" and S.last_reported_file or "No film open",
       sub = (match.status ~= "mismatch") and match.summary or "",
       status = (match.status == "mismatch") and match.summary or "",
       bad = (match.status == "mismatch"),
-      ["end"] = (pb.has_media and pb.duration > 0) and format_duration(pb.duration) or "",
+      ["end"] = (S.last_reported_file ~= "" and S.last_reported_duration > 0) and format_duration(S.last_reported_duration) or "",
     },
     {
       icon = "check",
@@ -1912,8 +2193,7 @@ end
 local function build_room_view()
   local pb = read_local_playback()
   local match = analyze_file_match(S.room_members)
-  local blocks = {}
-  blocks[1] = connection_block("room_conn_note")
+  local blocks = connection_blocks("room_conn_note")
 
   blocks[#blocks + 1] = { id = "room_state_heading", kind = "heading", text = playback_summary() }
   blocks[#blocks + 1] = {
@@ -1944,6 +2224,7 @@ local function build_room_view()
     kind = "form",
     placeholder = "Message everyone",
     button = "Send",
+    busy = S.chat_busy,
     error = S.chat_error,
     submit = send_chat_message,
   }
@@ -2001,6 +2282,7 @@ local function build_room_view()
         disabled = not pb.has_media,
         pressed = broadcast_sync_to_me,
       },
+      { title = "Settings", icon = "settings", tip = "Server, your name and more", pressed = open_settings_view },
       { title = "Leave", tip = "Leave this room", pressed = function() leave_room(false) end },
     },
     blocks = blocks,
@@ -2020,8 +2302,7 @@ end
 local function build_panel_view()
   local pb = read_local_playback()
   local match = analyze_file_match(S.room_members)
-  local blocks = {}
-  blocks[1] = connection_block("panel_conn")
+  local blocks = connection_blocks("panel_conn")
 
   blocks[#blocks + 1] = {
     id = "panel_room",
@@ -2051,6 +2332,7 @@ local function build_panel_view()
     kind = "form",
     placeholder = "Message everyone",
     button = "Send",
+    busy = S.chat_busy,
     error = S.chat_error,
     submit = send_chat_message,
   }
@@ -2175,10 +2457,49 @@ function close()
   -- Dialog close hook (unused; UI lives in sidebar page and player panel).
 end
 
+-- Takes a film that was just opened to where the room is, once its length is known.
+local function catch_up(tries)
+  if not (revlc and revlc.later) then return end
+  tries = tries or 5
+  S.input_sync_gen = S.input_sync_gen + 1
+  local my_sync = S.input_sync_gen
+  revlc.later(0.6, function()
+    if not S.active or not S.in_room or my_sync ~= S.input_sync_gen then return end
+    local pb = read_local_playback()
+    if not pb.has_media then return end
+    if report_file_if_changed(pb) then refresh_ui(true) end
+    if pb.duration <= 0 and tries > 1 then return catch_up(tries - 1) end
+    if not S.cfg.auto_sync or not can_follow(S.room_state, pb, C.ENDING_SECONDS) then return end
+    apply_remote_playback(S.room_state, 0.6, true)
+    local t_str = format_duration(compute_room_position(S.room_state))
+    append_room_log("sync", "Caught up with the room at " .. t_str, "")
+    show_osd("Caught up with the room (" .. t_str .. ")")
+    refresh_ui(true)
+  end)
+end
+
+-- From here on, a jump or another speed is the user's.
+local function opened()
+  if not (revlc and revlc.later) then return end
+  S.opening_gen = S.opening_gen + 1
+  local my_opening = S.opening_gen
+  revlc.later(C.OPENING_SECONDS, function()
+    if not S.active or my_opening ~= S.opening_gen then return end
+    local pb = read_local_playback()
+    if just_opened(pb) then return input_changed() end
+    S.opening = false
+    record_local_observation(pb)
+    if S.in_room then lead_the_others() end
+  end)
+end
+
 function input_changed()
   if not S.active then return end
   local pb = read_local_playback()
-  local had_media = S.last_obs_has_media
+  -- Where ReVLC keeps this to one window, it's always a film that was opened,
+  -- also the same one again, and not another window that's in front.
+  local opens = pb.has_media and (not S.last_obs_has_media or revlc.stay ~= nil)
+  if opens or pb.uri ~= S.last_obs_uri then S.opening = pb.has_media end
   record_local_observation(pb)
 
   if not S.in_room then
@@ -2190,30 +2511,14 @@ function input_changed()
 
   report_file_if_changed(pb)
   refresh_ui(true)
+  if S.opening then opened() end
 
-  -- If the user just opened a video while already in an active room, suppress outgoing
-  -- playback events immediately so 0:00 doesn't pull the room before alignment settles.
-  if (not had_media) and S.cfg.auto_sync
-    and type(S.room_state) == "table" and (tonumber(S.room_state.updatedAt) or 0) > 0
-  then
-    S.suppress_until = now_mono() + 2.0
+  if opens then
+    -- Nothing it does while it opens is the user's, so that 0:00 doesn't pull
+    -- the room before this has caught up with it.
+    S.suppress_until = now_mono() + C.OPENING_SECONDS
     S.expected_remote_playing = nil
-    S.input_sync_gen = S.input_sync_gen + 1
-    local my_sync = S.input_sync_gen
-    if revlc and revlc.later then
-      revlc.later(0.6, function()
-        if not S.active or not S.in_room or my_sync ~= S.input_sync_gen then return end
-        local settled_pb = read_local_playback()
-        report_file_if_changed(settled_pb)
-        if settled_pb.has_media and type(S.room_state) == "table" then
-          apply_remote_playback(S.room_state, 0.6, true)
-          local t_str = format_duration(compute_room_position(S.room_state))
-          append_room_log("sync", "Caught up with the room at " .. t_str, "")
-          show_osd("Caught up with the room (" .. t_str .. ")")
-          refresh_ui(true)
-        end
-      end)
-    end
+    catch_up()
   end
 end
 
@@ -2225,7 +2530,7 @@ function meta_changed()
   end
 end
 
-function playing_changed()
+function playing_changed(status)
   if not S.active then return end
   local pb = read_local_playback()
   local now = now_mono()
@@ -2235,46 +2540,41 @@ function playing_changed()
     return
   end
 
-  if now < S.suppress_until then
-    -- Only suppress the echo matching the remote state we just applied; if the user
-    -- deliberately toggled to the opposite play state right after, let it broadcast.
-    if S.expected_remote_playing == nil or pb.playing == S.expected_remote_playing then
-      record_local_observation(pb)
-      return
-    end
-    S.suppress_until = 0
-    S.expected_remote_playing = nil
-  end
-
+  -- It opens, stopped or failed: what was open is gone, though something may
+  -- be open again by now, such as the same film.
+  if status == 1 or status == 4 or status == 5 then S.last_obs_has_media = false end
   if not pb.has_media then
     record_local_observation(pb)
     report_file_if_changed(pb)
     refresh_ui(true)
     return
   end
+  if just_opened(pb) then return input_changed() end
+
+  if now < S.suppress_until then
+    -- Only suppress the echo matching the remote state we just applied; if the user
+    -- deliberately toggled to the opposite play state right after, let it broadcast.
+    if S.expected_remote_playing == nil then return record_local_observation(pb) end
+    if pb.playing == S.expected_remote_playing then
+      S.last_obs_playing = pb.playing
+      -- The speed can only be the user's: the one that was applied is known.
+      if pb.has_media and math.abs(pb.rate - S.last_obs_rate) > 0.04 then tell_changes(pb) end
+      return
+    end
+    S.suppress_until = 0
+    S.expected_remote_playing = nil
+  end
 
   if pb.playing ~= S.last_obs_playing then
     local ev_type = pb.playing and "play" or "pause"
     local t_str = format_duration(pb.time)
-    S.room_state = {
-      playing = pb.playing,
-      time = pb.time,
-      rate = pb.rate,
-      updatedAt = estimate_server_now(),
-      updatedBy = S.client_id,
-      updatedByName = S.cfg.name,
-    }
-    send_event({
-      type = ev_type,
-      time = pb.time,
-      playing = pb.playing,
-      rate = pb.rate,
-    })
+    tell_room(ev_type, pb)
     append_room_log(ev_type, (pb.playing and "You resumed at " or "You paused at ") .. t_str, "")
     record_local_observation(pb)
     refresh_ui(true)
     return
   end
 
-  record_local_observation(pb)
+  -- Such as another speed, said at once where ReVLC tells add-ons about it.
+  if not tell_changes(pb) then record_local_observation(pb) end
 end

@@ -3,7 +3,7 @@
     "id": "trakt-sync",
     "file": "trakt-sync.lua",
     "title": "Trakt Sync",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "author": "ReVLC",
     "category": "Sync",
     "icon": "tv",
@@ -19,7 +19,7 @@
       },
       {
         "icon": "history",
-        "text": "Reads and updates your watch history"
+        "text": "Reads and updates your watch history, here and on Trakt"
       }
     ]
   },
@@ -27,7 +27,7 @@
     "id": "watch-party",
     "file": "watch-party.lua",
     "title": "Watch Party",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "author": "ReVLC",
     "category": "Social",
     "icon": "sync",
@@ -43,7 +43,11 @@
       },
       {
         "icon": "users",
-        "text": "Shows your name, chat and progress to everyone in the room"
+        "text": "Shows everyone in the room your name, your chat, and the file name, length and position of what you play"
+      },
+      {
+        "icon": "info",
+        "text": "Uses your name on this computer until you choose another"
       }
     ]
   },
@@ -51,7 +55,7 @@
     "id": "discord-rpc",
     "file": "discord-rpc.lua",
     "title": "Discord Rich Presence",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "author": "ReVLC",
     "category": "Social",
     "icon": "activity",
@@ -75,7 +79,7 @@
     "id": "torrent-downloader",
     "file": "torrent-downloader.lua",
     "title": "Torrent Downloader",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "author": "ReVLC",
     "category": "Downloads",
     "icon": "download",
@@ -83,7 +87,7 @@
     "uses": [
       {
         "icon": "folder",
-        "text": "Saves files in the folder you choose"
+        "text": "Saves files in the folder you choose, and deletes them when you ask"
       },
       {
         "icon": "search",
@@ -92,6 +96,10 @@
       {
         "icon": "users",
         "text": "Connects to other people sharing the same files, who can see your IP address"
+      },
+      {
+        "icon": "up",
+        "text": "Uploads what you download to those people, also after it's finished, until you pause or remove it"
       },
       {
         "icon": "film",

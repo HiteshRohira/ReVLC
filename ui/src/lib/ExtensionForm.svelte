@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { shown, type Form } from "./shown.svelte";
 
   // `centred`: under text that says what it's for, so its label isn't shown.
@@ -6,18 +7,22 @@
   const id = $props.id();
   let typed = $state("");
 
-  // What was typed stays while it's looked at, and if it's wrong.
-  let sent = false;
+  // What was typed stays while it's looked at, if it's wrong, and if it was
+  // changed since.
+  let sent = "";
+  let looking = false;
   $effect(() => {
-    if (form.busy) sent = true;
-    else if (sent) {
-      sent = false;
-      if (!form.error) typed = "";
+    if (form.busy) looking = true;
+    else if (looking) {
+      looking = false;
+      if (!form.error && untrack(() => typed) === sent) typed = "";
     }
   });
   function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (!form.busy && typed.trim()) void shown.call(extension, form.submit, typed.trim());
+    if (form.busy || !typed.trim()) return;
+    sent = typed;
+    void shown.call(extension, form.submit, typed.trim());
   }
 </script>
 

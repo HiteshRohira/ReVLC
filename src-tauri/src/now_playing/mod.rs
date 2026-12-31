@@ -609,7 +609,7 @@ fn apply(session: &Session, press: Press) -> Result<(), String> {
         Press::Previous => return previous_now(session),
         Press::Skip(by) => {
             let length = session.engine.length();
-            let to = session.engine.time() + by;
+            let to = session.time_or_target() + by;
             seek(session, if length > 0 { to.min(length - 500) } else { to }, "skip");
         }
         Press::Seek(to) => seek(session, to, "jump"),

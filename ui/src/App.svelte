@@ -10,9 +10,11 @@
   import { addFolder } from "./lib/addFolder";
   import { getBootData } from "./lib/boot";
   import { isMac } from "./lib/platform";
+  import { choiceKeys } from "./lib/choiceKeys";
   import { player, isSubtitle, cleanTitle } from "./lib/player.svelte";
   import { ACTIONS, ACTION_BY_ID, REPEATABLE, NEEDS_ROOM, effectiveBindings, eventBinding, syncMenu, type Action, type Host } from "./lib/actions";
   import { jobs } from "./lib/jobs.svelte";
+  import { readFullscreen, setFullscreen } from "./lib/fullscreen";
   import { leaveMini } from "./lib/mini.svelte";
   import { settings } from "./lib/settings.svelte";
   import { theme } from "./lib/theme.svelte";
@@ -164,10 +166,19 @@
     fullscreenedFor = uri;
     // The next video in the mini player stays in it.
     if (ui.mini) return;
-    appWindow.isFullscreen().then(async (fs) => {
-      if (!fs) await appWindow.setFullscreen(true);
-      ui.fullscreen = await appWindow.isFullscreen();
-    });
+    void setFullscreen(true);
+  });
+
+  // Fullscreen entered with a video on goes when that's closed or over; on Home, it stays.
+  let fullscreenForVideo = false;
+  $effect(() => {
+    fullscreenForVideo = ui.fullscreen && untrack(() => showPlayer);
+  });
+  $effect(() => {
+    if (!ui.fullscreen || showPlayer || !fullscreenForVideo) return;
+    // One that ended may have another of the queue after it, on a slow drive not at once.
+    const timer = setTimeout(() => setFullscreen(false), player.state.state === "ended" ? 1000 : 100);
+    return () => clearTimeout(timer);
   });
 
   // Keyed on the URI: the item object is rebuilt when, e.g., its title is updated.
@@ -189,17 +200,20 @@
     if (!idleTimer) idleTimer = setTimeout(scheduleIdle, IDLE_HIDE_MS);
   }
 
-  async function openFiles() {
-    const files = await openDialog({ multiple: true, title: "Open media" });
+  /** Asks for files and plays them, or adds them to the end of the queue. */
+  async function openFiles(add = false) {
+    const files = await openDialog({ multiple: true, title: add ? "Add to queue" : "Open media" });
     if (!files) return;
     const list = Array.isArray(files) ? files : [files];
     // Together, so subtitles go with the video opened along with them.
-    await player.open(list);
+    // Subtitles alone go to what's playing, not in the queue.
+    if (add && !list.every(isSubtitle)) await player.enqueue(list);
+    else await player.open(list, !add);
   }
 
   async function toggleFullscreen() {
     if (ui.mini) return leaveMini(true);
-    await appWindow.setFullscreen(!(await appWindow.isFullscreen()));
+    await setFullscreen();
   }
 
   async function run(action: Action) {
@@ -213,10 +227,6 @@
     ui.settingsOpen = true;
   }
 
-  async function exitFullscreen() {
-    if (await appWindow.isFullscreen()) await appWindow.setFullscreen(false);
-  }
-
   // What Tab or an arrow key moved focus to, if that's where focus is.
   // (Not :focus-visible: once any key is down, the browser counts a
   // clicked button as keyboard-focused too.)
@@ -228,6 +238,8 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    // The player's menus have the arrow keys for their rows.
+    if (!ui.menu && choiceKeys(e)) return wake();
     if (ui.settingsOpen) {
       if (e.key === "Escape") {
         ui.settingsOpen = false;
@@ -273,9 +285,9 @@
       else if (ui.menu) ui.menu = null;
       else if (ui.side !== null) ui.side = null;
       else if (ui.helpOpen) ui.helpOpen = false;
-      else exitFullscreen();
+      else setFullscreen(false);
     } else if (!action && /^[0-9]$/.test(e.key) && !primary && player.state.length > 0 && player.state.seekable) {
-      player.seek((Number(e.key) / 10) * player.state.length);
+      player.seekTo((Number(e.key) / 10) * player.state.length);
     } else {
       // On macOS, ⌘ shortcuts belong to the menu bar, which runs them itself
       // (except ⌘ and a + key, which it doesn't take for ⌘=).
@@ -382,11 +394,9 @@
           }),
           // The native video view eats mouse moves, so the app forwards them.
           listen("native://pointer", wake),
-          appWindow.onResized(async () => (ui.fullscreen = await appWindow.isFullscreen())),
+          appWindow.onResized(readFullscreen),
         );
-        appWindow.isFullscreen().then((fs) => {
-          if (!cancelled) ui.fullscreen = fs;
-        });
+        void readFullscreen();
       }, 60);
     });
     return () => {
@@ -422,11 +432,11 @@
       ondblclick={(e) => videoDoubleClick(e, toggleFullscreen)}
     ></div>
     {#await playerViewPromise ?? import("./lib/PlayerView.svelte") then { default: PlayerView }}
-      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={openFiles} />
+      <PlayerView hidden={controlsHidden} onfullscreen={toggleFullscreen} onadd={() => openFiles(true)} />
     {/await}
   {:else}
     {#if !isMac}{#await import("./lib/TitleBar.svelte") then { default: TitleBar }}<TitleBar {host} />{/await}{/if}
-    <Home onopen={openFiles} onopenfolder={addFolder} />
+    <Home onopen={() => openFiles()} onopenfolder={addFolder} />
   {/if}
 
   {#if ui.side === "messages" && theme.onboarded}
@@ -434,7 +444,7 @@
   {/if}
 
   <div class="notices" aria-live="polite">
-    {#if player.skipped.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
+    {#if player.skippedToShow.length && !ui.mini}{#await import("./lib/SkippedCard.svelte") then { default: SkippedCard }}<SkippedCard hidden={controlsHidden} />{/await}{/if}
     {#each player.notices as notice (notice.id)}
       <div class="notice {notice.kind}" class:acting={notice.action}>{notice.text}{#if notice.action}<NoticeAction id={notice.id} action={notice.action} />{/if}</div>
     {/each}
@@ -470,7 +480,7 @@
   {/if}
   </div>
 
-  {#if !isMac && !ui.fullscreen && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
+  {#if !isMac && !(ui.fullscreen && showPlayer) && !ui.mini}{#await import("./lib/WindowControls.svelte") then { default: WindowControls }}<WindowControls hidden={controlsHidden} />{/await}{/if}
 
   {#if ui.settingsOpen}
     <div class="backdrop" role="presentation" tabindex="-1" {@attach holdFocus} onpointerdown={(e) => { if (e.target === e.currentTarget) ui.settingsOpen = false; }}>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { choiceKeys } from "./choiceKeys";
   import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -25,7 +26,7 @@
     { id: "video", label: "Video", icon: MonitorPlay },
     { id: "audio", label: "Audio", icon: Volume2 },
     { id: "subtitles", label: "Subtitles", icon: Captions },
-    { id: "input", label: "Input & Codecs", icon: Cpu },
+    { id: "input", label: "Input and codecs", icon: Cpu },
     { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
     { id: "advanced", label: "Advanced", icon: ListTree },
     { id: "extensions", label: "Add-ons", icon: Puzzle },
@@ -61,7 +62,7 @@
 
   // VLC's colour choices for subtitle text, outline and background.
   const COLORS: [number, string][] = [
-    [0xffffff, "White"], [0x000000, "Black"], [0x808080, "Gray"], [0xc0c0c0, "Silver"], [0xffff00, "Yellow"],
+    [0xffffff, "White"], [0x000000, "Black"], [0x808080, "Grey"], [0xc0c0c0, "Silver"], [0xffff00, "Yellow"],
     [0x800000, "Maroon"], [0xff0000, "Red"], [0xff00ff, "Fuchsia"], [0x808000, "Olive"], [0x008000, "Green"],
     [0x008080, "Teal"], [0x00ff00, "Lime"], [0x800080, "Purple"], [0x000080, "Navy"], [0x0000ff, "Blue"], [0x00ffff, "Aqua"],
   ];
@@ -72,7 +73,7 @@
     [3, "Files starting with the video's name"], [4, "Files with exactly the video's name"],
   ];
   const ENCODINGS = ["", "UTF-8", "UTF-16", "Windows-1252", "ISO-8859-15", "IBM850", "ISO-8859-2", "Windows-1250", "Windows-1251", "KOI8-R", "KOI8-U", "Windows-1256", "ISO-8859-7", "Windows-1253", "Windows-1255", "Windows-1254", "Windows-874", "Windows-1257", "GB18030", "Big5", "Shift_JIS", "EUC-JP", "CP949", "EUC-KR", "VISCII", "Windows-1258"];
-  const TITLE_POSITIONS: [number, string][] = [[4, "Top"], [8, "Bottom"], [0, "Center"], [9, "Bottom left"], [10, "Bottom right"], [5, "Top left"], [6, "Top right"]];
+  const TITLE_POSITIONS: [number, string][] = [[4, "Top"], [8, "Bottom"], [0, "Centre"], [9, "Bottom left"], [10, "Bottom right"], [5, "Top left"], [6, "Top right"]];
   const DEINTERLACE_MODES = ["auto", "discard", "blend", "mean", "bob", "linear", "x", "yadif", "yadif2x", "phosphor", "ivtc"];
   const LOOP_FILTER: [number, string][] = [[0, "None"], [1, "Non-reference frames"], [2, "Bidirectional frames"], [3, "Non-key frames"], [4, "All frames"]];
 
@@ -167,7 +168,8 @@
   });
 </script>
 
-<svelte:window onkeydowncapture={onKey} onblur={() => (recording = null)} />
+<!-- Over the player, App has the keys. -->
+<svelte:window onkeydowncapture={onKey} onkeydown={modal ? undefined : choiceKeys} onblur={() => (recording = null)} />
 
 {#snippet toggle(key: keyof Settings)}
   <!-- svelte-ignore a11y_consider_explicit_label (Row names it after its label) -->
@@ -226,9 +228,9 @@
       <h3>Appearance</h3>
       <div class="group">
         <Row label="Accent colour">
-          <div class="accents">
+          <div class="accents" role="radiogroup" aria-label="Accent colour">
             {#each Object.entries(ACCENTS) as [id, a]}
-              <button class="accent" class:on={theme.accent === id} style="--c: {a.color}" onclick={() => theme.setAccent(id as AccentId)}>
+              <button class="accent" class:on={theme.accent === id} role="radio" aria-checked={theme.accent === id} style="--c: {a.color}" onclick={() => theme.setAccent(id as AccentId)}>
                 <span></span>{a.name}
               </button>
             {/each}
@@ -305,7 +307,7 @@
           <span class="path" data-tip={v.snapshotPath || SNAPSHOT_DEFAULT}>{v.snapshotPath ? v.snapshotPath.split(/[\\/]/).pop() : SNAPSHOT_DEFAULT}</span>
           <button class="btn" onclick={chooseSnapshotFolder}>Choose…</button>
         </Row>
-        <Row label="File name prefix">{@render text("snapshotPrefix", "vlcsnap-")}</Row>
+        <Row label="File name prefix">{@render text("snapshotPrefix", "revlc-")}</Row>
         <Row label="Format">{@render choice("snapshotFormat", [["png", "PNG"], ["jpg", "JPEG"], ["tiff", "TIFF"]])}</Row>
         <Row label="Number files sequentially" help="Instead of using timestamps.">{@render toggle("snapshotSequential")}</Row>
       </div>

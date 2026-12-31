@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::container;
 use crate::convert::files;
 use crate::engine::{Engine, Recording, State};
-use crate::{Player, Res, Session, off_main, unix_ms};
+use crate::{Player, Res, Session, failure, off_main, unix_ms};
 
 const FOLDER: &str = ".revlc-recording-";
 /// Recording ends while there's still this much space.
@@ -26,8 +26,11 @@ const FILE_WITHIN: Duration = Duration::from_secs(45);
 const SAID_WITHIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
 const WINDOW_WAITS: Duration = Duration::from_secs(4);
 const QUIT_WAITS: Duration = Duration::from_secs(5);
-/// How far libVLC reads ahead of what's on screen: what it records is that.
-const READ_AHEAD_MS: i64 = 1400;
+/// How far libVLC reads ahead of what's on screen, on top of its caching:
+/// what it records is that.
+const READ_AHEAD_MS: i64 = 400;
+/// That isn't exact, so a keyframe this close to it may have been read already.
+const UNSURE_MS: i64 = 600;
 /// A recording may be empty if it's this small, or stopped while it was
 /// still waiting for a keyframe. Others are kept without looking.
 const EMPTY_BELOW: u64 = 64 * 1024;
@@ -172,11 +175,16 @@ struct Work {
 
 /// Where in the video the recording begins, on screen: libVLC leaves out
 /// what comes before the first keyframe it reads. `None` when that's at
-/// once, or can't be told.
-fn begins(uri: &str, from: i64) -> Option<i64> {
+/// once, or can't be told. Rather too late than too early: a file that's
+/// there sooner says so itself.
+fn begins(uri: &str, from: i64, caching: i64) -> Option<i64> {
     let media = container::index_video_uri(uri).ok()?;
-    let keyframes = &media.video_tracks.first()?.keyframes;
-    keyframes.iter().map(|k| k.pts_ms - READ_AHEAD_MS).find(|&at| at >= from)
+    first_unread(media.video_tracks.first()?.keyframes.iter().map(|k| k.pts_ms), from, caching)
+}
+
+fn first_unread(mut keyframes: impl Iterator<Item = i64>, from: i64, caching: i64) -> Option<i64> {
+    let ahead = caching + READ_AHEAD_MS;
+    keyframes.find(|&at| at >= from + ahead + UNSURE_MS).map(|at| at - ahead)
 }
 
 /// Waits for the recording to end, however it does, then saves it.
@@ -191,8 +199,11 @@ fn follow(session: &Session, recording: &Recording, work: &Work) {
     let mut begun = false;
     let mut ending: Option<Instant> = None;
     let (uri, from) = (work.uri.clone(), work.from);
+    let settings = session.settings();
+    let caching = if uri.as_deref().is_some_and(|uri| failure::kind(uri) == "link") { settings.network_caching } else { settings.file_caching };
+    drop(settings);
     std::thread::spawn(move || {
-        let _ = tell.send(begins(&uri?, from));
+        let _ = tell.send(begins(&uri?, from, caching));
         Some(())
     });
     let left = |ending: Option<Instant>| ending.map_or(SAID_WITHIN, |at| SAID_WITHIN.saturating_sub(at.elapsed()));
@@ -395,6 +406,16 @@ mod tests {
     fn recordings_are_named_by_time() {
         assert_eq!(stamp(&[2026, 1, 2, 3, 4, 5]), "2026-01-02-03h04m05s");
         assert!(local_time()[0] >= 2026);
+    }
+
+    #[test]
+    fn a_recording_begins_at_a_keyframe_that_cannot_have_been_read() {
+        let begins = |from, caching| first_unread([0, 10_400, 20_800].into_iter(), from, caching);
+        assert_eq!(begins(1_000, 1_000), Some(9_000));
+        // Just about to be read, or already: the one after it is certain.
+        assert_eq!(begins(8_950, 1_000), Some(19_400));
+        assert_eq!(begins(6_000, 5_000), Some(15_400));
+        assert_eq!(begins(20_000, 1_000), None);
     }
 
     #[test]

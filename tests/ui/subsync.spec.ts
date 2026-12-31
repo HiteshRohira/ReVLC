@@ -3,7 +3,7 @@ import type { Page } from "@playwright/test";
 import { test, expect, open, calls } from "./fixtures";
 
 const lastCall = async (page: Page, cmd: string) => (await calls(page, cmd)).at(-1);
-const bar = (page: Page) => page.getByRole("region", { name: "Sync subtitles" });
+const bar = (page: Page) => page.getByRole("region", { name: "Tap to sync subtitles" });
 const track = (page: Page, id: number) =>
   page.evaluate((id) => {
     const subtitles = [{ id: -1, name: "Disable" }, { id: 3, name: "Track 1 - [English]" }];
@@ -18,7 +18,7 @@ test.beforeEach(async ({ page }) => {
 
 test("is in the Subtitles menu while subtitles are on, with the delay slider a step away", async ({ page }) => {
   await page.locator(".player").getByRole("button", { name: "Subtitles", exact: true }).click();
-  const menu = page.getByRole("menu", { name: "Subtitles" });
+  const menu = page.getByRole("dialog", { name: "Subtitles" });
   await expect(bar(page).getByRole("button", { name: "Heard speech" })).toBeVisible();
   const slider = menu.getByRole("slider", { name: "Subtitle delay" });
   await expect(slider).toHaveCount(0);
@@ -175,12 +175,25 @@ test("clears a pending tap on video switch, and closes on stop", async ({ page }
 test("Subtitles menu delay slider widens cleanly for synced delays beyond ±5 s", async ({ page }) => {
   await page.evaluate(() => window.__mock.setState({ subtitleDelay: -12_000 }));
   await page.locator(".player").getByRole("button", { name: "Subtitles", exact: true }).click();
-  const menu = page.getByRole("menu", { name: "Subtitles" });
+  const menu = page.getByRole("dialog", { name: "Subtitles" });
   await menu.getByRole("button", { name: /^Custom delay/ }).click();
   const slider = menu.getByRole("slider", { name: "Subtitle delay" });
   await expect(slider).toHaveAttribute("min", "-15000");
   await expect(slider).toHaveAttribute("max", "15000");
   await expect(slider).toHaveValue("-12000");
+  // Dragged back, it moves evenly past where a shorter delay has a smaller range.
+  const box = (await slider.boundingBox())!;
+  const at = (ms: number) => box.x + 8 + ((box.width - 16) * (ms + 15_000)) / 30_000;
+  await page.mouse.move(at(-12_000), box.y + box.height / 2);
+  await page.mouse.down();
+  for (const ms of [-8000, -5500, -4500, -3500]) {
+    await page.mouse.move(at(ms), box.y + box.height / 2);
+    await expect.poll(async () => Math.abs((await lastCall(page, "set_subtitle_delay") as { ms: number }).ms - ms)).toBeLessThan(300);
+    await page.evaluate((ms) => window.__mock.setState({ subtitleDelay: ms }), (await lastCall(page, "set_subtitle_delay") as { ms: number }).ms);
+    await expect(slider).toHaveAttribute("max", "15000");
+  }
+  await page.mouse.up();
+  await expect(slider).toHaveAttribute("max", "5000");
   await menu.getByRole("button", { name: "Reset" }).click();
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 0 });
 });
@@ -197,7 +210,7 @@ for (const accent of ["white", "orange"]) {
 
     const checkAxe = async (label: string) => {
       const { violations } = await new AxeBuilder({ page })
-        .include('[aria-label="Sync subtitles"]')
+        .include('[aria-label="Tap to sync subtitles"]')
         .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
         .analyze();
       const summary = violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);

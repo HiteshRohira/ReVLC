@@ -56,6 +56,8 @@ Click any screenshot for full size, or browse [docs/screenshots](docs/screenshot
   SFTP, FTP, NFS), plus convert, record and network streaming.
 - **Familiar and configurable:** Editable VLC-style shortcuts, command-line
   flags, and every libVLC advanced option under **Settings → Advanced**.
+- **Add-ons (experimental):** Extend ReVLC with Lua add-ons. They're new, so
+  they may change or need an update after ReVLC does.
 
 ## Install
 
@@ -135,7 +137,7 @@ The subtitle preview in Settings, which ships with the app, is a still from [Tea
 
 Subtitles provided by [OpenSubtitles.com](https://www.opensubtitles.com).
 
-## License
+## Licence
 
 Copyright (C) 2026 Hitesh Rohira
 

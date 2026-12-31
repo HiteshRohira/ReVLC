@@ -98,7 +98,7 @@
     </header>
     <div class="tabs" role="tablist">
       {#each TABS as [id, label]}
-        <button role="tab" aria-selected={ui.infoTab === id} class:on={ui.infoTab === id} onclick={() => (ui.infoTab = id)}>{label}</button>
+        <button role="tab" tabindex={ui.infoTab === id ? 0 : -1} aria-selected={ui.infoTab === id} class:on={ui.infoTab === id} onclick={() => (ui.infoTab = id)}>{label}</button>
       {/each}
     </div>
     <div class="body">

@@ -34,9 +34,22 @@
     padding: 0 24px 0 28px;
   }
   h1 {
+    min-width: 0;
     margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 22px;
     font-weight: 700;
+  }
+  .top :global(.btn) {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .top :global(.btn svg) {
+    flex: none;
   }
   .sp {
     flex: 1;
@@ -101,6 +114,7 @@
     padding-block: 0;
   }
   .page :global(.row:hover),
+  .page :global(.row.picked),
   .page :global(.row:focus-within) {
     background: var(--hover);
   }

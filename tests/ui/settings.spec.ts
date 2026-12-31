@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect, open, calls, isMacProject } from "./fixtures";
 
-const TABS = ["General", "Video", "Audio", "Subtitles", "Input & Codecs", "Shortcuts", "Advanced"];
+const TABS = ["General", "Video", "Audio", "Subtitles", "Input and codecs", "Shortcuts", "Advanced"];
 
 test.beforeEach(async ({ page }) => {
   await open(page, "home", { settings: true });
@@ -133,7 +133,7 @@ test.describe("advanced", () => {
     await page.getByRole("button", { name: /Video output module/ }).click();
     await expect(page.getByRole("region", { name: "About this setting" })).toContainText("so it can't be changed");
     await search(page, "network-caching");
-    await page.getByRole("button", { name: "Settings › Input & Codecs" }).click();
+    await page.getByRole("button", { name: "Settings › Input and codecs" }).click();
     await expect(page.getByText("Keep web videos in memory")).toBeVisible();
   });
 });

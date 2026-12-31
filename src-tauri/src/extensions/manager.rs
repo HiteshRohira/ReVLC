@@ -13,19 +13,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::history::Place;
 
 use super::catalog::{self, CatalogItem, CatalogSpec, Official};
-use super::fault::{self, Fault, Kind};
+use super::fault::{self, Fault, Kind, stumbled};
 use super::revlc::saved_file;
 use super::site::{NoFile, Site};
+use super::torrent::Trouble;
 use super::{
-    describe, describe_source, scan, Change, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host, Level,
-    Limits, Modes, NewItem, NewLink, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
+    describe, describe_source, scan, Change, Described, DialogEvent, DialogView, Event, Extension, HistoryEntry, Host,
+    Level, Limits, Modes, NewItem, NewLink, NotStarted, OpenLink, Playing, PlaylistEntry, Position, Queue, Status, Switched,
     TorrentManager,
 };
 
@@ -35,6 +36,8 @@ const MENU_WAIT: Duration = Duration::from_secs(3);
 const DEACTIVATE_WAIT: Duration = Duration::from_secs(5);
 /// How long quitting waits for every extension's `deactivate()`.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// How long of that is for what they send as they end.
+const QUIT_SEND: Duration = Duration::from_secs(1);
 /// How many log lines are kept, for every extension together.
 const LOG_LINES: usize = 300;
 /// Whom Messages names when it's about the site's list of add-ons.
@@ -49,6 +52,10 @@ struct Saved {
     /// The extensions that were on, to start again at launch.
     #[serde(default)]
     active: Vec<String>,
+    /// The extensions that are starting just now. Any that are here at launch
+    /// were starting when ReVLC ended without quitting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    starting: Vec<String>,
     /// What was said of the official add-ons when they were installed: a
     /// later catalogue is about later files.
     #[serde(default)]
@@ -138,6 +145,8 @@ struct Inner {
     /// What each running extension says is left to set up.
     setups: HashMap<String, String>,
     log: VecDeque<LogLine>,
+    /// The extensions that were starting when ReVLC last ended without quitting.
+    cut_short: Vec<String>,
     /// Set while quitting: extensions ending then stay on for next time.
     closing: bool,
 }
@@ -150,10 +159,15 @@ pub struct Manager {
     /// Tells the UI the list or a menu changed.
     changed: Box<dyn Fn() + Send + Sync>,
     me: Weak<Manager>,
-    /// Held while turning an extension on or off, so two changes to one
+    /// One for each extension, by its name in small letters: held while it's
+    /// installed, turned on or off or uninstalled, so two changes to one
     /// can't interleave. Never taken by anything an extension's thread
     /// does, so it can be held while waiting for one.
-    changes: Mutex<()>,
+    changes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// File names picked for add-ons that are being installed.
+    picked: Mutex<HashSet<String>>,
+    /// What the files in the folder were found to be.
+    known: Mutex<Described>,
     inner: Mutex<Inner>,
 }
 
@@ -204,11 +218,12 @@ impl Manager {
     /// Extensions are read from `folder`; what the user allowed is kept in
     /// `state_file`. `changed` is called whenever the list changes.
     pub fn new(folder: PathBuf, state_file: PathBuf, host: Arc<dyn Host>, site: Site, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        let saved = match crate::store::read_json::<Saved>(&state_file) {
+        let mut saved = match crate::store::read_json::<Saved>(&state_file) {
             Ok(Some(saved)) => saved,
             // A damaged file is set aside: nothing is allowed until the user says so again.
             _ => Saved::default(),
         };
+        let cut_short = std::mem::take(&mut saved.starting);
         Arc::new_cyclic(|me| Self {
             folder,
             state_file,
@@ -216,8 +231,10 @@ impl Manager {
             site,
             changed: Box::new(changed),
             me: me.clone(),
-            changes: Mutex::new(()),
-            inner: Mutex::new(Inner { saved, ..Default::default() }),
+            changes: Mutex::default(),
+            picked: Mutex::default(),
+            known: Mutex::default(),
+            inner: Mutex::new(Inner { saved, cut_short, ..Default::default() }),
         })
     }
 
@@ -229,6 +246,28 @@ impl Manager {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The lock for changes to extension `name`.
+    fn change(&self, name: &str) -> Arc<Mutex<()>> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_lowercase()).or_default().clone()
+    }
+
+    /// The name of the file that's meant by `name`, as it's in the folder:
+    /// on most disks another case is the same file.
+    fn in_folder(&self, name: &str) -> Result<String, String> {
+        let name = checked_name(name)?;
+        let mut same = None;
+        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let Ok(there) = entry.file_name().into_string() else { continue };
+            if there == name {
+                return Ok(there);
+            }
+            if there.to_lowercase() == name.to_lowercase() {
+                same = Some(there);
+            }
+        }
+        Ok(same.unwrap_or_else(|| name.to_string()))
+    }
+
     fn save(&self, inner: &Inner) {
         if let Err(e) = crate::store::write_json(&self.state_file, &inner.saved, true) {
             eprintln!("revlc: could not save the extensions' state: {e}");
@@ -236,13 +275,14 @@ impl Manager {
     }
 
     /// The host scripts see: the app's, plus the bookkeeping here.
-    fn relay(&self) -> Arc<dyn Host> {
-        Arc::new(Relay { manager: self.me.clone(), host: self.host.clone() })
+    fn relay(&self, name: &str) -> Arc<dyn Host> {
+        let host = self.host.for_extension(name).unwrap_or_else(|| self.host.clone());
+        Arc::new(Relay { manager: self.me.clone(), host })
     }
 
     /// Reads the folder again.
     fn refresh(&self) {
-        let found = scan(&self.folder);
+        let found = scan(&self.folder, &mut self.known.lock().unwrap_or_else(|e| e.into_inner()));
         let mut inner = self.inner();
         inner.found = found.found.into_iter().map(|d| (d.name.clone(), d)).collect();
         // Once each: the folder is read again and again.
@@ -297,7 +337,7 @@ impl Manager {
     /// What the catalogue that extension `d` came from says about it, if it's
     /// one of the official files and not another by its name.
     fn official(&self, inner: &Inner, d: &super::Descriptor) -> Option<Official> {
-        let of = |specs: &[CatalogSpec]| specs.iter().find(|s| s.file == d.name && s.sha256 == d.hash).map(CatalogSpec::about);
+        let of = |specs: &[CatalogSpec]| specs.iter().find(|s| s.file.eq_ignore_ascii_case(&d.name) && s.sha256 == d.hash).map(CatalogSpec::about);
         let installed_as = || inner.saved.official.get(&d.name).filter(|o| o.hash == d.hash).cloned();
         of(catalog::built_in()).or_else(installed_as).or_else(|| of(&self.site.specs()))
     }
@@ -369,8 +409,8 @@ impl Manager {
 
     /// Validates `bytes` as a Lua source extension and installs it as `file_name`.
     pub fn install_bytes(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
-        let file_name = checked_name(file_name)?;
-        let descriptor = self.checked(file_name, bytes)?;
+        let file_name = self.in_folder(file_name)?;
+        let descriptor = self.checked(&file_name, bytes)?;
         self.put(descriptor)
     }
 
@@ -384,12 +424,42 @@ impl Manager {
 
     /// Installs a file the user chose, unless they have it.
     fn install_chosen(&self, file_name: &str, bytes: &[u8]) -> Result<Info, String> {
-        let descriptor = self.checked(checked_name(file_name)?, bytes)?;
+        let mut descriptor = self.checked(checked_name(file_name)?, bytes)?;
         self.refresh();
         if let Some(there) = self.inner().found.values().find(|d| d.hash == descriptor.hash) {
             return Err(format!("“{}” is already installed. It's in the list under Yours.", there.title));
         }
-        self.put(descriptor)
+        let name = self.pick_name(&descriptor);
+        descriptor.path = self.folder.join(&name);
+        descriptor.name = name.clone();
+        let installed = self.put(descriptor);
+        self.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&name.to_lowercase());
+        installed
+    }
+
+    /// The file name for an add-on the user chose. An earlier version of it,
+    /// which has the same title, is replaced, and so is a file that's no use.
+    /// Another add-on under its name stays: it gets a free one then.
+    fn pick_name(&self, new: &super::Descriptor) -> String {
+        let mut picked = self.picked.lock().unwrap_or_else(|e| e.into_inner());
+        let there: HashSet<String> = std::fs::read_dir(&self.folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+        let inner = self.inner();
+        let (stem, _) = new.name.rsplit_once('.').unwrap_or((&new.name, ""));
+        let names = || std::iter::once(new.name.clone()).chain((2..).map(|n| format!("{stem}-{n}.lua")));
+        let title = |t: &str| t.trim().to_lowercase();
+        let earlier = |name: &String| inner.found.values().find(|d| d.name.to_lowercase() == name.to_lowercase() && title(&d.title) == title(&new.title)).map(|d| d.name.clone());
+        let no_use = |name: &String| {
+            let useless = |fault: &Fault| matches!(fault.kind, Kind::Broken | Kind::Empty | Kind::WebPage | Kind::NotLua | Kind::Compiled);
+            inner.failed.iter().find(|(file, fault)| file.to_lowercase() == name.to_lowercase() && useless(fault)).map(|(file, _)| file.clone())
+        };
+        let free = |name: &String| (!there.contains(&name.to_lowercase())).then(|| name.clone());
+        let name = names()
+            .take(there.len() + 1)
+            .find_map(|name| earlier(&name))
+            .or_else(|| names().filter(|name| !picked.contains(&name.to_lowercase())).find_map(|name| free(&name).or_else(|| no_use(&name))))
+            .unwrap_or_else(|| new.name.clone());
+        picked.insert(name.to_lowercase());
+        name
     }
 
     /// Writes a checked file into the extensions folder.
@@ -401,7 +471,8 @@ impl Manager {
         let tmp_path = self.folder.join(tmp_name);
         std::fs::write(&tmp_path, bytes).map_err(|e| failed(&e))?;
 
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(file_name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
         let running = {
             let mut inner = self.inner();
             inner.running.remove(file_name)
@@ -417,6 +488,7 @@ impl Manager {
             written.map_err(|w| failed(&format!("{e} / {w}")))?;
         }
 
+        self.know(&descriptor);
         let info = {
             let mut inner = self.inner();
             inner.errors.remove(file_name);
@@ -465,9 +537,17 @@ impl Manager {
 
     /// Installs the file `spec` is about, and remembers what it says of it.
     fn install_official(&self, spec: &CatalogSpec, bytes: &[u8]) -> Result<Info, String> {
-        let mut info = self.install_bytes(&spec.file, bytes)?;
+        let file = self.in_folder(&spec.file)?;
+        self.refresh();
+        {
+            let inner = self.inner();
+            if let Some(other) = inner.found.get(&file).filter(|d| !inner.saved.official.contains_key(&file) && !d.title.trim().eq_ignore_ascii_case(spec.title.trim()) && self.official(&inner, d).is_none()) {
+                return Err(format!("Your add-on “{}” has the file name {} needs. Uninstall it first, then try again.", other.title, spec.title));
+            }
+        }
+        let mut info = self.install_bytes(&file, bytes)?;
         let mut inner = self.inner();
-        inner.saved.official.insert(spec.file.clone(), spec.about());
+        inner.saved.official.insert(file, spec.about());
         self.save(&inner);
         info.official = Some(spec.about());
         Ok(info)
@@ -517,8 +597,9 @@ impl Manager {
     /// and with `data` what it saved. That goes last, once nothing can save
     /// it again.
     pub fn uninstall(&self, name: &str, data: bool) -> Result<(), String> {
-        let name = checked_name(name)?;
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
+        let name = &*self.in_folder(name)?;
         let stopping = {
             let mut inner = self.inner();
             inner.saved.allowed.remove(name);
@@ -545,6 +626,10 @@ impl Manager {
     }
 
     fn erase_data(&self, name: &str) -> std::io::Result<()> {
+        if let Some(torrents) = self.torrents() {
+            torrents.forget_all_of(name);
+        }
+        self.host.forget_links(name);
         let mut inner = self.inner();
         // Still in a long call: it could save once more, so again when it ends.
         if inner.stopping.get(name).is_some_and(|e| e.is_alive()) {
@@ -553,9 +638,15 @@ impl Manager {
         Self::erase(&self.saved_data(&inner, name))
     }
 
+    /// Has the list go by what the file was found to be just now.
+    fn know(&self, descriptor: &super::Descriptor) {
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).insert((descriptor.name.clone(), descriptor.hash.clone()), (Instant::now(), Ok(descriptor.clone())));
+    }
+
     /// The extension's descriptor, read from its file now.
     fn fresh(&self, name: &str) -> Result<super::Descriptor, String> {
         let descriptor = describe(&self.folder.join(checked_name(name)?)).map_err(|fault| self.unusable(name, &fault))?;
+        self.know(&descriptor);
         self.inner().found.insert(descriptor.name.clone(), descriptor.clone());
         Ok(descriptor)
     }
@@ -564,7 +655,9 @@ impl Manager {
     /// (turning it off). Allowing names the file's hash as the user was
     /// shown it (`Info::hash`): a file that changed since isn't allowed.
     pub fn allow(&self, name: &str, allowed: bool, hash: Option<&str>) -> Result<(), String> {
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
+        let name = &*self.in_folder(name)?;
         let descriptor = if allowed { Some(self.fresh(name)?) } else { None };
         let stopping = {
             let mut inner = self.inner();
@@ -595,12 +688,22 @@ impl Manager {
     fn end(&self, name: &str, extension: Arc<Extension>) {
         if !extension.deactivate_within(DEACTIVATE_WAIT) {
             self.inner().stopping.insert(name.to_string(), extension);
+            self.gone(name);
         }
+    }
+
+    /// Extension `name` is off, though its thread hasn't ended: what it
+    /// shows and downloads doesn't wait for that.
+    fn gone(&self, name: &str) {
+        self.host.shown_gone(name);
+        self.host.stopped(name);
     }
 
     /// Turns an allowed extension on or off.
     pub fn set_active(&self, name: &str, active: bool) -> Result<(), String> {
-        let _changing = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let change = self.change(name);
+        let _changing = change.lock().unwrap_or_else(|e| e.into_inner());
+        let name = &*self.in_folder(name)?;
         let result = if active { self.start(name) } else { self.stop(name) };
         (self.changed)();
         result
@@ -611,10 +714,10 @@ impl Manager {
         {
             let inner = self.inner();
             if !Self::is_allowed(&inner, &descriptor) {
-                return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
+                return Err(format!("{} needs your permission first. Turn it on in Add-ons.", descriptor.title));
             }
             if descriptor.capabilities.trigger {
-                return Err(format!("{} runs once each time you choose Run", descriptor.title));
+                return Err(format!("{} runs once each time you choose Run.", descriptor.title));
             }
             if inner.running.get(name).is_some_and(|e| e.is_alive()) {
                 return Ok(());
@@ -625,15 +728,20 @@ impl Manager {
             if inner.closing {
                 return Err("ReVLC is quitting".into());
             }
-            inner.stopping.retain(|_, e| e.is_alive());
+            // What it does last would end the new one's downloads.
+            inner.stopping.retain(|_, e| !e.has_ended());
             if inner.stopping.contains_key(name) {
                 return Err(format!("{} is still stopping. Try again in a moment.", descriptor.title));
             }
+            inner.saved.starting.push(name.to_string());
+            self.save(&inner);
         }
         // Not under the lock: activate() may call back into the host.
-        match Extension::activate(&descriptor, self.relay()) {
+        let started = Extension::activate(&descriptor, self.relay(name));
+        let mut inner = self.inner();
+        inner.saved.starting.retain(|n| n != name);
+        match started {
             Ok(extension) => {
-                let mut inner = self.inner();
                 // ReVLC began quitting while it started: shutdown() has
                 // ended the others already. It stays on for next time.
                 if inner.closing {
@@ -657,8 +765,18 @@ impl Manager {
                 Ok(())
             }
             Err(e) => {
-                self.inner().errors.insert(name.to_string(), e.clone());
-                Err(e)
+                let detail = e.to_string();
+                let why = stumbled(&descriptor.title, &detail, false);
+                self.save(&inner);
+                Self::write_down(&mut inner, name, Level::Error, &detail);
+                inner.errors.insert(name.to_string(), why.clone());
+                // Not started again until it has ended.
+                if let NotStarted::Stuck(extension) = e {
+                    inner.stopping.insert(name.to_string(), Arc::new(extension));
+                    drop(inner);
+                    self.gone(name);
+                }
+                Err(why)
             }
         }
     }
@@ -678,19 +796,24 @@ impl Manager {
 
     /// Runs a trigger-only extension once. Waits for it.
     pub fn trigger(&self, name: &str) -> Result<(), String> {
+        let name = &*self.in_folder(name)?;
         let descriptor = self.fresh(name)?;
         if !Self::is_allowed(&self.inner(), &descriptor) {
-            return Err(format!("{} needs your permission first. Turn it on in Add-ons", descriptor.title));
+            return Err(format!("{} needs your permission first. Turn it on in Add-ons.", descriptor.title));
         }
         if !descriptor.capabilities.trigger {
-            return Err(format!("{} is turned on and off rather than run once", descriptor.title));
+            return Err(format!("{} is turned on and off rather than run once.", descriptor.title));
         }
-        let result = super::trigger(&descriptor, self.relay());
-        match &result {
-            Ok(()) => self.inner().errors.remove(name),
-            Err(e) => self.inner().errors.insert(name.to_string(), e.clone()),
+        let result = super::trigger(&descriptor, self.relay(name));
+        let mut inner = self.inner();
+        let Err(detail) = result else {
+            inner.errors.remove(name);
+            return Ok(());
         };
-        result
+        let why = stumbled(&descriptor.title, &detail, true);
+        Self::write_down(&mut inner, name, Level::Error, &detail);
+        inner.errors.insert(name.to_string(), why.clone());
+        Err(why)
     }
 
     /// The allowed extensions, with the menu entries of those that are on.
@@ -731,6 +854,16 @@ impl Manager {
         self.inner().found.values().map(|d| (d.name.clone(), d.title.clone())).collect()
     }
 
+    /// What extension `name` is called. One that isn't there any more goes by
+    /// its file's name.
+    pub fn title_of(&self, name: &str) -> String {
+        self.titles().remove(name).unwrap_or_else(|| {
+            let words = name.trim_end_matches(".lua").split(['-', '_', ' ']).filter(|word| !word.is_empty());
+            let titled = words.map(|word| word.chars().take(1).flat_map(char::to_uppercase).chain(word.chars().skip(1)).collect::<String>());
+            titled.collect::<Vec<_>>().join(" ")
+        })
+    }
+
     /// Whether any extension is on, so events need sending.
     pub fn any_running(&self) -> bool {
         !self.inner().running.is_empty()
@@ -738,10 +871,6 @@ impl Manager {
 
     fn running(&self, name: &str) -> Option<Arc<Extension>> {
         self.inner().running.get(name).cloned()
-    }
-
-    fn every_running(&self) -> Vec<Arc<Extension>> {
-        self.inner().running.values().cloned().collect()
     }
 
     pub fn trigger_menu(&self, name: &str, id: i64) -> Result<(), String> {
@@ -773,39 +902,65 @@ impl Manager {
         }
     }
 
-    /// Something else is playing now.
-    pub fn input_changed(&self) {
-        self.every_running().iter().for_each(|e| e.input_changed());
-    }
-
-    pub fn playing_changed(&self, status: i32) {
-        self.every_running().iter().for_each(|e| e.playing_changed(status));
-    }
-
-    pub fn meta_changed(&self) {
-        self.every_running().iter().for_each(|e| e.meta_changed());
+    /// The running extensions, by name, to tell of what happens in a window.
+    pub fn each_running(&self) -> Vec<(String, Arc<Extension>)> {
+        self.inner().running.iter().map(|(name, e)| (name.clone(), e.clone())).collect()
     }
 
     /// Turns on the extensions that were on when ReVLC last quit, if the
-    /// user still allows them as their files are now.
+    /// user still allows them as their files are now. All at once: one can
+    /// take long to start.
+    ///
+    /// One that was starting when ReVLC last ended without quitting stays
+    /// off: it may be what ended it, and would again at every launch. If
+    /// several were, they start one after the other, so if it happens again
+    /// it's known which one it was.
     pub fn restore(&self) {
-        let names = self.inner().saved.active.clone();
-        if names.is_empty() {
+        let cut_short = std::mem::take(&mut self.inner().cut_short);
+        if self.inner().saved.active.is_empty() && cut_short.is_empty() {
             return;
         }
         self.refresh();
-        for name in names {
-            if let Err(e) = self.set_active(&name, true) {
-                let mut inner = self.inner();
-                // Quitting, not failing: it stays on for next time.
-                if inner.closing {
-                    return;
-                }
-                eprintln!("revlc: extension {name} did not start again: {e}");
-                // Not to be tried at every launch from now on.
-                inner.saved.active.retain(|n| n != &name);
-                self.save(&inner);
+        // Those that were only just turned on stay off anyway.
+        let was_on = |name: &String| self.inner().saved.active.contains(name);
+        for name in cut_short.iter().filter(|name| cut_short.len() == 1 || !was_on(name)) {
+            self.keep_off(name);
+        }
+        let (alone, together): (Vec<_>, Vec<_>) = self.inner().saved.active.iter().cloned().partition(|n| cut_short.contains(n));
+        alone.iter().for_each(|name| self.restart(name));
+        std::thread::scope(|scope| {
+            for name in &together {
+                scope.spawn(|| self.restart(name));
             }
+        });
+    }
+
+    /// Leaves off the extension that was starting when ReVLC last ended
+    /// without quitting, until the user turns it on.
+    fn keep_off(&self, name: &str) {
+        {
+            let mut inner = self.inner();
+            inner.saved.active.retain(|n| n != name);
+            self.save(&inner);
+            let Some(title) = inner.found.get(name).map(|d| d.title.clone()) else { return };
+            let why = format!("“{title}” was starting when ReVLC closed unexpectedly, so it was turned off. Turn it on to try again.");
+            Self::write_down(&mut inner, name, Level::Error, &why);
+            inner.errors.insert(name.to_string(), why);
+        }
+        (self.changed)();
+    }
+
+    fn restart(&self, name: &str) {
+        if let Err(e) = self.set_active(name, true) {
+            let mut inner = self.inner();
+            // Quitting, not failing: it stays on for next time.
+            if inner.closing {
+                return;
+            }
+            eprintln!("revlc: extension {name} did not start again: {e}");
+            // Not to be tried at every launch from now on.
+            inner.saved.active.retain(|n| n != name);
+            self.save(&inner);
         }
     }
 
@@ -815,6 +970,10 @@ impl Manager {
         let running: Vec<Arc<Extension>> = {
             let mut inner = self.inner();
             inner.closing = true;
+            if !inner.saved.starting.is_empty() {
+                inner.saved.starting.clear();
+                self.save(&inner);
+            }
             // One that ended itself a moment ago stays off, though nothing noted it yet.
             let ended: Vec<String> = inner.running.iter().filter(|(_, e)| !e.is_alive()).map(|(name, _)| name.clone()).collect();
             if !ended.is_empty() {
@@ -828,9 +987,44 @@ impl Manager {
         }
         std::thread::scope(|scope| {
             for extension in &running {
-                scope.spawn(|| extension.deactivate_within(QUIT_WAIT));
+                scope.spawn(|| extension.quit_within(QUIT_WAIT, QUIT_SEND));
             }
         });
+    }
+
+    /// Why `uri` didn't play, if it's from an add-on's download. `from` is
+    /// the add-on it was a link of.
+    pub fn download_trouble(&self, uri: &str, from: Option<String>) -> Option<String> {
+        let (trouble, of) = self.torrents()?.trouble(uri)?;
+        match trouble {
+            Trouble::Downloading => return Some("It's still downloading, and this part of it isn't there yet. Try again in a moment.".into()),
+            Trouble::Unknown => return Some("It may not be downloaded to the end. Look at it in your downloads, and go on with it there if it isn't finished.".into()),
+            _ => {}
+        }
+        let half = matches!(trouble, Trouble::Stopped);
+        let on = |name: &&String| self.running(name).is_some_and(|e| e.is_alive());
+        let (titles, mut of) = (self.titles(), of.into_iter().chain(from).collect::<Vec<_>>());
+        if of.iter().any(|name| on(&name)) {
+            return Some(if half {
+                "It isn't downloaded to the end yet, and its download isn't running. Go on with it in your downloads, then try again.".into()
+            } else {
+                "It was played while it was still downloading. Play it from your downloads again.".into()
+            });
+        }
+        of.sort_by_key(|name| !titles.contains_key(name));
+        let Some(name) = of.first() else { return Some("It came from an add-on's download that isn't there any more.".into()) };
+        let title = self.title_of(name);
+        Some(match (titles.contains_key(name), half) {
+            (true, true) => format!("It came from “{title}”, which is off, and it isn't downloaded to the end yet. Turn it on, then try again."),
+            (true, false) => format!("It came from “{title}”, which is off. Turn it on, then play it from your downloads again."),
+            (false, true) => format!("It came from “{title}”, which isn't installed, and it isn't downloaded to the end yet. Install it to go on with the download."),
+            (false, false) => format!("It came from “{title}”, which isn't installed. Install it to download this again."),
+        })
+    }
+
+    /// The downloads of add-ons.
+    pub fn torrents(&self) -> Option<Arc<TorrentManager>> {
+        self.host.torrent_manager()
     }
 
     pub fn log(&self) -> Vec<LogLine> {
@@ -841,14 +1035,14 @@ impl Manager {
         if inner.log.len() >= LOG_LINES {
             inner.log.pop_front();
         }
-        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: text.to_string() });
+        inner.log.push_back(LogLine { extension: extension.to_string(), level, text: super::clip(text.to_string()) });
     }
 
     fn note(&self, extension: &str, level: Level, text: &str) {
         let mut inner = self.inner();
         Self::write_down(&mut inner, extension, level, text);
         if level == Level::Error {
-            inner.errors.insert(extension.to_string(), text.to_string());
+            inner.errors.insert(extension.to_string(), super::clip(text.to_string()));
         }
     }
 
@@ -943,6 +1137,9 @@ impl Host for Relay {
     fn position(&self) -> Position {
         self.host.position()
     }
+    fn stay(&self, on: bool) {
+        self.host.stay(on)
+    }
     fn seek(&self, ms: i64) {
         self.host.seek(ms)
     }
@@ -1004,6 +1201,9 @@ impl Host for Relay {
     }
     fn link(&self, extension: &str) -> Option<OpenLink> {
         self.host.link(extension)
+    }
+    fn forget_links(&self, extension: &str) {
+        self.host.forget_links(extension)
     }
     fn switch_link(&self, extension: &str, link: NewLink, done: Switched) {
         self.host.switch_link(extension, link, done)

@@ -65,6 +65,11 @@ const ENOUGH_SENT: u64 = 256 * 1024;
 const CHECK: Duration = Duration::from_millis(100);
 /// How long a server that didn't answer isn't asked again.
 const SILENT: Duration = Duration::from_secs(3);
+/// How long a playing video waits for its server without getting anything:
+/// one that takes no connections or ends them, and any other, which may only
+/// be slow or away for a moment.
+const GONE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// libVLC was started with HTTP options (a referrer, a user agent, a proxy)
@@ -172,6 +177,7 @@ fn local_address(uri: &str, exts: &[&str], follow: bool) -> Option<String> {
     let id = match sources.iter().find(|(_, s)| s.url == uri) {
         Some((id, remote)) => {
             remote.used.store(tick(), Ordering::Relaxed);
+            *remote.lost() = None;
             *id
         }
         None => {
@@ -202,6 +208,13 @@ pub fn original(location: &str) -> Option<String> {
     let server = SERVER.get()?.as_ref()?;
     let id: u64 = location.strip_prefix(&server.prefix())?.split('/').next()?.parse().ok()?;
     server.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|s| s.url.clone())
+}
+
+/// Whether the video at `uri` ended because its server stopped sending it.
+pub fn lost(uri: &str) -> bool {
+    let Some(server) = SERVER.get().and_then(|s| s.as_ref()) else { return false };
+    let sources = server.sources.lock().unwrap_or_else(|e| e.into_inner());
+    sources.values().any(|s| s.url == uri && s.lost().is_some())
 }
 
 /// The size of a video opened through the cache, and its first and last `n`
@@ -268,6 +281,10 @@ enum Failure {
     NoRanges(String),
     /// No answer at all in the time a request gets.
     Silent,
+    /// Nobody takes connections there.
+    Refused,
+    /// It ends connections without an answer.
+    Reset,
     /// Anything else (a dropped connection, a 503): try again later.
     #[allow(dead_code, reason = "says why when debugging")]
     Other(String),
@@ -472,6 +489,8 @@ struct Remote {
     store: Mutex<Store>,
     /// When the server was last given up on for not answering.
     silent: Mutex<Option<Instant>>,
+    /// When a playing video gave up on the server, if nothing came since.
+    lost: Mutex<Option<Instant>>,
     /// Blocks to ask for ahead so the connection is never idle: one, or more
     /// when waiting for the server's answer takes longer than the block.
     depth: AtomicU64,
@@ -497,11 +516,16 @@ impl Remote {
             info: Mutex::default(),
             store: Mutex::default(),
             silent: Mutex::default(),
+            lost: Mutex::default(),
             depth: AtomicU64::new(1),
             used: AtomicU64::new(tick()),
             keyframes: OnceLock::new(),
             keyframes_asked: AtomicBool::new(false),
         }
+    }
+
+    fn lost(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.lost.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -541,7 +565,7 @@ impl Remote {
                         break;
                     }
                     Some(Err(e)) => {
-                        if matches!(e, Failure::Silent) {
+                        if matches!(e, Failure::Silent | Failure::Refused) {
                             *self.silent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         }
                         return Err(e.clone());
@@ -815,7 +839,7 @@ impl Remote {
         match self.request(resolved.as_deref().unwrap_or(&self.url), start, end, fetch) {
             // Once more, from the original address: a connection can drop,
             // and a redirect's target can expire (often as a 403 or 410).
-            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_))) => {
+            Err(e) if !fetch.dropped.load(Ordering::Relaxed) && (resolved.is_some() || !matches!(e, Failure::NoRanges(_) | Failure::Refused)) => {
                 *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.request(&self.url, start, end, fetch)
             }
@@ -872,7 +896,12 @@ impl Remote {
             .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
-            .map_err(|e| if e.is_timeout() { Failure::Silent } else { Failure::Other(e.to_string()) })?;
+            .map_err(|e| match () {
+                () if e.is_timeout() => Failure::Silent,
+                () if failed_with(&e, std::io::ErrorKind::ConnectionRefused) => Failure::Refused,
+                () if failed_with(&e, std::io::ErrorKind::ConnectionReset) => Failure::Reset,
+                () => Failure::Other(e.to_string()),
+            })?;
         let status = response.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             // `200 OK` (no ranges) or a 4xx is the server's answer, not a
@@ -929,6 +958,7 @@ impl Remote {
                 return Err(Failure::Other(format!("got {got} of {n} bytes")));
             }
             got += read;
+            *self.lost() = None;
             let mut state = fetch.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.bytes.capacity() == 0 {
                 state.bytes.reserve_exact(room);
@@ -938,6 +968,11 @@ impl Remote {
         }
         Ok(())
     }
+}
+
+fn failed_with(error: &reqwest::Error, kind: std::io::ErrorKind) -> bool {
+    let causes = std::iter::successors(std::error::Error::source(error), |e| e.source());
+    causes.filter_map(|e| e.downcast_ref::<std::io::Error>()).any(|e| e.kind() == kind)
 }
 
 fn client() -> Result<&'static reqwest::blocking::Client, String> {
@@ -1050,10 +1085,10 @@ fn serve(stream: TcpStream) {
     match remote.info() {
         Ok(info) => serve_cached(&mut out, &place, &info, &req),
         // There's no answer to pass on.
-        Err(Failure::Silent) => {
+        Err(Failure::Silent | Failure::Refused) => {
             let _ = out.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
-        Err(_) => pass_through(&mut out, &remote.url, &req),
+        Err(_) => pass_through(&mut out, &remote, &req),
     }
 }
 
@@ -1212,16 +1247,24 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
     let remote = &place.remote;
     place.begin(start / BLOCK);
     let mut pos = start;
-    // Tried a few times over several seconds: the connection to libVLC already
-    // promised the bytes, and closing it early reads as the end.
-    let mut waits = [500, 1500, 3000, 6000].into_iter();
+    // Tried again for a while: the connection to libVLC already promised the
+    // bytes, and closing it early reads as the end.
+    const FIRST_WAIT: Duration = Duration::from_millis(500);
+    let (mut wait, mut last) = (FIRST_WAIT, Instant::now());
     while pos <= end {
         let index = pos / BLOCK;
         let block_start = index * BLOCK;
         let block_end = end.min(block_start + BLOCK - 1);
         place.at(index);
         let before = pos;
-        let sent = match remote.piece(index, (pos - block_start) as usize) {
+        let from = (pos - block_start) as usize;
+        // libVLC connects again when it's told of the end this way.
+        let here = || remote.store().blocks.get(&index).is_some_and(|(block, _)| block.from <= from);
+        if remote.lost().is_some_and(|at| at.elapsed() < GONE) && !here() {
+            return;
+        }
+        let mut gone = false;
+        let sent = match remote.piece(index, from) {
             Piece::Here(block) => {
                 let from = (pos - block_start) as usize - block.from;
                 let to = block.bytes.len().min((block_end - block_start + 1) as usize - block.from);
@@ -1234,7 +1277,9 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
             Piece::Coming(fetch) => {
                 // Waiting until enough bytes have reached libVLC to resume playback.
                 let mut waiting = (pos - start < ENOUGH_SENT).then(|| Waiting::new(remote));
-                send_coming(out, &fetch, block_start, start, &mut pos, block_end, &mut waiting)
+                let sent = send_coming(out, &fetch, block_start, start, &mut pos, block_end, &mut waiting);
+                gone = matches!(fetch.state.lock().unwrap_or_else(|e| e.into_inner()).end, Some(Err(Failure::Refused | Failure::Reset)));
+                sent
             }
         };
         match sent {
@@ -1242,14 +1287,18 @@ fn serve_cached(out: &mut TcpStream, place: &Reader, info: &Info, req: &Request)
             Err(_) => return,
             Ok(true) if pos > block_end => {
                 remote.read_on(index, len, place.ahead(true));
-                waits = [500, 1500, 3000, 6000].into_iter();
+                (wait, last) = (FIRST_WAIT, Instant::now());
             }
             Ok(_) => {
                 if pos > before {
-                    waits = [500, 1500, 3000, 6000].into_iter();
+                    (wait, last) = (FIRST_WAIT, Instant::now());
                 }
-                let Some(wait) = waits.next() else { return };
-                thread::sleep(Duration::from_millis(wait));
+                if last.elapsed() >= if gone { GONE } else { PATIENCE } {
+                    *remote.lost() = Some(Instant::now());
+                    return;
+                }
+                thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_secs(4));
             }
         }
     }
@@ -1266,8 +1315,9 @@ fn send_on(out: &mut TcpStream, url: &str) {
 }
 
 /// For a server without range requests: hands its answer over unchanged.
-fn pass_through(out: &mut TcpStream, url: &str, req: &Request) {
+fn pass_through(out: &mut TcpStream, remote: &Remote, req: &Request) {
     let Ok(client) = client() else { return };
+    let url = &remote.url;
     let mut request = if req.head { client.head(url) } else { client.get(url) };
     if let Some((a, b)) = req.range {
         request = request.header(reqwest::header::RANGE, format!("bytes={a}-{}", b.map(|b| b.to_string()).unwrap_or_default()));
@@ -1296,7 +1346,18 @@ fn pass_through(out: &mut TcpStream, url: &str, req: &Request) {
     if out.write_all(head.as_bytes()).is_err() || req.head {
         return;
     }
-    let _ = std::io::copy(&mut response, out);
+    let mut buffer = vec![0u8; STEP];
+    loop {
+        match response.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(n) if out.write_all(&buffer[..n]).is_err() => return,
+            Ok(_) => {}
+            Err(_) => {
+                *remote.lost() = Some(Instant::now());
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1784,9 +1845,11 @@ mod tests {
         let remote = Arc::new(Remote::new(url));
         *remote.silent.lock().unwrap() = Some(Instant::now());
         assert!(matches!(remote.info(), Err(Failure::Silent)));
-        // Later it is: nothing listens there, which is another failure.
+        // Later it is: nothing listens there, which is another failure, and
+        // that isn't asked again at once either.
         *remote.silent.lock().unwrap() = Instant::now().checked_sub(SILENT);
-        assert!(matches!(remote.info(), Err(Failure::Other(_))));
+        assert!(matches!(remote.info(), Err(Failure::Refused)));
+        assert!(matches!(remote.info(), Err(Failure::Silent)));
     }
 
     #[test]

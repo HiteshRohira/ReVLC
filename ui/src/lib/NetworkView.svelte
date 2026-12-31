@@ -16,6 +16,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { ChevronRight, Film, Folder, FolderPlus, HardDrive, LogIn, Music2, Play, Plus, RefreshCw, Server, Wifi, X } from "@lucide/svelte";
+  import { contextMenu, playMenu } from "./menus.svelte";
   import Dialog from "./Dialog.svelte";
   import Page from "./Page.svelte";
   import { isMac, isWindows } from "./platform";
@@ -161,8 +162,7 @@
 
   async function addToLibrary() {
     if (!at.listing) return;
-    await player.addFolder(at.listing.location);
-    player.notify("info", "Added to your library");
+    if ((await player.addFolder(at.listing.location)) !== null) player.notify("info", "Added to your library");
   }
 </script>
 
@@ -195,7 +195,8 @@
         </div>
         <ul class="rows" aria-label="Contents of {here.name}">
           {#each at.listing.entries as entry (entry.uri)}
-            <li class="row">
+            <li class="row" class:picked={contextMenu.isFor(entry.uri)}
+              {...entry.dir ? {} : contextMenu.on(entry.uri, entry.name, () => playMenu(() => open(entry), () => player.enqueue([entry.uri]), entry.uri))}>
               <button class="main" data-tip={entry.dir ? null : entry.name} onclick={() => open(entry)}>
                 {#if entry.dir}<Folder size={17} />{:else if AUDIO.test(entry.name)}<Music2 size={17} />{:else}<Film size={17} />{/if}
                 <span class="t">{entry.name}</span>
@@ -238,7 +239,8 @@
       <div class="label">On this network</div>
       <ul class="rows" aria-label="On this network">
         {#each places.found as found (found.uri)}
-          <li class="row">
+          <li class="row" class:picked={contextMenu.isFor(found.uri)}
+            {...found.dir ? {} : contextMenu.on(found.uri, found.name, () => playMenu(() => player.open([found.uri]), () => player.enqueue([found.uri])))}>
             <button class="main" onclick={() => (found.dir ? browse([{ name: found.name, location: found.uri }]) : player.open([found.uri]))}>
               <Wifi size={17} /><span class="t">{found.name}</span><span class="d">{found.uri.split("://")[0].toUpperCase()}</span>
             </button>

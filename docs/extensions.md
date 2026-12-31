@@ -45,8 +45,12 @@ This covers what it kept with `revlc.save()`, not other files it wrote.
 While something plays, open **Add-ons…** (in the player's ⚙ menu, Window →
 Add-ons… on macOS, Tools → Add-ons… on Windows) to turn them on and off and
 to pick their entries. Add-ons that run each time you choose them have a
-**Run** button instead of a switch. An add-on acts on the player window that
-last had the focus, and its dialogs open in that window.
+**Run** button instead of a switch. An add-on acts on the player window in
+front, and its dialogs open in that window. With two windows open and nothing
+open in the one in front, add-ons act on the other one if something is open
+there, until you use an add-on in the empty one. When add-ons move to another
+window, Trakt Sync marks the first film as stopped where it was. Watch Party
+stays with the window you joined the room in (`revlc.stay`).
 
 When a file can't be used, the page says why in a sentence. The technical
 reason is under **Messages** at the bottom of the page, with everything
@@ -92,7 +96,8 @@ ReVLC adds a few limits VLC doesn't have:
   runs each script's top level and `descriptor()` to show its title, with
   Lua's string, table and maths functions but no files or programs.)
 - Each hook has 10 seconds, extended by `vlc.keep_alive()` and by waiting
-  on the network. A script that runs past that is stopped and turned off;
+  on the network. Starting may take 30 seconds in all. A script that runs
+  past that is stopped and turned off;
   `pcall` and coroutines can't catch that. A single long call into C (a
   program started with `os.execute`, say) can't be interrupted: an
   add-on turned off during one ends when the call returns, and can't be
@@ -208,21 +213,23 @@ known. The player stays open and says so meanwhile.
 | `revlc.later(seconds, done)` | Calls `done()` then |
 | `revlc.save(table)`, `revlc.load()` | One table kept for the add-on, in a file only you can read. Uninstalling can delete it |
 | `revlc.notify(text)`, `revlc.notify(text, "error")` | A short message in the window |
+| `revlc.stay(true)`, `revlc.stay(false)` | Stays with the window the add-on acts on now: everything it reads, does, shows and is told is about that one, whichever window is in front and whatever is opened there. When that window closes, it goes to the one in front and stays there; `input_changed()` and `playing_changed()` say so. `revlc.stay(false)` goes with the window in front again, which can have something else open: look at once. Turning the add-on off ends it as well. It gives nothing more than an add-on can do anyway, one window at a time. Added in version 3: `if revlc.stay then` |
 | `revlc.setup(text)` | What the user still has to do before the extension works, shown under it on the Add-ons page with a button that opens its page: `"sign in to Trakt to start syncing"` shows as “One more step: sign in to Trakt to start syncing.” 120 characters at most. `revlc.setup(nil)` once it's done. Added in version 3 |
 | `revlc.browse(url)` | Opens a web page in the browser |
 | `revlc.platform` | Operating system string: `"macos"`, `"windows"`, or `"linux"` |
 | `revlc.pid()` | Current ReVLC process ID |
 | `revlc.json_encode(value)`, `revlc.json_decode(text)` | Encodes a Lua value to JSON or decodes JSON to Lua; returns `(result, nil)` or `(nil, err)` |
 | `revlc.ipc_connect(path)` | Connects to a Unix domain socket (Unix) or named pipe (Windows). Returns `(conn, nil)` or `(nil, err)` with `conn:write(bytes)`, `conn:read(max_bytes, timeout_ms?)`, `conn:read_exact(n, timeout_ms?)`, and `conn:close()` |
-| `revlc.history()`, `revlc.merge_history(entries)` | Reads live playback history (`{ uri, title, position, length, updated, finished }`, times in seconds) and merges remote entries (last-write-wins by `updated`, with unique basename matching for local files) |
+| `revlc.history()`, `revlc.merge_history(entries)` | Reads live playback history (`{ uri, title, position, length, updated, finished }`, times in seconds) and merges remote entries (last-write-wins by `updated`, local files from another computer are matched by a name and `length` that only one file here has) |
 | `revlc.playlists()`, `revlc.merge_playlists(lists)` | Reads saved playlists (`{ id, name, updated, items = { { uri, title }, ... } }`) and merges remote playlists by `id` or case-insensitive `name` (last-write-wins by `updated`) |
 | `revlc.pick_folder(title, done)`, `revlc.pick_file(opts, done)` | Opens a native folder or file picker asynchronously and calls `done(path_or_nil)`. `opts` may be a title string or `{ title, extensions = { "torrent" } }` |
 | `revlc.list_dir(path, done)`, `revlc.list_dir({ path, extensions = { "torrent" } }, done)` | What's directly in a folder, by name, while the script goes on: `done(entries)` or `done(nil, why)`. Each has `name`, `path`, `is_dir`, `size` and `modified` (as `os.time()` gives it). With `extensions`, only files that end in one of them. 10,000 at most: more is an error. Added in version 3 |
 | `revlc.open_path(path)` | Opens an existing local file or folder with the OS default handler |
 | `revlc.add_library_folder(path)` | Adds an existing directory to ReVLC's media library |
 | `revlc.torrent.add({ source, folder, sequential? }, done)` | Starts a BitTorrent download from a magnet URI, HTTP(S) `.torrent` URL, or local `.torrent` path into `folder`, calling `done(info, nil)` or `done(nil, err)`. `sequential` defaults to `true`, prioritizing media pieces in playback order (including container end metadata) so files can stream immediately |
-| `revlc.torrent.list()`, `revlc.torrent.get(id)` | Returns current torrent snapshots (`{ id, info_hash, name, folder, state, finished, sequential, progress, downloaded, total, download_speed, upload_speed, peers, error, files }`). Each file entry includes `{ index, name, path, size, downloaded, finished, stream_url, ready_to_play }`: pass `stream_url` to `revlc.play()` to stream while downloading with live downloaded-range seek bar highlights and buffering indicator |
+| `revlc.torrent.list()`, `revlc.torrent.get(id)` | Returns current torrent snapshots (`{ id, info_hash, name, folder, state, finished, sequential, progress, downloaded, total, download_speed, upload_speed, peers, error, files }`). Each file entry includes `{ index, name, path, size, downloaded, finished, stream_url, ready_to_play }`: pass `stream_url` to `revlc.play()` to stream while downloading with live downloaded-range seek bar highlights and buffering indicator. What's played goes into the history as the file, not the stream. `path` is where the file is: characters that some systems don't allow in a name are replaced there, and names that differ only in capitals get a number |
 | `revlc.torrent.pause(id, done)`, `revlc.torrent.resume(id, done)`, `revlc.torrent.remove(id, delete_files, done)` | Controls an active torrent asynchronously, calling `done(true, nil)` or `done(nil, err)` |
+| `revlc.torrent.files(info_hash, folder)`, `revlc.torrent.delete_files(info_hash, folder, done)` | For a torrent that was downloaded before and isn't running now. `folder` is the torrent's own, as its snapshot gave it. The first gives the files that are still there (`name`, `path`, `size`), or nil if that's no longer the folder ReVLC made for it. The second deletes them and what's empty without them, calling `done(true, nil)` or `done(nil, err)`. Added in version 3 |
 
 ## Tests
 
@@ -239,7 +246,7 @@ call, reported under Messages.
 
 | Part | Supported | Notes |
 |---|---|---|
-| Hooks | `descriptor`, `activate`, `deactivate`, `close`, `menu`, `trigger_menu`, `trigger`, `input_changed`, `playing_changed`, `meta_changed` | Capabilities `menu`, `trigger`, `input-listener`, `playing-listener`, `meta-listener` |
+| Hooks | `descriptor`, `activate`, `deactivate`, `close`, `menu`, `trigger_menu`, `trigger`, `input_changed`, `playing_changed`, `meta_changed` | Capabilities `menu`, `trigger`, `input-listener`, `playing-listener`, `meta-listener`. ReVLC also calls `playing_changed` with the same status when the speed changes |
 | `vlc.msg` | `dbg`, `info`, `warn`, `err` | |
 | `vlc` | `deactivate`, `keep_alive` | |
 | `vlc.input` | `is_playing`, `item`, `add_subtitle` | `item()` has `uri`, `name`, `duration`, `metas`, `is_preparsed`; `info` and `stats` are empty, `set_meta` does nothing |

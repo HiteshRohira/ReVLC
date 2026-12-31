@@ -1,6 +1,7 @@
 <script lang="ts">
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { player } from "./player.svelte";
+  import { sentence } from "./sentence";
   import { panelKey, shown } from "./shown.svelte";
   import { ui } from "./ui.svelte";
 
@@ -15,7 +16,7 @@
   async function locate() {
     if (!failure) return;
     const { uri, title } = failure;
-    const path = await openDialog({ title: `Find ${title}` });
+    const path = await openDialog({ title: `Find ${title}`, defaultPath: (await player.closestFolder(uri)) ?? undefined });
     if (typeof path === "string") await player.locate(uri, path);
   }
 
@@ -28,7 +29,7 @@
 <div class="failed" class:beside={ui.side !== null && ui.side !== "messages"} data-backdrop>
   <div role="alert">
     <h2>{failure?.played ? "Playback stopped" : `This ${failure?.kind ?? "link"} didn't play`}</h2>
-    <p>{failure ? (failure.why ?? "Finding out why…") : link ? `${link}.` : "It may have expired, or its server may be down."}</p>
+    <p>{failure ? (failure.why ?? "Finding out why…") : link ? sentence(link) : "It may have expired, or its server may be down."}</p>
   </div>
   <div class="acts">
     {#if failure}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { prefersReducedMotion } from "svelte/motion";
   import { fly } from "svelte/transition";
   import { player, formatTime, chapterAt, genericChapter, thumbUrl } from "./player.svelte";
   import { kept } from "./kept.svelte";
@@ -94,12 +95,20 @@
   const hoverK = $derived.by(() => (hover === null || !player.scrub ? null : Math.round(hover / player.scrub.step)));
   const frame = $derived.by(() => (fineOpen || hover === null ? null : player.nearestScrubFrame(hover, length)));
   // While scrubbing, the video shows the frame of the chosen spot, as on
-  // YouTube; the real seek comes when the user lets go or plays.
+  // YouTube, and the time says where that is; the real seek comes when the user lets go or plays.
   $effect(() => {
     const scrubbing = drag !== null || fineOpen;
     const shown = scrubbing ? player.nearestScrubFrame(position, length) : null;
-    untrack(() => (player.scrubShown = shown));
-    return () => untrack(() => (player.scrubShown = null));
+    const chosen = scrubbing ? position : null;
+    untrack(() => {
+      player.scrubShown = shown;
+      player.chosenTime = chosen;
+    });
+    return () =>
+      untrack(() => {
+        player.scrubShown = null;
+        player.chosenTime = null;
+      });
   });
   // Which frames can be on screen, so that others arriving change nothing here.
   $effect(() => {
@@ -131,7 +140,10 @@
   // scrubs either the bar or the strip (a zoomed-in stretch of the bar). It
   // closes, jumping to the chosen spot, from its close button or on play.
   const FINE_UP = 40; // px above the bar where fine scrubbing starts
-  const TILE = 156; // px per close-up frame, gap included
+  /** One pixel of the player's controls (see App): the bar is 22 of them high. */
+  let barH = $state(22);
+  const u = $derived(Math.max(1, barH / 22));
+  const tile = $derived(156 * u); // px per close-up frame, gap included
   const fineStep = $derived(player.scrub?.step ?? 10_000);
   let fineOpen = $state(false);
   /** How far the strip has been pulled up, 0 to 1, while dragging up towards opening it. */
@@ -147,16 +159,18 @@
   let gliding = $state(false);
   let glideTimer: ReturnType<typeof setTimeout> | undefined;
   let seenPaused = false;
+  /** The strip paused the video, rather than the user before that. */
+  let pausedHere = false;
   let barW = $state(0);
   let asked = -1000;
-  const half = $derived((barW / 2) * (fineStep / TILE)); // ms from the middle to an edge
+  const half = $derived((barW / 2) * (fineStep / tile)); // ms from the middle to an edge
   const fineFrames = $derived.by(() => {
     if (!stripShown) return [];
     const first = Math.floor((position - half) / fineStep);
     const last = Math.ceil((position + half) / fineStep);
     const out: { k: number; left: number }[] = [];
     for (let k = Math.max(0, first); k <= Math.min(Math.floor(length / fineStep), last); k++) {
-      out.push({ k, left: barW / 2 + ((k * fineStep - position) / fineStep) * TILE });
+      out.push({ k, left: barW / 2 + ((k * fineStep - position) / fineStep) * tile });
     }
     return out;
   });
@@ -185,7 +199,8 @@
     pull = 0;
     fineT = drag ?? s.time;
     seenPaused = false;
-    if (player.playing) player.togglePause();
+    pausedHere = player.playing;
+    if (pausedHere) player.togglePause();
   }
   /** Leaves precise seeking for the chosen spot, playing from there. */
   function closeFine(resume: boolean) {
@@ -198,14 +213,14 @@
     player.seek(t);
     if (resume && !player.playing) player.togglePause();
   }
-  /** Leaves it for where the video was. */
+  /** Leaves it for where the video was, and paused if it was. */
   function cancelFine() {
     fineOpen = false;
     pull = 0;
     drag = null;
     fineAt = null;
     stripDrag = null;
-    if (!player.playing) player.togglePause();
+    if (pausedHere && !player.playing) player.togglePause();
   }
   function onEscape(e: KeyboardEvent) {
     if (e.key !== "Escape" || !fineOpen || ui.dialog || ui.settingsOpen || ui.helpOpen || ui.menu) return;
@@ -213,10 +228,19 @@
     e.stopImmediatePropagation();
     cancelFine();
   }
-  // A click on the video closes the strip too (see PlayerView and App).
+  /** Slides the strip to `ms`. */
+  function glideTo(ms: number) {
+    gliding = true;
+    clearTimeout(glideTimer);
+    glideTimer = setTimeout(() => (gliding = false), 220);
+    fineT = clamp(ms);
+  }
+  // A click on the video closes the strip too (see PlayerView and App), and
+  // jumping back or forward moves along it.
   $effect(() => {
     player.closeStrip = fineOpen ? () => closeFine(true) : null;
-    return () => (player.closeStrip = null);
+    player.moveStrip = fineOpen ? (to) => glideTo(to(fineT)) : null;
+    return () => (player.closeStrip = player.moveStrip = null);
   });
   // Playing again, by any means, takes the chosen spot with it.
   $effect(() => {
@@ -274,7 +298,7 @@
       openFine();
     } else if (fineAt !== null && up < FINE_UP - 15) fineAt = null;
     drag = fineAt
-      ? Math.min(length, Math.max(0, fineAt.t + ((e.clientX - fineAt.x) * fineStep) / TILE))
+      ? Math.min(length, Math.max(0, fineAt.t + ((e.clientX - fineAt.x) * fineStep) / tile))
       : hover;
   }
   function onUp() {
@@ -295,7 +319,7 @@
   }
   function onStripMove(e: PointerEvent) {
     e.stopPropagation();
-    if (stripDrag) fineT = clamp(stripDrag.t - ((e.clientX - stripDrag.x) * fineStep) / TILE);
+    if (stripDrag) fineT = clamp(stripDrag.t - ((e.clientX - stripDrag.x) * fineStep) / tile);
   }
   function onStripUp(e: PointerEvent) {
     e.stopPropagation();
@@ -306,19 +330,15 @@
         (best, f) => (Math.abs(f.left - x) < Math.abs((best?.left ?? Infinity) - x) ? f : best),
         null,
       );
-      if (hit && Math.abs(hit.left - x) <= TILE / 2) {
-        gliding = true;
-        clearTimeout(glideTimer);
-        glideTimer = setTimeout(() => (gliding = false), 220);
-        fineT = clamp(hit.k * fineStep);
-      }
+      if (hit && Math.abs(hit.left - x) <= tile / 2) glideTo(hit.k * fineStep);
     }
     stripDrag = null;
   }
   function onKey(e: KeyboardEvent) {
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.stopPropagation();
-    if (e.key === "ArrowLeft") player.seekBy(-5000);
-    if (e.key === "ArrowRight") player.seekBy(5000);
+    const step = e.shiftKey ? 30_000 : 5000;
+    if (e.key === "ArrowLeft") player.seekBy(-step);
+    if (e.key === "ArrowRight") player.seekBy(step);
   }
 </script>
 
@@ -328,8 +348,10 @@
   class="seek"
   class:enabled
   class:active={drag !== null}
+  class:front={(stripShown || hover !== null) && !ui.menu}
   bind:this={el}
   bind:clientWidth={barW}
+  bind:clientHeight={barH}
   role="slider"
   tabindex="0"
   aria-label="Seek"
@@ -339,6 +361,11 @@
   aria-valuetext={formatTime(position)}
   onpointerenter={onEnter}
   onpointerdown={onDown}
+  onmousedown={(e) => {
+    // Else dragging up over a panel selects its text.
+    e.preventDefault();
+    el.focus({ preventScroll: true });
+  }}
   onpointermove={onMove}
   onpointerup={onUp}
   onpointerleave={() => (hover = null)}
@@ -352,8 +379,8 @@
       class:gliding
       class:following={!fineOpen && drag !== null}
       class:peek={!fineOpen}
-      style="opacity: {p}; transform: translateY({(1 - p) * 28}px) scaleY({0.55 + 0.45 * p})"
-      out:fly={{ y: 28, duration: 160 }}
+      style="--s: {u}px; opacity: {p}; transform: translateY({(1 - p) * 28}px) scaleY({0.55 + 0.45 * p})"
+      out:fly={{ y: 28, duration: prefersReducedMotion.current ? 0 : 160 }}
       role="presentation" onpointerdown={onStripDown} onpointermove={onStripMove} onpointerup={onStripUp}>
       {#each fineFrames as f (f.k)}
         {@const src = player.scrubFrame(f.k)}
@@ -408,10 +435,16 @@
 <style>
   .seek {
     position: relative;
+    z-index: 2;
     height: calc(22 * var(--u));
     display: flex;
     align-items: center;
     outline: none;
+  }
+  /* The preview and the strip go over the panels beside and below the video,
+     Messages (22) too, but not over the menus. */
+  .front {
+    z-index: 23;
   }
   .enabled {
     cursor: pointer;
@@ -511,8 +544,8 @@
     position: absolute;
     left: 0;
     right: 0;
-    bottom: 34px;
-    height: 84px;
+    bottom: calc(34 * var(--u));
+    height: calc(84 * var(--s));
     overflow: hidden;
     border-radius: 8px;
     background: rgb(10 10 12 / 0.92);
@@ -540,8 +573,8 @@
     position: absolute;
     top: 6px;
     right: 6px;
-    width: 22px;
-    height: 22px;
+    width: calc(22 * var(--s));
+    height: calc(22 * var(--s));
     display: grid;
     place-items: center;
     border: 0;
@@ -550,15 +583,19 @@
     color: #fff;
     cursor: pointer;
   }
+  .close svg {
+    width: calc(10 * var(--s));
+    height: calc(10 * var(--s));
+  }
   .close:hover {
     background: rgb(255 255 255 / 0.25);
   }
   .tile {
     position: absolute;
     top: 0;
-    width: 148px;
-    height: 84px;
-    margin-left: -74px;
+    width: calc(148 * var(--s));
+    height: calc(84 * var(--s));
+    margin-left: calc(-74 * var(--s));
     background: rgb(255 255 255 / 0.06);
   }
   .tile img {
@@ -585,7 +622,7 @@
     padding: 1px 7px;
     border-radius: 5px;
     background: rgb(0 0 0 / 0.75);
-    font-size: 12px;
+    font-size: calc(12 * var(--s));
     font-weight: 600;
   }
   .hint.framed {

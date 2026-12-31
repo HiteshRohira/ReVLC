@@ -158,7 +158,7 @@
         {/snippet}
       </VirtualList>
     {:else}
-      <p class="none">{filter.trim() ? "No messages match the filter." : verbosity < 2 ? "No problems so far. Choose Everything to see all that libVLC does from now on." : "Nothing yet."}</p>
+      <p class="none">{filter.trim() ? "No messages match the filter." : verbosity < 2 ? "No problems so far. Choose Everything to see all playback messages from now on." : "Nothing yet."}</p>
     {/if}
   </div>
 </section>

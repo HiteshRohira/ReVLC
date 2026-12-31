@@ -9,7 +9,7 @@ Strict Lua 5.1 compatible.
 ]]
 
 local API_BASE = "https://api.trakt.tv"
-local APP_VERSION = "1.1.0"
+local APP_VERSION = "1.2.0"
 local USER_AGENT = "ReVLC-TraktSync/" .. APP_VERSION
 local OOB_REDIRECT = "urn:ietf:wg:oauth:2.0:oob"
 local CREATE_APP_URL = "https://trakt.tv/oauth/applications/new"
@@ -70,6 +70,7 @@ local state = {
   -- Form feedback messages
   form_err_id = "",
   form_err_secret = "",
+  saved_forms = {}, -- settings form id -> how often it was saved
   last_error = nil,
 
   -- Playback & scrobbling session
@@ -159,7 +160,7 @@ local function mask_id(s)
   s = trim(s)
   if s == "" then return "Not set" end
   if #s <= 10 then return string.rep("*", #s) end
-  return s:sub(1, 6) .. "..." .. s:sub(-4)
+  return s:sub(1, 6) .. "…" .. s:sub(-4)
 end
 
 local function format_duration(seconds)
@@ -380,10 +381,31 @@ local function strip_extension(name)
   return name
 end
 
+-- What characters beyond ASCII count as when titles are compared: small letters
+-- for capitals, a space for punctuation, nothing for apostrophes. Lua's own
+-- patterns see bytes, so they can't tell these characters apart.
+local SAME_AS = {}
+do
+  local function each(chars)
+    return chars:gmatch("[\194-\244][\128-\191]*")
+  end
+  local small = each("àáâãäåæçèéêëìíîïðñòóôõöøùúûüýþāăąćčďđēęěğīłńňōőœřśşšťūůűźżžάέήίόύώαβγδεζηθικλμνξοπρστυφχψωабвгдежзийклмнопрстуфхцчшщъыьэюяёєіїґў")
+  for capital in each("ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞĀĂĄĆČĎĐĒĘĚĞĪŁŃŇŌŐŒŘŚŞŠŤŪŮŰŹŻŽΆΈΉΊΌΎΏΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯЁЄІЇҐЎ") do
+    SAME_AS[capital] = small()
+  end
+  for mark in each("\194\160“”„«»‹›–—‐‑−…·•¡¿　、。，．・：；！？「」『』（）［］【】《》〈〉～〜") do
+    SAME_AS[mark] = " "
+  end
+  for mark in each("’‘ʼ＇´") do
+    SAME_AS[mark] = ""
+  end
+end
+
 local function normalize_match_title(s)
   s = trim(tostring(s or "")):lower()
-  s = s:gsub("['`’]", "")
-  s = s:gsub("[^%w]+", " ")
+  s = s:gsub("[\194-\244][\128-\191]*", SAME_AS)
+  s = s:gsub("['`]", "")
+  s = s:gsub("[^%w\128-\255]+", " ")
   s = s:gsub("^%s+", ""):gsub("%s+$", "")
   return s
 end
@@ -396,8 +418,13 @@ local function clean_title_tokens(raw)
   s = s:gsub("[%.%_]+", " ")
   -- Remove bracketed release tags at the end
   s = s:gsub("%s*%b[]%s*$", "")
-  -- Strip trailing hyphens, colons, open brackets
-  s = s:gsub("[%s%-:–%(%[]+$", "")
+  -- Strip trailing hyphens, dashes, colons, open brackets
+  local before
+  repeat
+    before = s
+    s = s:gsub("[%s%-:%(%[]+$", "")
+    s = s:gsub("–$", "")
+  until s == before
   s = s:gsub("%s+", " ")
   return trim(s)
 end
@@ -745,13 +772,13 @@ local function apply_token_payload(payload)
   local access = text(payload.access_token)
   if access == "" then return false end
   local refresh = text(payload.refresh_token)
-  local created = tonumber(payload.created_at) or os.time()
   local expires_in = tonumber(payload.expires_in) or 86400
   state.auth.access_token = access
   if refresh ~= "" then
     state.auth.refresh_token = refresh
   end
-  state.auth.expires_at = created + expires_in
+  -- By this computer's clock, which it's compared with, not Trakt's.
+  state.auth.expires_at = os.time() + expires_in
   save_state()
   return true
 end
@@ -764,6 +791,22 @@ local function clear_auth_tokens()
   state.auth.name = ""
   state.auth.vip = false
   save_state()
+end
+
+-- Tells Trakt to forget a token, if it can be reached.
+local function revoke(token)
+  if token == "" or not has_credentials() then return end
+  -- Without json = true: the answer may be empty.
+  revlc.fetch({
+    url = API_BASE .. "/oauth/revoke",
+    method = "POST",
+    headers = trakt_headers(false),
+    body = {
+      token = token,
+      client_id = state.cfg.client_id,
+      client_secret = state.cfg.client_secret,
+    },
+  }, function() end)
 end
 
 local function ensure_token(force_refresh, done)
@@ -786,6 +829,7 @@ local function ensure_token(force_refresh, done)
   state.refresh_waiters[#state.refresh_waiters + 1] = done
   if state.refreshing then return end
   state.refreshing = true
+  local seq = state.auth_seq
 
   log_info("Refreshing Trakt OAuth access token")
   trakt_request({
@@ -801,6 +845,11 @@ local function ensure_token(force_refresh, done)
       grant_type = "refresh_token",
     },
   }, function(answer, why, status)
+    if seq ~= state.auth_seq then
+      -- Signed out meanwhile: these tokens aren't wanted any more.
+      if type(answer) == "table" then revoke(text(answer.access_token)) end
+      return
+    end
     state.refreshing = false
     local waiters = state.refresh_waiters
     state.refresh_waiters = {}
@@ -831,7 +880,9 @@ local function ensure_token(force_refresh, done)
   end)
 end
 
+-- `done` isn't called if the user signs out before the answer.
 local function trakt_authed_request(opts, done, retried)
+  local seq = state.auth_seq
   ensure_token(false, function(token, err)
     if not token then
       return done(nil, err or "Not signed in to Trakt", nil)
@@ -844,6 +895,7 @@ local function trakt_authed_request(opts, done, retried)
       json = opts.json,
     }
     trakt_request(req_opts, function(answer, why, status)
+      if seq ~= state.auth_seq then return end
       if status == 401 and not retried and state.auth.refresh_token ~= "" then
         return ensure_token(true, function(new_token, refresh_err)
           if not new_token then
@@ -925,7 +977,7 @@ function start_device_auth()
     if not state.auth_flow or state.auth_flow.id ~= aid then return end
     if type(answer) ~= "table" or text(answer.device_code) == "" or text(answer.user_code) == "" then
       log_warn("Could not start signing in: " .. tostring(why) .. " " .. tostring(status or ""))
-      return fail_flow(status == 403 and "Trakt doesn't know that Client ID. Choose Start over and paste it again."
+      return fail_flow((status == 400 or status == 401 or status == 403) and "Trakt doesn't know that Client ID. Choose Start over and paste it again."
         or "Trakt didn't answer. Check that you're online and try again.")
     end
 
@@ -1009,20 +1061,13 @@ function start_device_auth()
 end
 
 function sign_out()
-  local old_token = state.auth.access_token
-  if old_token ~= "" and has_credentials() then
-    -- Best-effort revoke without json = true (response may be empty)
-    revlc.fetch({
-      url = API_BASE .. "/oauth/revoke",
-      method = "POST",
-      headers = trakt_headers(false),
-      body = {
-        token = old_token,
-        client_id = state.cfg.client_id,
-        client_secret = state.cfg.client_secret,
-      },
-    }, function() end)
-  end
+  revoke(state.auth.access_token)
+
+  -- What's still being asked for the old account is dropped when it's answered.
+  state.auth_seq = state.auth_seq + 1
+  state.refreshing = false
+  state.refresh_waiters = {}
+  state.syncing = false
 
   state.auth_flow = nil
   state.auth_error = nil
@@ -1035,6 +1080,8 @@ function sign_out()
   clear_auth_tokens()
 
   if state.session then
+    state.session.sending = false
+    state.session.last_sent = nil
     state.session.status_text = "Signed out"
   end
 
@@ -1065,13 +1112,12 @@ local function pick_best_search_match(results, kind, target_title, target_year)
   for idx, item in ipairs(results) do
     local obj = type(item) == "table" and item[kind] or nil
     if type(obj) == "table" and type(obj.ids) == "table" and tonumber(obj.ids.trakt) then
-      local cand_title = text(obj.title)
-      local cand_norm = normalize_match_title(cand_title)
       local cand_year = tonumber(obj.year)
 
       -- Require an exact normalized title match so unrelated filenames never
-      -- scrobble the wrong movie or show to the user's Trakt account.
-      if cand_norm == target_norm then
+      -- scrobble the wrong movie or show to the user's Trakt account. Trakt's
+      -- titles are English; the original one is there too with extended=full.
+      if normalize_match_title(obj.title) == target_norm or normalize_match_title(obj.original_title) == target_norm then
         local year_ok = true
         local score = 1000 + (tonumber(item.score) or 0)
 
@@ -1119,7 +1165,7 @@ local function resolve_media(parsed, force_fresh, done)
 
   if parsed.kind == "movie" then
     local function search_movie(use_year)
-      local q = "/search/movie?query=" .. url_encode(parsed.title) .. "&limit=10"
+      local q = "/search/movie?query=" .. url_encode(parsed.title) .. "&limit=10&extended=full"
       if use_year and parsed.year then
         q = q .. "&years=" .. tostring(parsed.year)
       end
@@ -1153,7 +1199,7 @@ local function resolve_media(parsed, force_fresh, done)
 
   -- Episode resolution: search show, then optionally look up exact episode details
   local function search_show(use_year)
-    local q = "/search/show?query=" .. url_encode(parsed.show) .. "&limit=10"
+    local q = "/search/show?query=" .. url_encode(parsed.show) .. "&limit=10&extended=full"
     if use_year and parsed.year then
       q = q .. "&years=" .. tostring(parsed.year)
     end
@@ -1215,7 +1261,7 @@ local function read_playback_metrics()
     if ok then item = it end
   end
 
-  local time_s, length_s, progress, input_state = 0, 0, 0, 4
+  local time_s, length_s, progress, input_state, rate = 0, 0, 0, 4, 1
   local input = nil
   if vlc and vlc.object and vlc.object.input then
     local ok, inp = pcall(vlc.object.input)
@@ -1231,6 +1277,8 @@ local function read_playback_metrics()
     if ok_t and tonumber(t_us) then time_s = tonumber(t_us) / 1000000.0 end
     if ok_l and tonumber(l_us) then length_s = tonumber(l_us) / 1000000.0 end
     if ok_s and tonumber(st) then input_state = tonumber(st) end
+    local ok_r, r = pcall(vlc.var.get, input, "rate")
+    if ok_r and tonumber(r) then rate = tonumber(r) end
 
     if length_s <= 0 and item then
       local ok_d, d = pcall(function() return item:duration() end)
@@ -1254,6 +1302,7 @@ local function read_playback_metrics()
     time_s = time_s,
     length_s = length_s,
     progress = progress,
+    rate = rate,
   }
 end
 
@@ -1452,8 +1501,10 @@ local function schedule_tick()
           send_scrobble(sess, "start", metrics.progress, false)
         end
         -- Once past the user's scrobble threshold, proactively scrobble once so quitting
-        -- before the very end never loses the watch.
-        if not sess.scrobbled and metrics.progress >= state.cfg.threshold then
+        -- before the very end never loses the watch. If that fails, pausing or stopping
+        -- is the next try.
+        if not sess.scrobbled and not sess.tried_early and metrics.progress >= state.cfg.threshold then
+          sess.tried_early = true
           send_scrobble(sess, "stop", metrics.progress, false)
         end
       end
@@ -1568,12 +1619,14 @@ function start_or_update_session(force_recheck)
     sending = false,
     started = false,
     scrobbled = false,
+    tried_early = false, -- whether it was marked, or tried to be, before the end
     finalized = false,
     last_sent = nil,
     time_s = metrics.time_s,
     length_s = metrics.length_s,
     progress = metrics.progress,
     play_state = metrics.status,
+    rate = metrics.rate,
     status_text = parsed and "Looking it up on Trakt…" or "The file's name doesn't say which film or episode it is, so it isn't marked.",
     status_bad = parsed == nil,
   }
@@ -1615,6 +1668,11 @@ function sync_playback_state(status_code)
   sess.length_s = metrics.length_s
   sess.progress = metrics.progress
 
+  -- Another speed is nothing to tell Trakt.
+  local faster = sess.rate ~= metrics.rate and sess.play_state == metrics.status
+  sess.rate = metrics.rate
+  if faster then return render_main() end
+
   if status_code == 2 or metrics.status == "playing" then
     sess.play_state = "playing"
     if sess.resolved and state.cfg.auto_scrobble and is_signed_in() then
@@ -1624,6 +1682,7 @@ function sync_playback_state(status_code)
     schedule_tick()
   elseif status_code == 3 or metrics.status == "paused" then
     sess.play_state = "paused"
+    sess.tried_early = false
     state.tick_seq = state.tick_seq + 1
     if sess.resolved and state.cfg.auto_scrobble and is_signed_in() then
       send_scrobble(sess, "pause", metrics.progress, false)
@@ -1656,6 +1715,7 @@ local function trakt_item_match_keys(entry)
   return nil, nil
 end
 
+-- Gives how many places were brought in, and whether saving them failed.
 local function merge_remote_playback_into_history(playback_items)
   if not revlc.history or not revlc.merge_history then
     return 0
@@ -1690,7 +1750,7 @@ local function merge_remote_playback_into_history(playback_items)
     end
   end
 
-  local to_merge = {}
+  local to_merge, merged_items = {}, {}
   for _, item in ipairs(playback_items) do
     local exact_key, loose_key = trakt_item_match_keys(item.raw)
     local local_entry = (exact_key and by_exact[exact_key]) or (loose_key and by_loose[loose_key]) or nil
@@ -1712,21 +1772,23 @@ local function merge_remote_playback_into_history(playback_items)
             updated = remote_upd,
             finished = remote_pct >= state.cfg.threshold,
           }
-          item.merged = true
+          merged_items[#merged_items + 1] = item
         end
       end
     end
   end
 
-  if #to_merge > 0 then
-    local ok_m, err_m = pcall(revlc.merge_history, to_merge)
-    if not ok_m then
-      log_warn("revlc.merge_history failed: " .. tostring(err_m))
-      return 0
-    end
+  if #to_merge == 0 then return 0 end
+  local ok_m, count, why = pcall(revlc.merge_history, to_merge)
+  if not ok_m or not count then
+    log_warn("Could not save where you stopped: " .. tostring(ok_m and why or count))
+    return 0, true
   end
-
-  return #to_merge
+  -- ReVLC leaves out what was played here in the meantime, without saying which.
+  if count == #to_merge then
+    for _, item in ipairs(merged_items) do item.merged = true end
+  end
+  return count
 end
 
 local function format_trakt_playback_entry(raw)
@@ -1825,9 +1887,9 @@ function sync_now()
       return
     end
 
-    local merged_count = 0
+    local merged_count, not_saved = 0, false
     if pb_items then
-      merged_count = merge_remote_playback_into_history(pb_items)
+      merged_count, not_saved = merge_remote_playback_into_history(pb_items)
       state.remote_playback = pb_items
     end
     if hist_items then
@@ -1850,7 +1912,12 @@ function sync_now()
       log_warn("Sync incomplete: " .. table.concat(err_msgs, " | "))
     end
 
-    revlc.notify("Synced with Trakt: " .. state.last_sync_summary)
+    if not_saved then
+      state.sync_error = "Where you stopped couldn't be saved on this computer. Check that its disk isn't full, then sync again."
+      revlc.notify(state.sync_error, "error")
+    else
+      revlc.notify("Synced with Trakt: " .. state.last_sync_summary)
+    end
     render_main()
   end
 
@@ -1891,14 +1958,22 @@ local function save_credential(field, err_field, name, val)
   local cleaned = trim(val)
   if cleaned == "" then
     state[err_field] = "Paste the " .. name .. " first."
+  elseif #cleaned ~= 64 or not cleaned:match("^%w+$") then
+    state[err_field] = "That isn't the whole " .. name .. ", which is 64 letters and digits. Copy it from Trakt again."
   else
     state.cfg[field] = cleaned
     state[err_field] = ""
     state.auth_error = nil
+    -- A form keeps what was typed for as long as it has the same id.
+    state.saved_forms[field] = (state.saved_forms[field] or 0) + 1
     save_state()
   end
   render_main()
   render_settings()
+end
+
+local function settings_form_id(field)
+  return "s_" .. field .. "_" .. (state.saved_forms[field] or 0)
 end
 
 local function client_id_form(id, label, button)
@@ -2320,8 +2395,8 @@ local function build_settings_view()
           { icon = "check", title = "Client Secret", sub = "Saved, not shown" },
         },
       },
-      client_id_form("s_client_id", "Use another Client ID", "Save"),
-      client_secret_form("s_client_secret", "Use another Client Secret", "Save"),
+      client_id_form(settings_form_id("client_id"), "Use another Client ID", "Save"),
+      client_secret_form(settings_form_id("client_secret"), "Use another Client Secret", "Save"),
     },
   }
 end

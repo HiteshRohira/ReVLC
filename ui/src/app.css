@@ -98,6 +98,28 @@ kbd {
   padding: 44px 0 16px;
 }
 
+/* Nothing moves for people who ask their system for that. What's loading
+   fades slowly in place of turning. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .ring:not(svg),
+  .ring.indeterminate,
+  .spin:not(.cell) {
+    animation: waiting 2s ease-in-out infinite alternate !important;
+  }
+}
+@keyframes waiting {
+  to {
+    opacity: 0.35;
+  }
+}
+
 /* Has the focus when there's nothing in it to give that to. */
 [role="dialog"]:focus-visible {
   outline: none;

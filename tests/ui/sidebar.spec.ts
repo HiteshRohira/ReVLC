@@ -3,6 +3,12 @@ import { test, expect, open, calls, isMacProject } from "./fixtures";
 // The sidebar's sections beyond Home and Videos: Music, Playlists, Network
 // shares, Internet radio and Podcasts, on the mocked backend (ui/tests/mock.ts).
 
+/** Chooses `item` in the right-click menu of `target`. */
+async function fromMenu(target: import("@playwright/test").Locator, item: string) {
+  await target.click({ button: "right" });
+  await target.page().getByRole("menuitem", { name: item, exact: true }).click();
+}
+
 const section = (page: import("@playwright/test").Page, name: string) => page.locator("aside").getByRole("button", { name, exact: false });
 
 test("every sidebar section opens, and none is marked Soon", async ({ page }) => {
@@ -19,7 +25,8 @@ test("Music sorts songs into albums and plays an album from the song picked", as
   await open(page, "home");
   await section(page, "Music").click();
   // Tagged songs make an album; untagged ones an album of their folder.
-  await page.getByRole("button", { name: "Mezzanine by Massive Attack" }).click();
+  const album = page.getByRole("button", { name: "Mezzanine by Massive Attack" });
+  await album.click();
   const songs = page.getByRole("list", { name: "Songs on Mezzanine" }).getByRole("button");
   await expect(songs).toHaveText([/1\s*Angel\s*6:19/, /2\s*Risingson\s*4:58/]);
   await songs.nth(1).click();
@@ -31,6 +38,13 @@ test("Music sorts songs into albums and plays an album from the song picked", as
   await page.getByRole("radio", { name: "Songs" }).click();
   await expect(page.getByRole("list", { name: "Songs" }).getByRole("listitem")).toHaveCount(3);
   await expect(page.getByText("Field recording")).toBeVisible();
+
+  const added = async () => (await calls(page, "open")).at(-1);
+  await fromMenu(page.getByRole("button", { name: /^Risingson/ }), "Add to queue");
+  expect(await added()).toEqual({ uris: ["/media/Music/02 Risingson.flac"], play: false });
+  await page.getByRole("radio", { name: "Albums" }).click();
+  await fromMenu(album, "Add to queue");
+  expect(await added()).toEqual({ uris: ["/media/Music/01 Angel.flac", "/media/Music/02 Risingson.flac"], play: false });
 });
 
 test("a playlist is made, renamed, played and deleted", async ({ page }) => {
@@ -59,11 +73,17 @@ test("a playlist is made, renamed, played and deleted", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 2, name: "Late evening" })).toBeVisible();
 
   await page.getByRole("button", { name: "Playlists", exact: true }).last().click();
-  await page.getByRole("button", { name: /^Road trip/ }).click();
-  await page.getByRole("list", { name: "Items in Road trip" }).getByRole("button", { name: /Sintel/ }).first().click();
+  const list = page.getByRole("button", { name: /^Road trip/ });
+  await fromMenu(list, "Add to queue");
+  await list.click();
+  const sintel = page.getByRole("list", { name: "Items in Road trip" }).getByRole("button", { name: /Sintel/ }).first();
+  await fromMenu(sintel, "Add to queue");
+  expect(await calls(page, "playlists_play")).toEqual([{ id: "p1", queue: true }, { id: "p1", index: 1, queue: true }]);
+  await expect(page.getByText("Added to the queue")).toHaveCount(1);
+  await sintel.click();
   // The button plays all of it, from no item in particular.
-  await page.getByRole("button", { name: "Play", exact: true }).click();
-  expect(await calls(page, "playlists_play")).toEqual([{ id: "p1", index: 1 }, { id: "p1" }]);
+  await page.getByRole("main").getByRole("button", { name: "Play", exact: true }).click();
+  expect((await calls(page, "playlists_play")).slice(2)).toEqual([{ id: "p1", index: 1 }, { id: "p1" }]);
   await page.getByRole("button", { name: "Remove Sintel from the playlist" }).click();
   await expect(page.getByRole("list", { name: "Items in Road trip" }).getByRole("listitem")).toHaveCount(1);
 
@@ -84,6 +104,8 @@ test("a mounted share is browsed folder by folder and played from the file picke
   // The file picked, then the rest of the folder; not the folder above it.
   await contents.getByRole("button", { name: "Pilot.mkv" }).click();
   expect(await calls(page, "open")).toEqual([{ uris: ["/Volumes/films/Pilot.mkv", "/Volumes/films/Theme.mp3"], play: true, chosen: true }]);
+  await fromMenu(contents.getByRole("button", { name: "Theme.mp3" }), "Add to queue");
+  expect((await calls(page, "open")).at(-1)).toEqual({ uris: ["/Volumes/films/Theme.mp3"], play: false });
   await page.getByRole("button", { name: "Add to library" }).click();
   expect(await calls(page, "library_add")).toEqual([{ path: "/Volumes/films" }]);
 
@@ -162,6 +184,8 @@ test("radio stations are searched, starred and played by name", async ({ page })
   const favourites = page.getByRole("list", { name: "Favourite stations" });
   await favourites.getByRole("button", { name: /^Jazz FM/ }).click();
   expect(await calls(page, "radio_play")).toEqual([{ station: { id: "s2", name: "Jazz FM", url: "https://radio.example/s2", country: "GB", tags: ["jazz"], codec: "MP3", bitrate: 128 } }]);
+  await fromMenu(favourites.getByRole("button", { name: /^Jazz FM/ }), "Add to queue");
+  expect((await calls(page, "radio_play")).at(-1)).toMatchObject({ station: { id: "s2" }, queue: true });
   await page.getByRole("button", { name: "Remove Jazz FM from favourites" }).click();
   await expect(page.getByText("No favourites yet")).toBeVisible();
 
@@ -169,6 +193,13 @@ test("radio stations are searched, starred and played by name", async ({ page })
   await search.fill("zzz");
   await search.press("Enter");
   await expect(page.getByText("No stations match that search.")).toBeVisible();
+  // Typing is enough, once it pauses.
+  const asked = (await calls(page, "radio_stations")).length;
+  await search.fill("");
+  await search.pressSequentially("jazz", { delay: 30 });
+  const searched = async () => (await calls(page, "radio_stations")).slice(asked).filter((c) => (c as { query: string }).query);
+  await expect.poll(searched).toEqual([{ query: "jazz", tag: "Jazz" }]);
+  await expect(stations.getByRole("listitem")).toHaveCount(1);
 });
 
 test("Space on a station's star stars it, as Return does", async ({ page }, info) => {
@@ -196,9 +227,14 @@ test("an unreachable radio directory says so and can be tried again", async ({ p
   // It isn't asked over and over while it's down.
   await page.waitForTimeout(300);
   expect(await calls(page, "radio_stations")).toHaveLength(1);
+  // Nor is it said to have none, on coming back.
+  await section(page, "Podcasts").click();
+  await section(page, "Internet radio").click();
+  await expect(page.getByRole("alert")).toContainText("Couldn't reach the radio directory");
   await page.evaluate(() => delete window.__mock.failing.radio_stations);
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("list", { name: "Stations", exact: true }).getByRole("listitem")).toHaveCount(3);
+  expect(await calls(page, "radio_stations")).toHaveLength(3);
 });
 
 test("everything can be reached in a minimum-size window", async ({ page }) => {
@@ -218,6 +254,8 @@ test("everything can be reached in a minimum-size window", async ({ page }) => {
   await section(page, "Podcasts").click();
   await page.getByRole("textbox", { name: "Search podcasts" }).fill("space");
   await page.getByRole("textbox", { name: "Search podcasts" }).press("Enter");
+  // The search gives way, not the heading.
+  expect(await page.getByRole("heading", { name: "Podcasts", exact: true }).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
   await page.getByRole("button", { name: "Space Hour", exact: true }).click();
   await page.getByRole("textbox", { name: "Search episodes" }).fill("episode 100");
   const episode = page.getByRole("button", { name: /^Episode 100 / });

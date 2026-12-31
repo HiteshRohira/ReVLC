@@ -200,11 +200,60 @@ test("a click on the video pauses; a double click goes fullscreen without pausin
   expect(await calls(page, "toggle_pause")).toHaveLength(1);
 });
 
+test("closing a video leaves the fullscreen it was in, and Home's own has a way out", async ({ page }, info) => {
+  const home = page.getByRole("complementary").getByRole("button", { name: "Home", exact: true });
+  const asked = async () => (await calls(page, "plugin:window|set_fullscreen")).map((c) => (c as { value: boolean }).value);
+  await page.keyboard.press("f");
+  await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
+  // The next in the queue, or saying what didn't play, stays in it.
+  await page.evaluate(() => window.__mock.setState({ state: "ended" }));
+  await page.evaluate(() => window.__mock.setState({ state: "opening" }));
+  await page.waitForTimeout(300);
+  expect(await asked()).toEqual([true]);
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(home).toBeVisible();
+  await expect.poll(asked).toEqual([true, false]);
+
+  await page.keyboard.press("f");
+  await expect.poll(asked).toEqual([true, false, true]);
+  if (!isMacProject(info.project.name)) {
+    await page.getByRole("button", { name: "Exit fullscreen" }).click();
+    await expect.poll(asked).toEqual([true, false, true, false]);
+    await expect(page.getByRole("button", { name: "Maximise" })).toBeVisible();
+  }
+});
+
+test("however fullscreen is entered or left, the player knows", async ({ page }) => {
+  // None of these resizes the window (see the mock).
+  const [on, off] = ["Exit fullscreen", "Fullscreen"].map((name) => page.getByRole("button", { name, exact: true }));
+  const ways = [
+    () => page.keyboard.press("f"),
+    () => page.locator(".player").dblclick({ position: { x: 640, y: 400 } }),
+    () => page.evaluate(() => window.__mock.emit("menu://action", "fullscreen")),
+  ];
+  for (const toggle of ways) {
+    await toggle();
+    await expect(on).toBeVisible();
+    await toggle();
+    await expect(off).toBeVisible();
+  }
+  await page.evaluate(() => window.__mock.setSettings({ startFullscreen: true }));
+  await expect(on).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(off).toBeVisible();
+  // From outside, such as the green button on a Mac.
+  await page.evaluate(() => {
+    window.__mock.answers["plugin:window|is_fullscreen"] = true;
+    return window.__mock.emit("tauri://resize", { width: innerWidth, height: innerHeight });
+  });
+  await expect(on).toBeVisible();
+});
+
 test("a click on the video that closes a menu doesn't pause", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
-  await expect(page.getByRole("menu", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await page.locator(".player").click({ position: { x: 640, y: 400 } });
-  await expect(page.getByRole("menu", { name: "Settings" })).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
   await page.waitForTimeout(500);
   expect(await calls(page, "toggle_pause")).toHaveLength(0);
 });
@@ -233,14 +282,47 @@ test("one panel is open beside the video, clear of the control bar", async ({ pa
   await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
 });
 
+test("the player's menus are clear of the seek bar and the top row at every size", async ({ page }) => {
+  for (const [width, height] of [[720, 450], [1280, 800], [1920, 1080]]) {
+    await page.setViewportSize({ width, height });
+    for (const name of ["Settings", "Subtitles"]) {
+      await page.getByRole("button", { name, exact: true }).click();
+      const menu = (await page.getByRole("dialog", { name }).boundingBox())!;
+      const seek = (await page.locator(".seek").boundingBox())!;
+      const top = (await page.getByRole("button", { name: "Back to home" }).boundingBox())!;
+      expect(menu.y + menu.height, `${name}, ${width}x${height}`).toBeLessThan(seek.y);
+      expect(menu.y, `${name}, ${width}x${height}`).toBeGreaterThan(top.y + top.height);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog", { name })).toHaveCount(0);
+    }
+  }
+});
+
+test("a dropdown opened with the mouse takes the keys, and Space doesn't pause", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  await page.getByRole("tab", { name: "Video" }).click();
+  const flip = page.getByRole("combobox", { name: "Rotate / flip" });
+  await flip.click();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "set_transform")).toHaveLength(1);
+  await page.keyboard.press("Space");
+  await expect(page.getByRole("listbox")).toBeVisible();
+  // Only the list closes.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(flip).toBeVisible();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
 test("the settings menu works from the keyboard", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
-  const menu = page.getByRole("menu", { name: "Settings" });
+  const menu = page.getByRole("dialog", { name: "Settings" });
   await expect(menu).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(menu.getByRole("button", { name: /^Playback speed/ })).toBeFocused();
   await page.keyboard.press("ArrowRight");
-  await expect(menu.getByRole("menuitemradio", { name: "Normal" })).toBeFocused();
+  await expect(menu.getByRole("radio", { name: "Normal" })).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await expect.poll(() => calls(page, "set_rate")).toHaveLength(1);
@@ -255,6 +337,22 @@ test("the settings menu works from the keyboard", async ({ page }) => {
 test("errors from the backend show as notices", async ({ page }) => {
   await page.evaluate(() => window.__mock.emit("player://notice", { kind: "error", text: "Could not play Sintel.mkv" }));
   await expect(page.getByText("Could not play Sintel.mkv")).toBeVisible();
+});
+
+test("the arrow keys go through tabs and choices, and leave the video alone", async ({ page }) => {
+  await page.evaluate(() => window.__mock.emit("menu://action", "effects"));
+  const tab = (name: string) => page.getByRole("tab", { name });
+  await tab("Equaliser").focus();
+  for (const [key, name] of [["ArrowRight", "Audio"], ["ArrowLeft", "Equaliser"], ["ArrowLeft", "Overlays"], ["Home", "Equaliser"], ["End", "Overlays"], ["ArrowDown", "Equaliser"]]) {
+    await page.keyboard.press(key);
+    await expect(tab(name)).toBeFocused();
+    await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+  }
+  await page.evaluate(() => window.__mock.emit("menu://action", "openDisc"));
+  await page.getByRole("radio", { name: "DVD" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "Blu-ray" })).toBeChecked();
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "set_volume"))]).toEqual([]);
 });
 
 test("effects: a filter switch sends the filter", async ({ page }) => {
@@ -274,6 +372,10 @@ test("Up next lists the queue and removes an item", async ({ page }) => {
   await expect(queue).toContainText("Sintel");
   await queue.getByRole("button", { name: "Remove Sintel.mkv" }).click();
   await expect.poll(() => calls(page, "playlist_remove")).toEqual([{ index: 1 }]);
+  // Added to the end, leaving what's playing alone.
+  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = ["/media/New.mp4"]));
+  await queue.getByRole("button", { name: "Add" }).click();
+  await expect.poll(() => calls(page, "open")).toEqual([{ uris: ["/media/New.mp4"], play: false }]);
 });
 
 test("clearing the queue keeps what's playing, and can be undone", async ({ page }) => {
@@ -285,6 +387,16 @@ test("clearing the queue keeps what's playing, and can be undone", async ({ page
   await expect(queue.getByRole("button", { name: "Clear queue" })).toBeDisabled();
   await page.getByRole("button", { name: "Undo" }).click();
   await expect(queue).toContainText("Sintel");
+  // Cleared twice, each time has its own Undo, even in the same words.
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(1);
+  await page.evaluate(() => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: object) => Promise<unknown> } }).__TAURI_INTERNALS__.invoke("playlist_restore", { id: 2 }));
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(2);
+  await page.getByRole("button", { name: "Undo" }).last().click();
+  expect((await calls(page, "playlist_restore")).at(-1)).toEqual({ id: 3 });
+  await page.getByRole("button", { name: "Undo" }).click();
+  expect((await calls(page, "playlist_restore")).at(-1)).toEqual({ id: 2 });
 });
 
 test("every control has an accessible name", async ({ page }) => {
@@ -426,6 +538,70 @@ test("a video that makes no previews goes back to showing just the time", async 
   await expect(tip).toBeVisible();
   await expect(tip).not.toHaveClass(/framed/);
   await expect(page.getByRole("status", { name: "Making preview" })).toHaveCount(0);
+});
+
+test("Escape in precise seeking leaves the video as it was, playing or paused", async ({ page }) => {
+  await page.route("http://scrub.localhost/**", (route) => route.fulfill({ status: 200, contentType: "image/jpeg", body: VALID_JPEG }));
+  await page.evaluate(() => {
+    window.__mock.scrubPrepare = () => ({ run: 9, prefix: "http://scrub.localhost/9/", step: 2000, ready: [149] });
+    void window.__mock.emit("player://playlist", { items: [{ uri: "/media/ClipC.mp4", title: "ClipC.mp4" }], current: 0, repeat: "off", shuffle: false });
+  });
+  const seek = page.getByRole("slider", { name: "Seek" });
+  await page.mouse.move(100, 100);
+  await seek.hover();
+  await expect.poll(async () => (await calls(page, "scrub_prepare")).length, { timeout: 6000 }).toBeGreaterThanOrEqual(1);
+  const box = (await seek.boundingBox())!;
+  const pullUp = async () => {
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2, box.y - 80, { steps: 8 });
+    await page.mouse.up();
+    await expect(page.locator(".strip:not(.peek)")).toBeVisible();
+  };
+  // In front of the panels, whichever is open.
+  const close = page.getByRole("button", { name: "Close precise seeking" });
+  for (const panel of ["queue", "messages"]) {
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+    await expect(page.locator(`.${panel}`)).toBeVisible();
+    await pullUp();
+    await close.click({ trial: true });
+    await page.keyboard.press("Escape");
+    await page.evaluate((id) => window.__mock.emit("menu://action", id), panel);
+  }
+  await pullUp();
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  // The arrow keys move the chosen spot, not the video under it.
+  const spot = page.locator(".strip .when");
+  await expect(spot).toHaveText("4:58");
+  await page.keyboard.press("ArrowRight");
+  await expect(spot).toHaveText("5:03");
+  await expect(page.locator(".time")).toHaveText("5:03 / 9:56");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(spot).toHaveText("4:53");
+  await page.keyboard.press("5");
+  await expect(spot).toHaveText("4:58");
+  await page.evaluate(() => window.__mock.emit("menu://action", "jumpToTime"));
+  await page.getByRole("dialog").getByRole("textbox").fill("4:53");
+  await page.keyboard.press("Enter");
+  await expect(spot).toHaveText("4:53");
+  await page.keyboard.press("Shift+N");
+  await expect(spot).toHaveText("5:00");
+  await page.keyboard.press("Shift+P");
+  await expect(spot).toHaveText("0:00");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(page.locator(".time")).toHaveText("0:12 / 9:56");
+  expect([...(await calls(page, "seek_by")), ...(await calls(page, "seek")), ...(await calls(page, "set_chapter"))]).toEqual([]);
+
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  const before = (await calls(page, "toggle_pause")).length;
+  await pullUp();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".strip:not(.peek)")).toHaveCount(0);
+  expect(await calls(page, "toggle_pause")).toHaveLength(before);
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
 });
 
 test("early scrub events buffer during prepare and cancelled prepares are discarded", async ({ page }, info) => {
@@ -602,11 +778,11 @@ test("a visualisation chosen in the Audio menu is saved, and takes the audio scr
   await expect(page.locator(".audio")).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("button", { name: /^Audio Track 1/ }).click();
-  const choices = page.getByRole("group", { name: "Visualisation" });
-  await expect(choices.getByRole("menuitemradio", { name: "Off" })).toBeChecked();
-  await expect(choices.getByRole("menuitemradio", { name: "projectM" })).toHaveCount(0); // not in this libVLC
-  await choices.getByRole("menuitemradio", { name: "Spectrum", exact: true }).click();
-  await expect(choices.getByRole("menuitemradio", { name: "Spectrum", exact: true })).toBeChecked();
+  const choices = page.getByRole("radiogroup", { name: "Visualisation" });
+  await expect(choices.getByRole("radio", { name: "Off" })).toBeChecked();
+  await expect(choices.getByRole("radio", { name: "projectM" })).toHaveCount(0); // not in this libVLC
+  await choices.getByRole("radio", { name: "Spectrum", exact: true }).click();
+  await expect(choices.getByRole("radio", { name: "Spectrum", exact: true })).toBeChecked();
   await expect.poll(() => lastCall(page, "settings_set")).toMatchObject({ settings: { visualisation: "spectrum" } });
   await page.evaluate(() => window.__mock.setState({ visualising: true }));
   await expect(page.locator(".audio")).toHaveCount(0);
@@ -634,15 +810,15 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   await page.mouse.move(400, 300);
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: /^Remember for this video/ }).click();
-  await page.getByRole("menuitemcheckbox", { name: "Remember for this video" }).click();
+  await page.getByRole("switch", { name: "Remember for this video" }).click();
   expect((await calls(page, "keep_video_settings")).at(-1)).toEqual({ on: true, volume: false, options: "" });
   await page.evaluate(() => window.__mock.setState({ rate: 1.5, audioDelay: -250 }));
-  const menu = page.getByRole("menu", { name: "Settings" });
+  const menu = page.getByRole("dialog", { name: "Settings" });
   await expect(menu.locator("dl")).toHaveText(/Speed\s*1.5×\s*Audio delay\s*-0.25 s/);
   // Leaving the options field by clicking something saves both, in order.
   await page.evaluate(() => (window.__mock.delays.keep_video_settings = [300, 0, 300, 0]));
   await menu.getByLabel("Advanced options").fill(":start-time=30");
-  await menu.getByRole("menuitemcheckbox", { name: "The volume too" }).click();
+  await menu.getByRole("switch", { name: "The volume too" }).click();
   await expect.poll(async () => (await calls(page, "keep_video_settings")).slice(1)).toEqual([
     { on: true, volume: false, options: ":start-time=30" },
     { on: true, volume: true, options: ":start-time=30" },
@@ -656,8 +832,8 @@ test("a video's settings are remembered, shown and forgotten", async ({ page }) 
   // The crop a video was opened with shows in the menu.
   await page.evaluate(() => window.__mock.emit("player://kept", { available: true, on: true, volume: false, options: "", aspect: null, crop: "4:3", deinterlace: true }));
   await menu.getByRole("button", { name: "Remember for this video" }).first().click();
-  await expect(menu.getByRole("button", { name: /^Crop & aspect/ })).toContainText("Crop 4:3");
-  await expect(menu.getByRole("menuitemcheckbox", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
+  await expect(menu.getByRole("button", { name: /^Crop and aspect/ })).toContainText("Crop 4:3");
+  await expect(menu.getByRole("switch", { name: "Deinterlace" })).toHaveAttribute("aria-checked", "true");
 });
 
 test("the Messages panel shows, filters, pauses and saves the log", async ({ page }) => {
@@ -697,9 +873,10 @@ test("what didn't play says why, and offers what helps", async ({ page }) => {
   await fail({ why: "The file isn't there.", missing: true });
   await expect(page.getByRole("alert")).toContainText("The file isn't there.");
 
-  await page.evaluate(() => (window.__mock.answers["plugin:dialog|open"] = "/media/Moved.mp4"));
+  await page.evaluate(() => Object.assign(window.__mock.answers, { closest_folder: "/media", "plugin:dialog|open": "/media/Moved.mp4" }));
   await page.getByRole("button", { name: "Locate…" }).click();
   await expect.poll(() => calls(page, "locate_file")).toEqual([{ uri: failure.uri, path: "/media/Moved.mp4" }]);
+  expect(await calls(page, "plugin:dialog|open")).toMatchObject([{ options: { defaultPath: "/media" } }]);
   await page.getByRole("button", { name: "Try again" }).click();
   await expect.poll(async () => (await calls(page, "toggle_pause")).length).toBe(1);
 
@@ -717,6 +894,11 @@ test("what the queue skipped stays readable until it's dismissed", async ({ page
   await skip("Two");
   await skip("One");
   await expect(page.getByText("Skipped 2 items that didn't play")).toBeVisible();
+  // Not what the player itself says didn't play.
+  const failure = { uri: "/media/One", title: "One", kind: "video", why: "The file is empty.", played: false, missing: false, inHistory: false };
+  await page.evaluate((failure) => window.__mock.setState({ state: "error", failure }), failure);
+  await expect(page.getByText("Skipped 1 item that didn't play")).toBeVisible();
+  await page.evaluate(() => window.__mock.setState({ state: "playing", failure: null }));
   await page.getByRole("button", { name: "Dismiss" }).click();
   await expect(page.getByText("Skipped 2 items")).toHaveCount(0);
 });

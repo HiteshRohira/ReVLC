@@ -23,7 +23,7 @@ TARGET="${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}"
 case "$TARGET" in /* | [A-Za-z]:*) ;; *) TARGET="$ROOT/src-tauri/$TARGET" ;; esac
 BUNDLE="$TARGET/release/bundle"
 VERSION="$(cd "$ROOT" && node -p "require('./package.json').version")"
-TAG="v$VERSION-alpha"
+TAG="v$VERSION"
 NOTES="${1:-See https://github.com/HiteshRohira/ReVLC/releases/tag/$TAG}"
 DOWNLOAD="https://github.com/HiteshRohira/ReVLC/releases/download/$TAG"
 
@@ -33,7 +33,7 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*)
     platform="windows-x86_64"
-    FILE="ReVLC-$VERSION-alpha-x64-setup.exe"
+    FILE="ReVLC-$VERSION-x64-setup.exe"
     cp "$BUNDLE/nsis/ReVLC_${VERSION}_x64-setup.exe" "$OUT/$FILE"
     SIG="$(cat "$BUNDLE/nsis/ReVLC_${VERSION}_x64-setup.exe.sig")"
     (cd "$OUT" && sha256sum "$FILE")
@@ -41,8 +41,8 @@ case "$(uname -s)" in
   *)
     ARCH="$(uname -m)"
     [[ "$ARCH" == "arm64" ]] && platform="darwin-aarch64" || platform="darwin-x86_64"
-    DMG="ReVLC-$VERSION-alpha-$ARCH.dmg"
-    FILE="ReVLC-$VERSION-alpha-$ARCH.app.tar.gz"
+    DMG="ReVLC-$VERSION-$ARCH.dmg"
+    FILE="ReVLC-$VERSION-$ARCH.app.tar.gz"
     cp "$BUNDLE/dmg/ReVLC_${VERSION}_$ARCH.dmg" "$OUT/$DMG"
     cp "$BUNDLE/macos/ReVLC.app.tar.gz" "$OUT/$FILE"
     SIG="$(cat "$BUNDLE/macos/ReVLC.app.tar.gz.sig")"

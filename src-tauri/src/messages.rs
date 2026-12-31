@@ -95,7 +95,7 @@ pub fn echo<'a>(args: impl Iterator<Item = &'a String>) -> bool {
             Some(("verbose", v)) => verbosity = v.parse().unwrap_or(0),
             None if arg == "--quiet" => verbosity = -1,
             _ if ["--file-logging", "--syslog"].contains(&arg.as_str()) => {
-                log().note = Some("libVLC writes its messages elsewhere (--file-logging or --syslog), so only ReVLC's own are here.");
+                log().note = Some("Playback messages are being written elsewhere, so only ReVLC's own messages appear here.");
                 return false;
             }
             _ => {}

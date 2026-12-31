@@ -164,7 +164,7 @@
             aria-label="Volume" oninput={(e) => player.setVolume(Number(e.currentTarget.value))} />
         </div>
         <button class="time tnum" data-tip={withKey("Jump to time", "jumpToTime")} disabled={!s.seekable} onclick={() => (ui.dialog = "jump")}>
-          {#if connecting}Connecting…{:else}{formatTime(s.time)}{#if !failed && total}&nbsp;<span>/ {total}</span>{/if}{/if}
+          {#if connecting}Connecting…{:else}{formatTime(player.chosenTime ?? s.time)}{#if !failed && total}&nbsp;<span>/ {total}</span>{/if}{/if}
         </button>
       </div>
       <div class="grp">
@@ -226,10 +226,19 @@
     padding: 0 16px 0 84px;
     background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
   }
-  /* With no window buttons before it, the back button is above the first
-     button of the row below. */
+  /* With no window buttons before it, the back arrow is above the start of
+     the seek bar. */
   :global(.fullscreen) .top {
     padding-left: var(--edge);
+  }
+  /* What's seen of the icon starts there, not its button: the arrow is 8/24
+     into its 22, itself 7 into the button's 36, and Previous 2/24 and 8. */
+  :global(.fullscreen) .back,
+  :global([data-platform="windows"]) .back {
+    margin-left: calc(-43 / 3 * var(--u));
+  }
+  .row {
+    margin-left: calc(-29 / 3 * var(--u));
   }
   :global([data-platform="windows"]) .top {
     padding: 0 132px 0 var(--edge);
@@ -240,7 +249,7 @@
   .bar {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
     height: var(--top);
   }
   /* As large as the buttons below the video, if the row has the room. */
@@ -276,14 +285,24 @@
     font-weight: 400;
     color: var(--muted);
   }
+  /* Without a z-index: the shade, the seek bar and the row each have one, so
+     the seek bar can come in front of a panel by itself. */
   .bottom {
     position: absolute;
-    z-index: 2;
     inset: auto 0 0;
     padding: 40px var(--edge) calc(8 * var(--u));
+  }
+  .bottom::before {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    inset: 0;
     background: linear-gradient(transparent, rgb(0 0 0 / 0.5) 40%, rgb(0 0 0 / 0.78));
   }
+  /* Its menus open over the seek bar. */
   .row {
+    position: relative;
+    z-index: 3;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -377,12 +396,13 @@
     display: flex;
     gap: calc(8 * var(--u) - 4px);
   }
-  /* Up to the right end of the row, three buttons on. */
+  /* Up to the right end of the row, three buttons on, and clear of the seek
+     bar: .menu-wrap ends 11u above the window's bottom. */
   .pop {
     z-index: 4;
     position: absolute;
     right: calc(-3 * (44 * var(--u) - 4px));
-    bottom: calc(48 * var(--u));
+    bottom: calc(var(--bar) + 4px - 11 * var(--u));
   }
   /* The scrubbed-to frame over the video, scaled up from a small preview. */
   .scrubbed {

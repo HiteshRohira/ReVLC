@@ -156,6 +156,11 @@ pub fn lan_address() -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
+/// Whether a window plays the stream `id`, or has it in its queue.
+fn is_here(shared: &Shared, id: u64) -> bool {
+    shared.sessions().iter().any(|s| !s.is_closing() && s.playlist().items.iter().any(|item| item.stream == Some(id)))
+}
+
 /// Takes the stream `id` out of every window that has it, as it's over.
 /// Only needed for the copy of one sent by RTP or UDP: nothing tells its
 /// player that no more will come, so it would wait for ever.
@@ -210,6 +215,8 @@ struct Stream {
     /// Where this computer opens it.
     local: String,
     stop: bool,
+    /// Its copy was played here until it failed (see [`close_here`]).
+    was_here: bool,
     /// What it takes to start it, and to try that again.
     work: Arc<Work>,
 }
@@ -307,6 +314,9 @@ impl Streams {
                 std::thread::sleep(Duration::from_millis(buffered));
             }
             if !self.quitting.load(Ordering::Acquire) {
+                // Before it goes, for one that's tried again meanwhile.
+                let here = is_here(shared, id);
+                self.list().iter_mut().filter(|s| s.view.id == id).for_each(|s| s.was_here = here);
                 close_here(shared, id);
             }
         }
@@ -320,6 +330,11 @@ impl Streams {
         while !self.stopping(id, Duration::from_millis(200)) {
             match engine.state() {
                 State::Error => return Err(why_failed(item, running)),
+                // Over with nothing of it sent, such as a link that isn't there any more.
+                State::Ended | State::Stopped if !running && engine.length() <= 0 => {
+                    let case = failure::Case { item: item.clone(), played: false, streams: None, formats: Vec::new() };
+                    return Err(tauri::async_runtime::block_on(failure::reason(&case)).text);
+                }
                 State::Ended | State::Stopped => return Ok(()),
                 State::Playing if !running && engine.time() > 0 => {
                     running = true;
@@ -443,7 +458,7 @@ fn start(shared: &Arc<Shared>, streams: &Streams, request: Request, current: Opt
     let id = view.id;
     let mut last = view.clone();
     let work = Arc::new(Work { item, plan, options });
-    streams.list().push(Stream { view, local: work.plan.local_url(), stop: false, work: work.clone() });
+    streams.list().push(Stream { view, local: work.plan.local_url(), stop: false, was_here: false, work: work.clone() });
     let _ = begun.send(id);
     shared.ui.emit_json("stream://changed", serde_json::json!(streams.views()));
     {
@@ -513,26 +528,41 @@ pub async fn stream_stop(player: Player, streams: Managed<'_, Streams>, id: u64)
     Ok(())
 }
 
-/// Starts the stream `id` again, which failed, from its beginning.
+/// Starts the stream `id` again, which failed, from its beginning. Answers
+/// with its new id if it's to be played here again too, once it runs.
 #[tauri::command]
-pub async fn stream_retry(player: Player, streams: Managed<'_, Streams>, id: u64) -> Res {
+pub async fn stream_retry(player: Player, streams: Managed<'_, Streams>, id: u64) -> Result<Option<u64>, String> {
     let shared = player.shared()?.clone();
     let streams = streams.inner().clone();
-    let Some(work) = streams.list().iter().find(|s| s.view.id == id && !s.live()).map(|s| s.work.clone()) else { return Ok(()) };
+    tauri::async_runtime::spawn_blocking(move || retry(&shared, &streams, id)).await.map_err(|e| e.to_string())?
+}
+
+fn retry(shared: &Arc<Shared>, streams: &Streams, id: u64) -> Result<Option<u64>, String> {
+    let Some(work) = streams.list().iter().find(|s| s.view.id == id && !s.live()).map(|s| s.work.clone()) else { return Ok(None) };
+    // One that's served stays in the queue, to be played again there.
+    let still_here = work.plan.copy.is_some() && is_here(shared, id);
     check_port(&work.plan)?;
     // Once, however often it's pressed.
     let mut again = false;
+    let mut here = false;
     // As a new one: the thread of the one that failed may not be done with it.
     let new = next_id();
     if let Some(stream) = streams.list().iter_mut().find(|s| s.view.id == id && !s.live()) {
         stream.stop = false;
+        here = std::mem::take(&mut stream.was_here) || still_here;
         (stream.view.id, stream.view.state, stream.view.error, stream.view.since, again) = (new, StreamState::Starting, None, unix_ms(), true);
     }
     if again {
-        streams.update(&shared, new, |_| {});
+        streams.update(shared, new, |_| {});
+        let (streams, shared) = (streams.clone(), shared.clone());
         std::thread::spawn(move || streams.run(&shared, new, &work));
     }
-    Ok(())
+    if !here {
+        return Ok(None);
+    }
+    let is = |list: &[Stream], state| list.iter().any(|s| s.view.id == new && s.view.state == state);
+    let (list, _) = streams.inner.1.wait_timeout_while(streams.list(), START, |list| is(list, StreamState::Starting)).unwrap_or_else(|e| e.into_inner());
+    Ok((is(&list, StreamState::Running) || is(&list, StreamState::Starting)).then_some(new))
 }
 
 #[cfg(test)]
@@ -547,6 +577,73 @@ mod tests {
 
     fn written(plan: &Plan) -> String {
         sout::chain(&plan.modules())
+    }
+
+    #[test]
+    fn trying_again_plays_the_copy_here_again() {
+        let (session, mock, _, dir) = crate::tests::test_core("stream-retry");
+        let shared = session.shared.clone();
+        shared.settings().network_caching = 0;
+        let mut plan = target(Method::Udp, "192.0.2.1", "", "keep-ts").check().unwrap();
+        plan.copy = Some(5000);
+        let view = StreamView {
+            id: next_id(),
+            title: "Film".into(),
+            method: Method::Udp,
+            state: StreamState::Failed,
+            url: String::new(),
+            address: None,
+            since: 0,
+            error: None,
+        };
+        let failed = view.id;
+        let work = Arc::new(Work { item: Item::new(dir.join("gone.mp4").to_string_lossy()), plan, options: Vec::new() });
+        let streams = Streams::default();
+        streams.list().push(Stream { view, local: String::new(), stop: false, was_here: false, work });
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < end, "took too long");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let player = |n: usize| mock.players.lock().unwrap().get(n).cloned();
+        let play_here = |id| session.add_items(vec![Item { stream: Some(id), ..Item::new("udp://@127.0.0.1:5000") }], true).unwrap();
+        // Tries again, and has it run.
+        let again = |n: usize, id| {
+            std::thread::scope(|scope| {
+                let retried = scope.spawn(|| retry(&shared, &streams, id).unwrap());
+                wait_for(&|| player(n).is_some_and(|p| p.state() == State::Playing));
+                player(n).unwrap().time.store(1_000, Ordering::Release);
+                retried.join().unwrap()
+            })
+        };
+
+        // Its copy hasn't been closed yet, or has.
+        play_here(failed);
+        let first = again(0, failed).expect("to be played here");
+        play_here(first);
+        *player(0).unwrap().state.lock().unwrap() = State::Error;
+        wait_for(&|| !is_here(&shared, first));
+        let second = again(1, first).expect("to be played here again");
+        // This time it isn't played here, so not the next either.
+        *player(1).unwrap().state.lock().unwrap() = State::Error;
+        wait_for(&|| streams.active() == 0);
+        assert_eq!(again(2, second), None);
+        // Over before any of it was sent: why opening it wouldn't play it either.
+        *player(2).unwrap().state.lock().unwrap() = State::Error;
+        wait_for(&|| streams.active() == 0);
+        let third = streams.views()[0].id;
+        std::thread::scope(|scope| {
+            scope.spawn(|| retry(&shared, &streams, third).unwrap());
+            wait_for(&|| player(3).is_some_and(|p| p.state() == State::Playing));
+            player(3).unwrap().length.store(0, Ordering::Release);
+            *player(3).unwrap().state.lock().unwrap() = State::Ended;
+        });
+        wait_for(&|| streams.active() == 0);
+        assert!(streams.views()[0].error.as_deref().is_some_and(|why| why.contains("isn't there")));
+        streams.end();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

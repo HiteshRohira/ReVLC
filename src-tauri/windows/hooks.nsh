@@ -146,7 +146,7 @@
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\DefaultIcon" "" "${REVLC_EXE},0"
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\shell\open\command" "" '"${REVLC_EXE}" "%1"'
   WriteRegStr SHCTX "${REVLC_CAPS}" "ApplicationName" "ReVLC"
-  WriteRegStr SHCTX "${REVLC_CAPS}" "ApplicationDescription" "A modern media player built on VLC."
+  WriteRegStr SHCTX "${REVLC_CAPS}" "ApplicationDescription" "A modern media player for your videos and music."
   WriteRegStr SHCTX "${REVLC_CAPS}" "ApplicationIcon" "${REVLC_EXE},0"
   WriteRegStr SHCTX "Software\RegisteredApplications" "ReVLC" "${REVLC_CAPS}"
   !insertmacro REVLC_FOR_EACH_TYPE REVLC_REGISTER_TYPE

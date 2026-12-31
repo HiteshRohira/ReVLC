@@ -15,18 +15,20 @@ export interface MenuDef {
  * src-tauri/src/menu.rs, as a test there checks.
  */
 const NEEDS_PLAYING = new Set([
-  "stop", "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "jumpToTime", "abLoop", "record",
+  "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "jumpToTime", "abLoop", "record",
   "nextChapter", "previousChapter", "nextTitle", "previousTitle", "discMenu", "addBookmark", "sleepTimer", "faster", "slower", "normalSpeed",
   "cycleAudio", "cycleStereo", "audioDelayUp", "audioDelayDown",
   "miniPlayer", "snapshot", "cycleAspect", "cycleCrop", "deinterlace", "cycleVideo", "cycleZoom", "zoomIn", "zoomOut", "resetZoom",
   "toggleSubtitles", "addSubtitle", "findSubtitles", "subSync", "subtitleDelayUp", "subtitleDelayDown",
-  "queue", "effects", "mediaInfo", "codecInfo",
+  "effects", "mediaInfo", "codecInfo",
 ]);
+/** What the player also does while it says why something didn't play. */
+const NEEDS_PLAYER = new Set(["stop", "queue"]);
 const NEEDS_QUEUE = new Set(["playPause", "next", "previous", "savePlaylist"]);
 
 /** Whether a menu item has anything to do now. */
-export const menuEnabled = (id: string, playing: boolean, queued: boolean) =>
-  playing || !(NEEDS_PLAYING.has(id) || (NEEDS_QUEUE.has(id) && !queued));
+export const menuEnabled = (id: string, playing: boolean, queued: boolean, failed: boolean) =>
+  playing || !(NEEDS_PLAYING.has(id) || (NEEDS_PLAYER.has(id) && !failed) || (NEEDS_QUEUE.has(id) && !queued));
 
 const SEP: [string, string] = ["-", ""];
 
@@ -39,7 +41,7 @@ export const MENUS: MenuDef[] = [
       ["open", "Open File…"],
       ["openFolder", "Add Folder…"],
       ["openDisc", "Open Disc…"],
-      ["openUrl", "Open Network Stream…"],
+      ["openUrl", "Open URL…"],
       ["openCapture", "Open Capture Device…"],
       SEP,
       ["savePlaylist", "Save Playlist…"],
@@ -119,7 +121,7 @@ export const MENUS: MenuDef[] = [
       ["toggleSubtitles", "Subtitles On / Off"],
       ["addSubtitle", "Add Subtitle File…"],
       ["findSubtitles", "Find Subtitles Online…"],
-      ["subSync", "Tap to Sync"],
+      ["subSync", "Tap to Sync Subtitles"],
       SEP,
       ["subtitleDelayUp", "Increase Subtitle Delay"],
       ["subtitleDelayDown", "Decrease Subtitle Delay"],

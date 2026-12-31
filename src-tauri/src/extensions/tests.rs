@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod addons;
+
 /// Records what scripts ask for.
 #[derive(Default)]
 pub(super) struct Recorder {
@@ -218,7 +220,7 @@ pub(super) fn script(dir: &Path, name: &str, source: &str) -> PathBuf {
 }
 
 pub(super) fn quick() -> Limits {
-    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), memory: 8 << 20 }
+    Limits { scan: Duration::from_millis(200), call: Duration::from_millis(200), grace: Duration::from_millis(500), start: Duration::from_secs(2), memory: 8 << 20 }
 }
 
 const HELLO: &str = r#"
@@ -271,7 +273,7 @@ fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
     script(&dir, "old.luac", "function descriptor() return { title = 'no' } end");
     std::fs::create_dir(dir.join("folder.lua")).unwrap();
 
-    let scan = scan(&dir);
+    let scan = scan(&dir, &mut Default::default());
     assert_eq!(scan.found.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(), ["A", "Hello"]);
     let failed: Vec<&str> = scan.failed.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(failed, ["broken.lua", "compiled.lua", "none.lua", "wrong.lua"]);
@@ -279,7 +281,66 @@ fn a_scan_lists_lua_files_in_name_order_and_says_which_failed() {
     assert!(scan.failed[2].1.detail.contains("descriptor() not found"), "{}", scan.failed[2].1);
     assert!(scan.failed[3].1.detail.contains("did not return a table"), "{}", scan.failed[3].1);
 
-    assert!(super::scan(&dir.join("missing")).found.is_empty());
+    assert!(super::scan(&dir.join("missing"), &mut Default::default()).found.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Anyone's file can be in the folder: it can't end the app or hold up the
+/// list, whatever it does with what a script has while it's only looked at.
+#[test]
+fn a_file_that_would_crash_or_hang_is_listed_as_failed() {
+    let dir = folder("scan-hostile");
+    let ok = "function descriptor() return { title = 'T' } end\n";
+    let hostile = [
+        "string.find(string.rep('a', 400000), string.rep('a?', 400000))",
+        "string.find(string.rep('a', 400000), string.rep('(a', 30) .. string.rep('.-', 400000))",
+        "string.find(string.rep('a', 20000), '.-.-.-.-.-b')",
+        "('x'):gsub('x', string.rep('%0', 1e6)):rep(1e9)",
+        "string.rep('', 2e9) error('done')",
+        "for _, at in ipairs({ -2e9, 2^31, 1e300, 0/0 }) do pcall(table.insert, { 1 }, at, 1) end error('done')",
+        "local function f() return coroutine.wrap(f)() end f()",
+        "local function f() local co = coroutine.create(f) return assert(coroutine.resume(co)) end f()",
+        "local function f() return (string.gsub('a', 'a', f)) end f()",
+        "local function f() return coroutine.wrap(function() return (string.gsub('a', 'a', f)) end)() end f()",
+        "local t = setmetatable({}, { __index = function(t, k) return t[k .. 'a'] end }) return t.a",
+        "getmetatable(newproxy(true)).__gc = function() while true do end end collectgarbage()",
+        "while true do end",
+    ];
+    for (i, code) in hostile.iter().enumerate() {
+        script(&dir, &format!("bad{i:02}.lua"), &format!("{ok}{code}"));
+    }
+    script(&dir, "good.lua", ok);
+    let mut known = Default::default();
+    let first = scan(&dir, &mut known);
+    let failed: Vec<&str> = first.failed.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(failed.len(), hostile.len(), "{failed:?}");
+    assert_eq!(first.found.len(), 1);
+
+    // What's known of a file isn't found out again.
+    let started = std::time::Instant::now();
+    assert_eq!(scan(&dir, &mut known).failed, first.failed);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A handful of keys give a table a border in the hundreds of millions.
+#[test]
+fn the_time_limit_stops_luas_own_functions_on_a_small_table() {
+    let dir = folder("sparse");
+    let table = "local t = {} for i = 1, 64 do t['k' .. i] = 1 end for i = 1, 64 do t['k' .. i] = nil end for i = 0, 28 do t[2 ^ i] = 1 end";
+    for (i, code) in ["table.insert(t, 1, 1)", "table.remove(t, 1)", "table.sort(t, rawequal)", "table.foreachi(t, math.randomseed)"].iter().enumerate() {
+        let path = script(&dir, &format!("{i}.lua"), &format!("function descriptor() return {{}} end {table} {code}"));
+        let error = describe_within(&path, Limits { scan: Duration::from_millis(500), ..quick() }).unwrap_err().detail;
+        assert!(error.contains("took too long and was stopped"), "{code}: {error}");
+    }
+    // They do as Lua's own where it's far, too.
+    let does = |lua: &Lua| {
+        lua.load("local t, s = {}, 1 for i = 1, 12000 do s = s * 16807 % 2147483647 t[i] = { s % 9, i } end
+            table.insert(t, 7, { 0, 'new' }) local gone = table.remove(t, 3) table.sort(t, function(a, b) return a[1] < b[1] end)
+            for i, v in ipairs(t) do t[i] = v[2] end return gone[2] .. ' ' .. table.concat(t, ' ')").eval::<String>().unwrap()
+    };
+    let watch = Watch::new(Duration::from_secs(10));
+    assert_eq!(does(&state(StdLib::TABLE | StdLib::MATH | StdLib::STRING, 64 << 20, CHECK_EVERY, &watch).unwrap()), does(&Lua::new()));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -369,10 +430,10 @@ fn an_extension_that_cannot_activate_is_not_started() {
     let dir = folder("no-activate");
     let host = Arc::new(Recorder::default());
     let d = describe(&script(&dir, "none.lua", "function descriptor() return { title = 'N' } end")).unwrap();
-    let e = Extension::activate(&d, host.clone()).err().unwrap();
+    let e = Extension::activate(&d, host.clone()).err().unwrap().to_string();
     assert!(e.contains("activate() not found"), "{e}");
     let d = describe(&script(&dir, "fails.lua", "function descriptor() return { title = 'F' } end\nfunction activate() error('no luck') end")).unwrap();
-    let e = Extension::activate(&d, host.clone()).err().unwrap();
+    let e = Extension::activate(&d, host.clone()).err().unwrap().to_string();
     assert!(e.contains("no luck"), "{e}");
     assert_eq!(host.calls(), ["stopped none.lua", "stopped fails.lua"]);
     let _ = std::fs::remove_dir_all(dir);
@@ -521,14 +582,24 @@ fn keep_alive_gives_a_long_hook_more_time() {
     let dir = folder("keep-alive");
     let source = "function descriptor() return { title = 'K' } end\n\
         function activate()\n\
-          local started = os.clock()\n\
-          while os.clock() - started < 0.5 do vlc.keep_alive() end\n\
+          local started = vlc.misc.mdate()\n\
+          while vlc.misc.mdate() - started < 500000 do vlc.keep_alive() end\n\
         end\n\
         function deactivate() end";
     let d = describe(&script(&dir, "k.lua", source)).unwrap();
     let host = Arc::new(Recorder::default());
     Extension::activate_within(&d, host.clone(), quick()).unwrap().deactivate();
     assert_eq!(host.calls(), ["stopped k.lua"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn starting_ends_however_often_more_time_is_asked_for() {
+    let dir = folder("start-forever");
+    let d = describe(&script(&dir, "slow.lua", "function descriptor() return {} end function activate() while true do vlc.keep_alive() end end")).unwrap();
+    let started = Instant::now();
+    assert!(matches!(Extension::activate_within(&d, Arc::new(Recorder::default()), quick()), Err(NotStarted::Stuck(_))));
+    assert!(started.elapsed() < Duration::from_secs(4));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -630,7 +701,7 @@ fn a_script_that_uses_too_much_memory_fails_its_hook() {
     let d = describe(&script(&dir, "m.lua", source)).unwrap();
     let host = Arc::new(Recorder::default());
     let limits = Limits { call: Duration::from_secs(30), ..quick() };
-    let e = Extension::activate_within(&d, host.clone(), limits).err().unwrap();
+    let e = Extension::activate_within(&d, host.clone(), limits).err().unwrap().to_string();
     assert!(e.contains("memory"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -963,6 +1034,67 @@ fn extensions_that_were_on_start_again_unless_they_ended_themselves() {
 }
 
 #[test]
+fn an_extension_that_was_starting_when_the_app_ended_stays_off() {
+    let (manager, host, dir, changes) = manager("cut-short");
+    let state = dir.join("extensions.json");
+    script(&dir.join("extensions"), "a.lua", ON);
+    // Ends the app while it starts, as far as what's kept for the next launch goes.
+    script(&dir.join("extensions"), "b.lua", &format!(
+        "function descriptor() return {{ title = \"B\" }} end function activate() local f = io.open([[{0}]]) local o = io.open([[{0}.then]], \"w\") o:write(f:read(\"*a\")) f:close() o:close() end",
+        state.display()
+    ));
+    for name in ["a.lua", "b.lua"] {
+        manager.allow(name, true, None).unwrap();
+        manager.set_active(name, true).unwrap();
+    }
+    manager.shutdown();
+    let launch = |state_then: &str| {
+        std::fs::write(&state, state_then).unwrap();
+        let manager = reopen(&dir, &host, &changes);
+        manager.restore();
+        let on: Vec<bool> = manager.list().extensions.iter().map(|e| e.active).collect();
+        (manager, on)
+    };
+    let quit = std::fs::read_to_string(&state).unwrap();
+    let ended = std::fs::read_to_string(dir.join("extensions.json.then")).unwrap();
+    assert!(!quit.contains("starting") && ended.contains("starting"), "{quit} {ended}");
+
+    let (manager, on) = launch(&ended);
+    assert_eq!(on, [true, false]);
+    let why = manager.list().extensions[1].error.clone().unwrap();
+    assert!(why.starts_with("“B” was starting when ReVLC closed unexpectedly"), "{why}");
+    // The user can turn it on again, and it stays on.
+    manager.set_active("b.lua", true).unwrap();
+    assert_eq!(manager.list().extensions[1].error, None);
+    manager.shutdown();
+    let (manager, on) = launch(&std::fs::read_to_string(&state).unwrap());
+    assert_eq!(on, [true, true]);
+    manager.shutdown();
+    // Several were: they start one after the other, to find out which it was.
+    let both = quit.replacen('{', "{\"starting\": [\"a.lua\", \"b.lua\"],", 1);
+    let (manager, on) = launch(&both);
+    assert_eq!(on, [true, true]);
+    let ended = std::fs::read_to_string(dir.join("extensions.json.then")).unwrap();
+    assert!(ended.contains("starting") && serde_json::from_str::<serde_json::Value>(&ended).unwrap()["starting"] == serde_json::json!(["b.lua"]), "{ended}");
+    manager.shutdown();
+    // Two that were turned on by hand just then: off, once.
+    let new = both.replacen("\"active\": [", "\"active\": [], \"was\": [", 1);
+    let (manager, on) = launch(&new);
+    assert_eq!(on, [false, false], "{new}");
+    assert!(manager.list().extensions.iter().all(|e| e.error.as_ref().is_some_and(|why| why.contains("was starting when ReVLC closed"))));
+    let kept = std::fs::read_to_string(&state).unwrap();
+    assert!(!kept.contains("starting"), "{kept}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Without this, an error in an add-on ends the app on Windows.
+#[test]
+fn releases_unwind() {
+    let profile = include_str!("../../Cargo.toml").split("[profile.release]").nth(1).unwrap();
+    assert!(profile.lines().any(|line| line == "panic = \"unwind\""));
+}
+
+#[test]
 fn allowing_names_the_version_the_user_was_shown() {
     let (manager, _, dir, _) = manager("allow-hash");
     let path = script(&dir.join("extensions"), "on.lua", ON);
@@ -1020,8 +1152,11 @@ fn a_trigger_that_works_again_loses_its_old_error() {
         .replace("FLAG", &flag);
     script(&dir.join("extensions"), "t.lua", &source);
     manager.allow("t.lua", true, None).unwrap();
-    assert!(manager.trigger("t.lua").is_err());
-    assert!(manager.list().extensions[0].error.is_some());
+    // What Lua says about it is only in Messages.
+    let plain = "“T” has a mistake in its code, so it stopped. Look for a newer version, or tell its author. The details are under Messages.";
+    assert_eq!(manager.trigger("t.lua").unwrap_err(), plain);
+    assert_eq!(manager.list().extensions[0].error.as_deref(), Some(plain));
+    assert!(manager.log().iter().any(|l| l.level == Level::Error && l.text.contains("no flag")));
     std::fs::write(dir.join("flag"), "").unwrap();
     manager.trigger("t.lua").unwrap();
     assert_eq!(manager.list().extensions[0].error, None);
@@ -1085,7 +1220,7 @@ fn playing_episode(data: &Path) -> Arc<Recorder> {
 
 #[test]
 fn every_fixture_extension_is_read() {
-    let scan = scan(&fixtures());
+    let scan = scan(&fixtures(), &mut Default::default());
     assert!(scan.failed.is_empty(), "{:?}", scan.failed);
     let titles: Vec<&str> = scan.found.iter().map(|d| d.title.as_str()).collect();
     assert_eq!(titles, ["Note Timestamp", "Now Playing", "Queue Tools", "Skip Intro", "Speed Presets", "Wikipedia Lookup"]);
@@ -1113,6 +1248,11 @@ fn now_playing_announces_the_item_and_shows_its_details() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The text a script wrote: on Windows, Lua ends lines the Windows way.
+fn written(file: &Path) -> String {
+    std::fs::read_to_string(file).unwrap().replace("\r\n", "\n")
+}
+
 #[test]
 fn skip_intro_skips_once_and_saves_its_settings() {
     let dir = folder("example-skip-intro");
@@ -1131,7 +1271,7 @@ fn skip_intro_skips_once_and_saves_its_settings() {
     let values = vec![(seconds, WidgetValue::Text("45".into())), (minutes, WidgetValue::Text("5".into())), (enabled, WidgetValue::Checked(false))];
     extension.dialog_event(DialogEvent::Pressed { dialog: 1, button: save, values });
     wait_for(|| host.calls().len() == 1);
-    assert_eq!(std::fs::read_to_string(dir.join("skip_intro.conf")).unwrap(), "seconds=45\nminimum=300\nenabled=false\n");
+    assert_eq!(written(&dir.join("skip_intro.conf")), "seconds=45\nminimum=300\nenabled=false\n");
     assert!(host.dialog(1).unwrap().widgets.iter().any(|w| w.text == "Saved."));
     extension.deactivate();
     host.take();
@@ -1193,7 +1333,7 @@ fn note_timestamp_writes_the_position_down() {
     let dir = folder("example-timestamp");
     let host = playing_episode(&dir);
     trigger(&example("note_timestamp.lua"), host.clone()).unwrap();
-    let notes = std::fs::read_to_string(dir.join("timestamps.txt")).unwrap();
+    let notes = written(&dir.join("timestamps.txt"));
     assert!(notes.ends_with("\t0:01:05\tShow S01E02\tfile:///shows/Show.S01E02.mkv\n"), "{notes}");
     let calls = host.calls();
     assert_eq!(calls[1..], ["message Noted 0:01:05".to_string(), "stopped note_timestamp.lua".to_string()]);
@@ -1813,10 +1953,10 @@ fn an_extension_says_what_is_left_to_set_up_until_it_is_done() {
 
 #[test]
 fn torrent_urls_bypass_webcache_and_kept_handles_unknown_urls() {
-    let url = "http://127.0.0.1:45678/torrent/0/1/Sample%20Movie.mkv";
+    let url = "http://127.0.0.1:45678/torrent/a1/0/1/Sample%20Movie.mkv";
     assert!(torrent::is_torrent_url(url));
     assert_eq!(crate::webcache::wrap(url), None);
-    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/0/2/Track.mp3"), None);
+    assert_eq!(crate::webcache::follow("http://127.0.0.1:45678/torrent/a1/0/2/Track.mp3"), None);
     assert_eq!(torrent::kept(url, 120_000), None);
     assert_eq!(torrent::kept("https://example.org/movie.mkv", 120_000), None);
 }
@@ -2079,7 +2219,7 @@ fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
           list = function() return live end,
           add = function(opts, done)
             later(0, function()
-              local file = io.open(opts.source)
+              local file = io and io.open(opts.source)
               local name = file and file:read("*a") or "bad"
               if file then file:close() end
               if name == "bad" then return done(nil, "bencode error") end
@@ -2128,5 +2268,95 @@ fn torrent_downloader_downloads_each_new_file_in_its_watch_folder_once() {
     thread::sleep(Duration::from_millis(300));
     extension.deactivate();
     assert_eq!(said().len(), 5, "{:?}", said());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What an add-on tells a server as it's turned off, or as ReVLC quits,
+/// arrives, though a server that never answers holds up neither.
+#[test]
+fn what_an_add_on_sends_as_it_ends_goes_out() {
+    use std::io::Read;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (told, came) = std::sync::mpsc::channel();
+    // It reads what it's asked, and never answers.
+    thread::spawn(move || {
+        for mut socket in server.incoming().flatten() {
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut asked = [0u8; 1024];
+                let n = socket.read(&mut asked).unwrap_or(0);
+                let _ = told.send(String::from_utf8_lossy(&asked[..n]).split(' ').nth(1).unwrap_or_default().to_string());
+                thread::sleep(Duration::from_secs(20));
+            });
+        }
+    });
+    let (manager, _, dir, _) = manager("last-words");
+    let source = format!(
+        "function descriptor() return {{ title = 'T' }} end
+        local function ask(path) revlc.fetch({{ url = 'http://127.0.0.1:{port}/' .. path, method = 'POST', body = 'x' }}, function() end) end
+        function activate() for i = 1, 40 do ask('wait') end end
+        function deactivate() for i = 1, 10 do ask('bye') end end"
+    );
+    let info = manager.install_bytes("t.lua", source.as_bytes()).unwrap();
+    manager.allow("t.lua", true, Some(&info.hash)).unwrap();
+    let byes = || std::iter::from_fn(|| came.recv_timeout(Duration::from_secs(4)).ok()).filter(|path| path == "/bye").take(10).count();
+    for quit in [false, true] {
+        manager.set_active("t.lua", true).unwrap();
+        let started = std::time::Instant::now();
+        if quit { manager.shutdown() } else { manager.set_active("t.lua", false).unwrap() }
+        assert!(started.elapsed() < Duration::from_millis(if quit { 1800 } else { 700 }), "{:?}", started.elapsed());
+        assert_eq!(byes(), 10);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script that waits for something as it's turned off goes on for a moment
+/// once that comes, and what it does then no longer counts.
+#[test]
+fn nothing_an_add_on_does_counts_once_its_off() {
+    let dir = folder("off");
+    let kept = dir.join("kept.txt");
+    std::fs::write(&kept, "mine").unwrap();
+    let acts = [
+        "vlc.playlist.clear()".to_string(),
+        "revlc.notify('hello')".into(),
+        "revlc.save({ 1 })".into(),
+        "vlc.dialog('d'):show()".into(),
+        format!("os.remove({kept:?})"),
+        "file:write('more') file:flush()".into(),
+    ];
+    let ended: Vec<_> = acts
+        .iter()
+        .enumerate()
+        .map(|(i, act)| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let written = dir.join(format!("{i}.txt"));
+            let address = server.local_addr().unwrap();
+            let code = format!(
+                "local file = io and io.open({written:?}, 'w')
+                function descriptor() return {{ capabilities = {{ 'menu' }} }} end
+                function activate() end
+                function trigger_menu() vlc.stream('http://{address}/a') {act} end"
+            );
+            let d = describe(&script(&dir, &format!("{i}.lua"), &code)).unwrap();
+            let host = Arc::new(Recorder::default());
+            *host.data.lock().unwrap() = Some(dir.join("data"));
+            let extension = Extension::activate(&d, host.clone()).unwrap();
+            extension.trigger_menu(1);
+            let mut asked = server.accept().unwrap().0;
+            assert!(!extension.deactivate_within(Duration::from_millis(20)));
+            let _ = std::io::Read::read(&mut asked, &mut [0; 1024]);
+            std::io::Write::write_all(&mut asked, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na").unwrap();
+            assert!(extension.ended.wait(Duration::from_secs(10)));
+            (act, host.calls(), std::fs::read(written).unwrap())
+        })
+        .collect();
+    for (i, (act, calls, written)) in ended.into_iter().enumerate() {
+        assert_eq!(calls, [format!("stopped {i}.lua")], "{act}");
+        assert!(written.is_empty(), "{act}");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "mine");
+    assert!(!dir.join("data").exists());
     let _ = std::fs::remove_dir_all(dir);
 }

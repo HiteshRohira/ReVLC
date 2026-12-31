@@ -156,6 +156,20 @@ impl Links {
         // Without it, the link goes by its own title next time.
         let _ = store::write_json_private(&self.file, all, false);
     }
+
+    /// Forgets the links of `extension`, which is uninstalled with what it saved.
+    pub fn forget_all_of(&self, extension: &str) {
+        self.places().remove(extension);
+        let mut kept = self.kept();
+        let all = kept.get_or_insert_default();
+        let before = all.len();
+        all.retain(|l| l.extension != extension);
+        if all.len() < before
+            && let Err(e) = store::write_json_private(&self.file, all, false)
+        {
+            eprintln!("revlc: {e}");
+        }
+    }
 }
 
 /// Whether `url` is one to play, whatever an extension or a service sends:
@@ -241,6 +255,7 @@ pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switc
     let pick = session.link_pick.fetch_add(1, Ordering::AcqRel) + 1;
     session.link_trying.store(pick, Ordering::Release);
     session.emit_state();
+    let owner = session.extensions.owner(extension);
     let extension = extension.to_string();
     tauri::async_runtime::spawn(async move {
         let checked = check(&link.url, &link.headers).await;
@@ -248,6 +263,7 @@ pub fn switch(session: Arc<Session>, extension: &str, link: NewLink, done: Switc
         let result = match checked {
             Err(_) if session.link_pick.load(Ordering::Acquire) != pick => Ok(false),
             Err(why) => Err(why),
+            Ok(()) if !session.extensions.is_on(&owner) => Ok(false),
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
                 let same = NewLink {
                     title: if link.title.is_empty() { was.title } else { link.title },
@@ -470,6 +486,12 @@ mod tests {
         let (fourth, item) = pick(5);
         core.stop();
         assert_eq!(core.switch_link(fourth, &link(4), item, || {}), Ok(false));
+
+        // Uninstalled with what it saved, nothing is kept of them.
+        core.links.remember(Link::to("https://example.org/other", "other.lua"));
+        core.extensions.uninstall("finder.lua", true).unwrap();
+        let kept: Vec<Link> = store::read_list(&dir.join("extension-links.json"));
+        assert_eq!(kept.iter().map(|l| l.extension.as_str()).collect::<Vec<_>>(), ["other.lua"]);
 
         *mock.tx.lock().unwrap() = None;
         let _ = pump.join();

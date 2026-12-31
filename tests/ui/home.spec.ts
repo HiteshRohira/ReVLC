@@ -92,6 +92,36 @@ test("Windows and Linux show the title-bar menus on Home", async ({ page }, info
   }
 });
 
+test("a tap of Alt or F10 opens and closes the menus on Home, and Windows' own never", async ({ page }, info) => {
+  test.skip(isMacProject(info.project.name), "macOS uses the menu bar");
+  await open(page, "home");
+  const menu = page.getByRole("menu", { name: "Media" });
+  for (const key of ["Alt", "F10"]) {
+    await page.keyboard.press(key);
+    await expect(menu).toBeVisible();
+    await page.keyboard.press(key);
+    await expect(menu).toHaveCount(0);
+  }
+  // Not a shortcut with Alt, nor Alt let go on coming back with Alt+Tab.
+  await page.keyboard.press("Alt+ArrowRight");
+  await page.keyboard.down("Alt");
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.keyboard.up("Alt");
+  await expect(menu).toHaveCount(0);
+
+  // With no menus on show, the page keeps the tap from Windows, but not a right-click by key.
+  await open(page, "playing");
+  await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    const kept: string[] = [];
+    Object.assign(window, { kept });
+    addEventListener("keyup", (e) => e.defaultPrevented && kept.push(e.key));
+  });
+  for (const key of ["Alt", "F10", "Alt+ArrowRight", "Shift+F10"]) await page.keyboard.press(key);
+  expect(await page.evaluate(() => (window as unknown as { kept: string[] }).kept)).toEqual(["Alt", "F10", "Alt"]);
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
 test("the Help menu on Windows and Linux has About and the licences", async ({ page }, info) => {
   test.skip(isMacProject(info.project.name), "macOS has them in the app menu");
   await open(page, "home");
@@ -249,10 +279,10 @@ test("a library grid keeps its place when a resize changes the columns", async (
   }
 });
 
-test("Open network stream only takes something that can be an address", async ({ page }) => {
+test("Open URL only takes something that can be an address", async ({ page }) => {
   await open(page, "home");
   await page.getByRole("button", { name: "Open URL" }).first().click();
-  const dialog = page.getByRole("dialog", { name: "Open network stream" });
+  const dialog = page.getByRole("dialog", { name: "Open URL" });
   const input = dialog.getByRole("textbox", { name: "Stream address" });
   const play = dialog.getByRole("button", { name: "Play" });
   for (const bad of ["not a url at all", "hello", "foo:bar"]) {
@@ -361,7 +391,26 @@ test("a video's menu opens with the mouse or the keyboard", async ({ page }) => 
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   expect((await calls(page, "open")).at(-1)).toMatchObject({ uris: ["/Movies/Clip 1.mp4"], play: false });
-  await expect(page.getByText("Added to Up next")).toBeVisible();
+  await expect(page.getByText("Added to the queue")).toBeVisible();
+
+  // Something opened from outside meanwhile: it isn't there on coming back.
+  await tile.click({ button: "right" });
+  await expect(menu).toBeVisible();
+  await page.evaluate(() => window.__mock.setState({ state: "playing" }));
+  await page.getByRole("button", { name: "Back to home" }).click();
+  await expect(tile).toBeVisible();
+  await expect(menu).toHaveCount(0);
+});
+
+test("something half watched can be added to the queue from its menu, and started from there", async ({ page }) => {
+  await open(page, "home");
+  const uri = "/media/Big Buck Bunny.mp4";
+  await page.locator(".tile").first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Add to queue" }).click();
+  expect(await calls(page, "open")).toEqual([{ uris: [uri], play: false }]);
+  await page.evaluate((uri) => window.__mock.emit("player://playlist", { items: [{ uri: "/media/Sintel.mkv", title: "Sintel.mkv" }, { uri, title: "Big Buck Bunny.mp4" }], current: null, repeat: "off", shuffle: false }), uri);
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  expect(await calls(page, "play_index")).toEqual([{ index: 1 }]);
 });
 
 test("Add folder shows the folder and plays nothing, and removing one can be undone", async ({ page }) => {
@@ -381,13 +430,19 @@ test("Add folder shows the folder and plays nothing, and removing one can be und
   await expect(page.getByRole("heading", { name: "Movies" })).toHaveCount(1);
 });
 
-test("the sidebar's button says an update is ready and restarts", async ({ page }) => {
+test("the sidebar's button says how far an update is, and restarts", async ({ page }) => {
   await open(page, "home");
   await expect.poll(() => calls(page, "update_state")).not.toEqual([]);
-  const state = (status: string) => page.evaluate((status) => window.__mock.emit("update://state", { status, version: "9.9.9", progress: null, byUser: false }), status);
+  const state = (status: string, progress: number | null = null) =>
+    page.evaluate(([status, progress]) => window.__mock.emit("update://state", { status, version: "9.9.9", receiving: progress !== null, progress, byUser: true }), [status, progress] as const);
   // A check that was asked for is answered.
   await page.evaluate(() => window.__mock.emit("update://answer", { error: false, text: "ReVLC is up to date" }));
   await expect(page.getByRole("button", { name: /^Up to date/ })).toBeVisible();
+  // Until something comes in, a download only connects.
+  await state("downloading");
+  await expect(page.getByRole("button", { name: "Connecting. Connecting to download ReVLC 9.9.9…" })).toBeVisible();
+  await state("downloading", 0.25);
+  await expect(page.getByRole("button", { name: "Downloading. Downloading ReVLC 9.9.9 (25%)" })).toBeVisible();
   await state("ready");
   await page.getByRole("button", { name: "Update ready. Restart to update to ReVLC 9.9.9" }).click();
   expect(await calls(page, "update_restart")).toHaveLength(1);

@@ -34,6 +34,7 @@
   import VirtualList from "./VirtualList.svelte";
   import { player, formatTime, resumable } from "./player.svelte";
   import { artworkFile, podcasts, type Episode } from "./podcasts.svelte";
+  import { sentence } from "./sentence";
   import { ui } from "./ui.svelte";
 
   const OPML = [{ name: "Podcast lists (OPML)", extensions: ["opml", "xml"] }];
@@ -86,7 +87,8 @@
     return list;
   });
   const history = $derived(new Map(player.history.map((e) => [e.uri, e])));
-  const queued = $derived(new Set(podcasts.queue.map((e) => e.url)));
+  /** What's still to come in the queue. */
+  const queued = $derived(new Set(player.playlist.items.slice((player.playlist.current ?? -1) + 1).map((i) => i.uri)));
 
   const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
   const count = (n: number) => `${n.toLocaleString()} episode${n === 1 ? "" : "s"}`;
@@ -276,19 +278,7 @@
     }
   }
 
-  async function play(list: Episode[]) {
-    try {
-      await invoke("podcast_play", { episodes: list.map(({ url, title }) => ({ url, title })) });
-      return true;
-    } catch (e) {
-      player.notify("error", String(e));
-      return false;
-    }
-  }
-
-  async function playQueue() {
-    if (await play(podcasts.queue)) podcasts.queue = [];
-  }
+  const toggleQueued = (e: Episode) => (queued.has(e.url) ? player.remove(player.playlist.items.map((i) => i.uri).lastIndexOf(e.url)) : player.queueEpisode(e));
 </script>
 
 {#snippet searchBox(label: string, value: string, oninput: (text: string) => void, onclear: () => void)}
@@ -311,7 +301,7 @@
   {@const left = past && resumable(past) ? past : null}
   {@const picked = queued.has(e.url)}
   <li class="row ep" class:played={past?.finished}>
-    <button class="main" onclick={() => play([e])}>
+    <button class="main" onclick={() => player.playEpisodes([e])}>
       {#if e.video}<Video size={16} />{:else}<Volume2 size={16} />{/if}
       <span class="text">
         <span class="t" data-tip={e.title}>{e.title}</span>
@@ -327,7 +317,7 @@
         <span class="end tnum">{formatTime(e.duration || past!.length)}</span>
       {/if}
     </button>
-    <button class="act" class:on={picked} aria-pressed={picked} aria-label="Queue {e.title}" data-tip={picked ? "Remove from the queue" : "Add to the queue"} onclick={() => podcasts.toggleQueued(e)}>
+    <button class="act" class:on={picked} aria-label={picked ? `Remove ${e.title} from queue` : `Add ${e.title} to queue`} data-tip={picked ? "Remove from queue" : "Add to queue"} onclick={() => toggleQueued(e)}>
       {#if picked}<Check size={16} />{:else}<ListPlus size={16} />{/if}
     </button>
   </li>
@@ -356,7 +346,7 @@
             <button class="btn" class:pri={!subscribed} disabled={!open && !subscribed} aria-pressed={subscribed} onclick={() => subscribe(!subscribed)}>
               {#if subscribed}<Check size={16} />Subscribed{:else}<Plus size={16} />Subscribe{/if}
             </button>
-            <button class="btn" disabled={!episodes.length} onclick={() => play(episodes)}><Play size={15} fill="currentColor" />{at.filter.trim() ? "Play these" : "Play all"}</button>
+            <button class="btn" disabled={!episodes.length} onclick={() => player.playEpisodes(episodes)}><Play size={15} fill="currentColor" />{at.filter.trim() ? "Play these" : "Play all"}</button>
             <button class="btn" disabled={loading} onclick={() => load(at.show!, true)}><RefreshCw size={15} class={loading ? "spin" : ""} />Refresh</button>
           </div>
         </div>
@@ -369,7 +359,7 @@
       {/if}
 
       {#if showError}
-        <p class="note error" role="alert">{showError}{#if open}. These are the episodes from last time.{/if}</p>
+        <p class="note error" role="alert">{open ? `${sentence(showError)} These are the episodes from last time.` : showError}</p>
         {#if !open}<button class="btn small" onclick={() => load(at.show!)}><RefreshCw size={13} />Try again</button>{/if}
       {/if}
       {#if open}
@@ -432,14 +422,6 @@
       </div>
     </div>
   {/if}
-
-  {#if podcasts.queue.length}
-    <div class="queue" role="region" aria-label="Queue">
-      <span>{count(podcasts.queue.length)} queued</span>
-      <button class="btn small" onclick={() => (podcasts.queue = [])}>Clear</button>
-      <button class="btn small pri" onclick={playQueue}><Play size={13} fill="currentColor" />Play queue</button>
-    </div>
-  {/if}
 </Page>
 
 {#if ui.dialog === "podcast"}
@@ -454,7 +436,8 @@
     position: relative;
     display: flex;
     align-items: center;
-    width: 260px;
+    /* Gives way before the heading and the button do. */
+    flex: 0 99999 260px;
     min-width: 120px;
     color: var(--muted);
   }
@@ -653,18 +636,6 @@
     font-size: 12px;
     color: var(--faint);
   }
-  .queue {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 24px 10px 28px;
-    border-top: 1px solid var(--border);
-    font-size: 13px;
-  }
-  .queue span {
-    flex: 1;
-  }
   .bad {
     margin: 10px 0 0 !important;
     color: #ff8f96 !important;
@@ -676,12 +647,6 @@
   @keyframes spin {
     to {
       transform: rotate(360deg);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .tools :global(.spin),
-    .foot :global(.spin) {
-      animation: none;
     }
   }
 </style>

@@ -44,7 +44,7 @@ const CATEGORIES: Record<number, string> = {
   1: "Interface",
   2: "Audio",
   3: "Video",
-  4: "Input / Codecs",
+  4: "Input and codecs",
   5: "Stream output",
   6: "Advanced",
   7: "Playlist",

@@ -19,17 +19,22 @@
     opacity: 1;
   }
 
+  /* Browsers leave an icon's own colour alone, and ours are for a dark app. */
+  svg {
+    color: inherit !important;
+  }
+
   /* What's chosen: tabs, segmented controls, chips, the sidebar, and the row
      of a menu or list that Enter would pick. */
   [role="tab"][aria-selected="true"],
-  [role="radio"][aria-checked="true"],
+  [role="radio"][aria-checked="true"]:not(.choice, .accent),
   button[aria-pressed="true"],
   button[aria-current]:not([aria-current="false"]),
   button[aria-expanded="true"]:not([role="combobox"]),
   header nav button.open,
   [role="menuitem"].on:not(:disabled),
   [role="menuitem"]:focus,
-  [role^="menuitem"]:hover:not(:disabled),
+  [role="menuitem"]:hover:not(:disabled),
   .opt.on,
   .option.selected,
   .list .row.on,
@@ -42,13 +47,13 @@
     color: HighlightText !important;
   }
   [role="tab"][aria-selected="true"] *,
-  [role="radio"][aria-checked="true"] *,
+  [role="radio"][aria-checked="true"]:not(.choice, .accent) *,
   button[aria-pressed="true"] *,
   button[aria-current]:not([aria-current="false"]) *,
   button[aria-expanded="true"]:not([role="combobox"]) *,
   [role="menuitem"].on:not(:disabled) *,
   [role="menuitem"]:focus *,
-  [role^="menuitem"]:hover:not(:disabled) *,
+  [role="menuitem"]:hover:not(:disabled) *,
   .opt.on *,
   .option.selected *,
   .list .row.on * {
@@ -67,6 +72,8 @@
   .notice,
   .tip,
   .accent,
+  .early > span,
+  span.changed,
   .go,
   .seek .hint {
     border: 1px solid ButtonText !important;

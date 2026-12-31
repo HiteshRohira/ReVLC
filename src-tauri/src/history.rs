@@ -14,6 +14,11 @@ const RESUME_MARGIN: i64 = 15_000;
 /// Subtitle files remembered for one entry.
 const MAX_SUBTITLE_FILES: usize = 8;
 
+/// Whether there's enough left to go on from `at`, in something this long.
+pub fn worth_resuming(at: i64, length: i64) -> bool {
+    at > RESUME_MARGIN && length > 0 && at < length - RESUME_MARGIN
+}
+
 /// Whether media that ended had played to `reached` ms (its last time update
 /// before the end) close enough to its `length` to count as watched: within a
 /// tenth of it, at least 3 s for time updates and at most what resuming
@@ -223,10 +228,23 @@ impl History {
         self.dirty = true;
     }
 
-    /// The file of `from` is at `to` now: the entry goes on as that one's.
-    pub fn moved(&mut self, from: &str, to: &str) {
-        if from == to || !self.entries.iter().any(|e| e.uri == from) {
-            return;
+    /// `uri` was opened but didn't play, so it was last played when it was
+    /// `before` that.
+    pub fn did_not_play(&mut self, uri: &str, before: u64) {
+        if let Some(e) = self.find(uri) {
+            e.updated = before;
+            self.dirty = true;
+        }
+    }
+
+    /// The file of `from` is at `to` now: the entry goes on as that one's,
+    /// unless `to` was played later. Returns whether it was.
+    pub fn moved(&mut self, from: &str, to: &str) -> bool {
+        let played = |uri: &str| self.entries.iter().find(|e| e.uri == uri).map(|e| e.updated);
+        let Some(left) = played(from).filter(|_| from != to) else { return false };
+        if played(to).is_some_and(|later| later > left) {
+            self.remove(from);
+            return true;
         }
         self.entries.retain(|e| e.uri != to);
         if let Some(entry) = self.find(from) {
@@ -236,6 +254,7 @@ impl History {
             }
         }
         self.dirty = true;
+        false
     }
 
     pub fn title(&self, uri: &str) -> Option<String> {
@@ -355,8 +374,7 @@ impl History {
     /// only how long it played, and there's nothing there to go back to.
     pub fn resume_point(&self, uri: &str) -> Option<i64> {
         let e = self.entries.iter().find(|e| e.uri == uri)?;
-        let before_end = e.length > 0 && e.position < e.length - RESUME_MARGIN;
-        (!e.finished && e.position > RESUME_MARGIN && before_end).then_some(e.position)
+        (!e.finished && worth_resuming(e.position, e.length)).then_some(e.position)
     }
 
     /// Whether `uri` was left part-way through, and not in the credits.
@@ -423,7 +441,9 @@ impl History {
                 .iter()
                 .position(|e| e.uri == remote.uri)
                 .or_else(|| {
-                    if remote.uri.contains("://") {
+                    // By name only from another computer: here it's another file.
+                    // Many files share a name, so its length has to agree too.
+                    if remote.uri.contains("://") || Path::new(&remote.uri).exists() {
                         return None;
                     }
                     let base = file_basename(&remote.uri)?;
@@ -432,7 +452,8 @@ impl History {
                         if existing.uri.contains("://") {
                             continue;
                         }
-                        if file_basename(&existing.uri).is_some_and(|b| same_basename(b, base)) {
+                        let same_length = existing.length > 0 && len_ms > 0 && (existing.length - len_ms).abs() <= (len_ms / 50).max(5_000);
+                        if same_length && file_basename(&existing.uri).is_some_and(|b| same_basename(b, base)) {
                             if found.is_some() {
                                 // Ambiguous basename match: skip.
                                 return None;
@@ -728,6 +749,20 @@ mod tests {
         assert_eq!(h.entries[1].uri, "https://example.org/stream.m3u8");
         assert_eq!(h.entries[2].uri, "/local/Series/Episode01.mkv");
         assert_eq!(h.entries[2].position, 300_000);
+
+        let entry = |uri: String, length| MergeEntry { uri, title: String::new(), position: 9.0, length, updated: 6_000, finished: false };
+        // Without a length on either side, nothing says it's the same one.
+        let without = |h: &mut History, remote| h.merge_entries(&[entry(r"D:\Other\Episode01.mkv".into(), remote)]);
+        assert_eq!(without(&mut h, 0.0), 0);
+        h.entries[2].length = 0;
+        assert_eq!(without(&mut h, 1800.0), 0);
+        h.entries[2].length = 1_800_000;
+
+        // The same name elsewhere on this disk, or with another length, is another file.
+        let other = dir.join("Episode01.mkv");
+        std::fs::write(&other, b"ok").unwrap();
+        assert_eq!(h.merge_entries(&[entry(r"D:\Other\Episode01.mkv".into(), 2400.0), entry(other.to_string_lossy().into_owned(), 1800.0)]), 1);
+        assert_eq!(h.entries.iter().find(|e| e.uri.starts_with("/local/")).unwrap().position, 300_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

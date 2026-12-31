@@ -4347,9 +4347,11 @@ dependencies = [
 
 [[package]]
 name = "revlc"
-version = "0.2.17"
+version = "1.0.0"
 dependencies = [
+ "anyhow",
  "block2",
+ "cc",
  "dunce",
  "encoding_rs",
  "flate2",

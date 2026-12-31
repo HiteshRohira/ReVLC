@@ -16,11 +16,15 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::{Update, UpdaterExt};
-
+use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
 const FIRST_CHECK: Duration = Duration::from_secs(10);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long the server may take to connect, and then to send anything (more).
+const CONNECT: Duration = Duration::from_secs(20);
+const SILENCE: Duration = Duration::from_secs(30);
+/// How often a download whose connection fails or stalls is begun.
+const TRIES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +42,8 @@ pub enum Status {
 pub struct UpdateState {
     status: Status,
     version: String,
+    /// Whether any of the download has come in: until then it's connecting.
+    receiving: bool,
     /// Download progress, 0–1, when the size is known.
     progress: Option<f64>,
     /// Whether the user started the download (background ones stay quiet).
@@ -57,7 +63,7 @@ pub struct Updater {
 impl Default for Updater {
     fn default() -> Self {
         Self {
-            state: Mutex::new(UpdateState { status: Status::Idle, version: String::new(), progress: None, by_user: false }),
+            state: Mutex::new(UpdateState { status: Status::Idle, version: String::new(), receiving: false, progress: None, by_user: false }),
             update: Mutex::default(),
             asked: AtomicBool::new(false),
             #[cfg(windows)]
@@ -135,12 +141,15 @@ pub async fn check(app: &AppHandle, manual: bool) {
             let progress = state.progress.map(|p| format!(" ({}%)", (p * 100.0).floor())).unwrap_or_default();
             answer(app, false, match state.status {
                 Status::Ready => format!("ReVLC {} is ready. Restart to update", state.version),
+                _ if !state.receiving => format!("Connecting to download ReVLC {}", state.version),
                 _ => format!("Downloading ReVLC {}{progress}", state.version),
             });
         }
         return;
     }
-    let result = match app.updater() {
+    // For the check and the download alike: neither has a limit of its own.
+    let updates = app.updater_builder().configure_client(|c| c.connect_timeout(CONNECT).read_timeout(SILENCE)).build();
+    let result = match updates {
         Ok(u) => u.check().await.map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
@@ -154,11 +163,13 @@ pub async fn check(app: &AppHandle, manual: bool) {
                 s.version = version.clone();
             });
             let (asked, auto) = (asked(), auto_update(app));
+            // Before the answer, which offers to download it otherwise.
+            let begun = if auto { begin_install(app, asked) } else { None };
             if asked {
                 answer(app, false, if auto { format!("Downloading ReVLC {version}") } else { format!("ReVLC {version} is available") });
             }
-            if auto {
-                install(app, asked).await;
+            if let Some(update) = begun {
+                finish_install(app, update, asked).await;
             }
         }
         Ok(None) => {
@@ -180,29 +191,74 @@ pub async fn check(app: &AppHandle, manual: bool) {
 /// Downloads and installs the pending update; it takes effect on restart.
 /// On Windows it's only downloaded; [`update_restart`] installs it.
 pub async fn install(app: &AppHandle, by_user: bool) {
+    if let Some(update) = begin_install(app, by_user) {
+        finish_install(app, update, by_user).await;
+    }
+}
+
+/// The pending update, now said to be downloading. `None` if it already was.
+fn begin_install(app: &AppHandle, by_user: bool) -> Option<Update> {
     let updater = app.state::<Updater>();
-    let Some(update) = updater.update.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        return;
-    };
+    let update = updater.update.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let started = updater.claim(
         app,
         |s| s.status != Status::Downloading,
         |s| {
             s.status = Status::Downloading;
+            s.receiving = false;
             s.progress = None;
             s.by_user = by_user;
         },
     );
-    if started.is_err() {
-        return;
+    started.is_ok().then_some(update)
+}
+
+async fn finish_install(app: &AppHandle, update: Update, by_user: bool) {
+    let updater = app.state::<Updater>();
+    let mut tries = 1;
+    let result = loop {
+        match fetch(app, &updater, &update).await {
+            Err(Error::Reqwest(e)) if tries < TRIES => {
+                eprintln!("revlc: update download failed, trying again: {e}");
+                tries += 1;
+                updater.set(app, |s| {
+                    s.receiving = false;
+                    s.progress = None;
+                });
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            result => break result,
+        }
+    };
+    match result {
+        Ok(()) => updater.set(app, |s| s.status = Status::Ready),
+        Err(e) => {
+            eprintln!("revlc: update install failed: {e}");
+            updater.set(app, |s| s.status = Status::Available);
+            if by_user {
+                let text = match e {
+                    Error::Reqwest(_) => "Could not download the update. Check your internet connection and try again.".into(),
+                    e => format!("Could not install the update: {e}"),
+                };
+                answer(app, true, text);
+            }
+        }
     }
+}
+
+/// Downloads `update` once, and installs it except on Windows.
+async fn fetch(app: &AppHandle, updater: &Updater, update: &Update) -> Result<(), Error> {
     let mut received = 0u64;
     let mut last_emit = Instant::now();
     let on_chunk = |chunk: usize, total: Option<u64>| {
+        let first = received == 0;
         received += chunk as u64;
-        if last_emit.elapsed() >= Duration::from_millis(200) {
+        if first || last_emit.elapsed() >= Duration::from_millis(200) {
             last_emit = Instant::now();
-            updater.set(app, |s| s.progress = total.filter(|&t| t > 0).map(|t| received as f64 / t as f64));
+            updater.set(app, |s| {
+                s.receiving = true;
+                s.progress = total.filter(|&t| t > 0).map(|t| received as f64 / t as f64);
+            });
         }
     };
     #[cfg(windows)]
@@ -212,16 +268,7 @@ pub async fn install(app: &AppHandle, by_user: bool) {
         .map(|bytes| *updater.installer.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes));
     #[cfg(not(windows))]
     let result = update.download_and_install(on_chunk, || {}).await;
-    match result {
-        Ok(()) => updater.set(app, |s| s.status = Status::Ready),
-        Err(e) => {
-            eprintln!("revlc: update install failed: {e}");
-            updater.set(app, |s| s.status = Status::Available);
-            if by_user {
-                answer(app, true, format!("Could not install the update: {e}"));
-            }
-        }
-    }
+    result
 }
 
 /// How a check or an update the user asked for turned out.

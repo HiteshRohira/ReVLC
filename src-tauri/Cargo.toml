@@ -1,7 +1,7 @@
 [package]
 name = "revlc"
-version = "0.2.17"
-description = "A modern media player built on libVLC"
+version = "1.0.0"
+description = "A modern media player for your videos and music"
 authors = ["revlc contributors"]
 license = "GPL-3.0-or-later"
 edition = "2024"
@@ -13,6 +13,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+# For the little Objective-C there is.
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "protocol-asset", "unstable"] }
@@ -46,6 +50,8 @@ mlua = { version = "0.12", features = ["lua51", "vendored"] }
 sha2 = "0.10"
 # Minimal BitTorrent primitive for extensions (revlc.torrent).
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+# The error type librqbit's storage trait is written with.
+anyhow = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -73,7 +79,10 @@ libc = "0.2"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Not "abort": Lua leaves a failed call with longjmp, which on Windows unwinds
+# the stack. With "abort", any error an add-on is given would end the app. A
+# panic still ends it: see `end_on_panic`.
+panic = "unwind"
 strip = true
 
 [dev-dependencies]

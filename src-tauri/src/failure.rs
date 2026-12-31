@@ -16,6 +16,8 @@ use crate::{is_capture, playlist_file, stream, web};
 /// How long a drive gets to say whether it has the file: a network share
 /// whose server is gone can keep the system waiting for minutes.
 const DRIVE_WITHIN: Duration = Duration::from_secs(10);
+/// How long it gets to say which folders it has, with someone waiting to choose a file.
+const FOLDER_WITHIN: Duration = Duration::from_secs(2);
 /// How long a server gets to take a connection.
 const CONNECT_WITHIN: Duration = Duration::from_secs(6);
 /// How long a web server gets to answer. libVLC has waited for it already.
@@ -85,12 +87,22 @@ fn local(uri: &str) -> Option<String> {
     playlist_file::file_uri_path(uri).or_else(|| (!uri.contains("://")).then(|| uri.to_string()))
 }
 
+/// The folder the file `uri` was in, or the closest one above it that's
+/// still there, to look for the file from. `None` when a drive doesn't say.
+pub async fn closest_folder(uri: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(local(uri)?);
+    let looking = tauri::async_runtime::spawn_blocking(move || path.ancestors().skip(1).find(|folder| folder.is_dir()).map(Path::to_path_buf));
+    tokio::time::timeout(FOLDER_WITHIN, looking).await.ok()?.ok()?
+}
+
 /// Why `case` didn't play.
 pub async fn reason(case: &Case) -> Reason {
     if let Some(reason) = source(&case.item).await {
         return reason;
     }
     let kind = kind(&case.item.uri);
+    // There was a server to ask, and it answered: not so with udp://, say.
+    let asked = web::is_http(&case.item.uri) || server_of(&case.item.uri).is_some();
     Reason::new(match (kind, case.streams) {
         ("disc", _) if !case.played => "ReVLC couldn't read this disc. It may be scratched, copy-protected or no longer in the drive.".into(),
         ("device", _) => "ReVLC couldn't get anything from this device. It may be unplugged or in use by another app.".into(),
@@ -101,8 +113,11 @@ pub async fn reason(case: &Case) -> Reason {
         },
         ("file", None) => "ReVLC found no video or sound in this file. It may be damaged, or not be a media file.".into(),
         ("file", _) => "ReVLC knows this file's format, but couldn't get any picture or sound out of it. It may be damaged or incomplete.".to_string(),
-        (_, None) => "The server answered, but ReVLC found no video or sound at this address.".into(),
-        _ => "The server answered, but no picture or sound came from it.".into(),
+        (_, None) if !known(&case.item.uri) => "ReVLC doesn't know this kind of address.".into(),
+        (_, None) if asked => "The server answered, but ReVLC found no video or sound at this address.".into(),
+        (_, None) => "ReVLC found no video or sound at this address.".into(),
+        _ if asked => "The server answered, but no picture or sound came from it.".into(),
+        _ => "No picture or sound came from this address.".into(),
     })
 }
 
@@ -123,6 +138,14 @@ pub async fn source(item: &Item) -> Option<Reason> {
         let (server, port) = server_of(&item.uri)?;
         return connection(server, port).await;
     }
+    // At the same time, as each can take a while and both may be needed.
+    let asked = (links::host(&item.uri), port_of(&item.uri));
+    let connecting = tauri::async_runtime::spawn(connection(asked.0.clone(), asked.1));
+    let connection = async |server: String, port: u16| match (server, port) {
+        same if same == asked => connecting.await.ok().flatten(),
+        // Where it was sent on to.
+        (server, port) => connection(server, port).await,
+    };
     let trouble = tokio::time::timeout(ANSWER_WITHIN, links::trouble(item)).await;
     Some(match trouble.unwrap_or_else(|_| Some(Trouble::Late(links::host(&item.uri))))? {
         // Without a port there was nothing to connect with.
@@ -214,6 +237,23 @@ fn away(path: &Path) -> Option<String> {
     }
 }
 
+/// Whether libVLC knows `uri`'s kind of address: its own names for them,
+/// some only on one system, beside those of the web and [`server_of`].
+fn known(uri: &str) -> bool {
+    let scheme = uri.split_once("://").map_or(uri, |(scheme, _)| scheme).to_ascii_lowercase();
+    // One that names a format too: "http/ts".
+    let scheme = scheme.split('/').next().unwrap_or_default();
+    web::is_http(uri)
+        || server_of(&format!("{scheme}://server")).is_some()
+        || scheme.starts_with("dvb")
+        || [
+            "udp", "udp4", "udp6", "udpstream", "udplite", "rtp", "rtptcp", "tcp", "srt", "rist", "sdp", "satip", "live", "livedotcom", "mmsu", "rtmps", "rtmpe", "rtmpt",
+            "rtmpte", "rtmpts", "unsv", "itpc", "icyx", "cifs", "upnp", "mtp", "vnc", "rdp", "atsc", "cable", "satellite", "terrestrial", "vcd", "svcd", "dvdnav", "dvdread",
+            "file", "directory", "dir", "stream", "fd", "concat", "concast", "list", "attachment", "timecode", "imem", "shm", "vdr", "avio", "vlc",
+        ]
+        .contains(&scheme)
+}
+
 /// The server and port in an address that isn't the web's. `None` for what
 /// has no server to connect to, such as udp://.
 fn server_of(uri: &str) -> Option<(String, u16)> {
@@ -303,6 +343,10 @@ mod tests {
             std::os::unix::fs::symlink(path("gone.mkv"), path("link.mkv")).unwrap();
             assert!(why(&path("link.mkv"), None, &[]).text.contains("link to a file"));
         }
+        let from = |uri: &str| tauri::async_runtime::block_on(closest_folder(uri));
+        assert_eq!(from(&path("gone.mkv")).as_deref(), Some(dir.as_path()));
+        assert_eq!(from(&path("Moved/Films/gone.mkv")).as_deref(), Some(dir.as_path()));
+        assert_eq!(from("https://example.com/a.mkv"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -331,6 +375,8 @@ mod tests {
         assert!(why(&format!("http://127.0.0.1:{port}/a.mp4"), None, &[]).text.contains("doesn't allow"));
         // Reached, and so nothing wrong with the connection.
         assert!(why(&format!("rtsp://127.0.0.1:{port}/a"), None, &[]).text.contains("no video or sound"));
+        assert_eq!(why("udp://@239.0.0.1:1234", None, &[]), Reason::new("ReVLC found no video or sound at this address."));
+        assert_eq!(why("foo://bar", None, &[]), Reason::new("ReVLC doesn't know this kind of address."));
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(why(&format!("http://127.0.0.1:{free}/a.mp4"), None, &[]).text.contains("nothing is being served"));
     }

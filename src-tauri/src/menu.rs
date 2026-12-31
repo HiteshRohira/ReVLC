@@ -68,7 +68,7 @@ const SUBTITLES: &[(&str, &str)] = &[
     ("toggleSubtitles", "Subtitles On / Off"),
     ("addSubtitle", "Add Subtitle File…"),
     ("findSubtitles", "Find Subtitles Online…"),
-    ("subSync", "Tap to Sync"),
+    ("subSync", "Tap to Sync Subtitles"),
     ("-", ""),
     ("subtitleDelayUp", "Increase Subtitle Delay"),
     ("subtitleDelayDown", "Decrease Subtitle Delay"),
@@ -78,13 +78,15 @@ const SUBTITLES: &[(&str, &str)] = &[
 /// needs something in the queue. Greyed out without it, as the menus the UI
 /// draws are: keep these in step with ui/src/lib/menus.ts.
 const NEEDS_PLAYING: &[&str] = &[
-    "stop", "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "jumpToTime", "abLoop", "record",
+    "seekForward", "seekBack", "seekForwardLong", "seekBackLong", "nextFrame", "jumpToTime", "abLoop", "record",
     "nextChapter", "previousChapter", "nextTitle", "previousTitle", "discMenu", "addBookmark", "sleepTimer", "faster", "slower", "normalSpeed",
     "cycleAudio", "cycleStereo", "audioDelayUp", "audioDelayDown",
     "miniPlayer", "snapshot", "cycleAspect", "cycleCrop", "deinterlace", "cycleVideo", "cycleZoom", "zoomIn", "zoomOut", "resetZoom",
     "toggleSubtitles", "addSubtitle", "findSubtitles", "subSync", "subtitleDelayUp", "subtitleDelayDown",
-    "queue", "effects", "mediaInfo", "codecInfo",
+    "effects", "mediaInfo", "codecInfo",
 ];
+/// What the player also does while it says why something didn't play.
+const NEEDS_PLAYER: &[&str] = &["stop", "queue"];
 const NEEDS_QUEUE: &[&str] = &["playPause", "next", "previous", "savePlaylist"];
 
 /// What the window that menu commands go to has.
@@ -92,12 +94,16 @@ const NEEDS_QUEUE: &[&str] = &["playPause", "next", "previous", "savePlaylist"];
 pub struct Has {
     pub playing: bool,
     pub queued: bool,
+    /// It's showing why something didn't play.
+    pub failed: bool,
 }
 
 impl Has {
     fn enables(self, id: &str) -> bool {
         if NEEDS_PLAYING.contains(&id) {
             self.playing
+        } else if NEEDS_PLAYER.contains(&id) {
+            self.playing || self.failed
         } else {
             self.playing || self.queued || !NEEDS_QUEUE.contains(&id)
         }
@@ -105,7 +111,7 @@ impl Has {
 }
 
 /// What the menu bar shows now, for when it's built again.
-static HAS: Mutex<Has> = Mutex::new(Has { playing: false, queued: false });
+static HAS: Mutex<Has> = Mutex::new(Has { playing: false, queued: false, failed: false });
 
 fn enabled(id: &str) -> bool {
     HAS.lock().unwrap_or_else(|e| e.into_inner()).enables(id)
@@ -215,7 +221,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
             &sep()?,
             &item("open", "Open…")?,
             &item("openFolder", "Add Folder…")?,
-            &item("openUrl", "Open Network Stream…")?,
+            &item("openUrl", "Open URL…")?,
             &item("openDisc", "Open Disc…")?,
             &item("openCapture", "Open Capture Device…")?,
             &sep()?,
@@ -264,6 +270,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
         &[
             &item("help", "Keyboard Shortcuts")?,
             &MenuItem::with_id(app, "github", "ReVLC on GitHub", true, None::<&str>)?,
+            &MenuItem::with_id(app, "licenses", "Third-Party Licences", true, None::<&str>)?,
         ],
     )?;
 
@@ -289,22 +296,24 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, keys: &HashMap<String, String>, vis
 
 #[cfg(test)]
 mod tests {
-    use super::{Has, NEEDS_PLAYING, NEEDS_QUEUE, accelerator};
+    use super::{Has, NEEDS_PLAYER, NEEDS_PLAYING, NEEDS_QUEUE, accelerator};
 
     #[test]
     fn menu_items_follow_what_is_playing() {
-        let (nothing, stopped, playing) =
-            (Has::default(), Has { playing: false, queued: true }, Has { playing: true, queued: true });
+        let nothing = Has::default();
+        let stopped = Has { queued: true, ..nothing };
+        let (playing, failed) = (Has { playing: true, ..stopped }, Has { failed: true, ..stopped });
         assert_eq!(["open", "playPause", "stop"].map(|id| nothing.enables(id)), [true, false, false]);
         assert_eq!(["open", "playPause", "stop"].map(|id| stopped.enables(id)), [true, true, false]);
         assert_eq!(["open", "playPause", "stop"].map(|id| playing.enables(id)), [true, true, true]);
+        assert_eq!(["stop", "queue", "faster"].map(|id| failed.enables(id)), [true, true, false]);
     }
 
     /// The menus the UI draws on Windows and Linux grey out the same ones.
     #[test]
     fn the_uis_menus_need_the_same() {
         let menus = include_str!("../../ui/src/lib/menus.ts");
-        for (name, ids) in [("NEEDS_PLAYING", NEEDS_PLAYING), ("NEEDS_QUEUE", NEEDS_QUEUE)] {
+        for (name, ids) in [("NEEDS_PLAYING", NEEDS_PLAYING), ("NEEDS_PLAYER", NEEDS_PLAYER), ("NEEDS_QUEUE", NEEDS_QUEUE)] {
             let list = menus.split_once(&format!("const {name} = new Set([")).and_then(|(_, rest)| rest.split_once("])")).expect(name).0;
             let theirs: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
             assert_eq!(theirs, ids, "{name}");

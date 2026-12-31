@@ -22,7 +22,7 @@ const settingsDefaults: Json = {
   wheelHorizontal: "seek", gestures: false, gestureButton: "left",
   autoUpdate: false, analytics: params.get("analytics") === "on",
   video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
-  snapshotPath: "", snapshotPrefix: "vlcsnap-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
+  snapshotPath: "", snapshotPrefix: "revlc-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
   subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
   fontColor: 0xffffff, fontOpacity: 255, bold: false, outlineThickness: 4, outlineColor: 0, backgroundOpacity: 0,
@@ -52,7 +52,7 @@ const playlist: Json = {
   repeat: "off",
   shuffle: false,
 };
-let clearedQueue: Json = {};
+const clearedQueues: Json[] = [];
 let queueRev = 1000;
 const effects: Json = {
   equalizer: { enabled: false, preset: 0, preamp: 12, bands: Array(10).fill(0) },
@@ -263,6 +263,9 @@ const maxInFlight: Record<string, number> = {};
 /** The window's title as the window has it: the last set_title to finish. */
 let windowTitle = "ReVLC";
 
+/** Whether the window is in full screen. */
+let fullscreen = false;
+
 async function push(event: string, payload: unknown) {
   await emit(event, payload);
 }
@@ -311,13 +314,13 @@ const handlers: Record<string, (args: Json) => unknown> = {
   /** Leaves what's playing, as the app does. */
   playlist_clear: () => {
     const items = playlist.items as Json[];
-    clearedQueue = { items, current: playlist.current };
+    clearedQueues.push({ items, current: playlist.current });
     Object.assign(playlist, { items: playlist.current === null ? [] : [items[playlist.current as number]], current: playlist.current === null ? null : 0 });
     void push("player://playlist", { rev: ++queueRev, ...playlist });
-    return items.length - (playlist.items as Json[]).length;
+    return { id: clearedQueues.length, removed: items.length - (playlist.items as Json[]).length };
   },
-  playlist_restore: () => {
-    Object.assign(playlist, clearedQueue);
+  playlist_restore: (a) => {
+    Object.assign(playlist, clearedQueues[(a.id as number) - 1]);
     void push("player://playlist", { rev: ++queueRev, ...playlist });
   },
   playlists_list: () => playlists,
@@ -464,7 +467,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
   }),
   media_stats: () => ({ readBytes: 1_000_000, inputBitrate: 2.5, demuxReadBytes: 900_000, demuxBitrate: 2.4, demuxCorrupted: 0, demuxDiscontinuity: 0,
                         decodedVideo: 300, decodedAudio: 500, displayedPictures: 298, lostPictures: 0, playedAbuffers: 500, lostAbuffers: 0 }),
-  update_state: () => ({ status: "idle", version: "", progress: null, byUser: false }),
+  update_state: () => ({ status: "idle", version: "", receiving: false, progress: null, byUser: false }),
   disc_list: () => [],
   convert_options: () => ({ containers, profiles, saved: savedProfiles, last: null, folder: "/Users/me/Movies" }),
   convert_profile_save: (a) => {
@@ -505,6 +508,11 @@ const handlers: Record<string, (args: Json) => unknown> = {
     return { ...picture };
   },
   mini_card: () => ({ title: "Teardrop", artist: "Massive Attack", cover: null }),
+  "plugin:window|is_fullscreen": () => fullscreen,
+  "plugin:window|set_fullscreen": (a) => {
+    // Without a resize, as on Windows when it was maximised and the taskbar hides itself.
+    fullscreen = a.value as boolean;
+  },
   stop: () => setState({ state: "stopped", time: 0, length: 0, hasVideo: false, linkFailed: null, failure: null }),
   extensions_list: () => ({ folder: "/data/extensions", extensions: extensionList.map((x) => ({ ...x })), failed: [{ file: "broken.lua", error: "“broken.lua” has a mistake in its code, so ReVLC can't use it. Download it again, or ask its author for a working version. The details are under Messages." }] }),
   extensions_menus: () =>
@@ -591,7 +599,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
  * checks this list and the handlers against the app's real commands).
  */
 const NO_ANSWER = new Set([
-  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "convert_clear", "convert_reveal",
+  "add_subtitle", "advanced_restart", "app_menu_item", "bookmark_add", "bookmark_remove", "bookmark_rename", "closest_folder", "convert_clear", "convert_reveal",
   "convert_start", "convert_stop", "engine_retry", "extension_dialog_event", "extension_menu_item", "extension_trigger", "extension_used", "extensions_open_folder", "hide_cursor", "locate_file", "menu_pointer", "mini_enter", "mini_exit", "mini_fit", "navigate",
   "network_leave", "next", "next_frame", "open", "open_addons", "open_capture", "open_disc", "open_settings", "pan_picture", "perf_mark", "play_index",
   "playlist_move", "playlist_remove", "playlist_save", "playlist_sort", "playlists_play", "podcast_play", "podcasts_export",

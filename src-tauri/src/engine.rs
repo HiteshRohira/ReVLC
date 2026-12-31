@@ -241,6 +241,14 @@ pub struct Stats {
     pub lost_abuffers: i64,
 }
 
+impl Stats {
+    /// Media was read, but no picture was shown and no sound played, nor lost
+    /// on the way there (as without a sound device).
+    pub fn nothing_came(&self) -> bool {
+        self.demux_read_bytes > 0 && self.displayed_pictures + self.lost_pictures + self.played_abuffers + self.lost_abuffers == 0
+    }
+}
+
 /// Why an engine couldn't start. `stage` is safe to send with analytics; the
 /// message names paths, so it stays on the machine.
 #[derive(Clone, Debug)]
@@ -326,6 +334,8 @@ pub trait Engine: Send + Sync {
     fn generation(&self) -> u64;
     /// Subscribes `tx` to engine events.
     fn subscribe(&self, tx: Sender<EngineEvent>);
+    /// Has what's open now count as failed, as [`EventKind::Error`] does.
+    fn fail(&self);
     /// Stops playback and ends the event stream, so its reader finishes.
     /// The player is released once the last reference to it goes.
     fn shutdown(&self);
@@ -347,6 +357,8 @@ pub trait Engine: Send + Sync {
     /// `user_options` are trusted even when `options` aren't.
     fn open(&self, uri: &str, options: &[String], trusted: bool, user_options: &[String]) -> Result<(), String>;
     fn stop(&self);
+    /// Has what's being opened fail at once, rather than after trying more.
+    fn give_up(&self) {}
     /// Keeps what's open from being closed for as long as the answer lives, or
     /// `None` while it's being closed. libVLC makes everyone who asks about
     /// it wait for that, which takes as long as the drive it's on, and
@@ -599,6 +611,11 @@ impl Engine for LazyEngine {
     fn generation(&self) -> u64 {
         self.live.get().map_or(0, |e| e.generation())
     }
+    fn fail(&self) {
+        if let Some(e) = self.live.get() {
+            e.fail();
+        }
+    }
     fn subscribe(&self, tx: Sender<EngineEvent>) {
         if let Some(e) = self.live.get() {
             e.subscribe(tx);
@@ -690,6 +707,11 @@ impl Engine for LazyEngine {
     fn stop(&self) {
         if let Some(e) = self.live.get() {
             e.stop();
+        }
+    }
+    fn give_up(&self) {
+        if let Some(e) = self.live.get() {
+            e.give_up();
         }
     }
     fn hold(&self) -> Option<Hold<'_>> {
@@ -1081,6 +1103,7 @@ pub mod mock {
 
     /// Configurable in-memory [`Engine`] for unit-testing `Core` and `Quality`.
     pub struct MockEngine {
+        pub stats: Mutex<Option<Stats>>,
         pub version: String,
         pub generation: AtomicU64,
         pub state: Mutex<State>,
@@ -1131,6 +1154,7 @@ pub mod mock {
     impl Default for MockEngine {
         fn default() -> Self {
             Self {
+                stats: Mutex::default(),
                 version: "3.0.24-mock".into(),
                 generation: AtomicU64::new(0),
                 state: Mutex::new(State::Idle),
@@ -1208,6 +1232,9 @@ pub mod mock {
         }
         fn generation(&self) -> u64 {
             self.generation.load(Ordering::Acquire)
+        }
+        fn fail(&self) {
+            self.send_event(EventKind::Error, 0.0, -1);
         }
         fn subscribe(&self, tx: Sender<EngineEvent>) {
             *self.tx.lock().unwrap() = Some(tx);
@@ -1409,7 +1436,7 @@ pub mod mock {
             None
         }
         fn stats(&self) -> Option<Stats> {
-            None
+            self.stats.lock().unwrap().clone()
         }
         fn parse(&self, path: &str, _timeout_ms: i32) -> Result<MediaMeta, String> {
             self.parse_calls.lock().unwrap().push(path.to_string());

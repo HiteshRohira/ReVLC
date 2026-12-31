@@ -3,6 +3,7 @@ import { listenHere as listen } from "./events";
 import { settings, type Settings } from "./settings.svelte";
 import { releaseTitle } from "./releaseName";
 import { getBootData, perfMark } from "./boot";
+import type { Episode } from "./podcasts.svelte";
 
 export type PlayState = "idle" | "opening" | "buffering" | "playing" | "paused" | "stopped" | "ended" | "error";
 export type Repeat = "off" | "all" | "one";
@@ -419,6 +420,8 @@ export interface NoticeAction {
   run: () => unknown;
   /** The keyboard led here, so the button takes the focus. */
   focus?: boolean;
+  /** It's for this time only: the same words again are another offer. */
+  own?: boolean;
 }
 
 export const SUBTITLE_EXTENSIONS = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "ttml", "mks"];
@@ -538,11 +541,17 @@ class Player {
   scrubShown = $state<string | null>(null);
   /** Closes the seek bar's zoomed strip and plays from its chosen spot, while it's open. */
   closeStrip: (() => void) | null = null;
+  /** Moves the strip's chosen spot from where it is, while it's open: jumps go there, and the video stays where it is. */
+  moveStrip: ((to: (from: number) => number) => void) | null = null;
+  /** The spot being chosen on the seek bar or its strip, until the video goes there. */
+  chosenTime = $state<number | null>(null);
   engine = $state("");
   engineError = $state<string | null>(null);
   notices = $state<Notice[]>([]);
   /** What the queue went on without, and why, until that's dismissed. */
   skipped = $state<{ title: string; text: string }[]>([]);
+  /** Those of them that the player isn't already saying didn't play. */
+  skippedToShow = $derived(this.skipped.filter((s) => s.title !== this.state.failure?.title));
   /** Zoomed in or out from the chosen preset, and whether the picture is larger than the window. */
   picture = $state({ magnify: 1, pannable: false });
   /** The picture can be dragged. Not while there's none, as with music, with or without a visualisation. */
@@ -576,6 +585,8 @@ class Player {
   /** None in a disc's menu: libVLC lists its menus there (Root, Angle and so on). */
   chapters = $derived(this.inMenu ? [] : this.#chapters);
   chapter = $derived(chapterAt(this.chapters, this.state.time));
+  /** The chapter that's on, or the one the chosen spot is in, by its place in the list. */
+  chapterIndex = $derived(this.chosenTime === null ? this.state.chapter : this.chapters.indexOf(chapterAt(this.chapters, this.chosenTime)!));
 
   #noticeId = 0;
   /** A resume point waiting for the user's answer; it lapses after a while. */
@@ -654,6 +665,7 @@ class Player {
         for (const k of Object.keys(next) as (keyof PlayerState)[]) {
           if (this.state[k] !== next[k]) (this.state as unknown as Record<string, unknown>)[k] = next[k];
         }
+        if (this.showing) this.#added = [];
       }),
       listen<Tracks>("player://tracks", (e) => (this.tracks = e.payload)),
       listen<PlaylistSnapshot>("player://playlist", (e) => {
@@ -902,9 +914,10 @@ class Player {
   deletePlaylist = (id: string) => this.#playlists("playlists_delete", { id });
   addToPlaylist = (id: string, uris: string[]) => this.#playlists("playlists_add", { id, uris });
   removeFromPlaylist = (id: string, index: number, uri: string) => this.#playlists("playlists_remove_item", { id, index, uri });
-  /** Plays a saved playlist from one of its items; it takes the queue's place. */
   /** Plays a saved playlist from the item picked, or all of it: with shuffle on that starts anywhere. */
   playPlaylist = (id: string, index?: number) => this.#call("playlists_play", { id, index });
+  /** Adds one item of a saved playlist to the end of the queue, or all of them. */
+  queuePlaylist = (list: SavedPlaylist, index?: number) => this.#queue(list.items[index ?? 0].uri, this.#call("playlists_play", { id: list.id, index, queue: true }));
 
   async loadStations() {
     try {
@@ -925,6 +938,11 @@ class Player {
   /** ReVLC's own stream, by its id. */
   playStream = (id: number) => this.#call("stream_play", { id });
   playStation = (station: Station) => this.#call("radio_play", { station: $state.snapshot(station) });
+  queueStation = (station: Station) => this.#queue(station.url, this.#call("radio_play", { station: $state.snapshot(station), queue: true }));
+
+  /** Plays podcast episodes one after another. */
+  playEpisodes = (list: Episode[]) => this.#call("podcast_play", { episodes: list.map(({ url, title }) => ({ url, title })) });
+  queueEpisode = ({ url, title }: Episode) => this.#queue(url, this.#call("podcast_play", { episodes: [{ url, title }], queue: true }));
 
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
   // Thumbnails arrive one by one; refresh the lists at most every couple of seconds.
@@ -978,7 +996,7 @@ class Player {
   notify(kind: Notice["kind"], text: string, action?: NoticeAction) {
     const id = ++this.#noticeId;
     // Only one OSD message at a time; it replaces the previous one. So does an offer made again.
-    this.notices = [...this.notices.filter((n) => (action ? n.text !== text : kind !== "osd" || n.kind !== "osd")), { id, kind, text, action }];
+    this.notices = [...this.notices.filter((n) => (action ? action.own || n.text !== text : kind !== "osd" || n.kind !== "osd")), { id, kind, text, action }];
     // One with a button goes by itself (see NoticeAction). A long one, such as
     // where a recording was saved, stays long enough to be read.
     if (!action) setTimeout(() => this.dismiss(id), kind === "error" ? 6000 : Math.min(6000, Math.max(1500, text.length * 60)));
@@ -1005,12 +1023,23 @@ class Player {
   }
 
   open = (uris: string[], play = true) => this.#call("open", { uris, play });
-  /** Adds files to the end of the queue. With nothing playing, offers to start it. */
-  async enqueue(uris: string[]) {
-    if (!(await this.open(uris, false))) return;
-    // The first of them, wherever the queue has it by then.
-    const start = { label: "Play", run: () => this.playIndex(Math.max(0, this.playlist.items.map((i) => i.uri).lastIndexOf(uris[0]))) };
-    this.notify("info", "Added to Up next", this.showing ? undefined : start);
+  /** Adds files to the end of the queue. */
+  enqueue = (uris: string[]) => this.#queue(uris[0], this.open(uris, false));
+  /** What's been added to the queue since something last played: the first of each time. */
+  #added: string[] = [];
+  /** Says that `adding`, which starts with `first`, is in the queue. With nothing playing, offers to
+   *  start it, from the first when several were added one after another. */
+  async #queue(first: string, adding: Promise<boolean>) {
+    if (!(await adding)) return;
+    if (!this.showing) this.#added = [...this.#added.filter((uri) => uri !== first), first];
+    const run = () => {
+      // Wherever the queue has it by now: after what played last, which can be the same.
+      const uris = this.playlist.items.map((i) => i.uri);
+      const last = this.playlist.current ?? -1;
+      const at = this.#added.map((uri) => (uris.includes(uri, last + 1) ? uris.indexOf(uri, last + 1) : uris.indexOf(uri)));
+      return this.playIndex(at.find((i) => i >= 0) ?? 0);
+    };
+    this.notify("info", "Added to the queue", this.showing ? undefined : { label: "Play", run });
   }
   /** Shows a file in Finder or Explorer. */
   showInFolder = (path: string) => this.#call("show_in_folder", { path });
@@ -1021,6 +1050,8 @@ class Player {
   /** Remembers this video's settings as they are and change, or forgets them. */
   keepSettings = (on: boolean, volume = false, options = "") => this.#call("keep_video_settings", { on, volume, options });
   playIndex = (index: number) => this.#call("play_index", { index });
+  /** The folder `uri` was in, or the closest one above it that's still there. */
+  closestFolder = (uri: string) => invoke<string | null>("closest_folder", { uri }).catch(() => null);
   /** Plays the file at `path` in place of `uri`, which isn't there any more. */
   locate = (uri: string, path: string) => this.#call("locate_file", { uri, path });
   togglePause = () => this.#call("toggle_pause");
@@ -1032,8 +1063,10 @@ class Player {
   previous = () => this.#call("previous");
   nextFrame = () => this.#call("next_frame");
 
+  /** Goes to `ms`, or has precise seeking choose it. */
+  seekTo = (ms: number) => (this.moveStrip ? this.moveStrip(() => ms) : this.seek(ms));
   seek = (ms: number) => this.#call("seek", { ms: Math.round(ms) });
-  seekBy = (deltaMs: number) => this.#call("seek_by", { deltaMs: Math.round(deltaMs) });
+  seekBy = (deltaMs: number) => (this.moveStrip ? this.moveStrip((from) => from + deltaMs) : this.#call("seek_by", { deltaMs: Math.round(deltaMs) }));
 
   setVolume(volume: number) {
     volume = Math.max(0, Math.min(200, Math.round(volume)));
@@ -1145,8 +1178,8 @@ class Player {
   /** Empties the queue but for what's playing. */
   async clear(byKeyboard = false) {
     try {
-      const removed = await invoke<number>("playlist_clear");
-      if (removed) this.notify("info", `Removed ${removed} item${removed === 1 ? "" : "s"} from Up next`, { label: "Undo", run: () => this.#call("playlist_restore"), focus: byKeyboard });
+      const { id, removed } = await invoke<{ id: number; removed: number }>("playlist_clear");
+      if (removed) this.notify("info", `Removed ${removed} item${removed === 1 ? "" : "s"} from the queue`, { label: "Undo", run: () => this.#call("playlist_restore", { id }), focus: byKeyboard, own: true });
     } catch (e) {
       this.notify("error", String(e));
     }
@@ -1162,12 +1195,13 @@ class Player {
   openCapture = (capture: Capture) => this.#call("open_capture", { capture });
 
   setTitle = (index: number) => this.#call("set_title", { index });
-  setChapter = (index: number) => this.#call("set_chapter", { index });
+  /** In precise seeking, a chapter's start becomes the chosen spot. */
+  setChapter = (index: number) => (this.moveStrip ? this.moveStrip(() => this.chapters[index].start) : this.#call("set_chapter", { index }));
   navigate = (action: "activate" | "up" | "down" | "left" | "right" | "popup") => this.#call("navigate", { action });
 
   /** Moves by one chapter; with no chapters, by one title. */
   stepChapter(delta: 1 | -1) {
-    const { chapter } = this.state;
+    const chapter = this.chapterIndex;
     const target = chapter + delta;
     if (this.chapters.length > 1 && chapter >= 0) {
       if (target < 0 || target >= this.chapters.length) return;

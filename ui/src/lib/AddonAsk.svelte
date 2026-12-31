@@ -3,6 +3,7 @@
   import type { AddonControls, Ask } from "./addonControls.svelte";
   import ExtensionIcon from "./ExtensionIcon.svelte";
   import { focusTrap } from "./focusTrap";
+  import { ui } from "./ui.svelte";
 
   // What needs an answer first: whether to trust an add-on, and with what,
   // or whether to delete it.
@@ -16,7 +17,9 @@
   function opened(dialog: HTMLElement) {
     const before = document.activeElement as HTMLElement | null;
     dialog.focus();
+    ui.asking = true;
     return () => {
+      ui.asking = false;
       if (before?.isConnected && before !== document.body) before.focus();
     };
   }
@@ -88,7 +91,7 @@
     width: min(400px, calc(100vw - 48px));
     max-height: 100%;
     overflow-y: auto;
-    padding: 22px;
+    padding: 22px 22px 0;
     border-radius: 16px;
     background: linear-gradient(var(--panel), var(--panel)) var(--bg);
     border: 1px solid var(--border);
@@ -203,11 +206,22 @@
   .changed {
     color: #ffb36b;
   }
+  /* Stays in view while a long question scrolls under it. */
   .buttons {
+    position: sticky;
+    bottom: 0;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-    margin-top: 18px;
+    margin: 6px -22px 0;
+    padding: 12px 22px 22px;
+    background: linear-gradient(var(--panel), var(--panel)) var(--bg);
+  }
+  @media (max-height: 640px) {
+    .buttons {
+      padding-bottom: 14px;
+      border-top: 1px solid var(--border);
+    }
   }
   .danger {
     background: rgb(190 40 52);

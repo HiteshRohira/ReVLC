@@ -52,7 +52,7 @@
   const keep = (on: boolean) => inTurn(() => player.keepSettings(on));
 </script>
 
-<button class="it" role="menuitemcheckbox" aria-checked={kept.on} onclick={() => keep(!kept.on)}>
+<button class="it" role="switch" aria-checked={kept.on} onclick={() => keep(!kept.on)}>
   <span class="lab">Remember for this video</span><span class="tog" class:on={kept.on}></span>
 </button>
 {#if kept.on}
@@ -62,7 +62,7 @@
     {#each list as [name, value]}<dt>{name}</dt><dd>{value}</dd>{:else}<p class="none">Everything is as usual so far. What you change now is kept.</p>{/each}
   </dl>
   <hr />
-  <button class="it" role="menuitemcheckbox" aria-checked={kept.volume} onclick={toggleVolume}>
+  <button class="it" role="switch" aria-checked={kept.volume} onclick={toggleVolume}>
     <span class="lab">The volume too</span><span class="tog" class:on={kept.volume}></span>
   </button>
   <div class="opts">
@@ -169,11 +169,5 @@
   .tog.on::after {
     transform: translateX(12px);
     background: var(--on-acc);
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .tog,
-    .tog::after {
-      transition: none;
-    }
   }
 </style>

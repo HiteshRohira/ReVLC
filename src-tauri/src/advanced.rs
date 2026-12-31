@@ -391,8 +391,9 @@ impl Session {
         };
         // libVLC pauses it itself, before any sound; only this once.
         options(|o| o.push(":start-paused".into()));
-        // Whatever Settings says about resuming: it never really stopped.
-        let result = self.play_index_from(current, beside, Some(was.position));
+        // Whatever Settings says about resuming: it never really stopped. At 0
+        // it may not have got back to where it was, which the history knows.
+        let result = self.play_index_from(current, beside, Some(was.position).filter(|ms| *ms > 0));
         options(|o| drop(o.pop()));
         result
     }
@@ -576,8 +577,8 @@ fn rule(name: &str) -> Rule {
         "vout" | "video-wallpaper" | "embedded-video" => return Fixed(WINDOW),
         "plugins-cache" | "plugins-scan" => return Fixed(PLUGINS),
         "keyboard-events" | "mouse-events" | "mouse-hide-timeout" => return Fixed("ReVLC handles the keyboard and mouse itself"),
-        "services-discovery" => return Fixed("ReVLC looks for network places itself, on the Network page"),
-        "vod-server" => return Fixed("ReVLC doesn't serve video to other computers"),
+        "services-discovery" => return Fixed("ReVLC looks for network places itself, on the Network shares page"),
+        "vod-server" => return Fixed("ReVLC has its own way to send video to other devices, Stream to the network"),
         "advanced" | "interact" | "volume-step" | "volume-save" | "open" | "lua-intf" | "lua-config" | "http-password" | "http-src" | "http-index" | "rc-host" | "cli-host" | "telnet-host"
         | "telnet-port" | "telnet-password" | "extrashort-jump-size" | "short-jump-size" | "medium-jump-size" | "long-jump-size" | "video-deco" => return Fixed(INTERFACE),
         "random" | "loop" | "repeat" | "play-and-exit" | "playlist-autostart" | "playlist-cork" | "media-library" | "playlist-tree" | "auto-preparse" => return Fixed(PLAYLIST),

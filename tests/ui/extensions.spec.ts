@@ -40,10 +40,10 @@ test.describe("the player's Add-ons panel", () => {
   });
 
   test("a switch turns an extension off, and its entries go", async ({ page }) => {
-    await page.getByRole("switch", { name: "Now Playing on" }).click();
+    await page.getByRole("switch", { name: "Now Playing" }).click();
     expect(await calls(page, "extension_set_active")).toEqual([{ name: "now_playing.lua", active: false }]);
     await expect(page.getByRole("button", { name: "Show details" })).toHaveCount(0);
-    await expect(page.getByRole("switch", { name: "Now Playing on" })).toHaveAttribute("aria-checked", "false");
+    await expect(page.getByRole("switch", { name: "Now Playing" })).toHaveAttribute("aria-checked", "false");
   });
 
   test("a run-once extension has a Run button", async ({ page }) => {
@@ -52,12 +52,17 @@ test.describe("the player's Add-ons panel", () => {
   });
 
   test("it leads to the Add-ons page, which stops what plays", async ({ page }) => {
-    await page.getByRole("button", { name: "Stop and open the Add-ons page" }).click();
+    await page.getByRole("button", { name: "Stop and open Add-ons" }).click();
     expect(await calls(page, "stop")).toHaveLength(1);
     await expect(page.getByRole("heading", { level: 1, name: "Add-ons" })).toBeVisible();
   });
 
-  test("Escape closes it", async ({ page }) => {
+  test("Escape closes it, but only Settings when that's on top", async ({ page }) => {
+    await page.evaluate(() => window.__mock.emit("ui://open-settings", null));
+    await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
+    await expect(page.getByRole("dialog", { name: "Add-ons" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Add-ons" })).toHaveCount(0);
   });
