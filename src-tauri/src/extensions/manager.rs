@@ -1034,7 +1034,7 @@ impl Manager {
         let (titles, mut of) = (self.titles(), of.into_iter().chain(from).collect::<Vec<_>>());
         if of.iter().any(|name| on(&name)) {
             return Some(if half {
-                "This file hasn't finished downloading and is paused. Resume it in your downloads, then try again.".into()
+                "This file hasn't finished downloading. Resume it in your downloads, or add it there again.".into()
             } else {
                 "It was played while it was still downloading. Play it from your downloads again.".into()
             });
@@ -1043,9 +1043,9 @@ impl Manager {
         let Some(name) = of.first() else { return Some("It came from an add-on's download that isn't there any more.".into()) };
         let title = self.title_of(name);
         Some(match (titles.contains_key(name), half) {
-            (true, true) => format!("This file hasn't finished downloading, and “{title}” is turned off. Turn it on to resume the download, then try again."),
+            (true, true) => format!("This file hasn't finished downloading, and “{title}” is turned off. Turn it on so the download can resume, then try again."),
             (true, false) => format!("It came from “{title}”, which is off. Turn it on, then play it from your downloads again."),
-            (false, true) => format!("This file hasn't finished downloading, and “{title}” isn't installed. Install it to resume the download."),
+            (false, true) => format!("This file hasn't finished downloading, and “{title}” isn't installed. Install it so the download can resume."),
             (false, false) => format!("It came from “{title}”, which isn't installed. Install it to download this again."),
         })
     }
