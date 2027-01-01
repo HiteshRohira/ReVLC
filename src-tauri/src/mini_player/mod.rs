@@ -98,6 +98,11 @@ fn minis() -> Minis {
     Minis(minis)
 }
 
+/// Whether window `label` is a mini player now.
+pub fn is_on(label: &str) -> bool {
+    ANY.load(Ordering::Acquire) && minis().contains_key(label)
+}
+
 fn file(shared: &Shared) -> PathBuf {
     shared.data_dir.join("mini-player.json")
 }

@@ -41,6 +41,7 @@ mod network;
 mod now_playing;
 mod opensubtitles;
 mod perf;
+mod placement;
 mod playlist;
 mod playlist_file;
 mod playlists;
@@ -5875,9 +5876,9 @@ fn open_player_as(
             let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).cloned().ok_or("main window missing from tauri.conf")?;
             config.label = label.to_string();
             let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
-            if let Some(((x, y), (w, h))) = cascade_position(app, (config.width, config.height), min) {
-                (config.x, config.y, config.center) = (Some(x), Some(y), false);
-                (config.width, config.height) = (w, h);
+            if let Some(at) = next_placement(app, min) {
+                (config.x, config.y, config.center) = (Some(at.x), Some(at.y), false);
+                (config.width, config.height) = (at.width, at.height);
             }
             #[cfg(windows)]
             let browser_args = webview_windows::additional_browser_args();
@@ -5889,6 +5890,12 @@ fn open_player_as(
                 })
                 .map_err(|e| e.to_string())?;
             *built = Some(window.clone());
+            // It opens in front, but the focus event for that can come before
+            // Tauri knows the window, and is lost.
+            if let Some(window) = app.get_window(label) {
+                placement::note(&window);
+                placement::tracker().focus(label);
+            }
             sp_win.end_with(serde_json::json!({ "label": label }));
             window
         }
@@ -5908,42 +5915,36 @@ fn open_player_as(
     Ok(session)
 }
 
-/// Where a new player window goes: a step down and to the right of the
-/// window in front, so it doesn't hide it exactly, on that window's screen.
-/// On a screen too small for the usual size at that spot, the new window is
-/// made smaller to fit, down to `min`. In logical pixels: (position, size).
-fn cascade_position(app: &AppHandle, size: (f64, f64), min: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
-    let windows = app.webview_windows();
-    let front = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get(roster::MAIN))?;
+/// Where a new player window goes: next to the player window used last, at
+/// its size (the one it had before, if it's fullscreen now).
+fn next_placement(app: &AppHandle, min: (f64, f64)) -> Option<placement::Placement> {
+    let label = placement::tracker().last()?.0.to_string();
+    let front = app.get_window(&label)?;
+    placement::note(&front);
+    let at = placement::tracker().last().filter(|(l, _)| *l == label)?.1;
     let scale = front.scale_factor().ok()?;
-    let at = front.outer_position().ok()?.to_logical::<f64>(scale);
-    let monitor = front.current_monitor().ok()??;
-    let area = monitor.work_area();
-    let left_top = (area.position.x as f64 / scale, area.position.y as f64 / scale);
-    let area_size = (area.size.width as f64 / scale, area.size.height as f64 / scale);
-    // The size asked for is the inside of the window; its frame (a few
-    // pixels of border on Windows) comes on top and has to fit too.
+    let screen = placement::Area::of(&front.current_monitor().ok()??);
+    // The size is the inside of the window; its frame (a few pixels of border
+    // on Windows) comes on top and has to fit too.
     let (outer, inner) = (front.outer_size().ok()?, front.inner_size().ok()?);
     let frame = (outer.width.saturating_sub(inner.width) as f64 / scale, outer.height.saturating_sub(inner.height) as f64 / scale);
-    cascade_in((at.x, at.y), (left_top, area_size), frame, size, min)
+    placement::cascade(at, screen, frame, min)
 }
 
-/// `cascade_position` once the front window and its screen's work area are known.
-fn cascade_in(
-    front: (f64, f64),
-    area: ((f64, f64), (f64, f64)),
-    frame: (f64, f64),
-    size: (f64, f64),
-    min: (f64, f64),
-) -> Option<((f64, f64), (f64, f64))> {
-    const STEP: f64 = 28.0;
-    let ((left, top), (area_w, area_h)) = area;
-    let (x, y) = (front.0 + STEP, front.1 + STEP);
-    if x < left || y < top {
-        return None;
+/// The first player window's tauri.conf entry, at the size and position the
+/// last run ended with.
+fn first_window_config(app: &tauri::App) -> Result<tauri::utils::config::WindowConfig, Box<dyn std::error::Error>> {
+    let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
+    if let Some(saved) = app.path().app_data_dir().ok().and_then(|dir| placement::load(&dir)) {
+        // The main screen first: that's where a window whose screen is gone opens.
+        let screens: Vec<_> =
+            app.primary_monitor().ok().flatten().iter().chain(&app.available_monitors().unwrap_or_default()).map(placement::Area::of).collect();
+        let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
+        let (at, size) = placement::fit(saved, &screens, min);
+        (config.width, config.height) = size;
+        (config.x, config.y, config.center) = (at.map(|p| p.0), at.map(|p| p.1), at.is_none());
     }
-    let (w, h) = (size.0.min(left + area_w - x - frame.0), size.1.min(top + area_h - y - frame.1));
-    (w >= min.0 && h >= min.1).then_some(((x, y), (w, h)))
+    Ok(config)
 }
 
 #[cfg(target_os = "macos")]
@@ -6546,7 +6547,7 @@ fn start_macos_direct_playback(
     }
 
     let sp_win = perf::Span::start("early_native_window");
-    let config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
+    let config = first_window_config(app)?;
     let window = tauri::WindowBuilder::from_config(app, &config)?.build()?;
     sp_win.end();
 
@@ -6833,7 +6834,7 @@ fn setup(
         // 2. Load libVLC sequentially (~26 ms with plugins.dat) and start playback immediately.
         // 3. Attach transparent WebView2 overlay after EventKind::Vout (250 ms fallback).
         let sp_nwin = perf::Span::start("early_native_window");
-        let config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
+        let config = first_window_config(app)?;
         let mut wb = tauri::Window::builder(app, roster::MAIN)
             .title(&config.title)
             .inner_size(config.width, config.height)
@@ -6841,6 +6842,11 @@ fn setup(
             .background_color(tauri::window::Color(0, 0, 0, 255));
         if let (Some(mw), Some(mh)) = (config.min_width, config.min_height) {
             wb = wb.min_inner_size(mw, mh);
+        }
+        if let (Some(x), Some(y)) = (config.x, config.y) {
+            wb = wb.position(x, y);
+        } else if config.center {
+            wb = wb.center();
         }
         let win = wb.build()?;
         sp_nwin.end();
@@ -7276,7 +7282,7 @@ fn setup(
 /// few seconds, and making the web view fails with "the requested resource is
 /// in use"; that failure is waited out.
 fn main_window(app: &tauri::App, init_script: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let config = app.config().app.windows.iter().find(|w| w.label == "main").ok_or("main window missing from tauri.conf")?.clone();
+    let config = first_window_config(app)?;
     #[cfg(windows)]
     let browser_args = webview_windows::additional_browser_args();
     retry_while_busy(Duration::from_secs(10), Duration::from_millis(250), || {
@@ -7436,6 +7442,17 @@ pub fn run() {
         .on_window_event(|window, event| {
             mini_player::on_window_event(window, event);
             shortcut_recording::on_window_event(window, event);
+            // Before the check for the engine: the first window moves and
+            // closes without it too.
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => placement::note(window),
+                WindowEvent::Focused(true) => {
+                    placement::note(window);
+                    placement::tracker().focus(window.label());
+                }
+                WindowEvent::Destroyed => placement::tracker().close(window.label()),
+                _ => {}
+            }
             if matches!(event, WindowEvent::Destroyed) {
                 menu_not_ready(window.label());
                 MENU_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(l, _)| l != window.label());
@@ -7751,6 +7768,9 @@ pub fn run() {
     app.run(|handle, event| {
         // The Quit menu item ends the app without asking: only Exit comes.
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            if let Ok(dir) = handle.path().app_data_dir() {
+                placement::save(&dir);
+            }
             quit::clean_up(handle, if matches!(event, RunEvent::Exit) { quit::Way::Quit } else { quit::Way::Asked });
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
@@ -7811,22 +7831,6 @@ fn scrub_protocol_response(cache: Option<&preview::cache::ScrubCache>, path: &st
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn new_windows_step_down_and_shrink_to_fit_small_screens() {
-        let (size, min, none) = ((1280.0, 800.0), (720.0, 450.0), (0.0, 0.0));
-        // Room for the usual size: just a step down and right.
-        let big = ((0.0, 25.0), (1920.0, 1175.0));
-        assert_eq!(cascade_in((100.0, 100.0), big, none, size, min), Some(((128.0, 128.0), size)));
-        // A 1280×800 screen: each new window is a step further and smaller.
-        let small = ((-1280.0, 30.0), (1280.0, 770.0));
-        assert_eq!(cascade_in((-1280.0, 30.0), small, none, size, min), Some(((-1252.0, 58.0), (1252.0, 742.0))));
-        assert_eq!(cascade_in((-1252.0, 58.0), small, none, size, min), Some(((-1224.0, 86.0), (1224.0, 714.0))));
-        // A window frame (Windows' border) has to fit on screen as well.
-        assert_eq!(cascade_in((-1280.0, 30.0), small, (8.0, 8.0), size, min), Some(((-1252.0, 58.0), (1244.0, 734.0))));
-        // Too far down for even the minimum size: no position (centred instead).
-        assert_eq!(cascade_in((-1280.0, 400.0), small, none, size, min), None);
-    }
 
     #[test]
     fn history_skips_devices_and_passwords() {
