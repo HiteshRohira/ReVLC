@@ -20,6 +20,7 @@ test.describe("the player's Add-ons panel", () => {
   test.beforeEach(async ({ page }) => {
     await open(page, "playing");
     await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("button", { name: /^More/ }).click();
     await page.getByRole("button", { name: /^Add-ons…/ }).click();
     await expect(page.getByRole("dialog", { name: "Add-ons" })).toBeVisible();
   });

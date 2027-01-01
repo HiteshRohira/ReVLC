@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronDown, ChevronLeft, ChevronRight, Crop, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, Timer, X } from "@lucide/svelte";
+  import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronDown, ChevronLeft, ChevronRight, Crop, Ellipsis, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, Timer, X } from "@lucide/svelte";
   import { isLastInputPointer, rememberFocus } from "./focusTrap";
   import { jobs } from "./jobs.svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
@@ -16,9 +16,11 @@
   // "subtitles" is the subtitle button's menu; "settings" is the gear menu.
   let { kind = "settings", onclose }: { kind?: "settings" | "subtitles"; onclose: () => void } = $props();
 
-  type Page = "root" | "speed" | "audio" | "video" | "subtitles" | "crop" | "chapters" | "loop" | "bookmarks" | "sleep" | "keep";
+  type Page = "root" | "more" | "speed" | "audio" | "video" | "subtitles" | "crop" | "chapters" | "loop" | "bookmarks" | "sleep" | "keep";
   // svelte-ignore state_referenced_locally
   let page = $state<Page>(kind === "subtitles" ? "subtitles" : "root");
+  const MORE_PAGES: ReadonlySet<Page> = new Set(["loop", "bookmarks", "keep"]);
+  const parentOf = (p: Page): Page => (MORE_PAGES.has(p) ? "more" : "root");
 
   visualisations.load();
 
@@ -33,9 +35,14 @@
   const rows = () => [...el.querySelectorAll<HTMLElement>("button, input")].filter((x) => !x.matches(":disabled") && x.getClientRects().length > 0);
   async function go(to: Page) {
     const from = page;
+    const back = from !== "root" && to === parentOf(from);
     page = to;
     await tick();
-    const row = to === "root" ? el.querySelector<HTMLElement>(`[data-page="${from}"]`) : (el.querySelector<HTMLElement>("[aria-checked=true]") ?? rows()[1]);
+    const row = back
+      ? el.querySelector<HTMLElement>(`[data-page="${from}"]`)
+      : to === "more"
+        ? rows()[1]
+        : (el.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ?? rows()[1]);
     (row ?? el).focus();
   }
   function takeFocus(menu: HTMLDivElement) {
@@ -60,10 +67,10 @@
     } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       // The subtitles menu has no pages: they still find the line to sync.
       if (slider || kind === "subtitles") return;
-      if (e.key === "ArrowLeft" && page !== "root") void go("root");
+      if (e.key === "ArrowLeft" && page !== "root") void go(parentOf(page));
       else if (e.key === "ArrowRight" && at.dataset.page) void go(at.dataset.page as Page);
     } else if (e.key === "Escape") {
-      if (page !== "root" && kind === "settings") void go("root");
+      if (page !== "root" && kind === "settings") void go(parentOf(page));
       else if (!sync?.cancel()) onclose();
     } else return;
     e.preventDefault();
@@ -113,6 +120,24 @@
   const sleepName = (p: number | "end" | null) => (p === null ? "Off" : p === "end" ? "End of this item" : `${p} minutes`);
   const sleepOn = (p: number | "end" | null) => (p === null ? s.sleepAt === null && !s.sleepAfterItem : p === "end" ? s.sleepAfterItem : false);
 
+  const effectsActive = $derived(
+    player.effects.equalizer.enabled ||
+      player.effects.adjust.enabled ||
+      player.effects.transform !== "none" ||
+      player.effects.logo.enabled ||
+      player.effects.marquee.enabled ||
+      Object.values(player.effects.filters).some((f) => f.enabled),
+  );
+  const moreActive = $derived.by(() => {
+    const active: string[] = [];
+    if (s.loopA !== null || s.loopB !== null) active.push("A–B loop");
+    if (effectsActive) active.push("Effects");
+    if (player.deinterlace) active.push("Deinterlace");
+    if (player.kept.available && player.kept.on) active.push("Remembered");
+    return active;
+  });
+  const moreSummary = $derived(moreActive.length === 0 ? "" : moreActive.length === 1 ? moreActive[0] : `${moreActive.length} active`);
+
   let editing = $state<number | null>(null);
   function rename(time: number, name: string) {
     if (name.trim()) player.renameBookmark(time, name);
@@ -120,14 +145,14 @@
   }
 </script>
 
-{#snippet item(label: string, value: string, to: Page, Icon: typeof Gauge)}
-  <button class="it" data-page={to} onclick={() => go(to)}>
-    <Icon size={18} /><span class="lab">{label}</span><em>{value}</em><ChevronRight size={15} class="chev" />
+{#snippet item(label: string, value: string, to: Page, Icon: typeof Gauge, active = false, tip?: string)}
+  <button class="it" data-page={to} data-tip={tip} onclick={() => go(to)}>
+    <Icon size={18} /><span class="lab">{label}</span>{#if value || active}<span class="state">{#if active}<span class="dot" aria-hidden="true"></span>{/if}{#if value}<em class:active>{value}</em>{/if}</span>{/if}<ChevronRight size={15} class="chev" />
   </button>
 {/snippet}
 
 {#snippet header(title: string)}
-  <button class="it head" onclick={() => go("root")}><ChevronLeft size={18} /><span class="lab">{title}</span></button>
+  <button class="it head" onclick={() => go(parentOf(page))}><ChevronLeft size={18} /><span class="lab">{title}</span></button>
   <hr />
 {/snippet}
 
@@ -158,10 +183,23 @@
     {@render item("Crop and aspect", cropLabel, "crop", Crop)}
     <hr />
     {#if hasChapters}{@render item("Chapters", chapterLabel, "chapters", ListTree)}{/if}
-    {@render item("A–B loop", loopLabel, "loop", Repeat)}
-    {@render item("Bookmarks", player.bookmarks.length ? String(player.bookmarks.length) : "None", "bookmarks", Bookmark)}
     {@render item("Sleep timer", sleepLabel, "sleep", Moon)}
-    {#if player.kept.available}{@render item("Remember for this video", player.kept.on ? "On" : "Off", "keep", Save)}{/if}
+    {#if jobs.recording.on}
+      <hr />
+      <button class="it rec" onclick={() => { void jobs.record(); onclose(); }}>
+        <CircleStop size={18} /><span class="lab">Stop recording</span><em>{key("record")}</em>
+      </button>
+    {/if}
+    <hr />
+    {@render item("More", moreSummary, "more", Ellipsis, moreActive.length > 0, moreActive.length > 1 ? moreActive.join(" · ") : undefined)}
+    <button class="it" onclick={() => { ui.settingsOpen = true; onclose(); }}>
+      <Settings2 size={18} /><span class="lab">All settings…</span><em>{formatBinding("Cmd+,")}</em>
+    </button>
+  {:else if page === "more"}
+    {@render header("More")}
+    {@render item("A–B loop", loopLabel, "loop", Repeat, s.loopA !== null || s.loopB !== null)}
+    {@render item("Bookmarks", player.bookmarks.length ? String(player.bookmarks.length) : "None", "bookmarks", Bookmark)}
+    {#if player.kept.available}{@render item("Remember for this video", player.kept.on ? "On" : "Off", "keep", Save, player.kept.on)}{/if}
     <hr />
     <button class="it" role="switch" aria-checked={player.deinterlace} onclick={() => player.setDeinterlace(!player.deinterlace)}>
       <Rows3 size={18} /><span class="lab">Deinterlace</span><span class="tog" class:on={player.deinterlace}></span>
@@ -169,21 +207,18 @@
     <button class="it" onclick={() => { player.snapshot(); onclose(); }}>
       <Camera size={18} /><span class="lab">Take snapshot</span><em>{key("snapshot")}</em>
     </button>
-    <button class="it" onclick={() => { void jobs.record(); onclose(); }}>
+    <button class="it" class:rec={jobs.recording.on} onclick={() => { void jobs.record(); onclose(); }}>
       {#if jobs.recording.on}<CircleStop size={18} />{:else}<CircleDot size={18} />{/if}<span class="lab">{jobs.recording.on ? "Stop recording" : "Record"}</span><em>{key("record")}</em>
     </button>
     <hr />
     <button class="it" onclick={() => { ui.side = "effects"; onclose(); }}>
-      <SlidersVertical size={18} /><span class="lab">Effects and filters…</span><em>{key("effects")}</em>
+      <SlidersVertical size={18} /><span class="lab">Effects and filters…</span>{#if effectsActive}<span class="state"><span class="dot" aria-hidden="true"></span><em class="active">On</em></span>{/if}<em>{key("effects")}</em>
     </button>
     <button class="it" onclick={() => { ui.infoTab = "general"; ui.dialog = "info"; onclose(); }}>
       <Info size={18} /><span class="lab">Media information…</span><em>{key("mediaInfo")}</em>
     </button>
     <button class="it" onclick={() => { ui.dialog = "extensions"; onclose(); }}>
       <Puzzle size={18} /><span class="lab">Add-ons…</span><em>{key("extensions")}</em>
-    </button>
-    <button class="it" onclick={() => { ui.settingsOpen = true; onclose(); }}>
-      <Settings2 size={18} /><span class="lab">More settings…</span><em>{formatBinding("Cmd+,")}</em>
     </button>
   {:else if page === "speed"}
     {@render header("Playback speed")}
@@ -424,6 +459,31 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(120 * var(--u));
+    min-width: 0;
+  }
+  .state em {
+    max-width: none;
+    min-width: 0;
+  }
+  .dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--acc);
+  }
+  em.active {
+    color: var(--acc);
+    font-weight: 500;
+  }
+  .rec > :global(svg:first-child) {
+    color: #ff453a;
   }
   .it :global(.chev) {
     color: var(--muted);

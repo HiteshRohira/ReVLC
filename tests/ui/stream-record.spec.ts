@@ -21,6 +21,7 @@ test("records what's playing", async ({ page }) => {
 
   await page.evaluate(() => (window.__mock.failing.record_toggle = "This can't be recorded."));
   await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: /^More/ }).click();
   await page.getByRole("button", { name: /^Record/ }).click();
   await expect(page.getByText("This can't be recorded.")).toBeVisible();
 });
