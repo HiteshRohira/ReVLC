@@ -57,6 +57,10 @@ librqbit = { version = "9.1", default-features = false }
 anyhow = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Torrent hashes come from the system's own crypto, which saves building
+# aws-lc for them.
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
@@ -64,6 +68,10 @@ block2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Torrent hashes come from the system's own crypto, which saves building
+# aws-lc for them.
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
 tauri-plugin-single-instance = "2"
 # The version Tauri uses, for WebView2 settings it doesn't expose.
 webview2-com = "0.39"
@@ -71,6 +79,9 @@ windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Stream
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Torrent hashes come from aws-lc here: the system's crypto would be OpenSSL,
+# one more library the packages would need.
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 # Match Tauri's GTK/WebKit versions for the native video surface.
 gtk = "0.18"
 webkit2gtk = "2"

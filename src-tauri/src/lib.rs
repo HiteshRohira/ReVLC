@@ -439,7 +439,20 @@ struct SubSyncState {
     auto_tried: Mutex<HashSet<(u64, String)>>,
     /// Most recently added local subtitle file on the current media generation.
     last_added: Mutex<Option<(u64, PathBuf)>>,
+    /// The delay syncing set, for the subtitles it was measured on.
+    shift: Mutex<Option<SyncShift>>,
 }
+
+/// A delay set by syncing, and the one to go back to for other subtitles.
+struct SyncShift {
+    generation: u64,
+    to: i64,
+    from: i64,
+}
+
+/// How far the user can fine-tune a synced delay with it still counting as
+/// that one: further is a delay of their own.
+const FINE_TUNED_MS: i64 = 2_000;
 
 impl Default for SubSyncState {
     fn default() -> Self {
@@ -450,6 +463,7 @@ impl Default for SubSyncState {
             manual_override: AtomicBool::new(false),
             auto_tried: Mutex::new(HashSet::new()),
             last_added: Mutex::new(None),
+            shift: Mutex::new(None),
         }
     }
 }
@@ -1111,6 +1125,8 @@ impl Session {
         subtitles.push(uri);
         drop(subtitles);
 
+        self.subsync_reset(false);
+        self.subsync_take_back();
         self.subsync.manual_override.store(false, Ordering::Release);
         if let Some(path) = local_path {
             let generation = self.engine.generation();
@@ -1154,8 +1170,32 @@ impl Session {
             self.subsync.manual_override.store(false, Ordering::Release);
             self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
             *self.subsync.last_added.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.set_subsync_status(subsync::SubSyncStatus::Idle);
+    }
+
+    /// Other subtitles were picked: takes back the delay syncing set. The
+    /// delay is the player's, not the track's, and what was right for the
+    /// subtitles it was measured on would put these out of sync.
+    fn subsync_take_back(&self) {
+        let Some(shift) = self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        if shift.generation != self.engine.generation() || (self.engine.subtitle_delay() - shift.to).abs() > FINE_TUNED_MS {
+            return;
+        }
+        // So they're synced again if they're picked again.
+        self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.engine.set_subtitle_delay(shift.from);
+        self.adjusted(|look| look.subtitle_delay = shift.from);
+        self.emit_state();
+    }
+
+    /// Notes that syncing changed the delay, for [`Session::subsync_take_back`].
+    fn subsync_shifted(&self, generation: u64, from: i64, to: i64) {
+        let mut shift = self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner());
+        // Synced again: what was there before the first time still counts.
+        let from = shift.as_ref().filter(|s| s.generation == generation).map_or(from, |s| s.from);
+        *shift = Some(SyncShift { generation, to, from });
     }
 
     /// Cancels an in-flight automatic sync when the user disables auto-sync in Settings.
@@ -1396,6 +1436,7 @@ impl Session {
                     };
                     let applied = delta >= threshold;
                     if applied {
+                        session.subsync_shifted(generation, prev_delay, target_delay);
                         session.engine.set_subtitle_delay(target_delay);
                         session.adjusted(|look| look.subtitle_delay = target_delay);
                         if !matches!(session.engine.state(), State::Playing | State::Paused) {
@@ -5297,6 +5338,9 @@ fn set_audio_track(player: Player, id: i32) -> Res {
 fn set_subtitle_track(player: Player, id: i32) -> Res {
     player.core()?.once_open_here(move |core| {
         core.subsync_reset(false);
+        if id != core.engine.tracks().subtitle_current {
+            core.subsync_take_back();
+        }
         core.subsync.manual_override.store(false, Ordering::Release);
         core.engine.set_subtitle_track(id);
         core.remember_track(TrackKind::Subtitle, id);
@@ -10499,6 +10543,41 @@ mod tests {
         assert_eq!(lib_count, 5, "modified library thumbnails must not be dropped by resume cap");
         assert_eq!(resume_count, 12, "resume thumbnails are capped at MAX_PENDING_RESUME");
         drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_synced_delay_goes_with_its_subtitles() {
+        let (core, mock, _ui, dir) = test_core("subsync-shift");
+        core.add(vec![dir.join("movie.mkv").to_string_lossy().into_owned()], true).unwrap();
+        let generation = mock.generation();
+        let synced = |from, to| {
+            core.subsync_shifted(generation, from, to);
+            mock.set_subtitle_delay(to);
+            core.adjusted(|look| look.subtitle_delay = to);
+        };
+
+        // Other subtitles get back what was there before, and can be synced.
+        synced(0, 30_000);
+        core.subsync_take_back();
+        assert_eq!((mock.subtitle_delay(), core.kept_subtitle_delay()), (0, 0));
+
+        // Synced twice, and fine-tuned: still not theirs.
+        synced(0, 30_000);
+        synced(30_000, 31_000);
+        mock.set_subtitle_delay(31_100);
+        core.subsync_take_back();
+        assert_eq!(mock.subtitle_delay(), 0);
+
+        // A delay of the user's own stays, as it always has.
+        synced(0, 30_000);
+        mock.set_subtitle_delay(5_000);
+        core.subsync_take_back();
+        assert_eq!(mock.subtitle_delay(), 5_000);
+
+        // Once only.
+        core.subsync_take_back();
+        assert_eq!(mock.subtitle_delay(), 5_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

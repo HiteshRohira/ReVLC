@@ -1122,6 +1122,7 @@ pub mod mock {
         pub state: Mutex<State>,
         pub time: AtomicI64,
         pub length: AtomicI64,
+        pub subtitle_delay: AtomicI64,
         pub seekable: AtomicBool,
         pub has_video: AtomicBool,
         pub buffering: Mutex<f32>,
@@ -1174,6 +1175,7 @@ pub mod mock {
                 state: Mutex::new(State::Idle),
                 time: AtomicI64::new(0),
                 length: AtomicI64::new(120_000),
+                subtitle_delay: AtomicI64::new(0),
                 seekable: AtomicBool::new(true),
                 has_video: AtomicBool::new(true),
                 buffering: Mutex::new(100.0),
@@ -1380,9 +1382,11 @@ pub mod mock {
         }
         fn set_audio_delay(&self, _ms: i64) {}
         fn subtitle_delay(&self) -> i64 {
-            0
+            self.subtitle_delay.load(Ordering::Acquire)
         }
-        fn set_subtitle_delay(&self, _ms: i64) {}
+        fn set_subtitle_delay(&self, ms: i64) {
+            self.subtitle_delay.store(ms, Ordering::Release);
+        }
         fn chapters(&self) -> Vec<Chapter> {
             self.chapters.lock().unwrap().clone()
         }
