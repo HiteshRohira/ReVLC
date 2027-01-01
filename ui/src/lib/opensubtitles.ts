@@ -11,10 +11,8 @@ export interface Account {
   ownKey: boolean;
   /** This build has an API key. */
   builtIn: boolean;
-  /** Where the login is kept: "Credential Manager". */
+  /** Where the login is kept: "Credential Manager" or "ReVLC's data folder". */
   place: string;
-  /** The password is kept too, so signing in lasts; without it, a day. */
-  keepsPassword: boolean;
 }
 
 export interface Start {

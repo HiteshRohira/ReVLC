@@ -193,7 +193,7 @@ const subtitles = (fileId: number, language: string, release: string, more: Json
   fileId, language, release, title: "Big Buck Bunny (2008)", downloads: 22_643, rating: 0, hashMatch: false, hearingImpaired: false, trusted: false, machine: false, foreignParts: false, ...more,
 });
 /** What OpenSubtitles has, and who's signed in to it. */
-let subtitleAccount: Json = { user: null, lastUser: null, ownKey: false, builtIn: params.get("key") !== "none", place: "ReVLC's data folder", keepsPassword: false };
+let subtitleAccount: Json = { user: null, lastUser: null, ownKey: false, builtIn: params.get("key") !== "none", place: "ReVLC's data folder" };
 const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
 const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
 const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
@@ -400,9 +400,9 @@ const handlers: Record<string, (args: Json) => unknown> = {
   subtitle_account: () => subtitleAccount,
   subtitle_sign_in: (a) => {
     if (a.password !== "secret") throw { kind: "login", text: "Wrong user name or password" };
-    return (subtitleAccount = { ...subtitleAccount, user: a.user });
+    return (subtitleAccount = { ...subtitleAccount, user: a.user, lastUser: a.user });
   },
-  subtitle_sign_out: () => (subtitleAccount = { ...subtitleAccount, user: null }),
+  subtitle_sign_out: () => (subtitleAccount = { ...subtitleAccount, user: null, lastUser: null }),
   subtitle_set_key: (a) => (subtitleAccount = { ...subtitleAccount, ownKey: a.key !== "" }),
   advanced_options: () => ({ options: advancedOptions, ...advanced }),
   advanced_set: (a) => {

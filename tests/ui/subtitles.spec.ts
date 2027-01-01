@@ -63,6 +63,7 @@ test("problems are explained, and the daily limit offers signing in", async ({ p
   await d.getByRole("button", { name: /big_buck_bunny/ }).click();
   await expect(d.getByRole("alert")).toContainText("Try again in 7 hours. Signing in to a free OpenSubtitles account gets you more.");
   await d.getByRole("button", { name: "Sign in…" }).click();
+  await expect(d.getByText("Your password is kept in ReVLC's data folder so you stay signed in.")).toBeVisible();
   await d.getByRole("textbox", { name: "User name" }).fill("me");
   await d.getByRole("textbox", { name: "Password" }).fill("wrong");
   await page.keyboard.press("Enter");
@@ -100,12 +101,37 @@ test("Settings signs in to OpenSubtitles and out again", async ({ page }) => {
   await open(page, "home", { settings: true });
   await page.getByRole("button", { name: "Subtitles" }).click();
   await page.getByRole("button", { name: "Sign in…" }).click();
+  await expect(page.getByText("Your password is kept in ReVLC's data folder so you stay signed in.")).toBeVisible();
   await page.getByRole("textbox", { name: "User name" }).fill("me");
   await page.getByRole("textbox", { name: "Password" }).fill("secret");
   await page.keyboard.press("Enter");
   await expect(page.getByText("Signed in as me")).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("button", { name: "Sign in…" })).toBeVisible();
+});
+
+test("rejected saved login clears the signed-in state and pre-fills the user name", async ({ page }) => {
+  await open(page, "playing");
+  await page.keyboard.press("Shift+V");
+  const d = dialog(page);
+  await d.getByRole("button", { name: "Sign in…" }).click();
+  await d.getByRole("textbox", { name: "User name" }).fill("alice");
+  await d.getByRole("textbox", { name: "Password" }).fill("secret");
+  await page.keyboard.press("Enter");
+  await expect(d.locator("footer")).toContainText("alice");
+
+  await page.evaluate(() => {
+    window.__mock.failing.subtitle_download = { kind: "login", text: "OpenSubtitles no longer accepts your saved login. Sign in again" };
+  });
+  await d.getByRole("button", { name: /Big\.Buck\.Bunny\.1080p/ }).click();
+  await expect(d.getByRole("alert")).toHaveText("OpenSubtitles no longer accepts your saved login. Sign in again.");
+  await expect(d.locator("footer")).not.toContainText("alice");
+  await expect(d.getByRole("textbox", { name: "User name" })).toHaveValue("alice");
+
+  await page.evaluate(() => delete window.__mock.failing.subtitle_download);
+  await d.getByRole("textbox", { name: "Password" }).fill("secret");
+  await page.keyboard.press("Enter");
+  await expect(d.locator("footer")).toContainText("alice");
 });
 
 test("closing the search drops what was still on its way", async ({ page }) => {
