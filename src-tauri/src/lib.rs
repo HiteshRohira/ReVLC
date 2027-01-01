@@ -446,6 +446,7 @@ struct SubSyncState {
 /// A delay set by syncing, and the one to go back to for other subtitles.
 struct SyncShift {
     generation: u64,
+    track: i32,
     to: i64,
     from: i64,
 }
@@ -1192,10 +1193,11 @@ impl Session {
 
     /// Notes that syncing changed the delay, for [`Session::subsync_take_back`].
     fn subsync_shifted(&self, generation: u64, from: i64, to: i64) {
+        let track = self.engine.tracks().subtitle_current;
         let mut shift = self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner());
         // Synced again: what was there before the first time still counts.
         let from = shift.as_ref().filter(|s| s.generation == generation).map_or(from, |s| s.from);
-        *shift = Some(SyncShift { generation, to, from });
+        *shift = Some(SyncShift { generation, track, to, from });
     }
 
     /// Cancels an in-flight automatic sync when the user disables auto-sync in Settings.
@@ -5338,7 +5340,9 @@ fn set_audio_track(player: Player, id: i32) -> Res {
 fn set_subtitle_track(player: Player, id: i32) -> Res {
     player.core()?.once_open_here(move |core| {
         core.subsync_reset(false);
-        if id != core.engine.tracks().subtitle_current {
+        // Off and on again, they're still the ones it was measured on.
+        let same = core.subsync.shift.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.track == id);
+        if id >= 0 && !same {
             core.subsync_take_back();
         }
         core.subsync.manual_override.store(false, Ordering::Release);
