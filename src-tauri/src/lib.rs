@@ -5876,9 +5876,9 @@ fn open_player_as(
             let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).cloned().ok_or("main window missing from tauri.conf")?;
             config.label = label.to_string();
             let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
-            if let Some(at) = next_placement(app, min) {
-                (config.x, config.y, config.center) = (Some(at.x), Some(at.y), false);
-                (config.width, config.height) = (at.width, at.height);
+            let spot = next_spot(app, min);
+            if let Some(spot) = &spot {
+                spot.set(&mut config);
             }
             #[cfg(windows)]
             let browser_args = webview_windows::additional_browser_args();
@@ -5893,6 +5893,9 @@ fn open_player_as(
             // It opens in front, but the focus event for that can come before
             // Tauri knows the window, and is lost.
             if let Some(window) = app.get_window(label) {
+                if let Some(spot) = &spot {
+                    spot.settle(&window);
+                }
                 placement::note(&window);
                 placement::tracker().focus(label);
             }
@@ -5917,7 +5920,7 @@ fn open_player_as(
 
 /// Where a new player window goes: next to the player window used last, at
 /// its size (the one it had before, if it's fullscreen now).
-fn next_placement(app: &AppHandle, min: (f64, f64)) -> Option<placement::Placement> {
+fn next_spot(app: &AppHandle, min: (f64, f64)) -> Option<placement::Spot> {
     let label = placement::tracker().last()?.0.to_string();
     let front = app.get_window(&label)?;
     placement::note(&front);
@@ -5932,19 +5935,21 @@ fn next_placement(app: &AppHandle, min: (f64, f64)) -> Option<placement::Placeme
 }
 
 /// The first player window's tauri.conf entry, at the size and position the
-/// last run ended with.
-fn first_window_config(app: &tauri::App) -> Result<tauri::utils::config::WindowConfig, Box<dyn std::error::Error>> {
+/// last run ended with, and that spot, to settle the window in once it's made.
+fn first_window_config(app: &tauri::App) -> Result<(tauri::utils::config::WindowConfig, Option<placement::Spot>), Box<dyn std::error::Error>> {
     let mut config = app.config().app.windows.iter().find(|w| w.label == roster::MAIN).ok_or("main window missing from tauri.conf")?.clone();
-    if let Some(saved) = app.path().app_data_dir().ok().and_then(|dir| placement::load(&dir)) {
+    let saved = app.path().app_data_dir().ok().and_then(|dir| placement::load(&dir));
+    let spot = saved.map(|saved| {
         // The main screen first: that's where a window whose screen is gone opens.
         let screens: Vec<_> =
             app.primary_monitor().ok().flatten().iter().chain(&app.available_monitors().unwrap_or_default()).map(placement::Area::of).collect();
         let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
-        let (at, size) = placement::fit(saved, &screens, min);
-        (config.width, config.height) = size;
-        (config.x, config.y, config.center) = (at.map(|p| p.0), at.map(|p| p.1), at.is_none());
+        placement::fit(saved, &screens, min)
+    });
+    if let Some(spot) = &spot {
+        spot.set(&mut config);
     }
-    Ok(config)
+    Ok((config, spot))
 }
 
 #[cfg(target_os = "macos")]
@@ -6547,7 +6552,7 @@ fn start_macos_direct_playback(
     }
 
     let sp_win = perf::Span::start("early_native_window");
-    let config = first_window_config(app)?;
+    let (config, _) = first_window_config(app)?;
     let window = tauri::WindowBuilder::from_config(app, &config)?.build()?;
     sp_win.end();
 
@@ -6834,7 +6839,7 @@ fn setup(
         // 2. Load libVLC sequentially (~26 ms with plugins.dat) and start playback immediately.
         // 3. Attach transparent WebView2 overlay after EventKind::Vout (250 ms fallback).
         let sp_nwin = perf::Span::start("early_native_window");
-        let config = first_window_config(app)?;
+        let (config, spot) = first_window_config(app)?;
         let mut wb = tauri::Window::builder(app, roster::MAIN)
             .title(&config.title)
             .inner_size(config.width, config.height)
@@ -6849,6 +6854,9 @@ fn setup(
             wb = wb.center();
         }
         let win = wb.build()?;
+        if let Some(spot) = spot {
+            spot.settle(&win);
+        }
         sp_nwin.end();
         let video_hwnd = surface_windows::attach(win.hwnd()?.0)?;
         perf::mark("surface_attached", None, serde_json::json!({ "label": roster::MAIN, "direct": true }));
@@ -7282,7 +7290,7 @@ fn setup(
 /// few seconds, and making the web view fails with "the requested resource is
 /// in use"; that failure is waited out.
 fn main_window(app: &tauri::App, init_script: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let config = first_window_config(app)?;
+    let (config, spot) = first_window_config(app)?;
     #[cfg(windows)]
     let browser_args = webview_windows::additional_browser_args();
     retry_while_busy(Duration::from_secs(10), Duration::from_millis(250), || {
@@ -7296,6 +7304,9 @@ fn main_window(app: &tauri::App, init_script: &str) -> Result<(), Box<dyn std::e
         }
         b.build()
     })?;
+    if let (Some(spot), Some(window)) = (spot, app.get_window(roster::MAIN)) {
+        spot.settle(&window);
+    }
     Ok(())
 }
 
@@ -7768,9 +7779,6 @@ pub fn run() {
     app.run(|handle, event| {
         // The Quit menu item ends the app without asking: only Exit comes.
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Ok(dir) = handle.path().app_data_dir() {
-                placement::save(&dir);
-            }
             quit::clean_up(handle, if matches!(event, RunEvent::Exit) { quit::Way::Quit } else { quit::Way::Asked });
         }
         // Files opened from Finder ("Open With", double-click, dock drop).
