@@ -9,7 +9,9 @@ publish = false
 
 [lib]
 name = "revlc_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only app: staticlib and cdylib are only needed for Tauri mobile and
+# otherwise trigger redundant heavy linking/LTO and ~1 GB debug archives.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -48,8 +50,13 @@ flate2 = "1"
 mlua = { version = "0.12", features = ["lua51", "vendored"] }
 # Remembers which version of an extension the user allowed to run.
 sha2 = "0.10"
-# Minimal BitTorrent primitive for extensions (revlc.torrent).
-librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+# Minimal BitTorrent primitive for extensions (revlc.torrent). Uses reqwest's
+# unified rustls+ring stack (configured above) and OS-native SHA1/SHA256 via
+# librqbit-sha1-wrapper's sha1-crypto-hash, avoiding compiling aws-lc-sys
+# alongside ring.
+librqbit = { version = "9.1", default-features = false }
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
 # The error type librqbit's storage trait is written with.
 anyhow = "1"
 
@@ -75,9 +82,22 @@ tauri-plugin-single-instance = "2"
 # Lower priority for the threads making seek bar previews.
 libc = "0.2"
 
+[profile.dev]
+# Line tables give full file:line backtraces while cutting debuginfo/PDB
+# generation and link times on macOS, Windows, and Linux CI.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Skip debuginfo for third-party crates in dev/test builds: huge link-time and
+# cache-size win, especially for Windows PDBs and CI rust-cache.
+debug = false
+
 [profile.release]
-codegen-units = 1
-lto = true
+# Parallel ThinLTO + default 16 codegen units keeps release binaries small and
+# fast while cutting local and CI release build times dramatically vs fat LTO
+# with codegen-units = 1.
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 # Not "abort": Lua leaves a failed call with longjmp, which on Windows unwinds
 # the stack. With "abort", any error an add-on is given would end the app. A

@@ -75,9 +75,14 @@ prune_plugins() {
     -o -name "libaccess_output_*_plugin.$ext" \
     -o -name "libmux_*_plugin.$ext" \
   \) "${keep[@]}" -delete
+  local prune_expr=()
   for name in "${PRUNE_NAMES[@]}"; do
-    find "$dir" -type f -name "lib${name}_plugin.$ext" -delete
+    (( ${#prune_expr[@]} > 0 )) && prune_expr+=(-o)
+    prune_expr+=(-name "lib${name}_plugin.$ext")
   done
+  if (( ${#prune_expr[@]} > 0 )); then
+    find "$dir" -type f \( "${prune_expr[@]}" \) -delete
+  fi
 }
 
 # A plugin cache makes libVLC start faster: without one it opens every
