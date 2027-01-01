@@ -89,7 +89,7 @@ pub struct Settings {
     pub subtitle_language: Option<String>,
     pub sub_autodetect: bool,
     pub sub_autodetect_fuzzy: i64,
-    /// Automatically align external subtitle timing to speech in local videos.
+    /// Automatically align external subtitle timing to speech in the video.
     pub sub_auto_sync: bool,
     pub sub_encoding: String,
     pub font: String,

@@ -358,7 +358,7 @@
         {/if}
         <Row label="Load matching subtitle files">{@render toggle("subAutodetect")}</Row>
         {#if v.subAutodetect}<Row label="Match">{@render choice("subAutodetectFuzzy", FUZZY)}</Row>{/if}
-        <Row label="Sync subtitles automatically" help="Matches external subtitle timing to speech in local videos.">{@render toggle("subAutoSync")}</Row>
+        <Row label="Sync subtitles automatically" help="Matches subtitle files to the speech in the video, streams included.">{@render toggle("subAutoSync")}</Row>
         <Row label="Text encoding" help="For text subtitle files that show garbled characters.">{@render choice("subEncoding", ENCODINGS.map((e) => [e, e || "Automatic"]))}</Row>
       </div>
       <h3>Find subtitles online</h3>

@@ -6,6 +6,7 @@
 //! codec configuration) used by the Stage 3 warm-session preview decoder.
 
 pub mod audio;
+pub mod cut;
 pub mod mkv;
 pub mod mp4;
 pub mod source;

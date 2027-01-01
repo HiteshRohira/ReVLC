@@ -17,31 +17,31 @@ use super::{
 };
 
 // Top-level & section EBML element IDs.
-const ID_EBML: u32 = 0x1A45_DFA3;
-const ID_SEGMENT: u32 = 0x1853_8067;
-const ID_SEEK_HEAD: u32 = 0x114D_9B74;
+pub(super) const ID_EBML: u32 = 0x1A45_DFA3;
+pub(super) const ID_SEGMENT: u32 = 0x1853_8067;
+pub(super) const ID_SEEK_HEAD: u32 = 0x114D_9B74;
 const ID_SEEK: u32 = 0x4DBB;
 const ID_SEEK_ID: u32 = 0x53AB;
 const ID_SEEK_POSITION: u32 = 0x53AC;
-const ID_INFO: u32 = 0x1549_A966;
-const ID_TIMESTAMP_SCALE: u32 = 0x002A_D7B1;
+pub(super) const ID_INFO: u32 = 0x1549_A966;
+pub(super) const ID_TIMESTAMP_SCALE: u32 = 0x002A_D7B1;
 const ID_DURATION: u32 = 0x4489;
 const ID_TITLE: u32 = 0x7BA9;
-const ID_TRACKS: u32 = 0x1654_AE6B;
-const ID_TRACK_ENTRY: u32 = 0xAE;
-const ID_TRACK_NUMBER: u32 = 0xD7;
-const ID_TRACK_TYPE: u32 = 0x83;
-const ID_CODEC_ID: u32 = 0x86;
+pub(super) const ID_TRACKS: u32 = 0x1654_AE6B;
+pub(super) const ID_TRACK_ENTRY: u32 = 0xAE;
+pub(super) const ID_TRACK_NUMBER: u32 = 0xD7;
+pub(super) const ID_TRACK_TYPE: u32 = 0x83;
+pub(super) const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
-const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
-const ID_CONTENT_ENCODING: u32 = 0x6240;
+pub(super) const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
+pub(super) const ID_CONTENT_ENCODING: u32 = 0x6240;
 const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033;
-const ID_CONTENT_COMPRESSION: u32 = 0x5034;
-const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
-const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
+pub(super) const ID_CONTENT_COMPRESSION: u32 = 0x5034;
+pub(super) const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
+pub(super) const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
 const ID_CONTENT_ENCRYPTION: u32 = 0x5035;
 const ID_CHAPTERS: u32 = 0x1043_A770;
 const ID_EDITION_ENTRY: u32 = 0x45B9;
@@ -50,12 +50,12 @@ const ID_CHAPTER_TIME_START: u32 = 0x91;
 const ID_CHAPTER_TIME_END: u32 = 0x92;
 const ID_CHAPTER_DISPLAY: u32 = 0x80;
 const ID_CHAP_STRING: u32 = 0x85;
-const ID_CUES: u32 = 0x1C53_BB6B;
-const ID_CUE_POINT: u32 = 0xBB;
-const ID_CUE_TIME: u32 = 0xB3;
-const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+pub(super) const ID_CUES: u32 = 0x1C53_BB6B;
+pub(super) const ID_CUE_POINT: u32 = 0xBB;
+pub(super) const ID_CUE_TIME: u32 = 0xB3;
+pub(super) const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
 const ID_CUE_TRACK: u32 = 0xF7;
-const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+pub(super) const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
 const ID_CUE_RELATIVE_POSITION: u32 = 0xF0;
 const ID_CUE_BLOCK_NUMBER: u32 = 0x5378;
 const ID_TAGS: u32 = 0x1254_C367;
@@ -68,10 +68,10 @@ const ID_ATTACHED_FILE: u32 = 0x61A7;
 const ID_FILE_NAME: u32 = 0x466E;
 const ID_FILE_MIME_TYPE: u32 = 0x4660;
 const ID_FILE_DATA: u32 = 0x465C;
-const ID_CLUSTER: u32 = 0x1F43_B675;
-const ID_SIMPLE_BLOCK: u32 = 0xA3;
-const ID_BLOCK_GROUP: u32 = 0xA0;
-const ID_BLOCK: u32 = 0xA1;
+pub(super) const ID_CLUSTER: u32 = 0x1F43_B675;
+pub(super) const ID_SIMPLE_BLOCK: u32 = 0xA3;
+pub(super) const ID_BLOCK_GROUP: u32 = 0xA0;
+pub(super) const ID_BLOCK: u32 = 0xA1;
 const ID_REFERENCE_BLOCK: u32 = 0xFB;
 
 /// Maximum metadata/cues section size we buffer in memory (16 MiB).
@@ -266,7 +266,7 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
 
 /// Reads an EBML element ID (up to 4 bytes) and data size (up to 8 bytes)
 /// from `reader`, returning `(id, Option<size>, data_start_offset)`.
-fn read_element_header(reader: &mut (impl Read + Seek), limit: u64) -> Result<(u32, Option<u64>, u64), String> {
+pub(super) fn read_element_header(reader: &mut (impl Read + Seek), limit: u64) -> Result<(u32, Option<u64>, u64), String> {
     let start = reader.stream_position().map_err(|e| e.to_string())?;
     if start >= limit {
         return Err("EOF reading EBML header".into());
@@ -309,7 +309,7 @@ fn read_element_header(reader: &mut (impl Read + Seek), limit: u64) -> Result<(u
     Ok((id, (!all_ones).then_some(val), data_pos))
 }
 
-fn read_bytes_at(reader: &mut (impl Read + Seek), pos: u64, size: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_bytes_at(reader: &mut (impl Read + Seek), pos: u64, size: u64) -> Result<Vec<u8>, String> {
     if size > MAX_SECTION_BYTES {
         return Err("EBML section exceeds safety limit".into());
     }
@@ -320,13 +320,13 @@ fn read_bytes_at(reader: &mut (impl Read + Seek), pos: u64, size: u64) -> Result
 }
 
 /// Zero-copy EBML element iterator over a buffered slice.
-struct EbmlIter<'a> {
+pub(super) struct EbmlIter<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> EbmlIter<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(super) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 }
@@ -351,7 +351,7 @@ impl<'a> Iterator for EbmlIter<'a> {
     }
 }
 
-fn read_vint_id(b: &[u8]) -> Option<(u32, usize)> {
+pub(super) fn read_vint_id(b: &[u8]) -> Option<(u32, usize)> {
     let first = *b.first()?;
     let len = first.leading_zeros() as usize + 1;
     if len > 4 || len > b.len() {
@@ -364,7 +364,7 @@ fn read_vint_id(b: &[u8]) -> Option<(u32, usize)> {
     Some((id, len))
 }
 
-fn read_vint_value(b: &[u8]) -> Option<(Option<u64>, usize)> {
+pub(super) fn read_vint_value(b: &[u8]) -> Option<(Option<u64>, usize)> {
     let first = *b.first()?;
     let len = first.leading_zeros() as usize + 1;
     if len > 8 || len > b.len() {
@@ -382,7 +382,7 @@ fn read_vint_value(b: &[u8]) -> Option<(Option<u64>, usize)> {
     Some(((!all_ones).then_some(val), len))
 }
 
-fn read_uint(b: &[u8]) -> u64 {
+pub(super) fn read_uint(b: &[u8]) -> u64 {
     let mut v = 0u64;
     for &byte in b.iter().take(8) {
         v = (v << 8) | byte as u64;
@@ -404,7 +404,7 @@ fn read_str(b: &[u8]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn parse_seek_head(b: &[u8], seg_data_start: u64, out: &mut Vec<(u32, u64)>) {
+pub(super) fn parse_seek_head(b: &[u8], seg_data_start: u64, out: &mut Vec<(u32, u64)>) {
     for (id, payload) in EbmlIter::new(b) {
         if out.len() >= 64 {
             break;

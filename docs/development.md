@@ -8,6 +8,10 @@
 - **Video:** libVLC draws into a native view placed under a transparent web
   view, so the HTML controls sit on top of hardware-decoded video
 
+Subtitle sync (`subsync.rs`) needs no FFmpeg either: ReVLC cuts the sound out of
+the file, or out of what the web cache or a torrent already has of it, and
+libVLC decodes that in a player of its own (`soundtrack.rs`).
+
 Seek-bar previews use native OS hardware decoders on macOS (VideoToolbox) and
 Windows (Media Foundation + D3D11VA) with an in-memory LRU cache, so no FFmpeg
 sidecar is bundled. On Linux, ReVLC uses the distribution's `ffmpeg` package

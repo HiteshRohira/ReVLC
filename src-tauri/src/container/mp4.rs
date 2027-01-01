@@ -250,13 +250,13 @@ fn parse_source(source: Source, art_dir: Option<&Path>, build_keyframes: bool) -
 }
 
 /// Zero-copy iterator over child ISO BMFF boxes in a byte slice.
-struct BoxIter<'a> {
+pub(super) struct BoxIter<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> BoxIter<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(super) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 }
@@ -296,11 +296,11 @@ impl<'a> Iterator for BoxIter<'a> {
     }
 }
 
-fn be_u16(b: &[u8], off: usize) -> Option<u16> {
+pub(super) fn be_u16(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(off..off + 2)?.try_into().ok()?))
 }
 
-fn be_u32(b: &[u8], off: usize) -> Option<u32> {
+pub(super) fn be_u32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
@@ -317,7 +317,7 @@ fn be_i64(b: &[u8], off: usize) -> Option<i64> {
 }
 
 /// Parses `mvhd` returning `(timescale, duration_ms)`.
-fn parse_mvhd(b: &[u8]) -> Option<(u32, i64)> {
+pub(super) fn parse_mvhd(b: &[u8]) -> Option<(u32, i64)> {
     let version = *b.first()?;
     let (timescale, duration) = if version == 1 {
         (be_u32(b, 20)?, be_u64(b, 24)?)
@@ -562,10 +562,10 @@ fn rotation_from_matrix(b: &[u8], off: usize) -> u16 {
     (((deg + 45.0) / 90.0).floor() as u16 * 90) % 360
 }
 
-struct StscEntry {
-    first_chunk: u32,
-    samples_per_chunk: u32,
-    sample_desc_index: u32,
+pub(super) struct StscEntry {
+    pub(super) first_chunk: u32,
+    pub(super) samples_per_chunk: u32,
+    pub(super) sample_desc_index: u32,
 }
 
 fn parse_video_trak(
@@ -917,7 +917,7 @@ fn index_fragment(
 /// Parses the leading edit-list entries to compute the presentation-time shift
 /// in ms: empty edits (`media_time == -1`) add movie-timescale delay, and a
 /// positive `media_time` (trimmed start) subtracts media-timescale offset.
-fn parse_elst_offset(b: &[u8], movie_timescale: u32, media_timescale: u32) -> i64 {
+pub(super) fn parse_elst_offset(b: &[u8], movie_timescale: u32, media_timescale: u32) -> i64 {
     if b.len() < 8 || movie_timescale == 0 || media_timescale == 0 {
         return 0;
     }
@@ -991,7 +991,7 @@ fn parse_stsd(b: &[u8]) -> Option<(VideoCodec, u32, u32, Vec<u8>)> {
     Some((codec, width, height, extradata))
 }
 
-fn parse_stts(b: &[u8], cap: usize) -> Vec<(u32, u32)> {
+pub(super) fn parse_stts(b: &[u8], cap: usize) -> Vec<(u32, u32)> {
     let Some(count) = be_u32(b, 4) else { return Vec::new() };
     let max = (b.len().saturating_sub(8) / 8).min(count as usize).min(cap);
     let mut out = Vec::with_capacity(max);
@@ -1036,7 +1036,7 @@ fn parse_stss(b: &[u8], cap: usize) -> Vec<u32> {
     out
 }
 
-fn parse_stsc(b: &[u8], cap: usize) -> Vec<StscEntry> {
+pub(super) fn parse_stsc(b: &[u8], cap: usize) -> Vec<StscEntry> {
     let Some(count) = be_u32(b, 4) else { return Vec::new() };
     let max = (b.len().saturating_sub(8) / 12).min(count as usize).min(cap);
     let mut out = Vec::with_capacity(max);
@@ -1053,7 +1053,7 @@ fn parse_stsc(b: &[u8], cap: usize) -> Vec<StscEntry> {
     out
 }
 
-fn parse_stsz(b: &[u8], cap: usize) -> Option<(u32, usize, Vec<u32>)> {
+pub(super) fn parse_stsz(b: &[u8], cap: usize) -> Option<(u32, usize, Vec<u32>)> {
     let default_size = be_u32(b, 4)?;
     let count = (be_u32(b, 8)? as usize).min(cap);
     if default_size > 0 {
@@ -1067,7 +1067,7 @@ fn parse_stsz(b: &[u8], cap: usize) -> Option<(u32, usize, Vec<u32>)> {
     Some((0, avail, sizes))
 }
 
-fn parse_stco(b: &[u8], cap: usize) -> Vec<u64> {
+pub(super) fn parse_stco(b: &[u8], cap: usize) -> Vec<u64> {
     let Some(count) = be_u32(b, 4) else { return Vec::new() };
     let max = (b.len().saturating_sub(8) / 4).min(count as usize).min(cap);
     let mut out = Vec::with_capacity(max);
@@ -1079,7 +1079,7 @@ fn parse_stco(b: &[u8], cap: usize) -> Vec<u64> {
     out
 }
 
-fn parse_co64(b: &[u8], cap: usize) -> Vec<u64> {
+pub(super) fn parse_co64(b: &[u8], cap: usize) -> Vec<u64> {
     let Some(count) = be_u32(b, 4) else { return Vec::new() };
     let max = (b.len().saturating_sub(8) / 8).min(count as usize).min(cap);
     let mut out = Vec::with_capacity(max);

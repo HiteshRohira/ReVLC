@@ -60,6 +60,7 @@ mod snapshot;
 mod sound;
 mod store;
 mod stream;
+mod soundtrack;
 mod subsync;
 mod subtitle_search;
 mod telemetry;
@@ -1331,31 +1332,18 @@ impl Session {
             }
             return;
         };
-        let video_str = item_path(&item);
-        let is_local = !video_str.contains("://") && !is_capture(&item.uri);
-        let video_path = PathBuf::from(&video_str);
-        if !is_local || !video_path.is_file() {
+        let uri = item_path(&item);
+        let fail = |err: subsync::SyncError| {
             if !auto {
-                self.set_subsync_status(subsync::SubSyncStatus::Failed {
-                    reason: subsync::SyncError::RemoteStream.user_message(),
-                    auto: false,
-                });
+                self.set_subsync_status(subsync::SubSyncStatus::Failed { reason: err.user_message(), auto: false });
             }
-            return;
+        };
+        // Not what unit tests have for a video, a few bytes.
+        let heard = if uri.contains("://") { web::is_http(&uri) && item.stream.is_none() } else { Path::new(&uri).metadata().is_ok_and(|m| m.is_file() && m.len() >= 1024) };
+        if !heard || is_capture(&item.uri) {
+            return fail(subsync::SyncError::RemoteStream);
         }
-        // Avoid spawning FFmpeg during unit tests that create tiny 1-byte placeholder files.
-        if auto && !video_path.metadata().is_ok_and(|m| m.len() >= 1024) {
-            return;
-        }
-        if keyframes::ffmpeg().is_none() {
-            if !auto {
-                self.set_subsync_status(subsync::SubSyncStatus::Failed {
-                    reason: subsync::SyncError::NoFfmpeg.user_message(),
-                    auto: false,
-                });
-            }
-            return;
-        }
+        let shared = Arc::clone(&self.shared);
         let Some(subtitle) = explicit.or_else(|| self.resolve_active_subtitle()) else {
             if !auto {
                 self.set_subsync_status(subsync::SubSyncStatus::Failed {
@@ -1395,27 +1383,28 @@ impl Session {
         );
         prev_cancel.cancel();
 
-        let duration_ms = match self.engine.length() {
-            d if d > 0 => Some(d),
-            _ => None,
-        };
-        let playback_pos_ms = self.engine.time().max(0);
-        let audio_stream_index = self.active_audio_stream_index();
-        let encoding_hint = self.settings().sub_encoding.clone();
-
         self.set_subsync_status(subsync::SubSyncStatus::Syncing { auto });
 
-        let req = subsync::SyncRequest {
-            video_path,
-            subtitle,
-            audio_stream_index,
-            duration_ms,
-            playback_pos_ms,
-            encoding_hint,
+        let playing = soundtrack::Playing {
+            uri,
+            options: item.options.iter().chain(&item.user_options).cloned().collect(),
+            track: self.active_audio_stream_index(),
+            now: {
+                let session = Arc::clone(&session);
+                Arc::new(move || (session.engine.length().max(0), session.engine.time().max(0)))
+            },
         };
+        let req = subsync::SyncRequest {
+            playing,
+            subtitle,
+            encoding_hint: self.settings().sub_encoding.clone(),
+            scratch: shared.scrub_dir.clone(),
+            patience: Duration::from_secs(if auto { 600 } else { 120 }),
+        };
+        let player: soundtrack::MakePlayer = Arc::new(move || shared.engine.new_player(&convert::job_settings(&shared)).map_err(|e| e.message));
 
         let _ = thread::Builder::new().name("subsync".into()).spawn(move || {
-            let result = subsync::synchronize(&req, &cancel);
+            let result = subsync::synchronize(&req, player, &cancel);
             if session.subsync.run.load(Ordering::Acquire) != run_id
                 || session.engine.generation() != generation
                 || session.is_closing()

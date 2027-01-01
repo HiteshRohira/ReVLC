@@ -1,28 +1,23 @@
 //! Automatic subtitle synchronization by aligning subtitle cue timings
-//! against speech activity extracted from the video's audio track.
+//! against speech activity in the video's sound (see [`crate::soundtrack`]).
 //!
-//! Audio is decoded on a low-priority FFmpeg child process (cancelled
-//! immediately when the user switches videos, tracks, or cancels), downsampled
-//! to 8 kHz mono and bandpass-filtered to the human speech range (200–3400 Hz).
-//! Speech activity is estimated frame-by-frame (20 ms) using a local adaptive
-//! noise floor, then cross-correlated against the subtitle cue timeline via an
+//! Speech is told from music and effects by how its loudness goes up and down
+//! at the pace of syllables, frame by frame (20 ms), then cross-correlated against the subtitle cue timeline via an
 //! exact local-Pearson FFT cross-correlation over ±60 s. Low-confidence matches
 //! are rejected so ambiguous or non-speech audio never applies a bogus delay.
+//! For a video that's still being loaded, it's tried again as more of it comes.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::keyframes::{self, CancelToken};
+use crate::container::cut::Stretch;
+use crate::keyframes::CancelToken;
+use crate::soundtrack::{Loudness, MakePlayer, More, Playing, Soundtrack};
 
 /// Analysis frame size in milliseconds (50 Hz frame rate).
 pub const FRAME_MS: i64 = 20;
-/// Audio sample rate extracted from FFmpeg (8000 Hz => 160 samples / 20 ms frame).
-const SAMPLE_RATE: usize = 8_000;
-const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE * FRAME_MS as usize) / 1_000;
 
 /// Maximum subtitle shift searched and applied (±60 s, matching libVLC's limit).
 pub const MAX_OFFSET_MS: i64 = 60_000;
@@ -37,22 +32,25 @@ pub const ALREADY_SYNCED_THRESHOLD_MS: i64 = 150;
 /// Shifts smaller than this from the current delay are treated as already synced on manual trigger.
 pub const MANUAL_NO_CHANGE_THRESHOLD_MS: i64 = 80;
 
-/// Safety cap on subtitle file / extracted subtitle stream size (16 MiB).
+/// Safety cap on subtitle file size (16 MiB).
 const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum duration of a single dialogue cue (longer cues are typically watermarks/credits).
 const MAX_CUE_DURATION_MS: i64 = 25_000;
 
 /// Minimum peak Pearson correlation for a confident match.
 const MIN_CORRELATION: f64 = 0.14;
-/// Minimum peak Z-score over background lags for a confident match.
+/// Minimum peak Z-score over background lags for a confident match, and how
+/// much more for each second of delay: subtitles are seldom far off, and a
+/// match by chance can be anywhere.
 const MIN_Z_SCORE: f64 = 4.5;
+const MIN_Z_SCORE_PER_SECOND: f64 = 0.05;
 /// Minimum ratio of best peak over second-best distant peak.
-const MIN_PEAK_RATIO: f64 = 1.25;
+const MIN_PEAK_RATIO: f64 = 1.4;
 /// Exclusion neighborhood around the peak when estimating background noise (ms).
 const PEAK_EXCLUSION_MS: i64 = 2_000;
 
-/// Absolute silence floor in dBFS below which frames count as silent.
-const ABS_SILENCE_DB: f32 = -55.0;
+/// Anything quieter than this (dBFS) is silence.
+const SILENCE_DB: f32 = -60.0;
 
 /// A single subtitle dialogue cue interval in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +64,7 @@ pub struct Cue {
 pub enum SubtitleSource {
     /// An external subtitle file on disk (SRT, VTT, ASS/SSA).
     External(PathBuf),
-    /// An embedded subtitle stream inside the video container (0-based FFmpeg subtitle stream index).
+    /// An embedded subtitle stream inside the video container (0-based, in libVLC's order).
     Embedded { stream_index: usize },
 }
 
@@ -114,10 +112,10 @@ pub enum SubSyncStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SyncError {
     Cancelled,
-    NoFfmpeg,
     RemoteStream,
     UnsupportedSubtitle(String),
     TooShort,
+    NotLoaded,
     NoCues,
     NoSpeech,
     LowConfidence(SyncEstimate),
@@ -128,10 +126,10 @@ impl SyncError {
     pub fn user_message(&self) -> String {
         match self {
             SyncError::Cancelled => "Cancelled".into(),
-            SyncError::NoFfmpeg => "Auto-sync needs FFmpeg, which isn't installed on this computer".into(),
-            SyncError::RemoteStream => "Auto-sync is only available for local videos".into(),
+            SyncError::RemoteStream => "This kind of stream can't be synced automatically".into(),
             SyncError::UnsupportedSubtitle(msg) => msg.clone(),
             SyncError::TooShort => "This video is too short to auto-sync".into(),
+            SyncError::NotLoaded => "Not enough of this video has loaded to sync it yet. Try again in a minute".into(),
             SyncError::NoCues => "Couldn't read any dialogue timings from these subtitles".into(),
             SyncError::NoSpeech => "No speech could be detected in this video's audio".into(),
             SyncError::LowConfidence(_) => "Couldn't find a confident match between speech and subtitles".into(),
@@ -142,74 +140,102 @@ impl SyncError {
 
 /// Parameters for a single synchronization run.
 pub struct SyncRequest {
-    pub video_path: PathBuf,
+    pub playing: Playing,
     pub subtitle: SubtitleSource,
-    pub audio_stream_index: usize,
-    pub duration_ms: Option<i64>,
-    pub playback_pos_ms: i64,
     pub encoding_hint: String,
+    /// Where temporary files go.
+    pub scratch: PathBuf,
+    /// How long to wait for more of a video that's still being loaded.
+    pub patience: Duration,
 }
 
-/// Runs end-to-end subtitle synchronization for a local video and subtitle source.
-pub fn synchronize(req: &SyncRequest, cancel: &CancelToken) -> Result<SyncEstimate, SyncError> {
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-    if !req.video_path.is_file() {
-        return Err(SyncError::RemoteStream);
-    }
-    let ffmpeg = keyframes::ffmpeg().ok_or(SyncError::NoFfmpeg)?;
+/// A stretch this long is tried even if there will be more.
+const ENOUGH_MS: i64 = 60_000;
+/// A match in one shorter than this has to be found again in a longer one,
+/// if there will be more.
+const SURE_MS: i64 = 180_000;
+/// A match is taken as it is once nothing more has come for this long.
+const STALLED: Duration = Duration::from_secs(60);
+/// How often to look whether more has been loaded.
+const AGAIN: Duration = Duration::from_secs(5);
+/// Two matches this close are the same.
+const SAME_MS: i64 = 200;
 
-    let cues = match &req.subtitle {
-        SubtitleSource::External(path) => load_external_cues(path, &req.encoding_hint)?,
-        SubtitleSource::Embedded { stream_index } => {
-            extract_embedded_cues(&ffmpeg, &req.video_path, *stream_index, req.duration_ms, cancel)?
-        }
+/// Runs end-to-end subtitle synchronization for what's playing.
+pub fn synchronize(req: &SyncRequest, player: MakePlayer, cancel: &CancelToken) -> Result<SyncEstimate, SyncError> {
+    let mut sound = Soundtrack::new(&req.playing, player, &req.scratch).ok_or(SyncError::RemoteStream)?;
+    let file = match &req.subtitle {
+        SubtitleSource::External(path) => Some(load_external_cues(path, &req.encoding_hint)?),
+        SubtitleSource::Embedded { .. } => None,
     };
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-    if cues.len() < MIN_CUES {
+    if file.as_ref().is_some_and(|cues| cues.len() < MIN_CUES) {
         return Err(SyncError::NoCues);
     }
-
-    let (window_start_ms, window_len_ms) = select_window(&cues, req.duration_ms, req.playback_pos_ms);
-    if window_len_ms < MIN_DURATION_MS {
+    let (length, at) = (req.playing.now)();
+    let (from, len) = select_window(file.as_deref(), Some(length), at);
+    if len < MIN_DURATION_MS {
         return Err(SyncError::TooShort);
     }
+    let wanted = Stretch { from, to: from + len };
 
-    let window_cues = cues
-        .iter()
-        .filter(|c| c.end_ms >= window_start_ms && c.start_ms <= window_start_ms + window_len_ms)
-        .count();
-    if window_cues < MIN_CUES {
+    let end = Instant::now() + req.patience;
+    let mut found: Result<SyncEstimate, SyncError> = Err(SyncError::NotLoaded);
+    let mut last = Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        match sound.more(wanted, MAX_WINDOW_MS, cancel)? {
+            More::Nothing => return found,
+            More::Later if Instant::now() >= end || found.is_ok() && last.elapsed() >= STALLED => return found,
+            More::Later => {
+                let again = Instant::now() + AGAIN;
+                while Instant::now() < again && !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            More::Heard => {
+                last = Instant::now();
+                let heard = Stretch { from: sound.heard.from, to: sound.heard.to() };
+                if sound.grows() && heard.to - heard.from < ENOUGH_MS && length > ENOUGH_MS {
+                    continue;
+                }
+                let read;
+                let cues = match (&file, &req.subtitle) {
+                    (None, SubtitleSource::Embedded { stream_index }) => {
+                        let around = Stretch { from: heard.from - MAX_OFFSET_MS, to: heard.to + MAX_OFFSET_MS };
+                        let shown = sound.subtitles(*stream_index, around, cancel)?;
+                        read = finalize_cues(shown.iter().map(|s| RawCue { cue: Cue { start_ms: s.from, end_ms: s.to }, non_speech: is_non_speech_cue(&s.text) }).collect());
+                        &read
+                    }
+                    (cues, _) => cues.as_deref().unwrap_or_default(),
+                };
+                let next = estimate(&sound.heard.loudness, heard, cues);
+                let sure = match (&found, &next) {
+                    (_, Ok(_)) if !sound.grows() || heard.to - heard.from >= SURE_MS => true,
+                    (Ok(before), Ok(now)) => (before.offset_ms - now.offset_ms).abs() <= SAME_MS,
+                    _ => false,
+                };
+                if sure {
+                    return next;
+                }
+                found = next;
+            }
+        }
+    }
+}
+
+fn estimate(loudness: &[Loudness], heard: Stretch, cues: &[Cue]) -> Result<SyncEstimate, SyncError> {
+    if heard.to - heard.from < MIN_DURATION_MS {
+        return Err(SyncError::TooShort);
+    }
+    if cues.iter().filter(|c| c.end_ms >= heard.from && c.start_ms <= heard.to).count() < MIN_CUES {
         return Err(SyncError::NoCues);
     }
-
-    let frame_db = extract_audio_frame_db(
-        &ffmpeg,
-        &req.video_path,
-        req.audio_stream_index,
-        window_start_ms,
-        window_len_ms,
-        cancel,
-    )?;
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-
-    let n_frames = frame_db.len();
-    if (n_frames as i64) * FRAME_MS < MIN_DURATION_MS {
-        return Err(SyncError::TooShort);
-    }
-
-    let audio_activity = db_frames_to_speech_activity(&frame_db);
-    let sub_activity = cues_to_activity(&cues, window_start_ms, n_frames);
-    let estimate = correlate_activity(&audio_activity, &sub_activity)?;
-    if !estimate.confident {
-        return Err(SyncError::LowConfidence(estimate));
-    }
-    Ok(estimate)
+    let around = (MAX_OFFSET_MS / FRAME_MS) as usize;
+    let subs = cues_to_activity(cues, heard.from - MAX_OFFSET_MS, loudness.len() + 2 * around);
+    let estimate = correlate_activity(&speech_activity(loudness), &subs)?;
+    if estimate.confident { Ok(estimate) } else { Err(SyncError::LowConfidence(estimate)) }
 }
 
 /// Decodes subtitle file bytes into a UTF-8 `String`, honouring BOMs and the
@@ -552,9 +578,10 @@ fn parse_ass(text: &str) -> Vec<RawCue> {
 /// Picks a contiguous analysis window `[window_start_ms, window_start_ms + window_len_ms)`
 /// up to `MAX_WINDOW_MS` long, preferring the full file for shorter clips and a
 /// dialogue-rich window around playback or the first cues for long films.
-pub fn select_window(cues: &[Cue], duration_ms: Option<i64>, playback_pos_ms: i64) -> (i64, i64) {
-    let cues_start = cues.first().map_or(0, |c| c.start_ms.max(0));
-    let cues_end = cues.last().map_or(0, |c| c.end_ms.max(0));
+pub fn select_window(cues: Option<&[Cue]>, duration_ms: Option<i64>, playback_pos_ms: i64) -> (i64, i64) {
+    let known = cues.unwrap_or_default();
+    let cues_start = known.first().map_or(0, |c| c.start_ms.max(0));
+    let cues_end = known.last().map_or(MAX_WINDOW_MS, |c| c.end_ms.max(0));
     let total_ms = duration_ms.filter(|&d| d > 0).unwrap_or_else(|| cues_end + MAX_OFFSET_MS);
     if total_ms <= MAX_WINDOW_MS {
         return (0, total_ms);
@@ -564,11 +591,12 @@ pub fn select_window(cues: &[Cue], duration_ms: Option<i64>, playback_pos_ms: i6
     let max_start = (total_ms - MAX_WINDOW_MS).max(0);
     if playback_pos_ms > half {
         let centered = (playback_pos_ms - half).clamp(0, max_start);
-        let nearby = cues
+        let nearby = known
             .iter()
             .filter(|c| c.end_ms >= centered && c.start_ms <= centered + MAX_WINDOW_MS)
             .count();
-        if nearby >= 15 {
+        // One inside the video isn't read yet.
+        if nearby >= 15 || cues.is_none() {
             return (centered, MAX_WINDOW_MS);
         }
     }
@@ -577,298 +605,23 @@ pub fn select_window(cues: &[Cue], duration_ms: Option<i64>, playback_pos_ms: i6
     (start, (total_ms - start).min(MAX_WINDOW_MS))
 }
 
-/// Extracts an embedded text subtitle stream via FFmpeg, converting to SRT on stdout.
-fn extract_embedded_cues(
-    ffmpeg: &Path,
-    video: &Path,
-    stream_index: usize,
-    duration_ms: Option<i64>,
-    cancel: &CancelToken,
-) -> Result<Vec<Cue>, SyncError> {
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-    let map = format!("0:s:{stream_index}");
-    let mut cmd = keyframes::command(ffmpeg);
-    cmd.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "error"]);
-    // Cap extraction duration if the video is very long so embedded MKV extraction stays fast.
-    if duration_ms.is_some_and(|d| d > MAX_WINDOW_MS + 180_000) {
-        let cap_secs = format!("{:.3}", (MAX_WINDOW_MS + 180_000) as f64 / 1000.0);
-        cmd.args(["-t", &cap_secs]);
-    }
-    cmd.arg("-i")
-        .arg(video)
-        .args(["-map", &map, "-c:s", "srt", "-f", "srt", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().map_err(|e| SyncError::Io(format!("Couldn't start FFmpeg: {e}")))?;
-    keyframes::lower_priority(child.id());
-    let Some(mut out) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(SyncError::Io("Couldn't read FFmpeg output".into()));
-    };
-    let slot = Arc::new(Mutex::new(Some(child)));
-    let registered = cancel.register(Arc::clone(&slot));
-
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    if registered {
-        loop {
-            if cancel.is_cancelled() {
-                break;
-            }
-            match out.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let take = n.min(MAX_SUBTITLE_BYTES.saturating_sub(bytes.len()));
-                    bytes.extend_from_slice(&chunk[..take]);
-                    if bytes.len() >= MAX_SUBTITLE_BYTES {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
+/// How much like speech each frame sounds: how far loudness swings at the pace
+/// of syllables (2 to 10 a second), set against the half minute around it.
+fn speech_activity(loudness: &[Loudness]) -> Vec<f32> {
+    let bands = loudness.first().map_or(0, |bands| bands.len());
+    let mut swing = vec![0.0f32; loudness.len()];
+    for band in 0..bands {
+        let level: Vec<f32> = loudness.iter().map(|bands| bands[band].max(SILENCE_DB)).collect();
+        let change: Vec<f32> = smooth_boxcar(&level, 2).iter().zip(smooth_boxcar(&level, 12)).map(|(now, around)| (now - around).powi(2)).collect();
+        for (sum, power) in swing.iter_mut().zip(smooth_boxcar(&change, 25)) {
+            *sum += power.max(0.0).sqrt() / bands as f32;
         }
     }
-    drop(out);
-    cancel.unregister(&slot);
-    let mut child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(c) = child.as_mut()
-        && (cancel.is_cancelled() || bytes.len() >= MAX_SUBTITLE_BYTES)
-    {
-        let _ = c.kill();
-    }
-    let status = child.and_then(|mut c| c.wait().ok());
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-    if bytes.is_empty() || !status.is_some_and(|s| s.success()) {
-        return Err(SyncError::UnsupportedSubtitle(
-            "This embedded subtitle track couldn't be read (image-based subtitles aren't supported)".into(),
-        ));
-    }
-    let text = decode_subtitle_bytes(&bytes, "");
-    let cues = parse_subtitles(&text, Some("srt"));
-    if cues.is_empty() {
-        return Err(SyncError::NoCues);
-    }
-    Ok(cues)
-}
-
-/// Decodes speech-band audio from `video` with FFmpeg and computes log-RMS (dBFS)
-/// for every 20 ms frame in `[window_start_ms, window_start_ms + window_len_ms)`.
-fn extract_audio_frame_db(
-    ffmpeg: &Path,
-    video: &Path,
-    audio_stream_index: usize,
-    window_start_ms: i64,
-    window_len_ms: i64,
-    cancel: &CancelToken,
-) -> Result<Vec<f32>, SyncError> {
-    let first = run_audio_ffmpeg(ffmpeg, video, Some(audio_stream_index), window_start_ms, window_len_ms, cancel)?;
-    if !first.is_empty() || audio_stream_index == 0 {
-        return Ok(first);
-    }
-    // Fall back to default audio stream if track index differed from FFmpeg's stream order.
-    run_audio_ffmpeg(ffmpeg, video, None, window_start_ms, window_len_ms, cancel)
-}
-
-fn run_audio_ffmpeg(
-    ffmpeg: &Path,
-    video: &Path,
-    audio_stream_index: Option<usize>,
-    window_start_ms: i64,
-    window_len_ms: i64,
-    cancel: &CancelToken,
-) -> Result<Vec<f32>, SyncError> {
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-    let mut cmd = keyframes::command(ffmpeg);
-    cmd.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "error"]);
-    if window_start_ms > 0 {
-        cmd.args(["-ss", &format!("{:.3}", window_start_ms as f64 / 1000.0)]);
-    }
-    cmd.arg("-i").arg(video);
-    if window_len_ms > 0 {
-        cmd.args(["-t", &format!("{:.3}", window_len_ms as f64 / 1000.0)]);
-    }
-    let map = match audio_stream_index {
-        Some(idx) => format!("0:a:{idx}"),
-        None => "0:a:0".into(),
-    };
-    cmd.args([
-        "-map",
-        &map,
-        "-vn",
-        "-sn",
-        "-dn",
-        "-ac",
-        "1",
-        "-ar",
-        "8000",
-        "-af",
-        "highpass=f=200,lowpass=f=3400",
-        "-f",
-        "s16le",
-        "-",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().map_err(|e| SyncError::Io(format!("Couldn't start FFmpeg: {e}")))?;
-    keyframes::lower_priority(child.id());
-    let Some(mut out) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(SyncError::Io("Couldn't read FFmpeg audio output".into()));
-    };
-    let slot = Arc::new(Mutex::new(Some(child)));
-    let registered = cancel.register(Arc::clone(&slot));
-
-    let expected_frames = ((window_len_ms.max(0) / FRAME_MS) as usize).min(60_000);
-    let mut frame_db = Vec::with_capacity(expected_frames);
-    let max_frames = ((MAX_WINDOW_MS / FRAME_MS) as usize) + 500;
-    let mut sum_sq = 0.0f64;
-    let mut sample_in_frame = 0usize;
-    let mut leftover_byte: Option<u8> = None;
-    let mut buf = [0u8; 32 * 1024];
-
-    if registered {
-        'read: loop {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let n = match out.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            let mut slice = &buf[..n];
-            if let Some(prev) = leftover_byte.take()
-                && !slice.is_empty()
-            {
-                let sample = i16::from_le_bytes([prev, slice[0]]) as f64 / 32768.0;
-                sum_sq += sample * sample;
-                sample_in_frame += 1;
-                if sample_in_frame == SAMPLES_PER_FRAME {
-                    frame_db.push(rms_to_db((sum_sq / SAMPLES_PER_FRAME as f64).sqrt()));
-                    sum_sq = 0.0;
-                    sample_in_frame = 0;
-                    if frame_db.len() >= max_frames {
-                        break 'read;
-                    }
-                }
-                slice = &slice[1..];
-            }
-            let (pairs, rem) = slice.as_chunks::<2>();
-            for &pair in pairs {
-                let sample = i16::from_le_bytes(pair) as f64 / 32768.0;
-                sum_sq += sample * sample;
-                sample_in_frame += 1;
-                if sample_in_frame == SAMPLES_PER_FRAME {
-                    frame_db.push(rms_to_db((sum_sq / SAMPLES_PER_FRAME as f64).sqrt()));
-                    sum_sq = 0.0;
-                    sample_in_frame = 0;
-                    if frame_db.len() >= max_frames {
-                        break 'read;
-                    }
-                }
-            }
-            if let Some(&tail) = rem.first() {
-                leftover_byte = Some(tail);
-            }
-        }
-    }
-    drop(out);
-    cancel.unregister(&slot);
-    let mut child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(c) = child.as_mut()
-        && (cancel.is_cancelled() || frame_db.len() >= max_frames)
-    {
-        let _ = c.kill();
-    }
-    if let Some(mut c) = child {
-        let _ = c.wait();
-    }
-    if cancel.is_cancelled() {
-        return Err(SyncError::Cancelled);
-    }
-    Ok(frame_db)
-}
-
-#[inline]
-fn rms_to_db(rms: f64) -> f32 {
-    (20.0 * (rms + 1e-7).log10()) as f32
-}
-
-/// Converts raw mono 8 kHz `i16` samples directly to frame dB values (used in unit tests).
-#[cfg(test)]
-pub fn pcm_to_frame_db(samples: &[i16]) -> Vec<f32> {
-    samples
-        .as_chunks::<SAMPLES_PER_FRAME>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let sum_sq: f64 = chunk
-                .iter()
-                .map(|&s| {
-                    let v = s as f64 / 32768.0;
-                    v * v
-                })
-                .sum();
-            rms_to_db((sum_sq / SAMPLES_PER_FRAME as f64).sqrt())
-        })
-        .collect()
-}
-
-/// Converts per-frame log-RMS (dBFS) into a bounded `[0.0, 1.0]` speech-activity
-/// envelope using a local 15-second adaptive noise floor and light smoothing.
-pub fn db_frames_to_speech_activity(frame_db: &[f32]) -> Vec<f32> {
-    let n = frame_db.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    // 5-second blocks (250 frames each); estimate local background noise floor as
-    // the 25th percentile in each block, then take the minimum across the 3-block
-    // (15 s) neighborhood so continuous speech doesn't raise the floor.
-    const BLOCK: usize = 250;
-    let n_blocks = n.div_ceil(BLOCK);
-    let mut block_floor = Vec::with_capacity(n_blocks);
-    let mut scratch = Vec::with_capacity(BLOCK);
-    for b in 0..n_blocks {
-        let start = b * BLOCK;
-        let end = (start + BLOCK).min(n);
-        scratch.clear();
-        scratch.extend_from_slice(&frame_db[start..end]);
-        scratch.sort_unstable_by(|a, b| a.total_cmp(b));
-        let p25 = scratch[scratch.len() / 4];
-        block_floor.push(p25);
-    }
-
-    let mut raw = vec![0.0f32; n];
-    for (i, &db) in frame_db.iter().enumerate() {
-        if db < ABS_SILENCE_DB {
-            continue;
-        }
-        let b = i / BLOCK;
-        let lo = b.saturating_sub(1);
-        let hi = (b + 1).min(n_blocks - 1);
-        let mut local_floor = block_floor[b];
-        for &f in &block_floor[lo..=hi] {
-            if f < local_floor {
-                local_floor = f;
-            }
-        }
-        let floor = local_floor.max(ABS_SILENCE_DB);
-        let excess = db - floor;
-        raw[i] = ((excess - 3.0) / 12.0).clamp(0.0, 1.0);
-    }
-    smooth_boxcar(&raw, 2)
+    const AROUND: usize = 750;
+    let usual = smooth_boxcar(&swing, AROUND);
+    let apart: Vec<f32> = swing.iter().zip(&usual).map(|(v, usual)| (v - usual).powi(2)).collect();
+    // Not less than 2 dB, for the small swings of silence to stay small.
+    swing.iter().zip(&usual).zip(smooth_boxcar(&apart, AROUND)).map(|((v, usual), power)| ((v - usual) / power.max(4.0).sqrt()).clamp(-2.0, 2.0)).collect()
 }
 
 /// Builds a smoothed `[0.0, 1.0]` subtitle activity timeline aligned to
@@ -909,21 +662,22 @@ fn smooth_boxcar(signal: &[f32], radius: usize) -> Vec<f32> {
 }
 
 /// Computes the optimal subtitle delay by exact local-Pearson FFT cross-correlation.
+/// `subs` starts as long before `audio` as it ends after it, which is how far
+/// it's moved either way: each delay is judged by all of `audio`.
 ///
 /// Sign convention:
 /// - `offset_ms > 0`: subtitles appear later (when cues were earlier than speech).
 /// - `offset_ms < 0`: subtitles appear earlier (when cues were later than speech).
 pub fn correlate_activity(audio: &[f32], subs: &[f32]) -> Result<SyncEstimate, SyncError> {
-    let m = audio.len().min(subs.len());
-    if (m as i64) * FRAME_MS < MIN_DURATION_MS {
+    let m = audio.len();
+    let max_lag = subs.len().saturating_sub(m) / 2;
+    if (m as i64) * FRAME_MS < MIN_DURATION_MS || max_lag < 5 {
         return Err(SyncError::TooShort);
     }
-    let audio = &audio[..m];
-    let subs = &subs[..m];
 
     // Check that both audio and subtitles have meaningful dynamic activity.
     let (a_mean, a_var) = mean_and_var(audio);
-    if a_var < 1e-4 || a_mean < 0.004 || a_mean > 0.995 {
+    if a_var < 1e-4 {
         return Err(SyncError::NoSpeech);
     }
     let (s_mean, s_var) = mean_and_var(subs);
@@ -931,33 +685,32 @@ pub fn correlate_activity(audio: &[f32], subs: &[f32]) -> Result<SyncEstimate, S
         return Err(SyncError::NoCues);
     }
 
-    let max_lag = ((MAX_OFFSET_MS / FRAME_MS) as usize).min((m * 45) / 100);
-    if max_lag < 5 {
-        return Err(SyncError::TooShort);
-    }
-
-    // FFT cross-correlation: C[d] = sum_t audio[t] * subs[t - d]
-    // Maximized when shifted subtitle subs[t - d] aligns with audio[t], i.e. delay = +d.
-    let fft_len = (2 * m).next_power_of_two();
+    // FFT cross-correlation: C[j] = sum_t audio[t] * subs[t + j]
+    // Maximized when the subtitles from j on align with the audio, i.e. delay = max_lag - j.
+    let fft_len = subs.len().next_power_of_two();
     let mut fa = vec![(0.0f64, 0.0f64); fft_len];
     let mut fs = vec![(0.0f64, 0.0f64); fft_len];
-    for i in 0..m {
-        fa[i].0 = audio[i] as f64;
-        fs[i].0 = subs[i] as f64;
+    for (f, v) in fa.iter_mut().zip(audio) {
+        f.0 = *v as f64;
+    }
+    for (f, v) in fs.iter_mut().zip(subs) {
+        f.0 = *v as f64;
     }
     fft_in_place(&mut fa, false);
     fft_in_place(&mut fs, false);
     for i in 0..fft_len {
-        // fa[i] * conj(fs[i])
+        // fs[i] * conj(fa[i])
         let (ar, ai) = fa[i];
         let (sr, si) = fs[i];
-        fa[i] = (ar * sr + ai * si, ai * sr - ar * si);
+        fa[i] = (ar * sr + ai * si, ar * si - ai * sr);
     }
     fft_in_place(&mut fa, true);
 
-    // Prefix sums for exact O(1) local Pearson correlation on the overlapping window.
-    let (pa, pa2) = prefix_sums(audio);
+    // Prefix sums for exact O(1) local Pearson correlation.
     let (ps, ps2) = prefix_sums(subs);
+    let n = m as f64;
+    let sum_a = a_mean * n;
+    let var_a = a_var * n;
 
     let total_lags = 2 * max_lag + 1;
     let mut corrs = Vec::with_capacity(total_lags);
@@ -965,23 +718,13 @@ pub fn correlate_activity(audio: &[f32], subs: &[f32]) -> Result<SyncEstimate, S
     let mut best_r = f64::NEG_INFINITY;
 
     for idx in 0..total_lags {
-        let d = idx as isize - max_lag as isize;
-        let (a_lo, a_hi, s_lo, s_hi, sum_as) = if d >= 0 {
-            let k = d as usize;
-            (k, m, 0, m - k, fa[k].0)
-        } else {
-            let k = (-d) as usize;
-            (0, m - k, k, m, fa[fft_len - k].0)
-        };
-        let n = (a_hi - a_lo) as f64;
-        let sum_a = pa[a_hi] - pa[a_lo];
-        let sum_a2 = pa2[a_hi] - pa2[a_lo];
-        let sum_s = ps[s_hi] - ps[s_lo];
-        let sum_s2 = ps2[s_hi] - ps2[s_lo];
+        let j = total_lags - 1 - idx;
+        let sum_s = ps[j + m] - ps[j];
+        let sum_s2 = ps2[j + m] - ps2[j];
 
-        let num = sum_as - (sum_a * sum_s) / n;
-        let var_a = (sum_a2 - (sum_a * sum_a) / n).max(0.0);
-        let var_s = (sum_s2 - (sum_s * sum_s) / n).max(0.0);
+        let num = fa[j].0 - (sum_a * sum_s) / n;
+// Hardly any subtitles there would match any one sound.
+        let var_s = (sum_s2 - (sum_s * sum_s) / n).max(0.02 * n);
         let denom = (var_a * var_s).sqrt();
         let r = if denom > 1e-9 { (num / denom).clamp(-1.0, 1.0) } else { 0.0 };
         corrs.push(r);
@@ -1050,7 +793,7 @@ pub fn correlate_activity(audio: &[f32], subs: &[f32]) -> Result<SyncEstimate, S
     let second_above = (second_best - bg_mean).max(1e-6);
     let peak_ratio = peak_above / second_above;
 
-    let confident = best_r >= MIN_CORRELATION && z_score >= MIN_Z_SCORE && peak_ratio >= MIN_PEAK_RATIO;
+    let confident = best_r >= MIN_CORRELATION && z_score >= MIN_Z_SCORE + MIN_Z_SCORE_PER_SECOND * offset_ms.abs() as f64 / 1000.0 && peak_ratio >= MIN_PEAK_RATIO;
 
     let c_r = ((best_r - 0.10) / 0.40).clamp(0.0, 1.0);
     let c_z = ((z_score - 3.0) / 7.0).clamp(0.0, 1.0);
@@ -1156,8 +899,31 @@ fn fft_in_place(buf: &mut [(f64, f64)], inverse: bool) {
 }
 
 #[cfg(test)]
+#[path = "subsync_it.rs"]
+mod subsync_it;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAMPLE_RATE: usize = 8_000;
+    const AROUND_MS: i64 = 40_000;
+
+    /// How much like speech 16-bit mono samples sound.
+    fn heard(samples: &[i16]) -> Vec<f32> {
+        let rate = SAMPLE_RATE as u32;
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend([rate, rate * 2].iter().flat_map(|n| n.to_le_bytes()));
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((bytes.len() as u32).to_le_bytes());
+        wav.extend(bytes);
+        speech_activity(&crate::soundtrack::loudness(std::io::Cursor::new(wav), usize::MAX).unwrap())
+    }
+
+    fn around(cues: &[Cue], frames: usize) -> Vec<f32> {
+        cues_to_activity(cues, -AROUND_MS, frames + 2 * (AROUND_MS / FRAME_MS) as usize)
+    }
 
     /// Deterministic PRNG (xorshift64) so tests need no extra crates.
     struct Rng(u64);
@@ -1176,7 +942,7 @@ mod tests {
     }
 
     /// Generates an irregular speech-like pattern of cues over `duration_ms`.
-    fn synthetic_dialogue(seed: u64, duration_ms: i64) -> Vec<Cue> {
+    pub(crate) fn synthetic_dialogue(seed: u64, duration_ms: i64) -> Vec<Cue> {
         let mut rng = Rng(seed);
         let mut cues = Vec::new();
         let mut t = 4_000i64;
@@ -1195,7 +961,7 @@ mod tests {
 
     /// Synthesizes 8 kHz mono speech-band PCM where spoken lines occur at `cues`
     /// plus a small background noise floor.
-    fn synthesize_audio_pcm(cues: &[Cue], duration_ms: i64, noise_amp: f32) -> Vec<i16> {
+    pub(crate) fn synthesize_audio_pcm(cues: &[Cue], duration_ms: i64, noise_amp: f32) -> Vec<i16> {
         let total_samples = ((duration_ms as usize) * SAMPLE_RATE) / 1_000;
         let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
         let mut samples = vec![0i16; total_samples];
@@ -1211,9 +977,10 @@ mod tests {
             let noise = (rng.next_f32() * 2.0 - 1.0) * noise_amp;
             let speech = if active[i] {
                 let t = i as f32 / SAMPLE_RATE as f32;
-                // Modulated multi-harmonic voice-band signal (440 Hz + 880 Hz).
-                let env = 0.65 + 0.35 * (std::f32::consts::TAU * 4.5 * t).sin();
-                0.35 * env * ((std::f32::consts::TAU * 440.0 * t).sin() + 0.5 * (std::f32::consts::TAU * 880.0 * t).sin())
+                // Four and a half syllables a second, in every band of speech.
+                let syllable = (std::f32::consts::TAU * 4.5 * t).sin().max(0.0);
+                let tone = |hz: f32| (std::f32::consts::TAU * hz * t).sin();
+                0.25 * syllable * (tone(350.0) + 0.7 * tone(700.0) + 0.5 * tone(1400.0) + 0.3 * tone(2800.0))
             } else {
                 0.0
             };
@@ -1284,8 +1051,7 @@ mod tests {
         let speech_cues = synthetic_dialogue(42, duration_ms);
         assert!(speech_cues.len() >= 15);
         let pcm = synthesize_audio_pcm(&speech_cues, duration_ms, 0.015);
-        let db = pcm_to_frame_db(&pcm);
-        let audio_act = db_frames_to_speech_activity(&db);
+        let audio_act = heard(&pcm);
 
         for true_delay_ms in [0i64, 2_450, -3_720, 18_500, -14_200] {
             // If optimal delay is `true_delay_ms`, raw subtitle cues are at `speech - true_delay_ms`.
@@ -1297,7 +1063,7 @@ mod tests {
                     (s >= 0 && e <= duration_ms).then_some(Cue { start_ms: s, end_ms: e })
                 })
                 .collect();
-            let sub_act = cues_to_activity(&shifted_cues, 0, audio_act.len());
+            let sub_act = around(&shifted_cues, audio_act.len());
             let est = correlate_activity(&audio_act, &sub_act).expect("estimate");
             assert!(est.confident, "delay={true_delay_ms}: expected confident, got {est:?}");
             assert!(
@@ -1315,8 +1081,8 @@ mod tests {
         let speech_cues = synthetic_dialogue(101, duration_ms);
         let unrelated_cues = synthetic_dialogue(999_999, duration_ms);
         let pcm = synthesize_audio_pcm(&speech_cues, duration_ms, 0.02);
-        let audio_act = db_frames_to_speech_activity(&pcm_to_frame_db(&pcm));
-        let wrong_sub = cues_to_activity(&unrelated_cues, 0, audio_act.len());
+        let audio_act = heard(&pcm);
+        let wrong_sub = around(&unrelated_cues, audio_act.len());
 
         let est = correlate_activity(&audio_act, &wrong_sub).expect("estimate");
         assert!(!est.confident, "unrelated subtitles must not be confident: {est:?}");
@@ -1324,7 +1090,7 @@ mod tests {
         // Pure random noise audio against subtitles must also be rejected.
         let mut rng = Rng(777);
         let noisy_act: Vec<f32> = (0..audio_act.len()).map(|_| rng.next_f32()).collect();
-        let sub_act = cues_to_activity(&speech_cues, 0, audio_act.len());
+        let sub_act = around(&speech_cues, audio_act.len());
         let est = correlate_activity(&noisy_act, &sub_act).expect("estimate");
         assert!(!est.confident, "random noise must not be confident: {est:?}");
     }
@@ -1340,123 +1106,23 @@ mod tests {
         for v in &mut sub[100..250] {
             *v = 1.0;
         }
-        assert_eq!(correlate_activity(&silent, &sub), Err(SyncError::NoSpeech));
-        assert_eq!(correlate_activity(&sub, &silent), Err(SyncError::NoCues));
+        assert_eq!(correlate_activity(&silent[200..800], &sub), Err(SyncError::NoSpeech));
+        assert_eq!(correlate_activity(&sub[100..800], &silent), Err(SyncError::NoCues));
         assert!(parse_subtitles("", Some("srt")).is_empty());
     }
 
     #[test]
     fn selects_full_window_for_short_clips_and_playback_window_for_long_films() {
         let short_cues = synthetic_dialogue(7, 300_000);
-        assert_eq!(select_window(&short_cues, Some(300_000), 10_000), (0, 300_000));
+        assert_eq!(select_window(Some(&short_cues), Some(300_000), 10_000), (0, 300_000));
 
         // 2-hour movie with cues throughout.
         let long_cues = synthetic_dialogue(7, 7_200_000);
-        let (start_0, len_0) = select_window(&long_cues, Some(7_200_000), 0);
+        let (start_0, len_0) = select_window(Some(&long_cues), Some(7_200_000), 0);
         assert_eq!((start_0, len_0), (0, MAX_WINDOW_MS));
 
-        let (start_mid, len_mid) = select_window(&long_cues, Some(7_200_000), 3_600_000);
+        let (start_mid, len_mid) = select_window(Some(&long_cues), Some(7_200_000), 3_600_000);
         assert_eq!(len_mid, MAX_WINDOW_MS);
         assert!((3_000_000..=3_300_000).contains(&start_mid));
-    }
-
-    #[test]
-    fn end_to_end_sync_with_real_ffmpeg_when_available() {
-        let Some(ffmpeg) = keyframes::ffmpeg() else {
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("revlc-subsync-it-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Write a deterministic 40-second WAV with speech-band bursts, then mux into MP4 with FFmpeg.
-        let duration_ms = 40_000;
-        let cues = synthetic_dialogue(2025, duration_ms);
-        let pcm = synthesize_audio_pcm(&cues, duration_ms, 0.005);
-        let raw_path = dir.join("speech.pcm");
-        let mut raw_bytes = Vec::with_capacity(pcm.len() * 2);
-        for s in &pcm {
-            raw_bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        std::fs::write(&raw_path, &raw_bytes).unwrap();
-
-        let video_path = dir.join("clip.mp4");
-        let status = std::process::Command::new(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(["-f", "s16le", "-ar", "8000", "-ac", "1", "-i"])
-            .arg(&raw_path)
-            .args(["-c:a", "aac", "-b:a", "64k"])
-            .arg(&video_path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "ffmpeg mux failed");
-
-        // Write an SRT shifted late by 2.30 s (so optimal delay is -2300 ms).
-        let shift_ms = -2_300i64;
-        let fmt_ts = |ms: i64| {
-            let h = ms / 3_600_000;
-            let m = (ms % 3_600_000) / 60_000;
-            let s = (ms % 60_000) / 1_000;
-            let r = ms % 1_000;
-            format!("{h:02}:{m:02}:{s:02},{r:03}")
-        };
-        let mut srt = String::new();
-        for (idx, c) in cues.iter().enumerate() {
-            let s = c.start_ms - shift_ms;
-            let e = c.end_ms - shift_ms;
-            if s >= 0 && e <= duration_ms {
-                srt.push_str(&format!("{}\n{} --> {}\nSpoken line {}\n\n", idx + 1, fmt_ts(s), fmt_ts(e), idx + 1));
-            }
-        }
-        let srt_path = dir.join("clip.en.srt");
-        std::fs::write(&srt_path, &srt).unwrap();
-
-        let req = SyncRequest {
-            video_path: video_path.clone(),
-            subtitle: SubtitleSource::External(srt_path),
-            audio_stream_index: 0,
-            duration_ms: Some(duration_ms),
-            playback_pos_ms: 0,
-            encoding_hint: String::new(),
-        };
-        let cancel = CancelToken::new();
-        let est = synchronize(&req, &cancel).expect("external SRT sync");
-        assert!(est.confident, "expected confident sync: {est:?}");
-        assert!(
-            (est.offset_ms - shift_ms).abs() <= 60,
-            "expected ~{shift_ms} ms, got {} ms ({est:?})",
-            est.offset_ms
-        );
-
-        // Also test embedded subtitle extraction in an MKV container.
-        let mkv_path = dir.join("clip.mkv");
-        let status = std::process::Command::new(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(&video_path)
-            .arg("-i")
-            .arg(dir.join("clip.en.srt"))
-            .args(["-c:a", "copy", "-c:s", "srt"])
-            .arg(&mkv_path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "ffmpeg mkv mux failed");
-
-        let emb_req = SyncRequest {
-            video_path: mkv_path,
-            subtitle: SubtitleSource::Embedded { stream_index: 0 },
-            audio_stream_index: 0,
-            duration_ms: Some(duration_ms),
-            playback_pos_ms: 0,
-            encoding_hint: String::new(),
-        };
-        let emb_est = synchronize(&emb_req, &cancel).expect("embedded MKV sync");
-        assert!(emb_est.confident, "expected confident embedded sync: {emb_est:?}");
-        assert!(
-            (emb_est.offset_ms - shift_ms).abs() <= 60,
-            "expected ~{shift_ms} ms, got {} ms ({emb_est:?})",
-            emb_est.offset_ms
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
