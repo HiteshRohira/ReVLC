@@ -14,7 +14,7 @@ bash scripts/prepare-libvlc.sh
 
 # Local builds skip cross-crate LTO and enable incremental compilation so
 # repeated release bundles rebuild in seconds instead of running ThinLTO on
-# every edit. Shipped builds (scripts/build-app.sh / release.yml) keep ThinLTO.
+# every edit. Shipped builds (scripts/build-app.sh) use full LTO instead.
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
 

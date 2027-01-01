@@ -100,9 +100,8 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
-# Parallel ThinLTO + default 16 codegen units keeps release binaries small and
-# fast while cutting local and CI release build times dramatically vs fat LTO
-# with codegen-units = 1.
+# For builds made while developing. Shipped ones get full LTO and one codegen
+# unit from scripts/build-app.sh: about a fifth smaller, and much slower to make.
 codegen-units = 16
 lto = "thin"
 opt-level = 3

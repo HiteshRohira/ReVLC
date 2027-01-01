@@ -7,7 +7,7 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
  * Rewrites barrel imports (`import { Play, Pause } from "@lucide/svelte"`) into
  * direct per-icon subpath imports (`@lucide/svelte/icons/play`). Without this,
  * Vite/Rolldown parses and transforms all ~4,200 Lucide icon modules on every
- * build and dev startup.
+ * build.
  */
 function lucideDirectImports(): Plugin {
   let iconMap: Map<string, string> | null = null;
@@ -39,6 +39,9 @@ function lucideDirectImports(): Plugin {
 
   return {
     name: "revlc-lucide-direct-imports",
+    // Not for the dev server: it bundles the icons once and keeps them, and
+    // finding them one by one instead makes it reload pages that are open.
+    apply: "build",
     configResolved(config) {
       rootDir = config.root;
     },
