@@ -3,6 +3,7 @@
   import { prefersReducedMotion } from "svelte/motion";
   import { fly } from "svelte/transition";
   import { player, formatTime, chapterAt, genericChapter, thumbUrl } from "./player.svelte";
+  import { blurActiveElement } from "./focusTrap";
   import { kept } from "./kept.svelte";
   import { settings } from "./settings.svelte";
   import { ui } from "./ui.svelte";
@@ -366,7 +367,7 @@
   onmousedown={(e) => {
     // Else dragging up over a panel selects its text.
     e.preventDefault();
-    el.focus({ preventScroll: true });
+    blurActiveElement();
   }}
   onpointermove={onMove}
   onpointerup={onUp}

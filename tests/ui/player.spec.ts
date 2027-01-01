@@ -158,6 +158,184 @@ test("Space after clicking a button still pauses", async ({ page }) => {
   expect(await calls(page, "set_muted")).toHaveLength(1);
 });
 
+test("clicking Subtitles and closing the menu leaves Space pausing with no focused button", async ({ page }) => {
+  await page.evaluate(() => {
+    const subtitles = [{ id: -1, name: "Disable" }, { id: 3, name: "Track 1 - [English]" }];
+    window.__mock.emit("player://tracks", { audio: [], audioCurrent: -1, video: [], videoCurrent: -1, subtitles, subtitleCurrent: -1, teletext: false, teletextOn: false });
+  });
+  const button = page.locator(".player").getByRole("button", { name: "Subtitles", exact: true });
+  const menu = page.getByRole("dialog", { name: "Subtitles" });
+  const noButtonFocused = async (label: string) => {
+    await expect(button, label).not.toBeFocused();
+    expect(await button.evaluate((el) => el.matches(":focus-visible")), `${label}: :focus-visible`).toBe(false);
+    expect(await page.evaluate(() => document.activeElement === document.body), `${label}: activeElement is body`).toBe(true);
+    expect(await page.locator(":focus-visible").count(), `${label}: nothing :focus-visible`).toBe(0);
+    await expect(menu, `${label}: menu stays closed`).toHaveCount(0);
+  };
+
+  let pauses = 0;
+
+  // 1. Open and close by clicking the Subtitles button again.
+  await button.click();
+  await expect(menu).toBeVisible();
+  await button.click();
+  await expect(menu).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await noButtonFocused("toggle click");
+
+  // 2. Open by click, close by clicking outside on the video.
+  await button.click();
+  await expect(menu).toBeVisible();
+  await page.locator(".player").click({ position: { x: 640, y: 400 } });
+  await expect(menu).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await noButtonFocused("outside click");
+
+  // 3. Open by click, close with Escape.
+  await button.click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await noButtonFocused("Escape");
+
+  // 4. Open by click, pick a subtitle track by mouse, close by clicking outside, then Space and arrows.
+  await button.click();
+  await expect(menu).toBeVisible();
+  await menu.getByRole("radio", { name: "English" }).click();
+  await expect.poll(() => lastCall(page, "set_subtitle_track")).toEqual({ id: 3 });
+  await page.locator(".player").click({ position: { x: 640, y: 400 } });
+  await expect(menu).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => lastCall(page, "seek_by")).toEqual({ deltaMs: 5000 });
+  await noButtonFocused("pick track then outside click");
+});
+
+test("clicking player controls and sliders leaves shortcuts working without focusing buttons", async ({ page }) => {
+  const assertClean = async (label: string) => {
+    expect(await page.evaluate(() => document.activeElement === document.body), `${label}: activeElement is body`).toBe(true);
+    expect(await page.locator(":focus-visible").count(), `${label}: nothing :focus-visible`).toBe(0);
+  };
+
+  let pauses = 0;
+  let seeks = 0;
+
+  // Mute button
+  await page.getByRole("button", { name: "Mute", exact: true }).click();
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => calls(page, "seek_by")).toHaveLength(++seeks);
+  await assertClean("Mute");
+
+  // Fullscreen button
+  await page.getByRole("button", { name: "Fullscreen", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Exit fullscreen", exact: true })).toBeVisible();
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(() => calls(page, "seek_by")).toHaveLength(++seeks);
+  await assertClean("Fullscreen");
+
+  // Settings menu opened by mouse and closed by clicking outside or Escape
+  const settingsBtn = page.locator(".player").getByRole("button", { name: "Settings", exact: true });
+  const settingsMenu = page.getByRole("dialog", { name: "Settings" });
+  await settingsBtn.click();
+  await expect(settingsMenu).toBeVisible();
+  await page.locator(".player").click({ position: { x: 640, y: 400 } });
+  await expect(settingsMenu).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await expect(settingsMenu).toHaveCount(0);
+  await assertClean("Settings outside click");
+
+  await settingsBtn.click();
+  await expect(settingsMenu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(settingsMenu).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await expect(settingsMenu).toHaveCount(0);
+  await assertClean("Settings Escape");
+
+  // Up next button (open and close)
+  const queueBtn = page.getByRole("button", { name: "Up next", exact: true });
+  await queueBtn.click();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toBeVisible();
+  await queueBtn.click();
+  await expect(page.getByRole("complementary", { name: "Up next" })).toHaveCount(0);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await assertClean("Up next");
+
+  // SeekBar click
+  const seek = page.getByRole("slider", { name: "Seek" });
+  const seekBox = (await seek.boundingBox())!;
+  await page.mouse.click(seekBox.x + seekBox.width / 2, seekBox.y + seekBox.height / 2);
+  await expect.poll(() => calls(page, "seek")).toHaveLength(1);
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await assertClean("SeekBar");
+
+  // Volume range slider drag
+  const volumeGroup = page.locator(".player .volume");
+  await volumeGroup.hover();
+  const volumeSlider = page.getByRole("slider", { name: "Volume" });
+  await expect.poll(async () => (await volumeSlider.boundingBox())?.width ?? 0).toBeGreaterThan(20);
+  const volBox = (await volumeSlider.boundingBox())!;
+  await page.mouse.move(volBox.x + volBox.width * 0.3, volBox.y + volBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(volBox.x + volBox.width * 0.7, volBox.y + volBox.height / 2, { steps: 3 });
+  await page.mouse.up();
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(++pauses);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => calls(page, "seek_by")).toHaveLength(++seeks);
+  await assertClean("Volume slider");
+});
+
+test("keyboard Tab navigation to Subtitles opens the menu and restores focus on Escape", async ({ page }, info) => {
+  const tabKey = isMacProject(info.project.name) && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  const timeBtn = page.locator(".player button.time");
+  const subtitlesBtn = page.locator(".player").getByRole("button", { name: "Subtitles", exact: true });
+  const menu = page.getByRole("dialog", { name: "Subtitles" });
+
+  await timeBtn.focus();
+  await page.keyboard.press(tabKey);
+  await expect(subtitlesBtn).toBeFocused();
+  expect(await subtitlesBtn.evaluate((el) => el.matches(":focus-visible"))).toBe(true);
+
+  // Space opens the keyboard-focused Subtitles button instead of pausing.
+  await page.keyboard.press("Space");
+  await expect(menu).toBeVisible();
+  await expect(menu).toBeFocused();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+
+  // Escape closes the menu and restores focus (and keyboard activation) to Subtitles.
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(subtitlesBtn).toBeFocused();
+  expect(await subtitlesBtn.evaluate((el) => el.matches(":focus-visible"))).toBe(true);
+
+  // Space still reopens Subtitles rather than pausing playback.
+  await page.keyboard.press("Space");
+  await expect(menu).toBeVisible();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+
+  // Escape again, then Enter reopens Subtitles as well.
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(subtitlesBtn).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(menu).toBeVisible();
+  expect(await calls(page, "toggle_pause")).toHaveLength(0);
+});
+
 test("arrow keys in a dialog stay in it, not the player", async ({ page }) => {
   await page.keyboard.press("?");
   const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
