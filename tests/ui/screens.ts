@@ -20,6 +20,7 @@ export const SCREENS: Record<string, (page: Page) => Promise<void>> = {
     const box = (await settings.boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await settings.click();
+    await page.getByRole("button", { name: /^More/ }).click();
     await page.getByRole("button", { name: /^Media information/ }).click();
     await expect(page.getByRole("dialog", { name: "Media information" })).toBeVisible();
   },

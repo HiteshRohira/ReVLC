@@ -89,6 +89,8 @@ pub struct Settings {
     pub subtitle_language: Option<String>,
     pub sub_autodetect: bool,
     pub sub_autodetect_fuzzy: i64,
+    /// Automatically align external subtitle timing to speech in the video.
+    pub sub_auto_sync: bool,
     pub sub_encoding: String,
     pub font: String,
     /// VLC's relative size: 0 auto, 20 smaller, 18 small, 16 normal, 12 large, 6 larger.
@@ -164,6 +166,7 @@ impl Default for Settings {
             subtitle_language: None,
             sub_autodetect: true,
             sub_autodetect_fuzzy: 3,
+            sub_auto_sync: true,
             sub_encoding: String::new(),
             font: if cfg!(target_os = "macos") { "Helvetica Neue" } else { "Arial" }.into(),
             font_size: 0,
@@ -284,7 +287,8 @@ mod tests {
         assert_eq!(s.wheel, Wheel::Seek);
         // Added later: a file without them gets VLC's defaults.
         assert_eq!((s.wheel_horizontal, s.gestures, s.gesture_button), (Wheel::Seek, false, GestureButton::Left));
-        let s: Settings = serde_json::from_str(r#"{"wheelHorizontal": "seekreversed", "gestureButton": "right"}"#).unwrap();
-        assert_eq!((s.wheel_horizontal, s.gesture_button), (Wheel::SeekReversed, GestureButton::Right));
+        assert!(s.sub_auto_sync);
+        let s: Settings = serde_json::from_str(r#"{"wheelHorizontal": "seekreversed", "gestureButton": "right", "subAutoSync": false}"#).unwrap();
+        assert_eq!((s.wheel_horizontal, s.gesture_button, s.sub_auto_sync), (Wheel::SeekReversed, GestureButton::Right, false));
     }
 }

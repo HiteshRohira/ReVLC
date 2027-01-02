@@ -10,11 +10,15 @@ BUNDLE="$TARGET/release/bundle"
 VERSION="$(node -p "require('$ROOT/package.json').version")"
 OUT="$BUNDLE/dmg/ReVLC_${VERSION}_$(uname -m).dmg"
 
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-cp -a "$BUNDLE/macos/ReVLC.app" "$stage/"
-ln -s /Applications "$stage/Applications"
 mkdir -p "$(dirname "$OUT")"
+# Stage on the same APFS volume so `cp -cRp` clones ReVLC.app instantaneously
+# without duplicating ~100 MB of bytes before hdiutil compresses it.
+stage="$(mktemp -d "$(dirname "$OUT")/.stage.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+cp -cRp "$BUNDLE/macos/ReVLC.app" "$stage/" 2>/dev/null || cp -a "$BUNDLE/macos/ReVLC.app" "$stage/"
+ln -s /Applications "$stage/Applications"
 rm -f "$OUT"
-hdiutil create -quiet -volname ReVLC -srcfolder "$stage" -format UDZO -ov "$OUT"
+# ULFO (LZFSE) is native since macOS 10.11 (ReVLC requires 11.0+) and is both
+# faster to create and smaller than UDZO (zlib).
+hdiutil create -quiet -volname ReVLC -srcfolder "$stage" -format ULFO -ov "$OUT"
 echo "$OUT ($(du -h "$OUT" | cut -f1))"

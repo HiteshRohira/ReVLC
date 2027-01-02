@@ -27,6 +27,87 @@ export function focusTrap(dialog: HTMLElement) {
   return () => window.removeEventListener("keydown", onKey);
 }
 
+// Track whether the currently focused element was reached via keyboard
+// navigation (Tab / arrow keys / Home / End) or restored to one that was,
+// versus focused by a pointer press.
+let keyboardEl: EventTarget | null = null;
+let pointerEl: EventTarget | null = null;
+let movingByKey = false;
+let pressingPointer = false;
+let lastInputPointer = false;
+
+const FOCUS_KEYS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
+
+export function noteKeyDown(e: KeyboardEvent) {
+  movingByKey = FOCUS_KEYS.has(e.key);
+  pressingPointer = false;
+  lastInputPointer = false;
+}
+
+export function notePointerDown() {
+  movingByKey = false;
+  pressingPointer = true;
+  lastInputPointer = true;
+}
+
+export function notePointerUp() {
+  pressingPointer = false;
+}
+
+export function noteFocusIn(e: FocusEvent) {
+  keyboardEl = movingByKey ? e.target : null;
+  pointerEl = pressingPointer ? e.target : null;
+}
+
+export function isKeyboardFocus(target: EventTarget | null): boolean {
+  return target !== null && target === keyboardEl;
+}
+
+export function isLastInputPointer(): boolean {
+  return lastInputPointer;
+}
+
+export function blurActiveElement() {
+  if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+    document.activeElement.blur();
+  }
+}
+
+/** Focuses `el` as if the keyboard went there: Space and Return press it. */
+export function focusByKey(el: HTMLElement, options?: FocusOptions) {
+  const before = [movingByKey, pressingPointer] as const;
+  [movingByKey, pressingPointer] = [true, false];
+  try {
+    el.focus(options);
+  } finally {
+    [movingByKey, pressingPointer] = before;
+  }
+}
+
+/**
+ * Captures the currently focused element before a menu, panel or dialog takes
+ * focus, and returns a function that restores it on close (skipping elements
+ * that were only pointer-focused, and preserving keyboard-focus state).
+ */
+export function rememberFocus() {
+  const active = document.activeElement as HTMLElement | null;
+  const before = active && active !== document.body && active !== pointerEl ? active : null;
+  const wasKeyboard = before !== null && before === keyboardEl;
+  return (canRestore: () => boolean = () => true) => {
+    if (!before?.isConnected || !canRestore()) return;
+    const prevMoving = movingByKey;
+    const prevPressing = pressingPointer;
+    movingByKey = wasKeyboard;
+    pressingPointer = false;
+    try {
+      before.focus({ preventScroll: true });
+    } finally {
+      movingByKey = prevMoving;
+      pressingPointer = prevPressing;
+    }
+  };
+}
+
 /**
  * Moves focus into a dialog as it opens, and back where it was after:
  * `{@attach focusFirst}` on its element. It goes to the first control there
@@ -34,9 +115,9 @@ export function focusTrap(dialog: HTMLElement) {
  * undo something at a stray key press, are marked `data-not-first`.
  */
 export function focusFirst(dialog: HTMLElement) {
-  const before = document.activeElement as HTMLElement | null;
+  const restore = rememberFocus();
   // Else a field of its own already took it.
-  if (!dialog.contains(before)) {
+  if (!dialog.contains(document.activeElement)) {
     const first = [...dialog.querySelectorAll<HTMLElement>(STOPS)].find((el) => !el.matches(":disabled, [data-not-first]") && el.getClientRects().length > 0);
     // In a row of choices, the one that's chosen.
     const chosen = first?.closest("[role=radiogroup], [role=tablist], nav")?.querySelector<HTMLElement>("[aria-checked=true], [aria-selected=true], [aria-current=true]");
@@ -44,8 +125,10 @@ export function focusFirst(dialog: HTMLElement) {
     (chosen ?? first ?? dialog).focus({ preventScroll: true });
   }
   return () => {
-    const now = document.activeElement;
-    // Unless something else has it by now.
-    if (!now || now === document.body || dialog.contains(now)) before?.focus();
+    restore(() => {
+      const now = document.activeElement;
+      // Unless something else has it by now.
+      return !now || now === document.body || dialog.contains(now);
+    });
   };
 }

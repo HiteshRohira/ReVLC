@@ -61,6 +61,8 @@ mod snapshot;
 mod sound;
 mod store;
 mod stream;
+mod soundtrack;
+mod subsync;
 mod subtitle_search;
 mod telemetry;
 #[cfg(test)]
@@ -404,6 +406,8 @@ struct Session {
     subtitles: Mutex<Vec<String>>,
     /// The tracks last picked for what's opening, to pick again once it lists them.
     track_restore: Mutex<Option<TrackRestore>>,
+    /// Automatic subtitle synchronization state and cancellation for this window.
+    subsync: SubSyncState,
     /// What the UI is told before it's listening, handed over with its
     /// first snapshot. `None` once it has been.
     early: Mutex<Option<Early>>,
@@ -423,6 +427,52 @@ struct Session {
     start_fullscreen: bool,
     /// `--play-and-exit`: quit when the queue has played to its end (first window only).
     play_and_exit: bool,
+}
+
+/// Per-window automatic subtitle sync state, run generation, and cancellation.
+struct SubSyncState {
+    /// Held while a run starts, ends or has its delay set, so that none of
+    /// those gets in between another.
+    turn: Mutex<()>,
+    run: AtomicU64,
+    cancel: Mutex<Arc<keyframes::CancelToken>>,
+    status: Mutex<subsync::SubSyncStatus>,
+    /// True once the user manually changes subtitle delay for the current track.
+    manual_override: AtomicBool,
+    /// `(generation, source_key)` pairs already auto-synced so duplicate engine
+    /// events don't re-run analysis for the same subtitle track.
+    auto_tried: Mutex<HashSet<(u64, String)>>,
+    /// Most recently added local subtitle file on the current media generation.
+    last_added: Mutex<Option<(u64, PathBuf)>>,
+    /// The delay syncing set, for the subtitles it was measured on.
+    shift: Mutex<Option<SyncShift>>,
+}
+
+/// A delay set by syncing, and the one to go back to for other subtitles.
+struct SyncShift {
+    generation: u64,
+    track: i32,
+    to: i64,
+    from: i64,
+}
+
+/// How far the user can fine-tune a synced delay with it still counting as
+/// that one: further is a delay of their own.
+const FINE_TUNED_MS: i64 = 2_000;
+
+impl Default for SubSyncState {
+    fn default() -> Self {
+        Self {
+            turn: Mutex::new(()),
+            run: AtomicU64::new(0),
+            cancel: Mutex::new(keyframes::CancelToken::new()),
+            status: Mutex::new(subsync::SubSyncStatus::Idle),
+            manual_override: AtomicBool::new(false),
+            auto_tried: Mutex::new(HashSet::new()),
+            last_added: Mutex::new(None),
+            shift: Mutex::new(None),
+        }
+    }
 }
 
 /// The queue was cleared: which time, to undo it, and how much that took out.
@@ -890,6 +940,7 @@ struct Snapshot {
     effects: Effects,
     kept: Option<kept::View>,
     picture: Option<picture::Shown>,
+    sub_sync: subsync::SubSyncStatus,
     /// `--fullscreen` was given.
     start_fullscreen: bool,
     engine: Result<String, String>,
@@ -974,6 +1025,7 @@ impl Session {
         self.set_sleep_timer(None, false);
         let _transition = self.transition();
         self.scrub_cancel();
+        self.subsync_reset(true);
         self.engine.shutdown();
     }
 
@@ -1072,10 +1124,354 @@ impl Session {
             self.history().add_subtitle_file(&media, &uri);
             self.save_history();
         }
+        let local_path = playlist_file::file_uri_path(&uri).map(PathBuf::from).or_else(|| {
+            (!uri.contains("://")).then(|| PathBuf::from(&uri))
+        });
         let mut subtitles = self.subtitles();
         subtitles.retain(|s| *s != uri);
         subtitles.push(uri);
+        drop(subtitles);
+
+        self.subsync_reset(false);
+        self.subsync_take_back();
+        self.subsync.manual_override.store(false, Ordering::Release);
+        if let Some(path) = local_path {
+            let generation = self.engine.generation();
+            *self.subsync.last_added.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, path.clone()));
+            if self.settings().sub_auto_sync {
+                self.start_subsync(true, Some(subsync::SubtitleSource::External(path)));
+            }
+        }
         Ok(())
+    }
+
+    fn subsync_status(&self) -> subsync::SubSyncStatus {
+        self.subsync.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_subsync_status(&self, next: subsync::SubSyncStatus) {
+        let changed = {
+            let mut cur = self.subsync.status.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur == next {
+                false
+            } else {
+                *cur = next.clone();
+                true
+            }
+        };
+        if changed {
+            self.emit("player://subsync", next);
+        }
+    }
+
+    fn subsync_turn(&self) -> MutexGuard<'_, ()> {
+        self.subsync.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Cancels any active subtitle sync run and optionally resets manual-override
+    /// and per-media tracking (on video/track changes).
+    fn subsync_reset(&self, clear_media: bool) {
+        let _turn = self.subsync_turn();
+        self.subsync.run.fetch_add(1, Ordering::AcqRel);
+        let prev = std::mem::replace(
+            &mut *self.subsync.cancel.lock().unwrap_or_else(|e| e.into_inner()),
+            keyframes::CancelToken::new(),
+        );
+        prev.cancel();
+        if clear_media {
+            self.subsync.manual_override.store(false, Ordering::Release);
+            self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *self.subsync.last_added.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.set_subsync_status(subsync::SubSyncStatus::Idle);
+    }
+
+    /// Other subtitles were picked: takes back the delay syncing set. The
+    /// delay is the player's, not the track's, and what was right for the
+    /// subtitles it was measured on would put these out of sync.
+    fn subsync_take_back(&self) {
+        let Some(shift) = self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        if shift.generation != self.engine.generation() || (self.engine.subtitle_delay() - shift.to).abs() > FINE_TUNED_MS {
+            return;
+        }
+        // So they're synced again if they're picked again.
+        self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.engine.set_subtitle_delay(shift.from);
+        self.adjusted(|look| look.subtitle_delay = shift.from);
+        self.emit_state();
+    }
+
+    /// Notes that syncing changed the delay, for [`Session::subsync_take_back`].
+    fn subsync_shifted(&self, generation: u64, from: i64, to: i64) {
+        let track = self.engine.tracks().subtitle_current;
+        let mut shift = self.subsync.shift.lock().unwrap_or_else(|e| e.into_inner());
+        // Synced again: what was there before the first time still counts.
+        let from = shift.as_ref().filter(|s| s.generation == generation).map_or(from, |s| s.from);
+        *shift = Some(SyncShift { generation, track, to, from });
+    }
+
+    /// Another sound track was picked: what's being heard is the one before.
+    fn subsync_audio_changed(&self) {
+        let subsync::SubSyncStatus::Syncing { auto } = self.subsync_status() else { return };
+        self.subsync_reset(false);
+        self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if auto { self.maybe_auto_sync_current() } else { self.start_subsync(false, None) }
+    }
+
+    /// Cancels an in-flight automatic sync when the user disables auto-sync in Settings.
+    fn subsync_cancel_auto(&self) {
+        let syncing_auto = matches!(self.subsync_status(), subsync::SubSyncStatus::Syncing { auto: true });
+        if syncing_auto {
+            self.subsync_reset(false);
+        }
+    }
+
+    /// Notes that the user manually changed subtitle delay (slider, tap-to-sync, or shortcut).
+    fn subsync_manual_delay_set(&self) {
+        let _turn = self.subsync_turn();
+        self.subsync.manual_override.store(true, Ordering::Release);
+        let syncing = matches!(self.subsync_status(), subsync::SubSyncStatus::Syncing { .. });
+        if syncing {
+            self.subsync.run.fetch_add(1, Ordering::AcqRel);
+            let prev = std::mem::replace(
+                &mut *self.subsync.cancel.lock().unwrap_or_else(|e| e.into_inner()),
+                keyframes::CancelToken::new(),
+            );
+            prev.cancel();
+            self.set_subsync_status(subsync::SubSyncStatus::Idle);
+        }
+    }
+
+    /// Resolves the active subtitle track to either an external file on disk or
+    /// an embedded subtitle stream index in the container.
+    fn resolve_active_subtitle(&self) -> Option<subsync::SubtitleSource> {
+        let tracks = self.engine.tracks();
+        if tracks.subtitle_current < 0 {
+            return None;
+        }
+        let active_subs: Vec<&engine::Track> = tracks.subtitles.iter().filter(|t| t.id >= 0).collect();
+        let selected_pos = active_subs.iter().position(|t| t.id == tracks.subtitle_current)?;
+
+        let mut ext_files: Vec<PathBuf> = self
+            .engine
+            .subtitle_files()
+            .into_iter()
+            .filter_map(|u| playlist_file::file_uri_path(&u).map(PathBuf::from).or_else(|| (!u.contains("://")).then(|| PathBuf::from(u))))
+            .filter(|p| p.is_file())
+            .collect();
+        // Include files tracked by Session::subtitles if libVLC hasn't listed them yet.
+        for u in self.subtitles().iter() {
+            if let Some(p) = playlist_file::file_uri_path(u).map(PathBuf::from)
+                && p.is_file()
+                && !ext_files.iter().any(|existing| beside::same(existing, &p))
+            {
+                ext_files.push(p);
+            }
+        }
+
+        // 1. If only one active subtitle track and one external file, it must be that file.
+        if active_subs.len() == 1 && ext_files.len() == 1 {
+            return Some(subsync::SubtitleSource::External(ext_files[0].clone()));
+        }
+
+        // 2. Most recently added local subtitle file if the last track is selected.
+        if selected_pos + 1 == active_subs.len()
+            && let Some((generation, path)) = self.subsync.last_added.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            && generation == self.engine.generation()
+            && path.is_file()
+        {
+            return Some(subsync::SubtitleSource::External(path));
+        }
+
+        // 3. libVLC lists embedded container subtitle tracks first, then external
+        // slave files. Names don't say which: "en.srt" is in "Track 1 - [English]".
+        let n_embedded = active_subs.len().saturating_sub(ext_files.len());
+        if selected_pos >= n_embedded
+            && let Some(ext) = ext_files.get(selected_pos - n_embedded)
+        {
+            return Some(subsync::SubtitleSource::External(ext.clone()));
+        }
+
+        Some(subsync::SubtitleSource::Embedded { stream_index: selected_pos })
+    }
+
+    /// Resolves the 0-based audio stream index matching the active audio track.
+    fn active_audio_stream_index(&self) -> usize {
+        let tracks = self.engine.tracks();
+        tracks
+            .audio
+            .iter()
+            .filter(|t| t.id >= 0)
+            .position(|t| t.id == tracks.audio_current)
+            .unwrap_or(0)
+    }
+
+    /// Triggers background automatic sync for an already-selected external
+    /// subtitle track (e.g. auto-detected beside the video or chosen in menu).
+    fn maybe_auto_sync_current(&self) {
+        if !self.settings().sub_auto_sync || self.subsync.manual_override.load(Ordering::Acquire) {
+            return;
+        }
+        // Respect a saved per-video delay from "Remember for this video".
+        if self.kept_subtitle_delay() != 0 {
+            return;
+        }
+        // Wait while remembered track restoration is still about to switch subtitle tracks.
+        if self.track_restore().as_ref().is_some_and(|r| r.subtitle.is_some()) {
+            return;
+        }
+        if let Some(src @ subsync::SubtitleSource::External(_)) = self.resolve_active_subtitle() {
+            self.start_subsync(true, Some(src));
+        }
+    }
+
+    /// Starts automatic or manual subtitle synchronization on a background thread.
+    fn start_subsync(&self, auto: bool, explicit: Option<subsync::SubtitleSource>) {
+        if self.is_closing() {
+            return;
+        }
+        let Some(item) = self.current_item() else {
+            if !auto {
+                self.set_subsync_status(subsync::SubSyncStatus::Failed {
+                    reason: "Nothing is playing".into(),
+                    auto: false,
+                });
+            }
+            return;
+        };
+        let uri = item_path(&item);
+        let fail = |err: subsync::SyncError| {
+            if !auto {
+                self.set_subsync_status(subsync::SubSyncStatus::Failed { reason: err.user_message(), auto: false });
+            }
+        };
+        // Not what unit tests have for a video, a few bytes.
+        let heard = if uri.contains("://") { web::is_http(&uri) && item.stream.is_none() } else { Path::new(&uri).metadata().is_ok_and(|m| m.is_file() && m.len() >= 1024) };
+        if !heard || is_capture(&item.uri) {
+            return fail(subsync::SyncError::RemoteStream);
+        }
+        let shared = Arc::clone(&self.shared);
+        let Some(subtitle) = explicit.or_else(|| self.resolve_active_subtitle()) else {
+            if !auto {
+                self.set_subsync_status(subsync::SubSyncStatus::Failed {
+                    reason: "Turn subtitles on to sync them".into(),
+                    auto: false,
+                });
+            }
+            return;
+        };
+
+        let generation = self.engine.generation();
+        let source_key = match &subtitle {
+            subsync::SubtitleSource::External(p) => format!("ext:{}", p.to_string_lossy()),
+            subsync::SubtitleSource::Embedded { stream_index } => format!("emb:{stream_index}"),
+        };
+        if auto {
+            if self.subsync.manual_override.load(Ordering::Acquire) {
+                return;
+            }
+            let mut tried = self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner());
+            if !tried.insert((generation, source_key)) {
+                return;
+            }
+        } else {
+            self.subsync.manual_override.store(false, Ordering::Release);
+        }
+
+        let Some(session) = self.registry().sessions.get(&self.label).cloned() else {
+            return;
+        };
+
+        let turn = self.subsync_turn();
+        // Closing stops what's running only once.
+        if self.is_closing() || self.engine.generation() != generation {
+            return;
+        }
+        let run_id = self.subsync.run.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel = keyframes::CancelToken::new();
+        let prev_cancel = std::mem::replace(
+            &mut *self.subsync.cancel.lock().unwrap_or_else(|e| e.into_inner()),
+            Arc::clone(&cancel),
+        );
+        prev_cancel.cancel();
+
+        self.set_subsync_status(subsync::SubSyncStatus::Syncing { auto });
+        drop(turn);
+
+        let playing = soundtrack::Playing {
+            uri,
+            options: item.options.iter().chain(&item.user_options).cloned().collect(),
+            track: self.active_audio_stream_index(),
+            now: {
+                let session = Arc::clone(&session);
+                Arc::new(move || (session.engine.length().max(0), session.engine.time().max(0)))
+            },
+        };
+        let req = subsync::SyncRequest {
+            playing,
+            subtitle,
+            encoding_hint: self.settings().sub_encoding.clone(),
+            scratch: shared.scrub_dir.clone(),
+            patience: Duration::from_secs(if auto { 600 } else { 120 }),
+        };
+        let player: soundtrack::MakePlayer = Arc::new(move || shared.engine.new_player(&convert::job_settings(&shared)).map_err(|e| e.message));
+
+        let _ = thread::Builder::new().name("subsync".into()).spawn(move || {
+            let result = subsync::synchronize(&req, player, &cancel);
+            let over = || session.subsync.run.load(Ordering::Acquire) != run_id || session.engine.generation() != generation || session.is_closing();
+            let mut turn = session.subsync_turn();
+            if over() {
+                return;
+            }
+            if auto && session.subsync.manual_override.load(Ordering::Acquire) {
+                return;
+            }
+            match result {
+                Ok(est) => {
+                    let prev_delay = session.engine.subtitle_delay();
+                    let audio_delay = session.engine.audio_delay();
+                    let target_delay = (est.offset_ms + audio_delay).clamp(-subsync::MAX_OFFSET_MS, subsync::MAX_OFFSET_MS);
+                    let delta = (target_delay - prev_delay).abs();
+                    let threshold = if auto {
+                        subsync::ALREADY_SYNCED_THRESHOLD_MS
+                    } else {
+                        subsync::MANUAL_NO_CHANGE_THRESHOLD_MS
+                    };
+                    let applied = delta >= threshold;
+                    if applied {
+                        session.subsync_shifted(generation, prev_delay, target_delay);
+                        session.engine.set_subtitle_delay(target_delay);
+                        session.adjusted(|look| look.subtitle_delay = target_delay);
+                        if !matches!(session.engine.state(), State::Playing | State::Paused) {
+                            session.kept_reopened();
+                        }
+                        // Takes locks of its own, so not during the turn.
+                        drop(turn);
+                        session.emit_state();
+                        turn = session.subsync_turn();
+                        if over() {
+                            return;
+                        }
+                    }
+                    session.set_subsync_status(subsync::SubSyncStatus::Synced {
+                        offset_ms: target_delay,
+                        previous_delay_ms: prev_delay,
+                        applied,
+                        confidence: est.confidence,
+                        auto,
+                    });
+                }
+                Err(subsync::SyncError::Cancelled) => session.set_subsync_status(subsync::SubSyncStatus::Idle),
+                Err(err) => {
+                    session.set_subsync_status(subsync::SubSyncStatus::Failed {
+                        reason: err.user_message(),
+                        auto,
+                    });
+                }
+            }
+            drop(turn);
+        });
     }
 
     fn track_restore(&self) -> MutexGuard<'_, Option<TrackRestore>> {
@@ -1747,6 +2143,7 @@ impl Session {
         }
         self.drop_link_check();
         self.scrub_cancel();
+        self.subsync_reset(true);
         self.save_progress(true);
         let known = self.playlist().items.get(index).ok_or("no such playlist item")?.uri.clone();
         let better = self.extensions.torrents().and_then(|torrents| torrents.better_source(&known));
@@ -1877,6 +2274,7 @@ impl Session {
         self.drop_link_check();
         *self.failed_link() = None;
         self.scrub_cancel();
+        self.subsync_reset(true);
         self.save_progress(true);
         self.quality().close("stopped");
         self.active_playback.store(false, Ordering::Release);
@@ -2433,6 +2831,9 @@ impl Shared {
         let sessions = self.sessions();
         if previous.seekbar_preview && !settings.seekbar_preview {
             sessions.iter().for_each(|s| s.scrub_cancel());
+        }
+        if previous.sub_auto_sync && !settings.sub_auto_sync {
+            sessions.iter().for_each(|s| s.subsync_cancel_auto());
         }
         // The engine's options are shared, so any player sets them; each
         // player keeps its own copy of a few, so every one is told.
@@ -3426,6 +3827,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 if sleep_now {
                     core.active_playback.store(false, Ordering::Release);
                     core.scrub_cancel();
+                    core.subsync_reset(true);
                     core.thumbs.wake.notify_all();
                     core.ui.set_window_memory_low(&core.label, true);
                     core.notice("info", "Sleep timer: stopped after this item");
@@ -3448,6 +3850,7 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
                 } else {
                     core.active_playback.store(false, Ordering::Release);
                     core.scrub_cancel();
+                    core.subsync_reset(true);
                     core.thumbs.wake.notify_all();
                     core.ui.set_window_memory_low(&core.label, true);
                 }
@@ -3641,6 +4044,9 @@ fn pump_events(core: Arc<Session>, rx: Receiver<EngineEvent>) {
         }
         if current(EventKind::Playing) || has(EventKind::EsAdded) || has(EventKind::EsSelected) {
             core.restore_tracks(current(EventKind::Playing));
+            if !moved_on && matches!(core.engine.state(), State::Playing | State::Paused) {
+                core.maybe_auto_sync_current();
+            }
         }
         if [EventKind::Playing, EventKind::Vout, EventKind::EsAdded, EventKind::EsDeleted, EventKind::EsSelected]
             .iter()
@@ -3700,6 +4106,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             effects: Effects::default(),
             kept: None,
             picture: None,
+            sub_sync: subsync::SubSyncStatus::Idle,
             start_fullscreen: false,
             engine: Err(e),
             early: Early::default(),
@@ -3724,6 +4131,7 @@ async fn snapshot(player: Player) -> Result<Snapshot, String> {
             effects: core.effects().clone(),
             kept: Some(core.kept_view()),
             picture: Some(core.picture_shown()),
+            sub_sync: core.subsync_status(),
             start_fullscreen: core.start_fullscreen,
             engine: Ok(core.engine.name_and_version()),
             early: core.early().take().unwrap_or_default(),
@@ -4929,6 +5337,7 @@ fn set_audio_track(player: Player, id: i32) -> Res {
         core.engine.set_audio_track(id);
         core.remember_track(TrackKind::Audio, id);
         core.emit_tracks();
+        core.subsync_audio_changed();
     });
     Ok(())
 }
@@ -4936,10 +5345,34 @@ fn set_audio_track(player: Player, id: i32) -> Res {
 #[tauri::command]
 fn set_subtitle_track(player: Player, id: i32) -> Res {
     player.core()?.once_open_here(move |core| {
+        core.subsync_reset(false);
+        // Off and on again, they're still the ones it was measured on.
+        let same = core.subsync.shift.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.track == id);
+        if id >= 0 && !same {
+            core.subsync_take_back();
+        }
+        core.subsync.manual_override.store(false, Ordering::Release);
         core.engine.set_subtitle_track(id);
         core.remember_track(TrackKind::Subtitle, id);
         core.emit_tracks();
+        if id >= 0 {
+            core.maybe_auto_sync_current();
+        }
     });
+    Ok(())
+}
+
+#[tauri::command]
+fn subtitle_auto_sync(player: Player) -> Res {
+    player.core()?.once_open(move |core| {
+        core.start_subsync(false, None);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn subtitle_auto_sync_cancel(player: Player) -> Res {
+    player.core()?.subsync_reset(false);
     Ok(())
 }
 
@@ -4964,6 +5397,7 @@ fn set_audio_delay(player: Player, ms: i64) -> Res {
 #[tauri::command]
 fn set_subtitle_delay(player: Player, ms: i64) -> Res {
     player.core()?.once_open(move |core| {
+        core.subsync_manual_delay_set();
         core.engine.set_subtitle_delay(ms);
         core.adjusted(|look| look.subtitle_delay = ms);
         core.emit_state();
@@ -5786,6 +6220,7 @@ impl Session {
             reloads: AtomicU64::new(0),
             subtitles: Mutex::new(Vec::new()),
             track_restore: Mutex::new(None),
+            subsync: SubSyncState::default(),
             early: Mutex::new(Some(Early::default())),
             recorder: record::Recorder::default(),
             quality: Mutex::default(),
@@ -7611,6 +8046,8 @@ pub fn run() {
             set_audio_track,
             set_subtitle_track,
             add_subtitle,
+            subtitle_auto_sync,
+            subtitle_auto_sync_cancel,
             subtitle_search::subtitle_search_start,
             subtitle_search::subtitle_search,
             subtitle_search::subtitle_download,
@@ -10135,6 +10572,111 @@ mod tests {
         assert_eq!(lib_count, 5, "modified library thumbnails must not be dropped by resume cap");
         assert_eq!(resume_count, 12, "resume thumbnails are capped at MAX_PENDING_RESUME");
         drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_synced_delay_goes_with_its_subtitles() {
+        let (core, mock, _ui, dir) = test_core("subsync-shift");
+        core.add(vec![dir.join("movie.mkv").to_string_lossy().into_owned()], true).unwrap();
+        let generation = mock.generation();
+        let synced = |from, to| {
+            core.subsync_shifted(generation, from, to);
+            mock.set_subtitle_delay(to);
+            core.adjusted(|look| look.subtitle_delay = to);
+        };
+
+        // Other subtitles get back what was there before, and can be synced.
+        synced(0, 30_000);
+        core.subsync_take_back();
+        assert_eq!((mock.subtitle_delay(), core.kept_subtitle_delay()), (0, 0));
+
+        // Synced twice, and fine-tuned: still not theirs.
+        synced(0, 30_000);
+        synced(30_000, 31_000);
+        mock.set_subtitle_delay(31_100);
+        core.subsync_take_back();
+        assert_eq!(mock.subtitle_delay(), 0);
+
+        // A delay of the user's own stays, as it always has.
+        synced(0, 30_000);
+        mock.set_subtitle_delay(5_000);
+        core.subsync_take_back();
+        assert_eq!(mock.subtitle_delay(), 5_000);
+
+        // Once only.
+        core.subsync_take_back();
+        assert_eq!(mock.subtitle_delay(), 5_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subsync_resolves_external_and_embedded_tracks_and_handles_streams_and_override() {
+        let (core, mock, _ui, dir) = test_core("subsync-session");
+        let track = |id, name: &str| engine::Track { id, name: name.into() };
+
+        // What can't be heard but by playing it fails gracefully when asked for,
+        // and stays quiet on automatic trigger.
+        core.add(vec!["rtsp://example.org/live".into()], true).unwrap();
+        *mock.tracks.lock().unwrap() = Tracks { subtitles: vec![track(-1, "Disable"), track(2, "English")], subtitle_current: 2, ..Tracks::default() };
+        core.start_subsync(true, None);
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+        core.start_subsync(false, None);
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Failed { reason: subsync::SyncError::RemoteStream.user_message(), auto: false });
+
+        // Switch to a local video resets subsync status and resolves embedded vs external tracks.
+        let video = dir.join("movie.mkv");
+        let sub = dir.join("movie.en.srt");
+        std::fs::write(&video, vec![0u8; 2048]).unwrap();
+        std::fs::write(&sub, "1\n00:00:01,000 --> 00:00:03,000\nHello\n").unwrap();
+        core.add(vec![video.to_string_lossy().into_owned()], true).unwrap();
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+
+        *mock.tracks.lock().unwrap() = Tracks {
+            subtitles: vec![track(-1, "Disable"), track(2, "English (Embedded)"), track(3, "Track 2")],
+            subtitle_current: 2,
+            ..Tracks::default()
+        };
+        mock.subtitle_files.lock().unwrap().push(file_uri(&sub.to_string_lossy()));
+        assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::Embedded { stream_index: 0 }));
+
+        mock.tracks.lock().unwrap().subtitle_current = 3;
+        assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::External(sub.clone())));
+
+        // A file named like the language of a track inside isn't that track.
+        let named = dir.join("English.srt");
+        std::fs::copy(&sub, &named).unwrap();
+        *mock.subtitle_files.lock().unwrap() = vec![file_uri(&named.to_string_lossy())];
+        mock.tracks.lock().unwrap().subtitle_current = 2;
+        assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::Embedded { stream_index: 0 }));
+        mock.tracks.lock().unwrap().subtitle_current = 3;
+        assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::External(named)));
+
+        // Turning subtitles off resolves to None.
+        mock.tracks.lock().unwrap().subtitle_current = -1;
+        assert_eq!(core.resolve_active_subtitle(), None);
+
+        // Manual delay adjustment sets manual_override and cancels any in-flight sync.
+        core.set_subsync_status(subsync::SubSyncStatus::Syncing { auto: true });
+        core.subsync_manual_delay_set();
+        assert!(core.subsync.manual_override.load(Ordering::Acquire));
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+
+        // Another sound track ends a sync to the one before.
+        let run = core.subsync.run.load(Ordering::Acquire);
+        core.subsync_audio_changed();
+        assert_eq!(core.subsync.run.load(Ordering::Acquire), run);
+        core.set_subsync_status(subsync::SubSyncStatus::Syncing { auto: true });
+        core.subsync_audio_changed();
+        assert!(core.subsync.run.load(Ordering::Acquire) > run);
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+
+        // Nothing starts in a window that's closing.
+        mock.tracks.lock().unwrap().subtitle_current = 3;
+        core.closing.store(true, Ordering::Release);
+        core.start_subsync(false, None);
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

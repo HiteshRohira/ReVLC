@@ -93,7 +93,7 @@ impl Seek for Source {
 /// player's, and libVLC sends this one when it plays the same file.
 pub const PLAYER_AGENT: &str = "VLC/3.0.24 LibVLC/3.0.24";
 
-fn client() -> Result<&'static reqwest::blocking::Client, String> {
+pub(crate) fn client() -> Result<&'static reqwest::blocking::Client, String> {
     static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {

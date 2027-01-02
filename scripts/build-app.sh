@@ -23,6 +23,9 @@ fi
 cd "$ROOT"
 # Replaces src-tauri/vlc if it holds another libVLC version.
 bash scripts/prepare-libvlc.sh
+# The smallest, fastest app, which takes minutes longer to build than the
+# release profile in Cargo.toml.
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 npx tauri build
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) ;;

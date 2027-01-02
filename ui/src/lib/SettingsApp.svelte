@@ -56,7 +56,7 @@
     general: ["stopAfterEach", "pauseWhenMinimized", "openInNewWindow", "seekbarChapters", "seekbarPreview", "wheel", "wheelHorizontal", "gestures", "gestureButton", "autoUpdate", "analytics"],
     video: ["video", "startFullscreen", "alwaysOnTop", "deinterlace", "deinterlaceMode", "snapshotPath", "snapshotPrefix", "snapshotFormat", "snapshotSequential", "recordPath"],
     audio: ["audio", "audioDevice", "audioLanguage", "timeStretch", "replayGain", "spdif"],
-    subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
+    subtitles: ["subtitleLanguage", "subAutodetect", "subAutodetectFuzzy", "subAutoSync", "subEncoding", "font", "fontSize", "fontColor", "fontOpacity", "bold", "outlineThickness", "outlineColor", "backgroundOpacity", "backgroundColor", "shadowOpacity", "subMargin", "showTitle", "titleTimeout", "titlePosition"],
     input: ["hardwareDecoding", "fileCaching", "networkCaching", "webCache", "skipLoopFilter"],
   };
 
@@ -358,6 +358,7 @@
         {/if}
         <Row label="Load matching subtitle files">{@render toggle("subAutodetect")}</Row>
         {#if v.subAutodetect}<Row label="Match">{@render choice("subAutodetectFuzzy", FUZZY)}</Row>{/if}
+        <Row label="Sync subtitles automatically" help="Matches subtitle files to the speech in the video, streams included.">{@render toggle("subAutoSync")}</Row>
         <Row label="Text encoding" help="For text subtitle files that show garbled characters.">{@render choice("subEncoding", ENCODINGS.map((e) => [e, e || "Automatic"]))}</Row>
       </div>
       <h3>Find subtitles online</h3>

@@ -8,6 +8,10 @@
 - **Video:** libVLC draws into a native view placed under a transparent web
   view, so the HTML controls sit on top of hardware-decoded video
 
+Subtitle sync (`subsync.rs`) needs no FFmpeg either: ReVLC cuts the sound out of
+the file, or out of what the web cache or a torrent already has of it, and
+libVLC decodes that in a player of its own (`soundtrack.rs`).
+
 Seek-bar previews use native OS hardware decoders on macOS (VideoToolbox) and
 Windows (Media Foundation + D3D11VA) with an in-memory LRU cache, so no FFmpeg
 sidecar is bundled. On Linux, ReVLC uses the distribution's `ffmpeg` package
@@ -25,14 +29,16 @@ Requirements: Rust stable, Node 20.19+ or 22.12+. On Windows, run the scripts fr
 npm install
 npm run prepare:vlc   # macOS: copies libVLC from /Applications/VLC.app or downloads VLC 3; Windows: downloads VLC 3
 npm run tauri dev     # run in development
-npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'   # macOS: ReVLC.app; Windows: an NSIS installer
+npm run build:local   # macOS: ReVLC.app; Windows: fast local NSIS installer (zlib)
 ```
 
 The build is written to `src-tauri/target/release/bundle`. On macOS,
-`scripts/make-dmg.sh` then packs it into a `.dmg`. The `--config` part leaves
-out the update files, which only the project's private key can sign: a plain
-`npm run tauri build` makes the app but ends with an error about that key, and
-`npm run build:app`, which releases use, doesn't start without it.
+`scripts/make-dmg.sh` then packs it into a `.dmg`. `npm run build:local` leaves
+out the update files (which only the project's private key can sign) and uses
+faster `zlib` NSIS compression on Windows; a plain `npm run tauri build` makes
+the app but ends with an error about that key, and `npm run build:app`, which
+releases use (with solid `lzma` NSIS compression on Windows), doesn't start
+without it.
 
 `prepare:vlc` places libVLC (libraries, plugins and Lua scripts, ~90 MB) in
 `src-tauri/vlc`, which is bundled into the app. Without it, macOS development

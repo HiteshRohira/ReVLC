@@ -1,11 +1,10 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { AudioLines, Captions, Minus, Plus, Undo2 } from "@lucide/svelte";
+  import { AudioLines, Captions, LoaderCircle, Minus, Plus, Sparkles, Undo2 } from "@lucide/svelte";
   import { player } from "./player.svelte";
   import { ui } from "./ui.svelte";
 
-  // Tap to sync, in the subtitles menu: a tap when a line is heard and one
-  // when it's seen say how far apart they are.
+  // Automatic subtitle sync + manual tap to sync, in the subtitles menu.
   let { shortcut }: { shortcut: string } = $props();
 
   type TapKind = "heard" | "saw";
@@ -30,6 +29,20 @@
   let tuning = $state(false);
   const NUDGE_MS = 100;
 
+  // Auto-sync undo / fine-tune state derived from player.subSync events. Synced
+  // before the menu was opened, it starts with that, unless the delay has been
+  // put back or set to something else since.
+  const FINE_TUNED_MS = 2_000;
+  const before = untrack(() => {
+    const st = player.subSync;
+    if (st.status !== "synced" || !st.applied) return null;
+    const delay = player.state.subtitleDelay;
+    return delay !== st.previousDelayMs && Math.abs(delay - st.offsetMs) <= FINE_TUNED_MS ? st.previousDelayMs : null;
+  });
+  let autoUndoDelay = $state<number | null>(before);
+  let autoTuning = $state(before !== null);
+  let autoFeedback = $state<string | null>(null);
+
   // Optimistic delay mirrors our last setSubtitleDelay call until the backend
   // emits an updated player://state.
   let optimisticDelay = $state<number | null>(null);
@@ -43,6 +56,26 @@
   });
   const currentDelay = $derived(optimisticDelay ?? player.state.subtitleDelay);
 
+  // Sync local auto-sync undo/tune state when backend reports a new auto-sync outcome.
+  let lastSubSync = untrack(() => player.subSync);
+  $effect(() => {
+    const cur = player.subSync;
+    if (cur === lastSubSync) return;
+    lastSubSync = cur;
+    if (cur.status === "synced" && cur.applied) {
+      autoUndoDelay = cur.previousDelayMs;
+      autoTuning = true;
+      autoFeedback = null;
+      tuning = false;
+      undoDelay = null;
+    } else {
+      // "idle" too: other subtitles were picked, which this wasn't done to.
+      autoUndoDelay = null;
+      autoTuning = false;
+      autoFeedback = null;
+    }
+  });
+
   // Reset pending state when switching to a different video.
   let lastUri = untrack(() => player.current?.uri ?? null);
   $effect(() => {
@@ -53,6 +86,9 @@
       undoDelay = null;
       feedback = null;
       tuning = false;
+      autoUndoDelay = null;
+      autoTuning = false;
+      autoFeedback = null;
       optimisticDelay = null;
     }
   });
@@ -108,12 +144,34 @@
     return clamped;
   }
 
+  function runAutoSync() {
+    pending = null;
+    tuning = false;
+    undoDelay = null;
+    feedback = null;
+    autoUndoDelay = null;
+    autoTuning = false;
+    autoFeedback = null;
+    void player.autoSyncSubtitles();
+  }
+
+  function undoAuto() {
+    if (autoUndoDelay === null) return;
+    autoTuning = false;
+    const restored = applyDelay(autoUndoDelay);
+    autoUndoDelay = null;
+    autoFeedback = `Back to ${fmtDelay(restored)}`;
+  }
+
   function tap(kind: TapKind) {
     const nowPerf = performance.now();
     const nowMedia = player.state.time;
     const playingNow = player.state.state === "playing";
 
     tuning = false;
+    autoTuning = false;
+    autoUndoDelay = null;
+    autoFeedback = null;
     if (!pending || pending.kind === kind) {
       pending = {
         kind,
@@ -168,6 +226,21 @@
     return by === 0 ? "Subtitles are back where they were" : `Subtitles moved ${fmtOffset(by)} ${by < 0 ? "earlier" : "later"}`;
   });
 
+  const autoMoved = $derived.by(() => {
+    const by = currentDelay - (autoUndoDelay ?? 0);
+    return by === 0 ? "Subtitles are back where they were" : `Auto-synced: moved ${fmtOffset(by)} ${by < 0 ? "earlier" : "later"}`;
+  });
+
+  const autoText = $derived.by(() => {
+    const st = player.subSync;
+    if (st.status === "syncing") return "Matching subtitles to speech…";
+    if (autoFeedback) return autoFeedback;
+    if (autoUndoDelay !== null) return autoMoved;
+    if (st.status === "synced" && !st.applied) return "Subtitles are already in sync";
+    if (st.status === "failed") return st.reason;
+    return null;
+  });
+
   function undo() {
     if (undoDelay === null) return;
     tuning = false;
@@ -216,6 +289,35 @@
   </button>
 {/snippet}
 
+<section class="auto-sec" aria-label="Auto-sync subtitles" {@attach (el) => untrack(() => show(el))}>
+  <div class="auto-row">
+    <button class="auto-btn" disabled={player.subSync.status === "syncing"} onclick={runAutoSync}>
+      {#if player.subSync.status === "syncing"}
+        <LoaderCircle size={15} class="spin" />Syncing…
+      {:else}
+        <Sparkles size={15} />Auto-sync subtitles
+      {/if}
+    </button>
+    {#if player.subSync.status === "syncing"}
+      <button class="act" onclick={() => player.cancelAutoSync()}>Cancel</button>
+    {/if}
+  </div>
+  {#if autoText}
+    <div class="below auto-below">
+      <span class="hint tnum" class:told={player.subSync.status === "syncing" || autoTuning || (player.subSync.status === "synced" && !player.subSync.applied)} role="status">{autoText}</span>
+      {#if autoUndoDelay !== null && player.subSync.status !== "syncing"}
+        <button class="act" data-tip="Back to the delay before" onclick={undoAuto}><Undo2 size={13} />Undo</button>
+      {/if}
+    </div>
+  {/if}
+  {#if autoTuning && !pending && player.subSync.status !== "syncing"}
+    <div class="tune" {@attach (el) => el.scrollIntoView({ block: "nearest" })}>
+      <button class="act" onclick={() => applyDelay(currentDelay - NUDGE_MS)}><Minus size={13} />0.1 s earlier</button>
+      <button class="act" onclick={() => applyDelay(currentDelay + NUDGE_MS)}><Plus size={13} />0.1 s later</button>
+    </div>
+  {/if}
+</section>
+
 <section aria-label="Tap to sync subtitles" {@attach (el) => untrack(() => show(el))}>
   <h6>Tap to sync subtitles<span>{shortcut}</span></h6>
   <div class="taps">
@@ -244,6 +346,41 @@
   section {
     padding: calc(4 * var(--u)) calc(16 * var(--u)) calc(8 * var(--u));
     font-size: calc(12.5 * var(--u));
+  }
+  .auto-sec {
+    padding-bottom: calc(6 * var(--u));
+  }
+  .auto-row {
+    display: flex;
+    align-items: center;
+    gap: calc(8 * var(--u));
+  }
+  .auto-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: calc(7 * var(--u));
+    height: calc(36 * var(--u));
+    border-radius: calc(9 * var(--u));
+    border: 1px solid transparent;
+    background: var(--hover-strong);
+    color: var(--text);
+    font-size: calc(13 * var(--u));
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .auto-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 0.18);
+  }
+  .auto-btn:disabled {
+    opacity: 0.75;
+  }
+  .auto-below {
+    min-height: calc(24 * var(--u));
+  }
+  .auto-btn :global(.spin) {
+    animation: spin 1s linear infinite;
   }
   h6 {
     display: flex;
@@ -336,6 +473,11 @@
     }
     50% {
       box-shadow: 0 0 0 3px var(--acc-soft);
+    }
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
     }
   }
 </style>

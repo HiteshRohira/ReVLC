@@ -9,7 +9,7 @@ when the layer below cannot observe the behaviour.
 |---|---|---|
 | Checks: `npm run check`, `cargo clippy`, `cargo nextest` | Types, lints, Rust logic (parsing, settings, history, paths), property tests (`prop_tests.rs`) and saved-data compatibility (`data_compat_tests.rs`) | CI on Linux, every PR |
 | Browser UI tests (`tests/ui`, Playwright) | The Svelte UI with the backend mocked (`ui/tests/mock.ts`): screens, shortcuts, focus, menus, error states, axe accessibility, visual snapshots | CI on Linux (WebKit for macOS layout, Chromium for Windows layout); locally on macOS and Windows |
-| Engine tests (`vlc_it.rs`, `keyframes_it.rs`) | ReVLC's engine integration with libVLC and FFmpeg, verified from decoded frames and audio across common codecs and sizes | CI on Linux; locally on macOS and Windows |
+| Engine tests (`vlc_it.rs`, `keyframes_it.rs`, `subsync_it.rs`) | ReVLC's engine integration with libVLC and FFmpeg, verified from decoded frames and audio across common codecs and sizes | CI on Linux; locally on macOS and Windows |
 | End-to-end GUI suite (`scripts/qa/ci/cua_suite.py`) | The built app through its real window: launch, OS file opening, relaunch, real playback, pixels, app data, stalled streams, multiple windows | CI on Linux (two parallel shards); locally on macOS, Windows, Tart VMs and Windows Sandbox |
 
 Releases ship only from a `main` commit whose checks, browser UI tests, engine

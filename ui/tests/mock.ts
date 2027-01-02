@@ -24,7 +24,7 @@ const settingsDefaults: Json = {
   video: true, startFullscreen: false, alwaysOnTop: false, deinterlace: -1, deinterlaceMode: "auto",
   snapshotPath: "", snapshotPrefix: "revlc-", snapshotFormat: "png", snapshotSequential: false, recordPath: "",
   audio: true, audioDevice: "", audioLanguage: "", timeStretch: true, replayGain: "none", spdif: false, visualisation: "off",
-  subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subEncoding: "", font: "Arial", fontSize: 0,
+  subtitleLanguage: null, subAutodetect: true, subAutodetectFuzzy: 3, subAutoSync: true, subEncoding: "", font: "Arial", fontSize: 0,
   fontColor: 0xffffff, fontOpacity: 255, bold: false, outlineThickness: 4, outlineColor: 0, backgroundOpacity: 0,
   backgroundColor: 0, shadowOpacity: 128, subMargin: 0, showTitle: false, titleTimeout: 5000, titlePosition: 4,
   hardwareDecoding: true, fileCaching: 1000, networkCaching: 1000, webCache: true, skipLoopFilter: 0, shortcuts: {},
@@ -193,7 +193,7 @@ const subtitles = (fileId: number, language: string, release: string, more: Json
   fileId, language, release, title: "Big Buck Bunny (2008)", downloads: 22_643, rating: 0, hashMatch: false, hearingImpaired: false, trusted: false, machine: false, foreignParts: false, ...more,
 });
 /** What OpenSubtitles has, and who's signed in to it. */
-let subtitleAccount: Json = { user: null, lastUser: null, ownKey: false, builtIn: params.get("key") !== "none", place: "ReVLC's data folder", keepsPassword: false };
+let subtitleAccount: Json = { user: null, lastUser: null, ownKey: false, builtIn: params.get("key") !== "none", place: "ReVLC's data folder" };
 const mode = (over: Json) => ({ mode: "encode", bitrate: 0, ...over });
 const videoSettings = (over: Json) => mode({ codec: "h264", quality: 0, width: 0, height: 0, scale: 0, fps: 0, baseline: false, deinterlace: false, denoise: false, sharpen: false, subtitles: false, ...over });
 const audioSettings = (over: Json) => mode({ codec: "mp3", bitrate: 128, channels: 2, rate: 44_100, normalize: false, ...over });
@@ -275,6 +275,9 @@ function setState(patch: Json) {
   void push("player://state", { ...state });
 }
 
+let subSyncRun = 0;
+let subSyncStatus: Json = { status: "idle" };
+
 const handlers: Record<string, (args: Json) => unknown> = {
   playlist_snapshot: () => ({ rev: 20, ...playlist }),
   snapshot: () =>
@@ -283,7 +286,7 @@ const handlers: Record<string, (args: Json) => unknown> = {
           engine: { Err: "Couldn't load C:\\ReVLC\\libvlccore.dll: LoadLibraryExW failed" }, early: { notices: [] } }
       : { state: { ...state }, tracks: playing ? tracks : null, playlist: playing ? playlist : null, playlistRev: 10,
           chapters: playing ? [{ start: 0, duration: 300_000, name: "Opening" }, { start: 300_000, duration: 296_000, name: "The chase" }] : [],
-          titles: [], bookmarks: [], effects, kept, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [] } },
+          titles: [], bookmarks: [], effects, kept, subSync: subSyncStatus, startFullscreen: false, engine: { Ok: "3.0.24 Vetinari" }, early: { notices: [] } },
   settings_get: () => {
     if (scenario === "engine-error" || scenario === "settings-error") throw "the playback engine couldn't start";
     return { settings, defaults: settingsDefaults, systemLanguages: ["en"], audioDevices: [["", "System default"]], fonts: ["Arial", "Helvetica Neue"] };
@@ -397,12 +400,38 @@ const handlers: Record<string, (args: Json) => unknown> = {
     return { items: q.page > 1 ? [...all, subtitles(4, "en", "Another page")] : all, pages: 2, exact: false };
   },
   subtitle_download: () => ({ name: "Big Buck Bunny.en.srt", besideVideo: true, loaded: true, already: false, remaining: 4 }),
+  subtitle_auto_sync: () => {
+    const run = ++subSyncRun;
+    subSyncStatus = { status: "syncing", auto: false };
+    void push("player://subsync", subSyncStatus);
+    const delay = window.__mock.subSyncDelay;
+    const finish = () => {
+      if (run !== subSyncRun) return;
+      const preset = window.__mock.subSyncResult;
+      const result: Json =
+        preset.status === "synced"
+          ? { previousDelayMs: state.subtitleDelay, ...preset }
+          : { ...preset };
+      subSyncStatus = result;
+      if (result.status === "synced" && result.applied) {
+        setState({ subtitleDelay: result.offsetMs });
+      }
+      void push("player://subsync", subSyncStatus);
+    };
+    if (delay > 0) setTimeout(finish, delay);
+    else queueMicrotask(finish);
+  },
+  subtitle_auto_sync_cancel: () => {
+    subSyncRun++;
+    subSyncStatus = { status: "idle" };
+    void push("player://subsync", subSyncStatus);
+  },
   subtitle_account: () => subtitleAccount,
   subtitle_sign_in: (a) => {
     if (a.password !== "secret") throw { kind: "login", text: "Wrong user name or password" };
-    return (subtitleAccount = { ...subtitleAccount, user: a.user });
+    return (subtitleAccount = { ...subtitleAccount, user: a.user, lastUser: a.user });
   },
-  subtitle_sign_out: () => (subtitleAccount = { ...subtitleAccount, user: null }),
+  subtitle_sign_out: () => (subtitleAccount = { ...subtitleAccount, user: null, lastUser: null }),
   subtitle_set_key: (a) => (subtitleAccount = { ...subtitleAccount, ownKey: a.key !== "" }),
   advanced_options: () => ({ options: advancedOptions, ...advanced }),
   advanced_set: (a) => {
@@ -654,6 +683,10 @@ declare global {
       /** What's picked when the app asks for a file or folder; null when that's cancelled. */
       picked: string | null;
       scrubPrepare: null | (() => Promise<Json | null> | Json | null);
+      /** Artificial delay (ms) before `subtitle_auto_sync` emits its result. */
+      subSyncDelay: number;
+      /** Result payload emitted by `subtitle_auto_sync`. */
+      subSyncResult: Json;
       emit: typeof push;
       setState: typeof setState;
       /** Settings changed elsewhere (the Settings window), as the app announces it. */
@@ -679,6 +712,8 @@ window.__mock = {
   kept: null,
   picked: null,
   scrubPrepare: null,
+  subSyncDelay: 0,
+  subSyncResult: { status: "synced", offsetMs: -1800, applied: true, confidence: 0.88, auto: false },
   emit: push,
   setState,
   setSettings: (patch) => {

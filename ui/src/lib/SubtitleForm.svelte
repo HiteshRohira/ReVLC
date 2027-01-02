@@ -46,7 +46,7 @@
       <input bind:this={first} bind:value={secret} type="text" aria-label="API key" placeholder="API key" spellcheck="false" autocomplete="off" autocapitalize="off" />
     </div>
   {:else}
-    <p>Optional: a free account gets more downloads a day. {account.keepsPassword ? `Your password is kept in ${account.place}.` : "Your password isn't saved, so signing in lasts a day."}</p>
+    <p>Optional: a free account gets more downloads a day. Your password is kept in {account.place} so you stay signed in.</p>
     <div class="fields">
       <input bind:this={first} bind:value={user} type="text" aria-label="User name" placeholder="User name" spellcheck="false" autocomplete="off" autocapitalize="off" />
       <input bind:value={secret} type="password" aria-label="Password" placeholder="Password" autocomplete="off" />

@@ -9,7 +9,9 @@ publish = false
 
 [lib]
 name = "revlc_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only app: staticlib and cdylib are only needed for Tauri mobile and
+# otherwise trigger redundant heavy linking/LTO and ~1 GB debug archives.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -48,12 +50,17 @@ flate2 = "1"
 mlua = { version = "0.12", features = ["lua51", "vendored"] }
 # Remembers which version of an extension the user allowed to run.
 sha2 = "0.10"
-# Minimal BitTorrent primitive for extensions (revlc.torrent).
-librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+# Minimal BitTorrent primitive for extensions (revlc.torrent). HTTPS comes from
+# the reqwest and rustls above; the hashing is chosen per system below.
+librqbit = { version = "9.1", default-features = false }
 # The error type librqbit's storage trait is written with.
 anyhow = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Torrent hashes come from the system's own crypto, which saves building
+# aws-lc for them.
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
@@ -61,6 +68,10 @@ block2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Torrent hashes come from the system's own crypto, which saves building
+# aws-lc for them.
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-crypto-hash"] }
 tauri-plugin-single-instance = "2"
 # The version Tauri uses, for WebView2 settings it doesn't expose.
 webview2-com = "0.39"
@@ -68,16 +79,34 @@ windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Stream
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Torrent hashes come from aws-lc here: the system's crypto would be OpenSSL,
+# one more library the packages would need.
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 # Match Tauri's GTK/WebKit versions for the native video surface.
 gtk = "0.18"
 webkit2gtk = "2"
 tauri-plugin-single-instance = "2"
 # Lower priority for the threads making seek bar previews.
 libc = "0.2"
+# The system keyring, for the OpenSubtitles login. The single-instance plugin
+# has it anyway.
+zbus = "5"
+
+[profile.dev]
+# Line tables give full file:line backtraces while cutting debuginfo/PDB
+# generation and link times on macOS, Windows, and Linux CI.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Skip debuginfo for third-party crates in dev/test builds: huge link-time and
+# cache-size win, especially for Windows PDBs and CI rust-cache.
+debug = false
 
 [profile.release]
-codegen-units = 1
-lto = true
+# For builds made while developing. Shipped ones get full LTO and one codegen
+# unit from scripts/build-app.sh: about a fifth smaller, and much slower to make.
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 # Not "abort": Lua leaves a failed call with longjmp, which on Windows unwinds
 # the stack. With "abort", any error an add-on is given would end the app. A

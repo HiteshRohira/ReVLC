@@ -629,21 +629,37 @@ class App:
             raise Skip("Linux accessibility doesn't report whether a switch is on")
         return bool(e.get("selected")) or str(e.get("value")).lower() in ("1", "true", "on", "checked")
 
-    def gear_item(self, prefix):
-        """Opens the gear menu and returns the label of its item that starts
-        with `prefix`, such as "Playback speed 1.5×"; leaves the menu open."""
-        if not self.find(contains="Playback speed"):
-            self.press("Settings")
+    def gear_item(self, prefix, more=False):
+        """Opens the gear menu (drilling into More when `more` is True) and
+        returns the label of its item that starts with `prefix`, such as
+        "Playback speed 1.5×"; leaves the menu open."""
+        in_more = bool(self.find(contains="Take snapshot"))
+        if more:
+            if not in_more:
+                if not self.find(contains="Playback speed"):
+                    self.press("Settings")
+                # What's on follows the name, after a line break on Linux ("More\n\nA–B loop").
+                more_btn = wait_for(lambda: [e for e in self.read(query="More") if (e.get("label") or "").split()[:1] == ["More"]],
+                                    '"More" in the gear menu', 5)
+                self.click_el(more_btn[0])
+                wait_for(lambda: self.find(contains="Take snapshot"), "More submenu in the gear menu", 5)
+        else:
+            if in_more:
+                self.key("escape")
+                wait_for(lambda: self.find(contains="Playback speed"), "root gear menu", 5)
+            elif not self.find(contains="Playback speed"):
+                self.press("Settings")
         # Not the title bar's menu of the same name (Audio), which is always there.
         items = wait_for(lambda: [e for e in self.read(query=prefix) if (e.get("label") or "").startswith(prefix) and e.get("label") not in TITLE_MENUS],
                          f'"{prefix}" in the gear menu', 5)
         return items[0]["label"]
 
     def _menu_open(self):
-        # Match only the root gear menu or an open in-app popup menu container,
+        # Match only the root/More gear menu or an open in-app popup menu container,
         # never native menu bars (AXMenuBar / AXMenuBarItem) or toolbar buttons.
-        for e in self.read(query="Playback speed|Settings|Subtitles"):
-            if "playback speed" in (e.get("label") or "").lower():
+        for e in self.read(query="Playback speed|Take snapshot|Settings|Subtitles"):
+            low = (e.get("label") or "").lower()
+            if "playback speed" in low or "take snapshot" in low:
                 return True
             role, label = (e.get("role") or "").lower(), e.get("label")
             if role in ("menu", "axmenu") and e.get("in_web_content"):
@@ -654,9 +670,12 @@ class App:
         return False
 
     def close_menus(self):
-        if self._menu_open():
+        for _ in range(3):
+            if not self._menu_open():
+                return
             self.key("escape")
-            wait_for(lambda: not self._menu_open(), "the gear menu to close", 5)
+            time.sleep(0.15)
+        wait_for(lambda: not self._menu_open(), "the gear menu to close", 5)
 
     def text_field(self, name):
         """A text field: by role where the platform reports one, else by its
@@ -805,12 +824,12 @@ class App:
 
     def settings_window(self):
         """Opens Settings (in-window modal) and returns the window's id:
-        Home's Settings button, or the player's gear menu (More settings…)."""
+        Home's Settings button, or the player's gear menu (All settings…)."""
         if self.find("Settings", button=True) and self.find("Home"):
             self.press("Settings")
         else:
             self.press("Settings")
-            items = wait_for(lambda: self.find(contains="More settings"), "More settings… in the gear menu", 5)
+            items = wait_for(lambda: self.find(contains="All settings"), "All settings… in the gear menu", 5)
             self.click_el(items[0])
         wait_for(lambda: self.find("Close settings", button=True) or "General" in self.text(self.window_id), "the Settings panel", 10)
         return self.window_id
@@ -1656,7 +1675,7 @@ def menus(ctx):
             app.menu("Window", "Media Information…")
         else:
             # From the gear menu here; Ctrl+I has its own check below.
-            app.gear_item("Media information")
+            app.gear_item("Media information", more=True)
             app.click_el(app.find(contains="Media information")[-1])
         # Windows doesn't expose the dialog's heading; its tabs show everywhere.
         app.wait("Statistics", timeout=8, query="General|Codec|Statistics")
@@ -2135,7 +2154,7 @@ def effects(ctx):
         return
 
     def opens():
-        app.gear_item("Effects and filters")
+        app.gear_item("Effects and filters", more=True)
         app.click_el(app.find(contains="Effects and filters")[-1])
         wait_for(lambda: (app.read(query="Equaliser|Colour|Overlays"), all(app.find(t, fresh=False) for t in ("Equaliser", "Colour", "Overlays")))[-1],
                  "the effects tabs", 8)
@@ -2230,7 +2249,7 @@ def playback_controls(ctx):
         app.key("l", ("shift",))
         wait_for(lambda: app.time_ms() >= a + 3000, "3 s of playback after A", 8)
         app.key("l", ("shift",))
-        label = app.gear_item("A–B loop")
+        label = app.gear_item("A–B loop", more=True)
         app.close_menus()
         ensure("Off" not in label, f"gear menu says {label!r}")
         times = []
@@ -2245,7 +2264,7 @@ def playback_controls(ctx):
 
     def bookmark():
         app.command(("Playback", "Add Bookmark"), "b")
-        label = wait_for(lambda: (l := app.gear_item("Bookmarks")) and "1" in l and l, "Bookmarks 1", 5)
+        label = wait_for(lambda: (l := app.gear_item("Bookmarks", more=True)) and "1" in l and l, "Bookmarks 1", 5)
         app.close_menus()
         return label
 

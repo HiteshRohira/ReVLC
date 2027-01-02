@@ -306,12 +306,18 @@ struct Saved {
 #[serde(default, rename_all = "camelCase")]
 struct Secrets {
     key: Option<String>,
-    /// Only where [`secrets::KEEPS_PASSWORD`].
+    /// Only kept in [`secrets`], never in `opensubtitles.json` or `settings.json`.
     password: Option<String>,
     token: Option<String>,
     /// When the token stops working, in Unix seconds.
     token_until: u64,
     host: Option<String>,
+}
+
+impl Secrets {
+    fn is_empty(&self) -> bool {
+        self.key.is_none() && self.password.is_none() && self.token.is_none() && self.host.is_none()
+    }
 }
 
 /// Tokens last 24 hours; they're replaced a little before that.
@@ -357,20 +363,18 @@ impl Account {
             let read = if any { secrets::read(&self.dir) } else { Ok(None) };
             let bytes = read.map_err(|e| {
                 eprintln!("revlc: the OpenSubtitles login can't be read: {e}");
-                Problem::new(Kind::Login, format!("Couldn't read your OpenSubtitles login from {}", secrets::PLACE))
+                Problem::new(Kind::Login, "Couldn't read your saved OpenSubtitles login")
             })?;
             self.secrets = Some(bytes.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
         }
         Ok(self.secrets.clone().unwrap_or_default())
     }
 
-    /// Who's signed in: nobody once the token has run out, unless there's a
-    /// password to get another with. Downloads then go on without an account.
+    /// Who's signed in: stays signed in as long as a password is saved to
+    /// renew the token, or (for a legacy token-only login) while the token
+    /// hasn't run out yet.
     fn signed_in(&mut self) -> Option<String> {
         let user = self.saved.user.clone()?;
-        if secrets::KEEPS_PASSWORD {
-            return Some(user);
-        }
         let secrets = self.secrets().ok()?;
         (secrets.password.is_some() || (secrets.token.is_some() && secrets.token_until > now())).then_some(user)
     }
@@ -378,13 +382,12 @@ impl Account {
     /// Uses the new login and key from now on, and saves them. If saving
     /// fails they still work until ReVLC quits.
     fn set(&mut self, saved: Saved, secrets: Secrets) -> Result<(), Problem> {
-        let any = saved.user.is_some() || saved.own_key;
-        let bytes = serde_json::to_vec(&secrets).unwrap_or_default();
+        let bytes = (!secrets.is_empty()).then(|| serde_json::to_vec(&secrets).unwrap_or_default());
         self.saved = saved;
         self.secrets = Some(secrets);
-        secrets::write(&self.dir, any.then_some(&bytes[..])).map_err(|e| {
+        secrets::write(&self.dir, bytes.as_deref()).map_err(|e| {
             eprintln!("revlc: the OpenSubtitles login can't be saved: {e}");
-            Problem::new(Kind::Other, format!("That works until you quit ReVLC, but it couldn't be saved in {}", secrets::PLACE))
+            Problem::new(Kind::Other, format!("That works until you quit ReVLC, but it couldn't be saved in {}", secrets::place(&self.dir)))
         })?;
         Ok(crate::store::write_json(&file(&self.dir), &self.saved, true)?)
     }
@@ -408,52 +411,99 @@ impl Account {
             last_user: self.saved.user.clone(),
             own_key: self.saved.own_key,
             built_in: !BUILT_IN_KEY.is_empty(),
-            place: secrets::PLACE,
-            keeps_password: secrets::KEEPS_PASSWORD,
+            place: secrets::place(&self.dir),
         }
     }
 }
 
-/// The login for a download: `None` when not signed in. Signs in again if the
-/// saved token has run out, or if `renew` says the server refused it.
-fn login(account: &Mutex<Account>, api: &Api, renew: bool) -> Result<Option<Login>, Problem> {
+/// The login to use for a download, and whether it was just fetched from
+/// `/login` (so a 401 from `/download` doesn't try logging in a second time).
+enum Auth {
+    Anonymous,
+    Cached(Login),
+    Fresh(Login),
+}
+
+impl Auth {
+    fn login(&self) -> Option<&Login> {
+        match self {
+            Self::Anonymous => None,
+            Self::Cached(login) | Self::Fresh(login) => Some(login),
+        }
+    }
+}
+
+/// The login for a download: `Anonymous` when not signed in. Signs in again
+/// with the saved password if the cached token has run out, or if `renew` says
+/// the server refused it.
+fn login(account: &Mutex<Account>, api: &Api, renew: bool) -> Result<Auth, Problem> {
     let (user, secrets) = {
         let mut account = lock(account);
-        let Some(user) = account.signed_in() else { return Ok(None) };
+        let Some(user) = account.signed_in() else { return Ok(Auth::Anonymous) };
         (user, account.secrets()?)
     };
     if let (Some(token), false) = (&secrets.token, renew || secrets.token_until <= now()) {
-        return Ok(Some(Login { token: token.clone(), host: secrets.host }));
+        return Ok(Auth::Cached(Login { token: token.clone(), host: secrets.host }));
     }
     let Some(password) = secrets.password.as_deref() else {
-        // Refused early, with no password to get another: signed out.
+        // Legacy token-only sign-in refused early, with no password to renew
+        // it: drop the stale token while keeping any custom API key.
         let mut account = lock(account);
-        let saved = account.saved.clone();
-        let _ = account.set(saved, Secrets { token: None, ..secrets });
+        if account.saved.user.as_ref() == Some(&user) {
+            let current = account.secrets().unwrap_or_default();
+            if current.password.is_none() {
+                let saved = account.saved.clone();
+                let _ = account.set(saved, Secrets { key: current.key, ..Default::default() });
+            }
+        }
         return Err(Problem::new(Kind::Login, "OpenSubtitles no longer accepts your sign-in. Sign in again"));
     };
-    let login = api.login(&user, password).map_err(|p| match p.kind {
-        Kind::Login => Problem::new(Kind::Login, "OpenSubtitles no longer accepts your saved login. Sign in again"),
-        _ => p,
-    })?;
+    let login = match api.login(&user, password) {
+        Ok(login) => login,
+        Err(p) if p.kind == Kind::Login => {
+            // The saved password is no longer accepted: clear credentials and
+            // token so the user is prompted to sign in again, while keeping
+            // any custom API key and remembering the user name for the form.
+            let mut account = lock(account);
+            if account.saved.user.as_ref() == Some(&user) {
+                let current = account.secrets().unwrap_or_default();
+                if current.password.as_deref() == Some(password) {
+                    let saved = account.saved.clone();
+                    let _ = account.set(saved, Secrets { key: current.key, ..Default::default() });
+                }
+            }
+            return Err(Problem::new(Kind::Login, "OpenSubtitles no longer accepts your saved login. Sign in again"));
+        }
+        // Offline, 5xx, rate-limited, etc.: preserve the saved credentials so
+        // the next download recovers automatically once reachable.
+        Err(p) => return Err(p),
+    };
     let mut account = lock(account);
     // Signed out or changed meanwhile: that stands.
     if account.saved.user.as_ref() == Some(&user) {
-        let secrets = Secrets { token: Some(login.token.clone()), token_until: now() + TOKEN_SECONDS, host: login.host.clone(), ..account.secrets()? };
-        let saved = account.saved.clone();
-        // Not being able to save the new token only means signing in again next time.
-        let _ = account.set(saved, secrets);
+        let current = account.secrets().unwrap_or_default();
+        if current.password.as_deref() == Some(password) {
+            let secrets = Secrets {
+                token: Some(login.token.clone()),
+                token_until: now() + TOKEN_SECONDS,
+                host: login.host.clone(),
+                ..current
+            };
+            let saved = account.saved.clone();
+            // Not being able to save the new token only means signing in again next time.
+            let _ = account.set(saved, secrets);
+        }
     }
-    Ok(Some(login))
+    Ok(Auth::Fresh(login))
 }
 
 /// Downloads a file's text, with the account if signed in.
 fn download(account: &Mutex<Account>, api: &Api, file_id: u64) -> Result<(Vec<u8>, &'static str, Option<i64>), Problem> {
-    let mut as_user = login(account, api, false)?;
-    let mut granted = api.grant(file_id, as_user.as_ref());
-    if granted == Err(Refused::Token) {
-        as_user = login(account, api, true)?;
-        granted = api.grant(file_id, as_user.as_ref());
+    let auth = login(account, api, false)?;
+    let mut granted = api.grant(file_id, auth.login());
+    if granted == Err(Refused::Token) && matches!(auth, Auth::Cached(_)) {
+        let renewed = login(account, api, true)?;
+        granted = api.grant(file_id, renewed.login());
     }
     let grant = granted.map_err(|refused| match refused {
         Refused::Token => Problem::new(Kind::Login, "OpenSubtitles didn't accept your login. Sign in again"),
@@ -461,6 +511,56 @@ fn download(account: &Mutex<Account>, api: &Api, file_id: u64) -> Result<(Vec<u8
     })?;
     let (text, format) = api.fetch(&grant.link)?;
     Ok((text, format, grant.remaining))
+}
+
+fn sign_in(account: &Mutex<Account>, api: &Api, user: String, password: String) -> Result<AccountInfo, Problem> {
+    let user = user.trim().to_string();
+    let login = api.login(&user, &password)?;
+    let mut account = lock(account);
+    // Signing in again is the way out if the saved login can't be read.
+    let key = account.secrets().unwrap_or_default().key;
+    let saved = Saved { user: Some(user), own_key: key.is_some() };
+    let secrets = Secrets {
+        password: Some(password),
+        token: Some(login.token),
+        token_until: now() + TOKEN_SECONDS,
+        host: login.host,
+        key,
+    };
+    account.set(saved, secrets)?;
+    Ok(account.info())
+}
+
+fn sign_out(account: &Mutex<Account>, api: Result<Api, Problem>) -> Result<AccountInfo, Problem> {
+    let (removed, token, host) = {
+        let mut account = lock(account);
+        // Signing out works even if the saved login can't be read.
+        let secrets = account.secrets().unwrap_or_default();
+        let saved = Saved { user: None, own_key: secrets.key.is_some() };
+        // First, so that a login that can't be removed isn't used again.
+        let noted = crate::store::write_json(&file(&account.dir), &saved, true);
+        let removed = account.set(saved, Secrets { key: secrets.key, ..Default::default() });
+        let removed = noted.map_err(Problem::from).and(removed).map(|()| account.info());
+        (removed, secrets.token, secrets.host)
+    };
+    if let (Ok(api), Some(token)) = (api, token) {
+        api.logout(&Login { token, host });
+    }
+    removed.map_err(|_| Problem::new(Kind::Other, "You're signed out, but the saved login couldn't be removed from this computer. Try again"))
+}
+
+/// Uses an API key of the user's own, or with an empty one, none.
+fn set_key(account: &mut Account, key: &str) -> Result<AccountInfo, Problem> {
+    let secrets = match account.secrets() {
+        Ok(secrets) => secrets,
+        // The login is saved along with the key, and would be lost.
+        Err(problem) if account.saved.user.is_some() => return Err(problem),
+        Err(_) => Secrets::default(),
+    };
+    let secrets = Secrets { key: Some(key.to_string()).filter(|k| !k.is_empty()), ..secrets };
+    let saved = Saved { own_key: !key.is_empty(), ..account.saved.clone() };
+    account.set(saved, secrets)?;
+    Ok(account.info())
 }
 
 // Commands
@@ -482,7 +582,7 @@ pub(crate) struct Start {
     account: AccountInfo,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountInfo {
     /// Who's signed in.
@@ -494,8 +594,6 @@ pub(crate) struct AccountInfo {
     built_in: bool,
     /// Where the login is kept.
     place: &'static str,
-    /// The password is kept too, so signing in lasts.
-    keeps_password: bool,
 }
 
 #[derive(Deserialize)]
@@ -632,22 +730,9 @@ pub(crate) async fn subtitle_account(player: Player) -> Result<AccountInfo, Prob
 #[tauri::command]
 pub(crate) async fn subtitle_sign_in(player: Player, user: String, password: String) -> Result<AccountInfo, Problem> {
     off_shared(player, move |core| {
-        let user = user.trim().to_string();
-        let api = account(&core.data_dir).api()?;
-        let login = api.login(&user, &password)?;
-        let mut account = account(&core.data_dir);
-        // Signing in again is the way out if the saved login can't be read.
-        let key = account.secrets().unwrap_or_default().key;
-        let saved = Saved { user: Some(user), own_key: key.is_some() };
-        let secrets = Secrets {
-            password: secrets::KEEPS_PASSWORD.then_some(password),
-            token: Some(login.token),
-            token_until: now() + TOKEN_SECONDS,
-            host: login.host,
-            key,
-        };
-        account.set(saved, secrets)?;
-        Ok(account.info())
+        let acc = the_account(&core.data_dir);
+        let api = lock(acc).api()?;
+        sign_in(acc, &api, user, password)
     })
     .await?
 }
@@ -655,18 +740,9 @@ pub(crate) async fn subtitle_sign_in(player: Player, user: String, password: Str
 #[tauri::command]
 pub(crate) async fn subtitle_sign_out(player: Player) -> Result<AccountInfo, Problem> {
     off_shared(player, |core| {
-        let mut account = account(&core.data_dir);
-        // Signing out works even if the saved login can't be read.
-        let secrets = account.secrets().unwrap_or_default();
-        let api = account.api();
-        let saved = Saved { user: None, own_key: secrets.key.is_some() };
-        account.set(saved, Secrets { key: secrets.key, ..Default::default() })?;
-        let info = account.info();
-        drop(account);
-        if let (Ok(api), Some(token)) = (api, secrets.token) {
-            api.logout(&Login { token, host: secrets.host });
-        }
-        Ok(info)
+        let acc = the_account(&core.data_dir);
+        let api = lock(acc).api();
+        sign_out(acc, api)
     })
     .await?
 }
@@ -690,11 +766,7 @@ pub(crate) async fn subtitle_set_key(player: Player, key: String) -> Result<Acco
         if !key.bytes().all(|b| b.is_ascii_graphic()) || key.len() > 200 {
             return Err(Problem::new(Kind::Key, "That doesn't look like an API key"));
         }
-        let mut account = account(&core.data_dir);
-        let secrets = Secrets { key: Some(key.clone()).filter(|k| !k.is_empty()), ..account.secrets().unwrap_or_default() };
-        let saved = Saved { own_key: !key.is_empty(), ..account.saved.clone() };
-        account.set(saved, secrets)?;
-        Ok(account.info())
+        set_key(&mut account(&core.data_dir), &key)
     })
     .await?
 }
@@ -854,6 +926,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn reload_account(dir: &Path) -> Mutex<Account> {
+        let saved = crate::store::read_json(&file(dir)).ok().flatten().unwrap_or_default();
+        Mutex::new(Account { dir: dir.into(), saved, secrets: None })
+    }
+
     #[test]
     fn a_login_that_ran_out_is_renewed_once() {
         let dir = dir("login");
@@ -875,16 +952,314 @@ mod tests {
         assert!(requests[2].contains("Bearer new"));
         // The file itself is asked for without the key or the login.
         assert!(!requests[3].contains("Bearer") && !requests[3].contains("test-key"));
-        // With only the token kept, being signed in ends when it does.
-        let token = |until| Some(Secrets { token: Some("t".into()), token_until: until, ..Default::default() });
-        let signed_in = |secrets| {
-            Account { dir: dir.clone(), saved: Saved { user: Some("me".into()), own_key: false }, secrets }.signed_in().is_some()
-        };
-        assert!(signed_in(token(now() + 60)));
-        assert_eq!(signed_in(token(now())), secrets::KEEPS_PASSWORD);
         // opensubtitles.json has nothing secret in it.
         let kept = std::fs::read_to_string(file(&dir)).unwrap();
         assert!(kept.contains("me") && !kept.contains("pw") && !kept.contains("new"));
+        // Refreshed token persisted to secrets.
+        let reloaded = reload_account(&dir);
+        let reloaded_secrets = lock(&reloaded).secrets().unwrap();
+        assert_eq!(reloaded_secrets.password.as_deref(), Some("pw"));
+        assert_eq!(reloaded_secrets.token.as_deref(), Some("new"));
+        let _ = secrets::write(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_token_persists_across_days_and_reauthenticates_transparently() {
+        let dir = dir("expired-token");
+        let stub = Stub::start(vec![
+            answer(200, r#"{"token":"day1","base_url":"vip-api.opensubtitles.com"}"#),
+            answer(200, r#"{"token":"day5","base_url":"api.opensubtitles.com"}"#),
+            answer(200, r#"{"link":"BASE/file/2","remaining":99}"#),
+            answer(200, "1\n00:00:01,000 --> 00:00:02,000\nDay 5\n"),
+        ]);
+        let api = Api::at(&stub.base);
+
+        // Initial sign-in saves credentials into secrets, never opensubtitles.json.
+        let account = reload_account(&dir);
+        let info = sign_in(&account, &api, " alice ".into(), "hunter2".into()).unwrap();
+        assert_eq!(info.user.as_deref(), Some("alice"));
+        let kept_json = std::fs::read_to_string(file(&dir)).unwrap();
+        assert!(kept_json.contains("alice") && !kept_json.contains("hunter2") && !kept_json.contains("day1"));
+
+        // Simulate 5 days later: expire the cached token and reload from disk/secrets.
+        {
+            let mut acc = lock(&account);
+            let mut s = acc.secrets().unwrap();
+            s.token_until = now().saturating_sub(4 * 86_400);
+            let saved = acc.saved.clone();
+            acc.set(saved, s).unwrap();
+        }
+        let after_restart = reload_account(&dir);
+        assert_eq!(lock(&after_restart).signed_in().as_deref(), Some("alice"));
+
+        // Download refreshes the expired token directly without failing.
+        let (text, format, remaining) = download(&after_restart, &api, 42).unwrap();
+        assert!(text.ends_with(b"Day 5\n"));
+        assert_eq!((format, remaining), ("srt", Some(99)));
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].starts_with("POST /login") && requests[1].contains(r#""username":"alice""#));
+        assert!(requests[2].contains("Bearer day5"));
+
+        // Updated token and host are saved for subsequent downloads.
+        let refreshed = lock(&reload_account(&dir)).secrets().unwrap();
+        assert_eq!(refreshed.token.as_deref(), Some("day5"));
+        assert_eq!(refreshed.host.as_deref(), Some("api.opensubtitles.com"));
+        assert_eq!(refreshed.password.as_deref(), Some("hunter2"));
+        assert!(refreshed.token_until > now());
+
+        let _ = secrets::write(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_401_does_not_loop_relogin() {
+        let dir = dir("no-loop");
+        let stub = Stub::start(vec![
+            answer(401, r#"{"message":"expired"}"#),
+            answer(200, r#"{"token":"fresh"}"#),
+            answer(401, r#"{"message":"still rejected"}"#),
+        ]);
+        let secrets = Secrets { password: Some("pw".into()), token: Some("old".into()), token_until: now() + 1000, ..Default::default() };
+        let account = Mutex::new(Account { dir: dir.clone(), saved: Saved { user: Some("me".into()), own_key: false }, secrets: Some(secrets) });
+        let err = download(&account, &Api::at(&stub.base), 7).unwrap_err();
+        assert_eq!(err.kind, Kind::Login);
+        // Exactly one /download (old), one /login, one /download (fresh).
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("POST /download"));
+        assert!(requests[1].starts_with("POST /login"));
+        assert!(requests[2].starts_with("POST /download"));
+
+        // When token is already locally expired, a fresh token that gets 401 does not call /login a second time.
+        let stub2 = Stub::start(vec![
+            answer(200, r#"{"token":"fresh2"}"#),
+            answer(401, r#"{"message":"rejected"}"#),
+        ]);
+        let secrets2 = Secrets { password: Some("pw".into()), token: Some("old".into()), token_until: 0, ..Default::default() };
+        let account2 = Mutex::new(Account { dir: dir.clone(), saved: Saved { user: Some("me".into()), own_key: false }, secrets: Some(secrets2) });
+        let err = download(&account2, &Api::at(&stub2.base), 7).unwrap_err();
+        assert_eq!(err.kind, Kind::Login);
+        let requests2 = stub2.requests();
+        assert_eq!(requests2.len(), 2);
+        assert!(requests2[0].starts_with("POST /login"));
+        assert!(requests2[1].starts_with("POST /download"));
+
+        let _ = secrets::write(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_password_on_relogin_clears_credentials_and_prompts_login() {
+        let dir = dir("wrong-pw");
+        let stub = Stub::start(vec![
+            answer(401, r#"{"message":"expired"}"#),
+            answer(401, r#"{"message":"invalid credentials"}"#),
+        ]);
+        let initial = Secrets {
+            key: None,
+            password: Some("old-pw".into()),
+            token: Some("old-token".into()),
+            token_until: now() + 1000,
+            host: Some("vip-api.opensubtitles.com".into()),
+        };
+        let account = Mutex::new(Account { dir: dir.clone(), saved: Saved::default(), secrets: None });
+        lock(&account).set(Saved { user: Some("alice".into()), own_key: false }, initial).unwrap();
+
+        let err = download(&account, &Api::at(&stub.base), 7).unwrap_err();
+        assert_eq!(err.kind, Kind::Login);
+        assert!(!err.text.contains("old-pw") && !err.text.contains("old-token"));
+
+        // Stale credentials & token are cleared from the secret store, while last_user stays for pre-fill.
+        assert_eq!(secrets::read(&dir).unwrap(), None);
+        let reloaded = reload_account(&dir);
+        let info = lock(&reloaded).info();
+        assert_eq!(info.user, None);
+        assert_eq!(info.last_user.as_deref(), Some("alice"));
+
+        // With a custom API key set, wrong password clears login credentials while preserving the API key.
+        let dir_key = dir.join("with-key");
+        std::fs::create_dir_all(&dir_key).unwrap();
+        let stub_key = Stub::start(vec![answer(401, r#"{"message":"invalid credentials"}"#)]);
+        let with_key = Mutex::new(Account { dir: dir_key.clone(), saved: Saved::default(), secrets: None });
+        lock(&with_key)
+            .set(
+                Saved { user: Some("alice".into()), own_key: true },
+                Secrets { key: Some("my-api-key".into()), password: Some("bad-pw".into()), token: Some("old".into()), token_until: 0, host: None },
+            )
+            .unwrap();
+        let err = download(&with_key, &Api::at(&stub_key.base), 7).unwrap_err();
+        assert_eq!(err.kind, Kind::Login);
+        let kept = lock(&reload_account(&dir_key)).secrets().unwrap();
+        assert_eq!(kept.key.as_deref(), Some("my-api-key"));
+        assert_eq!((kept.password, kept.token, kept.host), (None, None, None));
+
+        let _ = secrets::write(&dir, None);
+        let _ = secrets::write(&dir_key, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_error_on_relogin_preserves_credentials_and_recovers() {
+        let dir = dir("transient-err");
+        let initial = Secrets {
+            password: Some("pw".into()),
+            token: Some("expired".into()),
+            token_until: 0,
+            host: None,
+            key: None,
+        };
+        let account = Mutex::new(Account { dir: dir.clone(), saved: Saved::default(), secrets: None });
+        lock(&account).set(Saved { user: Some("alice".into()), own_key: false }, initial).unwrap();
+
+        // 1. Offline / unreachable error must NOT wipe credentials.
+        let err = download(&account, &Api::at("http://127.0.0.1:9"), 7).unwrap_err();
+        assert_eq!(err.kind, Kind::Offline);
+        assert_eq!(lock(&reload_account(&dir)).signed_in().as_deref(), Some("alice"));
+        assert_eq!(lock(&reload_account(&dir)).secrets().unwrap().password.as_deref(), Some("pw"));
+
+        // 2. Server 503 error must NOT wipe credentials either.
+        let stub_503 = Stub::start(vec![answer(503, "<html>unavailable</html>")]);
+        let err = download(&account, &Api::at(&stub_503.base), 7).unwrap_err();
+        assert_eq!(err.kind, Kind::Other);
+        assert_eq!(lock(&reload_account(&dir)).signed_in().as_deref(), Some("alice"));
+        assert_eq!(lock(&reload_account(&dir)).secrets().unwrap().password.as_deref(), Some("pw"));
+
+        // 3. Once back online, download automatically re-authenticates and succeeds.
+        let stub_ok = Stub::start(vec![
+            answer(200, r#"{"token":"recovered"}"#),
+            answer(200, r#"{"link":"BASE/file/9","remaining":15}"#),
+            answer(200, "1\n00:00:01,000 --> 00:00:02,000\nBack online\n"),
+        ]);
+        let (text, format, remaining) = download(&account, &Api::at(&stub_ok.base), 9).unwrap();
+        assert!(text.ends_with(b"Back online\n"));
+        assert_eq!((format, remaining), ("srt", Some(15)));
+
+        let _ = secrets::write(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_out_removes_all_login_secrets_and_logs_out_on_server() {
+        let dir = dir("sign-out");
+        let stub = Stub::start(vec![
+            answer(200, r#"{"token":"tok1","base_url":"api.opensubtitles.com"}"#),
+            answer(200, r#"{"status":200}"#),
+        ]);
+        let api = Api::at(&stub.base);
+
+        let account = reload_account(&dir);
+        sign_in(&account, &api, "alice".into(), "pw".into()).unwrap();
+        assert!(secrets::read(&dir).unwrap().is_some());
+
+        let info = sign_out(&account, Ok(Api::at(&stub.base))).unwrap();
+        assert_eq!((info.user, info.last_user), (None, None));
+        assert_eq!(secrets::read(&dir).unwrap(), None);
+        assert_eq!(lock(&reload_account(&dir)).signed_in(), None);
+
+        let requests = stub.requests();
+        assert!(requests[1].starts_with("DELETE /logout") && requests[1].contains("Bearer tok1"));
+
+        // With a custom API key, sign-out clears password/token/host while preserving the key.
+        let dir_key = dir.join("with-key");
+        std::fs::create_dir_all(&dir_key).unwrap();
+        let with_key = Mutex::new(Account { dir: dir_key.clone(), saved: Saved::default(), secrets: None });
+        lock(&with_key)
+            .set(
+                Saved { user: Some("alice".into()), own_key: true },
+                Secrets { key: Some("user-key".into()), password: Some("pw".into()), token: Some("tok2".into()), token_until: now() + 1000, host: Some("vip.opensubtitles.com".into()) },
+            )
+            .unwrap();
+        let info = sign_out(&with_key, Err(Problem::new(Kind::Offline, "offline"))).unwrap();
+        assert_eq!((info.user, info.last_user, info.own_key), (None, None, true));
+        let kept = lock(&reload_account(&dir_key)).secrets().unwrap();
+        assert_eq!(kept.key.as_deref(), Some("user-key"));
+        assert_eq!((kept.password, kept.token, kept.token_until, kept.host), (None, None, 0, None));
+
+        let _ = secrets::write(&dir, None);
+        let _ = secrets::write(&dir_key, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_that_fails_neither_signs_back_in_nor_loses_the_login() {
+        let dir = dir("store-fails");
+        let stub = Stub::start(vec![answer(200, r#"{"token":"tok1","base_url":"api.opensubtitles.com"}"#), answer(200, r#"{"status":200}"#)]);
+        let account = reload_account(&dir);
+        sign_in(&account, &Api::at(&stub.base), "alice".into(), "pw".into()).unwrap();
+
+        // Not read since ReVLC started: a new key would be all that's saved.
+        secrets::fail(&dir, true);
+        let again = reload_account(&dir);
+        assert!(set_key(&mut lock(&again), "user-key").is_err());
+        secrets::fail(&dir, false);
+        assert_eq!(set_key(&mut lock(&again), "user-key").unwrap().user.as_deref(), Some("alice"));
+        assert_eq!(lock(&reload_account(&dir)).secrets().unwrap().password.as_deref(), Some("pw"));
+
+        secrets::fail(&dir, true);
+        assert!(sign_out(&account, Ok(Api::at(&stub.base))).unwrap_err().text.starts_with("You're signed out"));
+        assert!(stub.requests()[1].starts_with("DELETE /logout"));
+        secrets::fail(&dir, false);
+        assert_eq!(lock(&reload_account(&dir)).signed_in(), None);
+        // Trying again removes it.
+        sign_out(&account, Err(Problem::new(Kind::Offline, "offline"))).unwrap();
+        assert_eq!(secrets::read(&dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_token_only_state_stays_compatible_and_upgrades_on_sign_in() {
+        let dir = dir("legacy");
+
+        // 1. Legacy token-only state still within 24h: stays signed in and downloads.
+        let account = Mutex::new(Account { dir: dir.clone(), saved: Saved::default(), secrets: None });
+        lock(&account)
+            .set(
+                Saved { user: Some("legacy-user".into()), own_key: false },
+                Secrets { password: None, token: Some("legacy-tok".into()), token_until: now() + 3600, host: None, key: None },
+            )
+            .unwrap();
+        let reloaded = reload_account(&dir);
+        assert_eq!(lock(&reloaded).signed_in().as_deref(), Some("legacy-user"));
+        let stub_ok = Stub::start(vec![
+            answer(200, r#"{"link":"BASE/file/3","remaining":10}"#),
+            answer(200, "1\n00:00:01,000 --> 00:00:02,000\nLegacy ok\n"),
+        ]);
+        let (text, _, remaining) = download(&reloaded, &Api::at(&stub_ok.base), 3).unwrap();
+        assert!(text.ends_with(b"Legacy ok\n") && remaining == Some(10));
+
+        // 2. Legacy token rejected early (401): clears stale token, returns Kind::Login, preserves last_user.
+        let stub_401 = Stub::start(vec![answer(401, r#"{"message":"expired"}"#)]);
+        let err = download(&reloaded, &Api::at(&stub_401.base), 3).unwrap_err();
+        assert_eq!(err.kind, Kind::Login);
+        assert_eq!(secrets::read(&dir).unwrap(), None);
+        let info = lock(&reload_account(&dir)).info();
+        assert_eq!(info.user, None);
+        assert_eq!(info.last_user.as_deref(), Some("legacy-user"));
+
+        // 3. Expired legacy token on disk (without password): reports signed out with last_user pre-filled.
+        lock(&account)
+            .set(
+                Saved { user: Some("legacy-user".into()), own_key: false },
+                Secrets { password: None, token: Some("expired-legacy".into()), token_until: now().saturating_sub(60), host: None, key: None },
+            )
+            .unwrap();
+        let expired_reload = reload_account(&dir);
+        let info = lock(&expired_reload).info();
+        assert_eq!(info.user, None);
+        assert_eq!(info.last_user.as_deref(), Some("legacy-user"));
+
+        // 4. Signing in once upgrades cleanly to persistent password-backed credentials.
+        let stub_upgrade = Stub::start(vec![answer(200, r#"{"token":"upgraded-tok"}"#)]);
+        let upgraded = sign_in(&expired_reload, &Api::at(&stub_upgrade.base), "legacy-user".into(), "new-pw".into()).unwrap();
+        assert_eq!(upgraded.user.as_deref(), Some("legacy-user"));
+        let saved_secrets = lock(&reload_account(&dir)).secrets().unwrap();
+        assert_eq!(saved_secrets.password.as_deref(), Some("new-pw"));
+        assert_eq!(saved_secrets.token.as_deref(), Some("upgraded-tok"));
+
+        let _ = secrets::write(&dir, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

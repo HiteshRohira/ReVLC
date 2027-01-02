@@ -73,7 +73,13 @@
     failed = problem(e);
     // The count was from before.
     if (failed.kind === "limit") at.remaining = null;
-    if (failed.kind === "login") form = "login";
+    if (failed.kind === "login") {
+      if (at.start?.account.user) {
+        at.start.account = { ...at.start.account, lastUser: at.start.account.user, user: null };
+        at.remaining = null;
+      }
+      form = "login";
+    }
     if (failed.kind === "key" && at.start?.account.ownKey) form = "key";
   }
 

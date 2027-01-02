@@ -247,6 +247,88 @@ pub fn ends(uri: &str, n: u64) -> Option<(u64, [Vec<u8>; 2])> {
     Some((len, [first?, last?]))
 }
 
+/// What's here of a video opened through the cache, read without getting in
+/// the way of what's being played: it isn't another of libVLC's connections,
+/// which would end the reading ahead.
+pub struct Here {
+    remote: Arc<Remote>,
+    len: u64,
+    pos: u64,
+    /// See [`crate::container::cut::Input::only_here`].
+    only: bool,
+    /// What was fetched for it (the file's index, mostly), for the next time.
+    fetched: Vec<(u64, Vec<u8>)>,
+}
+
+impl Here {
+    /// Small reads fetch this much.
+    const PIECE: u64 = 64 * 1024;
+    /// Most fetched at once, and kept.
+    const MOST: usize = 64 * 1024 * 1024;
+
+    /// `None` if the video at `uri` isn't cached, or not known yet.
+    pub fn open(uri: &str) -> Option<Self> {
+        let server = SERVER.get()?.as_ref()?;
+        let remote = server.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.url == uri && !s.follow).cloned()?;
+        let len = remote.info.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.as_ref().ok()?.len;
+        Some(Self { remote, len, pos: 0, only: false, fetched: Vec::new() })
+    }
+
+    fn part(&self, n: usize) -> Option<Vec<u8>> {
+        let (index, from) = (self.pos / BLOCK, (self.pos % BLOCK) as usize);
+        let block = self.remote.store().blocks.get(&index).map(|(block, _)| block.clone());
+        if let Some(rest) = block.as_ref().and_then(|b| b.bytes.get(from.checked_sub(b.from)?..)).filter(|rest| !rest.is_empty()) {
+            return Some(rest[..n.min(rest.len())].to_vec());
+        }
+        let (start, bytes) = self.fetched.iter().find(|(start, bytes)| (*start..start + bytes.len() as u64).contains(&self.pos))?;
+        let rest = &bytes[(self.pos - start) as usize..];
+        Some(rest[..n.min(rest.len())].to_vec())
+    }
+}
+
+impl std::io::Read for Here {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.len.saturating_sub(self.pos);
+        if left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.part(1).is_none() {
+            let n = (buf.len() as u64).clamp(Self::PIECE, Self::MOST as u64).min(left);
+            let bytes = (!self.only).then(|| self.remote.bytes(self.pos, n)).flatten().ok_or(std::io::ErrorKind::NotFound)?;
+            while self.fetched.iter().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > Self::MOST && !self.fetched.is_empty() {
+                self.fetched.remove(0);
+            }
+            self.fetched.push((self.pos, bytes));
+        }
+        let bytes = self.part(buf.len()).ok_or(std::io::ErrorKind::NotFound)?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        self.pos += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+}
+
+impl std::io::Seek for Here {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let to = match pos {
+            std::io::SeekFrom::Start(to) => Some(to),
+            std::io::SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+            std::io::SeekFrom::End(by) => self.len.checked_add_signed(by),
+        };
+        self.pos = to.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.pos)
+    }
+}
+
+impl crate::container::cut::Input for Here {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn only_here(&mut self, only: bool) {
+        self.only = only;
+    }
+}
+
 struct Server {
     port: u16,
     /// A random first part for every address, so they can't be guessed.
@@ -1635,6 +1717,35 @@ mod tests {
         let asked = asked.lock().unwrap().clone();
         assert_eq!(asked.iter().filter(|a| a.0 == 0).count(), 1, "{asked:?}");
         assert_eq!(ends(&url, len + 1), None);
+    }
+
+    #[test]
+    fn whats_here_is_read_without_asking_for_more() {
+        use crate::container::cut::Input;
+        use std::io::{Seek, SeekFrom};
+        let data = some_bytes(3);
+        let (url, asked) = serve_slowly(data.clone());
+        assert!(Here::open(&url).is_none());
+        get(&wrap(&url).unwrap(), Some(&format!("bytes=0-{}", BLOCK - 1)));
+        let mut here = Here::open(&url).unwrap();
+        let before = asked.lock().unwrap().len();
+        here.only_here(true);
+        let mut bytes = [0; 500];
+        here.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, data[..500]);
+        // Past what's here: not fetched, until it may be. Then just once.
+        let far = 2 * BLOCK + 10;
+        here.seek(SeekFrom::Start(far)).unwrap();
+        here.remote.forget();
+        assert!(here.read_exact(&mut bytes).is_err());
+        assert!(asked.lock().unwrap().len() <= before + 2, "{:?}", asked.lock().unwrap());
+        here.only_here(false);
+        here.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, data[far as usize..far as usize + 500]);
+        here.only_here(true);
+        here.seek(SeekFrom::Start(far)).unwrap();
+        here.read_exact(&mut bytes).unwrap();
+        assert!(here.remote.store().readers.is_empty());
     }
 
     #[test]
