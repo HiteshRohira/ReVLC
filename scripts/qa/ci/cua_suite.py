@@ -638,7 +638,8 @@ class App:
             if not in_more:
                 if not self.find(contains="Playback speed"):
                     self.press("Settings")
-                more_btn = wait_for(lambda: [e for e in self.read(query="More") if (e.get("label") or "") == "More" or (e.get("label") or "").startswith("More ")],
+                # What's on follows the name, after a line break on Linux ("More\n\nA–B loop").
+                more_btn = wait_for(lambda: [e for e in self.read(query="More") if (e.get("label") or "").split()[:1] == ["More"]],
                                     '"More" in the gear menu', 5)
                 self.click_el(more_btn[0])
                 wait_for(lambda: self.find(contains="Take snapshot"), "More submenu in the gear menu", 5)
