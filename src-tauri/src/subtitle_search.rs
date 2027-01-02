@@ -532,18 +532,35 @@ fn sign_in(account: &Mutex<Account>, api: &Api, user: String, password: String) 
 }
 
 fn sign_out(account: &Mutex<Account>, api: Result<Api, Problem>) -> Result<AccountInfo, Problem> {
-    let (info, token, host) = {
+    let (removed, token, host) = {
         let mut account = lock(account);
         // Signing out works even if the saved login can't be read.
         let secrets = account.secrets().unwrap_or_default();
         let saved = Saved { user: None, own_key: secrets.key.is_some() };
-        account.set(saved, Secrets { key: secrets.key, ..Default::default() })?;
-        (account.info(), secrets.token, secrets.host)
+        // First, so that a login that can't be removed isn't used again.
+        let noted = crate::store::write_json(&file(&account.dir), &saved, true);
+        let removed = account.set(saved, Secrets { key: secrets.key, ..Default::default() });
+        let removed = noted.map_err(Problem::from).and(removed).map(|()| account.info());
+        (removed, secrets.token, secrets.host)
     };
     if let (Ok(api), Some(token)) = (api, token) {
         api.logout(&Login { token, host });
     }
-    Ok(info)
+    removed.map_err(|_| Problem::new(Kind::Other, "You're signed out, but the saved login couldn't be removed from this computer. Try again"))
+}
+
+/// Uses an API key of the user's own, or with an empty one, none.
+fn set_key(account: &mut Account, key: &str) -> Result<AccountInfo, Problem> {
+    let secrets = match account.secrets() {
+        Ok(secrets) => secrets,
+        // The login is saved along with the key, and would be lost.
+        Err(problem) if account.saved.user.is_some() => return Err(problem),
+        Err(_) => Secrets::default(),
+    };
+    let secrets = Secrets { key: Some(key.to_string()).filter(|k| !k.is_empty()), ..secrets };
+    let saved = Saved { own_key: !key.is_empty(), ..account.saved.clone() };
+    account.set(saved, secrets)?;
+    Ok(account.info())
 }
 
 // Commands
@@ -565,7 +582,7 @@ pub(crate) struct Start {
     account: AccountInfo,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountInfo {
     /// Who's signed in.
@@ -749,11 +766,7 @@ pub(crate) async fn subtitle_set_key(player: Player, key: String) -> Result<Acco
         if !key.bytes().all(|b| b.is_ascii_graphic()) || key.len() > 200 {
             return Err(Problem::new(Kind::Key, "That doesn't look like an API key"));
         }
-        let mut account = account(&core.data_dir);
-        let secrets = Secrets { key: Some(key.clone()).filter(|k| !k.is_empty()), ..account.secrets().unwrap_or_default() };
-        let saved = Saved { own_key: !key.is_empty(), ..account.saved.clone() };
-        account.set(saved, secrets)?;
-        Ok(account.info())
+        set_key(&mut account(&core.data_dir), &key)
     })
     .await?
 }
@@ -1167,6 +1180,32 @@ mod tests {
 
         let _ = secrets::write(&dir, None);
         let _ = secrets::write(&dir_key, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_that_fails_neither_signs_back_in_nor_loses_the_login() {
+        let dir = dir("store-fails");
+        let stub = Stub::start(vec![answer(200, r#"{"token":"tok1","base_url":"api.opensubtitles.com"}"#), answer(200, r#"{"status":200}"#)]);
+        let account = reload_account(&dir);
+        sign_in(&account, &Api::at(&stub.base), "alice".into(), "pw".into()).unwrap();
+
+        // Not read since ReVLC started: a new key would be all that's saved.
+        secrets::fail(&dir, true);
+        let again = reload_account(&dir);
+        assert!(set_key(&mut lock(&again), "user-key").is_err());
+        secrets::fail(&dir, false);
+        assert_eq!(set_key(&mut lock(&again), "user-key").unwrap().user.as_deref(), Some("alice"));
+        assert_eq!(lock(&reload_account(&dir)).secrets().unwrap().password.as_deref(), Some("pw"));
+
+        secrets::fail(&dir, true);
+        assert!(sign_out(&account, Ok(Api::at(&stub.base))).unwrap_err().text.starts_with("You're signed out"));
+        assert!(stub.requests()[1].starts_with("DELETE /logout"));
+        secrets::fail(&dir, false);
+        assert_eq!(lock(&reload_account(&dir)).signed_in(), None);
+        // Trying again removes it.
+        sign_out(&account, Err(Problem::new(Kind::Offline, "offline"))).unwrap();
+        assert_eq!(secrets::read(&dir).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

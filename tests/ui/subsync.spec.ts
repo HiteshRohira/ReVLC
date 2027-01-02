@@ -339,6 +339,18 @@ test("The menu opened after an automatic sync can still undo and fine-tune it", 
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 0 });
   await page.keyboard.press("Escape");
 
+  // Other subtitles picked with the menu open.
+  await synced(2200);
+  await page.keyboard.press("Shift+H");
+  await expect(auto.getByRole("button", { name: "Undo" })).toBeVisible();
+  await page.evaluate(() => {
+    window.__mock.setState({ subtitleDelay: 0 });
+    window.__mock.emit("player://subsync", { status: "idle" });
+  });
+  await expect(auto.getByRole("button", { name: "Undo" })).toHaveCount(0);
+  await expect(auto.getByRole("button", { name: "0.1 s later" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
   // Undone or set by hand since: nothing to take back.
   for (const delay of [0, 9000]) {
     await synced(delay);

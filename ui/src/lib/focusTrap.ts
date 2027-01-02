@@ -28,8 +28,8 @@ export function focusTrap(dialog: HTMLElement) {
 }
 
 // Track whether the currently focused element was reached via keyboard
-// navigation (Tab / arrow keys / Home / End, or pressing a button the keyboard
-// was on) or restored to one that was, versus focused by a pointer press.
+// navigation (Tab / arrow keys / Home / End) or restored to one that was,
+// versus focused by a pointer press.
 let keyboardEl: EventTarget | null = null;
 let pointerEl: EventTarget | null = null;
 let movingByKey = false;
@@ -38,11 +38,8 @@ let lastInputPointer = false;
 
 const FOCUS_KEYS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
 
-// Move focus too, from where the keyboard has it: into a menu's page, say.
-const PRESS_KEYS = new Set(["Enter", " ", "Escape"]);
-
 export function noteKeyDown(e: KeyboardEvent) {
-  movingByKey = FOCUS_KEYS.has(e.key) || (PRESS_KEYS.has(e.key) && isKeyboardFocus(document.activeElement));
+  movingByKey = FOCUS_KEYS.has(e.key);
   pressingPointer = false;
   lastInputPointer = false;
 }
@@ -73,6 +70,17 @@ export function isLastInputPointer(): boolean {
 export function blurActiveElement() {
   if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
     document.activeElement.blur();
+  }
+}
+
+/** Focuses `el` as if the keyboard went there: Space and Return press it. */
+export function focusByKey(el: HTMLElement, options?: FocusOptions) {
+  const before = [movingByKey, pressingPointer] as const;
+  [movingByKey, pressingPointer] = [true, false];
+  try {
+    el.focus(options);
+  } finally {
+    [movingByKey, pressingPointer] = before;
   }
 }
 

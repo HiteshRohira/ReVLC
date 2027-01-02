@@ -68,11 +68,8 @@
       autoFeedback = null;
       tuning = false;
       undoDelay = null;
-    } else if (cur.status === "syncing") {
-      autoUndoDelay = null;
-      autoTuning = false;
-      autoFeedback = null;
-    } else if (cur.status === "failed" || (cur.status === "synced" && !cur.applied)) {
+    } else {
+      // "idle" too: other subtitles were picked, which this wasn't done to.
       autoUndoDelay = null;
       autoTuning = false;
       autoFeedback = null;

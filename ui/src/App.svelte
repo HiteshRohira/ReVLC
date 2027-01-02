@@ -162,8 +162,13 @@
   let fullscreenedFor: string | null = null;
   $effect(() => {
     if (showPlayer) return;
+    // At once, or one opened again right away would count as the same.
+    if (player.state.state !== "ended") {
+      fullscreenedFor = null;
+      return;
+    }
     // One that repeats is over only for a moment, and stays as it is.
-    const timer = setTimeout(() => (fullscreenedFor = null), player.state.state === "ended" ? 1000 : 0);
+    const timer = setTimeout(() => (fullscreenedFor = null), 1000);
     return () => clearTimeout(timer);
   });
   $effect(() => {

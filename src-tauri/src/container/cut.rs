@@ -526,7 +526,7 @@ impl<'a> Samples<'a> {
     }
 
     fn ms(&self, ticks: u64) -> i64 {
-        ((ticks as i128 * 1000 / i128::from(self.timescale)) as i64).saturating_add(self.offset)
+        i64::try_from(u128::from(ticks) * 1000 / u128::from(self.timescale)).unwrap_or(i64::MAX).saturating_add(self.offset)
     }
 
     fn all(&self) -> impl Iterator<Item = Sample> + '_ {
@@ -609,7 +609,7 @@ fn mp4_sound(input: &mut dyn Input, track: usize, stretch: Stretch, out: &mut Fi
 
     let be = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
     let ticks: u64 = times.iter().map(|(count, ticks)| u64::from(*count) * u64::from(*ticks)).sum();
-    let (ticks, length) = (ticks.min(u32::MAX.into()) as u32, (to - from).max(0) as u32);
+    let (ticks, length) = (ticks.min(u32::MAX.into()) as u32, to.saturating_sub(from).clamp(0, u32::MAX.into()) as u32);
     let unity = be(&[0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000]);
     let stbl = boxed(
         b"stbl",

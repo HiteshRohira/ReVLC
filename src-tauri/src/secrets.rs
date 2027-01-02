@@ -45,8 +45,11 @@ pub fn write(data_dir: &Path, secret: Option<&[u8]>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub use store::fail;
+
+#[cfg(test)]
 mod store {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
 
@@ -55,11 +58,28 @@ mod store {
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn failing() -> &'static Mutex<HashSet<PathBuf>> {
+        static FAILING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        FAILING.get_or_init(Mutex::default)
+    }
+
+    /// Has the folder's secret be out of reach, as in a locked Keychain.
+    pub fn fail(data_dir: &Path, fails: bool) {
+        let mut failing = failing().lock().unwrap();
+        if fails { failing.insert(data_dir.into()) } else { failing.remove(data_dir) };
+    }
+
+    fn check(data_dir: &Path) -> Result<(), String> {
+        if failing().lock().unwrap().contains(data_dir) { Err("locked".into()) } else { Ok(()) }
+    }
+
     pub fn read(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+        check(data_dir)?;
         Ok(map().lock().unwrap_or_else(|e| e.into_inner()).get(data_dir).cloned())
     }
 
     pub fn write(data_dir: &Path, secret: Option<&[u8]>) -> Result<(), String> {
+        check(data_dir)?;
         let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
         match secret {
             Some(bytes) => {
@@ -239,12 +259,18 @@ mod keychain {
     use std::io::Write;
     use std::path::Path;
     use std::process::{Command, Output, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{NAME, system::Store};
 
     const TOOL: &str = "/usr/bin/security";
     /// What `security` ends with when there's no such item.
     const NOT_FOUND: i32 = 44;
+    /// What it ends with when the user cancels unlocking the Keychain, or
+    /// doesn't know its password.
+    const REFUSALS: [i32; 2] = [128, 51];
+    /// That happened: they're not asked again until ReVLC restarts.
+    static REFUSED: AtomicBool = AtomicBool::new(false);
     /// The longest line `security -i` takes; it cuts off the rest.
     const LONGEST: usize = 4000;
 
@@ -281,7 +307,13 @@ mod keychain {
 
     impl Store for Keychain {
         fn get(&self, data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+            if REFUSED.load(Ordering::Relaxed) {
+                return Err("the Keychain is locked".into());
+            }
             let out = run("find-generic-password", data_dir).arg("-w").output().map_err(|e| e.to_string())?;
+            if out.status.code().is_some_and(|code| REFUSALS.contains(&code)) {
+                REFUSED.store(true, Ordering::Relaxed);
+            }
             if out.status.code() == Some(NOT_FOUND) {
                 return Ok(None);
             }
@@ -317,6 +349,8 @@ mod keychain {
             if !out.status.success() {
                 return Err(failed(&out));
             }
+            // So it's unlocked.
+            REFUSED.store(false, Ordering::Relaxed);
             match self.get(data_dir)? {
                 Some(kept) if kept == secret.as_bytes() => Ok(()),
                 _ => Err("the Keychain didn't keep the login".into()),
@@ -424,10 +458,10 @@ mod keyring {
             return Ok(());
         }
         let (tell, done) = mpsc::channel();
-        let (bus, path) = (bus.clone(), prompt.clone());
+        let (asking, path) = (bus.clone(), prompt.clone());
         std::thread::spawn(move || {
             let asked = || -> zbus::Result<bool> {
-                let prompt = at(&bus, path.as_str(), "org.freedesktop.Secret.Prompt")?;
+                let prompt = at(&asking, path.as_str(), "org.freedesktop.Secret.Prompt")?;
                 // Listening first, or a quick answer would be missed.
                 let mut answers = prompt.receive_signal("Completed")?;
                 prompt.call::<_, _, ()>("Prompt", &("",))?;
@@ -442,6 +476,10 @@ mod keyring {
             return Ok(());
         }
         REFUSED.store(true, Ordering::Relaxed);
+        if answer.is_err() {
+            // Nobody's there. This ends the thread as well.
+            let _ = at(bus, prompt.as_str(), "org.freedesktop.Secret.Prompt").and_then(|p| p.call::<_, _, ()>("Dismiss", &()));
+        }
         Err(match answer {
             Ok(Err(e)) => e,
             _ => "the keyring wasn't unlocked".into(),

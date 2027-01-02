@@ -430,6 +430,9 @@ struct Session {
 
 /// Per-window automatic subtitle sync state, run generation, and cancellation.
 struct SubSyncState {
+    /// Held while a run starts, ends or has its delay set, so that none of
+    /// those gets in between another.
+    turn: Mutex<()>,
     run: AtomicU64,
     cancel: Mutex<Arc<keyframes::CancelToken>>,
     status: Mutex<subsync::SubSyncStatus>,
@@ -459,6 +462,7 @@ const FINE_TUNED_MS: i64 = 2_000;
 impl Default for SubSyncState {
     fn default() -> Self {
         Self {
+            turn: Mutex::new(()),
             run: AtomicU64::new(0),
             cancel: Mutex::new(keyframes::CancelToken::new()),
             status: Mutex::new(subsync::SubSyncStatus::Idle),
@@ -1159,9 +1163,14 @@ impl Session {
         }
     }
 
+    fn subsync_turn(&self) -> MutexGuard<'_, ()> {
+        self.subsync.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Cancels any active subtitle sync run and optionally resets manual-override
     /// and per-media tracking (on video/track changes).
     fn subsync_reset(&self, clear_media: bool) {
+        let _turn = self.subsync_turn();
         self.subsync.run.fetch_add(1, Ordering::AcqRel);
         let prev = std::mem::replace(
             &mut *self.subsync.cancel.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1201,6 +1210,14 @@ impl Session {
         *shift = Some(SyncShift { generation, track, to, from });
     }
 
+    /// Another sound track was picked: what's being heard is the one before.
+    fn subsync_audio_changed(&self) {
+        let subsync::SubSyncStatus::Syncing { auto } = self.subsync_status() else { return };
+        self.subsync_reset(false);
+        self.subsync.auto_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if auto { self.maybe_auto_sync_current() } else { self.start_subsync(false, None) }
+    }
+
     /// Cancels an in-flight automatic sync when the user disables auto-sync in Settings.
     fn subsync_cancel_auto(&self) {
         let syncing_auto = matches!(self.subsync_status(), subsync::SubSyncStatus::Syncing { auto: true });
@@ -1211,6 +1228,7 @@ impl Session {
 
     /// Notes that the user manually changed subtitle delay (slider, tap-to-sync, or shortcut).
     fn subsync_manual_delay_set(&self) {
+        let _turn = self.subsync_turn();
         self.subsync.manual_override.store(true, Ordering::Release);
         let syncing = matches!(self.subsync_status(), subsync::SubSyncStatus::Syncing { .. });
         if syncing {
@@ -1364,6 +1382,11 @@ impl Session {
             return;
         };
 
+        let turn = self.subsync_turn();
+        // Closing stops what's running only once.
+        if self.is_closing() || self.engine.generation() != generation {
+            return;
+        }
         let run_id = self.subsync.run.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel = keyframes::CancelToken::new();
         let prev_cancel = std::mem::replace(
@@ -1373,6 +1396,7 @@ impl Session {
         prev_cancel.cancel();
 
         self.set_subsync_status(subsync::SubSyncStatus::Syncing { auto });
+        drop(turn);
 
         let playing = soundtrack::Playing {
             uri,
@@ -1394,10 +1418,9 @@ impl Session {
 
         let _ = thread::Builder::new().name("subsync".into()).spawn(move || {
             let result = subsync::synchronize(&req, player, &cancel);
-            if session.subsync.run.load(Ordering::Acquire) != run_id
-                || session.engine.generation() != generation
-                || session.is_closing()
-            {
+            let over = || session.subsync.run.load(Ordering::Acquire) != run_id || session.engine.generation() != generation || session.is_closing();
+            let mut turn = session.subsync_turn();
+            if over() {
                 return;
             }
             if auto && session.subsync.manual_override.load(Ordering::Acquire) {
@@ -1422,7 +1445,13 @@ impl Session {
                         if !matches!(session.engine.state(), State::Playing | State::Paused) {
                             session.kept_reopened();
                         }
+                        // Takes locks of its own, so not during the turn.
+                        drop(turn);
                         session.emit_state();
+                        turn = session.subsync_turn();
+                        if over() {
+                            return;
+                        }
                     }
                     session.set_subsync_status(subsync::SubSyncStatus::Synced {
                         offset_ms: target_delay,
@@ -1432,11 +1461,7 @@ impl Session {
                         auto,
                     });
                 }
-                Err(subsync::SyncError::Cancelled) => {
-                    if session.subsync.run.load(Ordering::Acquire) == run_id {
-                        session.set_subsync_status(subsync::SubSyncStatus::Idle);
-                    }
-                }
+                Err(subsync::SyncError::Cancelled) => session.set_subsync_status(subsync::SubSyncStatus::Idle),
                 Err(err) => {
                     session.set_subsync_status(subsync::SubSyncStatus::Failed {
                         reason: err.user_message(),
@@ -1444,6 +1469,7 @@ impl Session {
                     });
                 }
             }
+            drop(turn);
         });
     }
 
@@ -5310,6 +5336,7 @@ fn set_audio_track(player: Player, id: i32) -> Res {
         core.engine.set_audio_track(id);
         core.remember_track(TrackKind::Audio, id);
         core.emit_tracks();
+        core.subsync_audio_changed();
     });
     Ok(())
 }
@@ -10613,6 +10640,21 @@ mod tests {
         core.set_subsync_status(subsync::SubSyncStatus::Syncing { auto: true });
         core.subsync_manual_delay_set();
         assert!(core.subsync.manual_override.load(Ordering::Acquire));
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+
+        // Another sound track ends a sync to the one before.
+        let run = core.subsync.run.load(Ordering::Acquire);
+        core.subsync_audio_changed();
+        assert_eq!(core.subsync.run.load(Ordering::Acquire), run);
+        core.set_subsync_status(subsync::SubSyncStatus::Syncing { auto: true });
+        core.subsync_audio_changed();
+        assert!(core.subsync.run.load(Ordering::Acquire) > run);
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
+
+        // Nothing starts in a window that's closing.
+        mock.tracks.lock().unwrap().subtitle_current = 3;
+        core.closing.store(true, Ordering::Release);
+        core.start_subsync(false, None);
         assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
 
         let _ = std::fs::remove_dir_all(&dir);

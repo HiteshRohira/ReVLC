@@ -3,7 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { AudioLines, Bookmark, BookmarkPlus, Camera, CircleDot, CircleStop, Check, ChevronDown, ChevronLeft, ChevronRight, Crop, Ellipsis, FileUp, Film, Gauge, Info, ListTree, Minus, Moon, Plus, Puzzle, Repeat, Rows3, Save, Search, Settings2, SlidersVertical, Timer, X } from "@lucide/svelte";
-  import { isLastInputPointer, rememberFocus } from "./focusTrap";
+  import { focusByKey, isLastInputPointer, rememberFocus } from "./focusTrap";
   import { jobs } from "./jobs.svelte";
   import { player, trackName, formatTime, ASPECT_RATIOS, CROPS, SLEEP_PRESETS, SPEEDS, STEREO_MODES, SUBTITLE_EXTENSIONS, TELETEXT_INDEX, TELETEXT_KEYS, ZOOMS, type Track } from "./player.svelte";
   import { ui } from "./ui.svelte";
@@ -45,7 +45,7 @@
       : to === "more"
         ? rows()[1]
         : (el.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ?? rows()[1]);
-    (row ?? el).focus();
+    focusByKey(row ?? el);
   }
   function takeFocus(menu: HTMLDivElement) {
     const restore = rememberFocus();

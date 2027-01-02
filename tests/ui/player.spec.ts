@@ -589,6 +589,13 @@ test("Space presses the settings menu's rows for the keyboard, and pauses after 
   await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
   await expect(loop).toBeVisible();
 
+  // Back with Escape, the row it goes to is the keyboard's.
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(loop).toBeFocused();
+  expect(await calls(page, "toggle_pause")).toHaveLength(1);
+
   // To More with the arrow keys, and on with Return and Space only.
   await page.keyboard.press("Escape");
   await page.keyboard.press("End");
