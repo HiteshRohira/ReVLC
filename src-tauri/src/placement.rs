@@ -212,11 +212,14 @@ impl Spot {
 
     /// Puts the window made here right. It's made with a logical position,
     /// which on Windows can mean a place on each of two screens with
-    /// different scaling, and the wrong one may have been taken.
+    /// different scaling, and the wrong one may have been taken, for its
+    /// position or only for its size.
     pub fn settle(&self, window: &tauri::Window) {
         let Some((x, y)) = self.at.filter(|_| cfg!(windows)) else { return };
         let to = tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32);
-        if window.outer_position().is_ok_and(|at| at != to) {
+        let (Ok(at), Ok(size), Ok(scale)) = (window.outer_position(), window.inner_size(), window.scale_factor()) else { return };
+        let size = size.to_logical::<f64>(scale);
+        if at != to || (size.width - self.size.0).abs() > 1.0 || (size.height - self.size.1).abs() > 1.0 {
             let _ = window.set_position(to);
             let _ = window.set_size(tauri::LogicalSize::new(self.size.0, self.size.1));
             // Going to a screen with another scaling can move it as well.

@@ -294,6 +294,10 @@ fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(
         mini.aspect = aspect;
     }
     on_main(window, move |window| {
+        // It may have been put back meanwhile, and the whole window isn't to be reshaped.
+        if !minis().contains_key(window.label()) {
+            return;
+        }
         // Minimised, it gets the shape once it's back (see `settle`).
         let Some(frame) = visible_frame(window) else { return };
         if let Some(screen) = geometry::screen_of(&frame, &platform::screens(window)) {
