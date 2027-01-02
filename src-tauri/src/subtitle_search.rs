@@ -363,7 +363,7 @@ impl Account {
             let read = if any { secrets::read(&self.dir) } else { Ok(None) };
             let bytes = read.map_err(|e| {
                 eprintln!("revlc: the OpenSubtitles login can't be read: {e}");
-                Problem::new(Kind::Login, format!("Couldn't read your OpenSubtitles login from {}", secrets::PLACE))
+                Problem::new(Kind::Login, "Couldn't read your saved OpenSubtitles login")
             })?;
             self.secrets = Some(bytes.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
         }
@@ -387,7 +387,7 @@ impl Account {
         self.secrets = Some(secrets);
         secrets::write(&self.dir, bytes.as_deref()).map_err(|e| {
             eprintln!("revlc: the OpenSubtitles login can't be saved: {e}");
-            Problem::new(Kind::Other, format!("That works until you quit ReVLC, but it couldn't be saved in {}", secrets::PLACE))
+            Problem::new(Kind::Other, format!("That works until you quit ReVLC, but it couldn't be saved in {}", secrets::place(&self.dir)))
         })?;
         Ok(crate::store::write_json(&file(&self.dir), &self.saved, true)?)
     }
@@ -411,7 +411,7 @@ impl Account {
             last_user: self.saved.user.clone(),
             own_key: self.saved.own_key,
             built_in: !BUILT_IN_KEY.is_empty(),
-            place: secrets::PLACE,
+            place: secrets::place(&self.dir),
         }
     }
 }

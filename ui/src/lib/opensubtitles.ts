@@ -11,7 +11,7 @@ export interface Account {
   ownKey: boolean;
   /** This build has an API key. */
   builtIn: boolean;
-  /** Where the login is kept: "Credential Manager" or "ReVLC's data folder". */
+  /** Where the login is kept: "Credential Manager", "the Keychain", "the system keyring" or "ReVLC's data folder". */
   place: string;
 }
 

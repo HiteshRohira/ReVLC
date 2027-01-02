@@ -88,6 +88,9 @@ webkit2gtk = "2"
 tauri-plugin-single-instance = "2"
 # Lower priority for the threads making seek bar previews.
 libc = "0.2"
+# The system keyring, for the OpenSubtitles login. The single-instance plugin
+# has it anyway.
+zbus = "5"
 
 [profile.dev]
 # Line tables give full file:line backtraces while cutting debuginfo/PDB
