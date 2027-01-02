@@ -29,9 +29,18 @@
   let tuning = $state(false);
   const NUDGE_MS = 100;
 
-  // Auto-sync undo / fine-tune state derived from player.subSync events.
-  let autoUndoDelay = $state<number | null>(null);
-  let autoTuning = $state(false);
+  // Auto-sync undo / fine-tune state derived from player.subSync events. Synced
+  // before the menu was opened, it starts with that, unless the delay has been
+  // put back or set to something else since.
+  const FINE_TUNED_MS = 2_000;
+  const before = untrack(() => {
+    const st = player.subSync;
+    if (st.status !== "synced" || !st.applied) return null;
+    const delay = player.state.subtitleDelay;
+    return delay !== st.previousDelayMs && Math.abs(delay - st.offsetMs) <= FINE_TUNED_MS ? st.previousDelayMs : null;
+  });
+  let autoUndoDelay = $state<number | null>(before);
+  let autoTuning = $state(before !== null);
   let autoFeedback = $state<string | null>(null);
 
   // Optimistic delay mirrors our last setSubtitleDelay call until the backend

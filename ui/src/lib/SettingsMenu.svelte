@@ -38,6 +38,8 @@
     const back = from !== "root" && to === parentOf(from);
     page = to;
     await tick();
+    // After a click no row has it, so that Space still pauses.
+    if (isLastInputPointer()) return el.focus({ preventScroll: true });
     const row = back
       ? el.querySelector<HTMLElement>(`[data-page="${from}"]`)
       : to === "more"

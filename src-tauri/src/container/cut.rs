@@ -20,20 +20,25 @@ pub trait Input: Read + Seek + std::any::Any {
     fn size(&self) -> u64;
     /// Whether reading what isn't here already fails rather than fetching it.
     fn only_here(&mut self, _only: bool) {}
+    /// Whether what isn't here reads as zeros.
+    fn has_holes(&self) -> bool {
+        false
+    }
 }
 
-/// A file on a disk. What's missing of one still being downloaded reads as
-/// zeros.
+/// A file on a disk.
 pub struct OnDisk {
     file: File,
     size: u64,
+    holes: bool,
 }
 
 impl OnDisk {
-    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+    /// With `holes`, it may still be downloading: what's missing is zeros.
+    pub fn open(path: &std::path::Path, holes: bool) -> std::io::Result<Self> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        Ok(Self { file, size })
+        Ok(Self { file, size, holes })
     }
 }
 
@@ -52,6 +57,10 @@ impl Seek for OnDisk {
 impl Input for OnDisk {
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn has_holes(&self) -> bool {
+        self.holes
     }
 }
 
@@ -214,7 +223,7 @@ fn layout(input: &mut dyn Input) -> Option<Layout> {
             match id {
                 mkv::ID_CUE_TIME => time = Some((mkv::read_uint(value) as f64 * tick) as i64),
                 mkv::ID_CUE_TRACK_POSITIONS if cluster.is_none() => {
-                    cluster = EbmlIter::new(value).find(|(id, _)| *id == mkv::ID_CUE_CLUSTER_POSITION).map(|(_, v)| start + mkv::read_uint(v));
+                    cluster = EbmlIter::new(value).find(|(id, _)| *id == mkv::ID_CUE_CLUSTER_POSITION).map(|(_, v)| start.saturating_add(mkv::read_uint(v)));
                 }
                 _ => {}
             }
@@ -248,7 +257,7 @@ impl Layout {
         let before = self.cues.partition_point(|(time, _)| *time <= from);
         let mut pos = if before == 0 { self.first_cluster } else { self.cues[before - 1].1 };
         input.only_here(true);
-        let mut time = 0;
+        let mut time = 0i64;
         let mut head = [0; 48];
         let mut passed = 0u32;
         while pos < self.end {
@@ -278,7 +287,7 @@ impl Layout {
             let when = |contents: &[u8]| {
                 let (_, n) = mkv::read_vint_value(contents)?;
                 let relative = i16::from_be_bytes(contents.get(n..n + 2)?.try_into().ok()?);
-                Some((time + i64::from(relative)) as f64 * self.tick)
+                Some(time.saturating_add(i64::from(relative)) as f64 * self.tick)
             };
             match id {
                 ID_TIMESTAMP => match at(input, data, len.min(8) as usize) {
@@ -335,13 +344,19 @@ fn mkv_sound(input: &mut dyn Input, track: usize, stretch: Stretch, out: &mut Fi
     let mut writing = std::io::BufWriter::new(out);
     writing.write_all(&header).map_err(|_| Failure::Unknown)?;
 
+    // Silence that isn't compressed is zeros too.
+    let holes = input.has_holes() && !track.codec.starts_with("A_PCM/");
     let (mut first, mut last) = (None, None::<f64>);
     layout.blocks(input, track.number, stretch.from, stop, |time, _, contents| {
         if time < stretch.from as f64 {
             return true;
         }
-        if time > stretch.to as f64 || last.is_some_and(|last| time - last > GAP_MS) || is_hole(contents) {
+        if time > stretch.to as f64 || last.is_some_and(|last| time - last > GAP_MS) {
             return false;
+        }
+        if holes && is_hole(contents) {
+            // Not here yet, so it starts later than asked.
+            return first.is_none();
         }
         let start = *first.get_or_insert(time);
         last = Some(time);
@@ -511,7 +526,7 @@ impl<'a> Samples<'a> {
     }
 
     fn ms(&self, ticks: u64) -> i64 {
-        (ticks as i128 * 1000 / i128::from(self.timescale)) as i64 + self.offset
+        ((ticks as i128 * 1000 / i128::from(self.timescale)) as i64).saturating_add(self.offset)
     }
 
     fn all(&self) -> impl Iterator<Item = Sample> + '_ {
@@ -529,7 +544,7 @@ impl<'a> Samples<'a> {
             let size = if self.size > 0 { self.size } else { *self.sizes.get(i)? };
             let sample = Sample { time, ticks: times.next()?, pos, size };
             in_chunk += 1;
-            pos += u64::from(size);
+            pos = pos.saturating_add(u64::from(size));
             time += u64::from(sample.ticks);
             Some(sample)
         })
@@ -540,6 +555,7 @@ fn mp4_sound(input: &mut dyn Input, track: usize, stretch: Stretch, out: &mut Fi
     let moov = moov(input).ok_or(Failure::Unknown)?;
     let track = Samples::of(&moov, track, |handler, _| handler == b"soun").ok_or(Failure::Unknown)?;
     input.only_here(true);
+    let holes = input.has_holes();
     let mut writing = std::io::BufWriter::new(out);
     let failed = |_| Failure::Unknown;
     let ftyp = boxed(b"ftyp", &[b"isom\0\0\x02\0isommp42"]);
@@ -557,7 +573,7 @@ fn mp4_sound(input: &mut dyn Input, track: usize, stretch: Stretch, out: &mut Fi
         }
         let mut piece = vec![first];
         let mut len = u64::from(piece[0].size);
-        while let Some(next) = wanted.next_if(|s| s.pos == piece[0].pos + len && len < 256 * 1024) {
+        while let Some(next) = wanted.next_if(|s| Some(s.pos) == piece[0].pos.checked_add(len) && len < 256 * 1024) {
             len += u64::from(next.size);
             piece.push(next);
         }
@@ -572,7 +588,7 @@ fn mp4_sound(input: &mut dyn Input, track: usize, stretch: Stretch, out: &mut Fi
         for sample in piece {
             let packet = &bytes[start..start + sample.size as usize];
             start += sample.size as usize;
-            if is_hole(packet) {
+            if holes && is_hole(packet) {
                 if from.is_none() {
                     continue;
                 }

@@ -7,6 +7,7 @@ use super::*;
 use crate::test_media::{media, work};
 use crate::vlc::Vlc;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const LENGTH: i64 = 200_000;
@@ -47,10 +48,13 @@ fn film(name: &str, sound: &[&str]) -> PathBuf {
 
 fn sync(uri: &str, subtitle: SubtitleSource, at: i64) -> Result<SyncEstimate, SyncError> {
     let playing = Playing { uri: uri.into(), options: Vec::new(), track: 0, now: Arc::new(move || (LENGTH, at)) };
-    let scratch = work().join("sync-scratch");
+    // One of its own: the tests run at once.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let scratch = work().join(format!("sync-scratch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let req = SyncRequest { playing, subtitle, encoding_hint: String::new(), scratch: scratch.clone(), patience: Duration::from_secs(20) };
     let found = synchronize(&req, player(), &CancelToken::new());
-    assert_eq!(std::fs::read_dir(scratch).map_or(0, |d| d.count()), 0, "temporary files are left");
+    assert_eq!(std::fs::read_dir(&scratch).map_or(0, |d| d.count()), 0, "temporary files are left");
+    let _ = std::fs::remove_dir(scratch);
     found
 }
 
@@ -71,6 +75,8 @@ fn subsync_it_syncs_files_of_every_kind() {
         ("sync-fragments.mp4", &["-c:a", "aac", "-ar", "48000", "-movflags", "frag_keyframe+empty_moov"]),
         ("sync.ts", &["-c:a", "aac", "-ar", "48000"]),
         ("sync.avi", &["-c:a", "mp3", "-ar", "44100"]),
+        // Silence that's only zeros.
+        ("sync-silent.mkv", &["-af", "volume=0:enable='between(t,2,5)'", "-c:a", "pcm_s16le", "-ar", "48000"]),
     ] {
         check(name, sync(film(name, sound).to_str().unwrap(), file(), 0));
     }
@@ -88,7 +94,7 @@ fn subsync_it_reads_subtitles_inside_the_video() {
 #[test]
 #[ignore = "needs libVLC and FFmpeg"]
 fn subsync_it_syncs_a_web_video_from_the_cache() {
-    for (name, sound) in [("sync.mkv", &["-c:a", "aac", "-ar", "48000", "-ac", "2"][..]), ("sync-44.mp4", &["-c:a", "aac", "-ar", "44100"]), ("sync.ts", &["-c:a", "aac", "-ar", "48000"])] {
+    for (name, sound) in [("sync.mkv", &["-c:a", "aac", "-ar", "48000", "-ac", "2"][..]), ("sync-44.mp4", &["-c:a", "aac", "-ar", "44100"]), ("sync.ts", &["-c:a", "aac", "-ar", "48000"]), ("sync.avi", &["-c:a", "mp3", "-ar", "44100"])] {
         let data = std::fs::read(film(name, sound)).unwrap();
         let url = crate::container::source::tests::serve(data, true).replace("video.mp4", name);
         let local = crate::webcache::wrap(&url).unwrap();

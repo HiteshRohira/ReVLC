@@ -140,6 +140,11 @@ impl Soundtrack {
         Some(Self { from, uri, track: playing.track, player, now: playing.now.clone(), scratch: scratch.to_path_buf(), headers, heard: Heard::default() })
     }
 
+    /// Whether subtitles inside it can be read.
+    pub fn has_subtitles(&self) -> bool {
+        !matches!(self.from, From::Segments(_))
+    }
+
     /// Whether more of it may be here later.
     pub fn grows(&self) -> bool {
         matches!(self.from, From::Cache(_) | From::Torrent(_))
@@ -208,7 +213,6 @@ impl Soundtrack {
     /// The subtitles of its `track`th subtitle track in `stretch`.
     pub fn subtitles(&mut self, track: usize, stretch: Stretch, cancel: &CancelToken) -> Result<Vec<Shown>, SyncError> {
         let stop = || cancel.is_cancelled();
-        let unread = || SyncError::UnsupportedSubtitle("The subtitles inside this kind of video can't be synced automatically".into());
         let mut input = self.input().ok_or_else(unread)?;
         let found = cut::subtitles(&mut *input, track, stretch, &stop);
         self.give_back(input);
@@ -221,7 +225,8 @@ impl Soundtrack {
 
     fn input(&mut self) -> Option<Box<dyn Input>> {
         match &mut self.from {
-            From::Disk(path) | From::Torrent(path) => Some(Box::new(OnDisk::open(path).ok()?)),
+            From::Disk(path) => Some(Box::new(OnDisk::open(path, false).ok()?)),
+            From::Torrent(path) => Some(Box::new(OnDisk::open(path, true).ok()?)),
             From::Cache(here) => Some(Box::new(here.take().or_else(|| webcache::Here::open(&self.uri))?)),
             From::Segments(_) => None,
         }
@@ -256,10 +261,11 @@ impl Soundtrack {
                     Some((path.as_path(), 0, self.track))
                 }
                 From::Cache(_) => {
+                    length += self.heard.to();
                     file.set_len(0).and_then(|()| file.rewind()).map_err(no_room)?;
                     input.only_here(true);
-                    let _ = input.seek(SeekFrom::Start(0));
-                    (!cut::known(&mut *input) && copy_here(&mut *input, &mut file, &stop)? > 0).then_some((part.0.as_path(), 0, self.track))
+                    let other = !cut::known(&mut *input);
+                    (other && copy_here(&mut *input, &mut file, &stop)? > 0).then_some((part.0.as_path(), 0, self.track))
                 }
                 _ => None,
             },
@@ -286,21 +292,23 @@ impl Soundtrack {
         let (from, until) = (first.from, wanted.last().map_or(0, |s| s.to));
         let (part, mut file) = Part::new(&self.scratch)?;
         let mut init = None;
-        let mut fetched = 0;
+        let mut left = MOST_FETCHED;
         for segment in wanted {
             if cancel.is_cancelled() {
                 return Err(SyncError::Cancelled);
             }
             let unreachable = || SyncError::Io("This stream couldn't be read".into());
+            let mut add = |url: &str| {
+                let bytes = get(url, &self.headers, left).ok_or_else(unreachable)?;
+                left -= bytes.len() as u64;
+                file.write_all(&bytes).map_err(no_room)
+            };
             if segment.init.is_some() && init != segment.init {
                 init = segment.init.clone();
-                let bytes = get(init.as_deref().unwrap_or_default(), &self.headers).ok_or_else(unreachable)?;
-                file.write_all(&bytes).map_err(no_room)?;
+                add(init.as_deref().unwrap_or_default())?;
             }
-            let bytes = get(&segment.url, &self.headers).ok_or_else(unreachable)?;
-            fetched += bytes.len() as u64;
-            file.write_all(&bytes).map_err(no_room)?;
-            if fetched > MOST_FETCHED {
+            add(&segment.url)?;
+            if left == 0 {
                 break;
             }
         }
@@ -323,7 +331,7 @@ impl Soundtrack {
         // At its own rate: libVLC's resampling here loses time as it goes.
         let modules = [
             Module::new("transcode").word("acodec", "s16l"),
-            Module::new("std").word("access", "file").word("mux", "wav").text("dst", out.0.to_string_lossy()),
+            Module::new("std").chain("access", &[Module::new("file").flag("no-format")]).word("mux", "wav").text("dst", out.0.to_string_lossy()),
         ];
         let mut options = crate::convert::job_options();
         options.extend([":no-video", ":no-spu", ":no-sout-video", ":no-sout-spu"].map(String::from));
@@ -359,6 +367,11 @@ impl Soundtrack {
     }
 }
 
+/// Why subtitles inside a video can't be read.
+pub fn unread() -> SyncError {
+    SyncError::UnsupportedSubtitle("The subtitles inside this kind of video can't be synced automatically".into())
+}
+
 fn no_room(e: std::io::Error) -> SyncError {
     SyncError::Io(format!("Couldn't write a temporary file: {e}"))
 }
@@ -385,6 +398,9 @@ impl Drop for Part {
 fn copy_here(input: &mut dyn Input, out: &mut File, stop: &dyn Fn() -> bool) -> Result<u64, SyncError> {
     let mut buffer = vec![0; 1024 * 1024];
     let mut copied = 0;
+    if input.seek(SeekFrom::Start(0)).is_err() {
+        return Ok(0);
+    }
     while let Ok(n @ 1..) = input.read(&mut buffer) {
         if stop() {
             return Err(SyncError::Cancelled);
@@ -413,7 +429,7 @@ pub fn loudness(mut wav: impl Read + Seek, most: usize) -> Option<Vec<Loudness>>
             }
             b"data" => break,
             _ => {
-                wav.seek(SeekFrom::Current(i64::from(len))).ok()?;
+                wav.seek(SeekFrom::Current(i64::from(len) + i64::from(len % 2))).ok()?;
             }
         }
     }
@@ -510,6 +526,8 @@ struct Segments {
 }
 
 const MOST_PLAYLIST: u64 = 16 * 1024 * 1024;
+/// The longest stream that's believed, a month.
+const MOST_SECONDS: f64 = 2_678_400.0;
 
 fn request(url: &str, headers: &[(&'static str, String)]) -> Option<reqwest::blocking::Response> {
     let mut asking = crate::container::source::client().ok()?.get(url);
@@ -519,11 +537,12 @@ fn request(url: &str, headers: &[(&'static str, String)]) -> Option<reqwest::blo
     asking.send().ok()?.error_for_status().ok()
 }
 
-fn get(url: &str, headers: &[(&'static str, String)]) -> Option<Vec<u8>> {
+/// At most `most` bytes of it.
+fn get(url: &str, headers: &[(&'static str, String)], most: u64) -> Option<Vec<u8>> {
     // Once more: a stream's servers are busy ones.
     (0..2).find_map(|_| {
         let mut bytes = Vec::new();
-        request(url, headers)?.take(MOST_FETCHED).read_to_end(&mut bytes).ok()?;
+        request(url, headers)?.take(most).read_to_end(&mut bytes).ok()?;
         Some(bytes)
     })
 }
@@ -578,7 +597,7 @@ impl Segments {
         let (mut list, mut init, mut at, mut length, mut ended) = (Vec::new(), None, 0.0, 0.0, false);
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if let Some(info) = line.strip_prefix("#EXTINF:") {
-                length = info.split(',').next()?.trim().parse::<f64>().ok()? * 1000.0;
+                length = info.split(',').next()?.trim().parse::<f64>().ok().filter(|s| (0.0..=MOST_SECONDS).contains(s))? * 1000.0;
             } else if line.starts_with("#EXT-X-MAP:") {
                 if attribute(line, "BYTERANGE").is_some() {
                     return None;
@@ -591,6 +610,9 @@ impl Segments {
             } else if !line.starts_with('#') {
                 list.push(Segment { url: full(line)?, init: init.clone(), from: at as i64, to: (at + length) as i64 });
                 at += length;
+                if at > MOST_SECONDS * 1000.0 {
+                    return None;
+                }
             }
         }
         (ended && !list.is_empty()).then_some(Self { list, only_sound })
@@ -613,4 +635,31 @@ fn variants(text: &str) -> (Option<&str>, Option<&str>) {
         .min_by_key(|w| attribute(w[0], "BANDWIDTH").and_then(|b| b.parse::<u64>().ok()).unwrap_or(u64::MAX))
         .map(|w| w[1]);
     (sound, video)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(info: &str) -> Option<Segments> {
+        let text = format!("#EXTM3U\n#EXTINF:{info},\na.ts\n#EXTINF:{info},\nb.ts\n#EXT-X-ENDLIST\n");
+        Segments::read(&"https://example.org/film/list.m3u8".parse().unwrap(), &text, false)
+    }
+
+    #[test]
+    fn a_playlist_with_impossible_lengths_isnt_read() {
+        let segments = read("6.5").unwrap();
+        assert_eq!((segments.length(), segments.list[1].from, segments.list[1].url.as_str()), (13_000, 6_500, "https://example.org/film/b.ts"));
+        for info in ["-10", "NaN", "inf", "1e16", "2000000"] {
+            assert!(read(info).is_none(), "{info}");
+        }
+    }
+
+    #[test]
+    fn a_wav_chunk_of_odd_length_is_passed_over() {
+        let mut wav = b"RIFF\0\0\0\0WAVELIST\x03\0\0\0abc\0fmt \x10\0\0\0\x01\0\x01\0\x40\x1F\0\0\x80\x3E\0\0\x02\0\x10\0data".to_vec();
+        wav.extend(640u32.to_le_bytes());
+        wav.extend([0; 640]);
+        assert_eq!(loudness(std::io::Cursor::new(wav), 100).unwrap().len(), 2);
+    }
 }

@@ -158,6 +158,8 @@ const SURE_MS: i64 = 180_000;
 const STALLED: Duration = Duration::from_secs(60);
 /// How often to look whether more has been loaded.
 const AGAIN: Duration = Duration::from_secs(5);
+/// The latest a subtitle can be. Later ones are mistakes in the file.
+const MAX_HOURS: i64 = 9_999;
 /// Two matches this close are the same.
 const SAME_MS: i64 = 200;
 
@@ -170,6 +172,9 @@ pub fn synchronize(req: &SyncRequest, player: MakePlayer, cancel: &CancelToken) 
     };
     if file.as_ref().is_some_and(|cues| cues.len() < MIN_CUES) {
         return Err(SyncError::NoCues);
+    }
+    if file.is_none() && !sound.has_subtitles() {
+        return Err(crate::soundtrack::unread());
     }
     let (length, at) = (req.playing.now)();
     let (from, len) = select_window(file.as_deref(), Some(length), at);
@@ -205,7 +210,7 @@ pub fn synchronize(req: &SyncRequest, player: MakePlayer, cancel: &CancelToken) 
                     (None, SubtitleSource::Embedded { stream_index }) => {
                         let around = Stretch { from: heard.from - MAX_OFFSET_MS, to: heard.to + MAX_OFFSET_MS };
                         let shown = sound.subtitles(*stream_index, around, cancel)?;
-                        read = finalize_cues(shown.iter().map(|s| RawCue { cue: Cue { start_ms: s.from, end_ms: s.to }, non_speech: is_non_speech_cue(&s.text) }).collect());
+                        read = finalize_cues(shown.iter().filter(|s| !is_drawing(&s.text)).map(|s| RawCue { cue: Cue { start_ms: s.from, end_ms: s.to }, non_speech: is_non_speech_cue(&s.text) }).collect());
                         &read
                     }
                     (cues, _) => cues.as_deref().unwrap_or_default(),
@@ -312,8 +317,13 @@ struct RawCue {
     non_speech: bool,
 }
 
+/// Whether an ASS line has drawing commands (e.g. `{\p1}m 0 0 l 100 100`).
+fn is_drawing(text: &str) -> bool {
+    ["\\p1", "\\p2", "\\p3", "\\p4"].iter().any(|p| text.contains(p))
+}
+
 fn finalize_cues(mut raw: Vec<RawCue>) -> Vec<Cue> {
-    raw.retain(|r| r.cue.start_ms >= 0 && r.cue.end_ms > r.cue.start_ms && (r.cue.end_ms - r.cue.start_ms) <= MAX_CUE_DURATION_MS);
+    raw.retain(|r| (0..=MAX_HOURS * 3_600_000).contains(&r.cue.start_ms) && r.cue.end_ms > r.cue.start_ms && (r.cue.end_ms - r.cue.start_ms) <= MAX_CUE_DURATION_MS);
     let speech_count = raw.iter().filter(|r| !r.non_speech).count();
     let mut cues: Vec<Cue> = if speech_count >= MIN_CUES {
         raw.into_iter().filter(|r| !r.non_speech).map(|r| r.cue).collect()
@@ -381,7 +391,7 @@ fn parse_srt_vtt_timestamp(raw: &str) -> Option<i64> {
         [m, s] => (0i64, m.parse::<i64>().ok()?, *s),
         _ => return None,
     };
-    if h < 0 || !(0..=59).contains(&m) {
+    if !(0..=MAX_HOURS).contains(&h) || !(0..=59).contains(&m) {
         return None;
     }
     let (secs_str, frac_str) = match sec_part.find([',', '.']) {
@@ -416,7 +426,7 @@ fn parse_ass_timestamp(raw: &str) -> Option<i64> {
     }
     let h: i64 = parts[0].parse().ok()?;
     let m: i64 = parts[1].parse().ok()?;
-    if h < 0 || !(0..=59).contains(&m) {
+    if !(0..=MAX_HOURS).contains(&h) || !(0..=59).contains(&m) {
         return None;
     }
     let (secs_str, frac_str) = match parts[2].find(['.', ',']) {
@@ -557,8 +567,7 @@ fn parse_ass(text: &str) -> Vec<RawCue> {
             continue;
         }
         let body = fields[text_idx];
-        // Skip ASS vector drawing commands (e.g. `{\p1}m 0 0 l 100 100`).
-        if body.contains("\\p1") || body.contains("\\p2") || body.contains("\\p3") || body.contains("\\p4") {
+        if is_drawing(body) {
             continue;
         }
         let Some(start_ms) = parse_ass_timestamp(fields[start_idx]) else { continue };
@@ -923,6 +932,14 @@ mod tests {
 
     fn around(cues: &[Cue], frames: usize) -> Vec<f32> {
         cues_to_activity(cues, -AROUND_MS, frames + 2 * (AROUND_MS / FRAME_MS) as usize)
+    }
+
+    #[test]
+    fn impossible_times_in_subtitles_are_left_out() {
+        let text = "1\n9999999999999999:00:00,000 --> 9999999999999999:00:02,000\nNever\n\n2\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        assert_eq!(parse_subtitles(text, Some("srt")), [Cue { start_ms: 1000, end_ms: 2000 }]);
+        let far = RawCue { cue: Cue { start_ms: i64::MAX - 1, end_ms: i64::MAX }, non_speech: false };
+        assert!(finalize_cues(vec![far]).is_empty());
     }
 
     /// Deterministic PRNG (xorshift64) so tests need no extra crates.

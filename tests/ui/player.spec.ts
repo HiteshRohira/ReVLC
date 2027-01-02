@@ -575,6 +575,36 @@ test("the settings menu keeps uncommon options behind More and navigates back th
   expect([...(await calls(page, "set_volume")), ...(await calls(page, "seek_by"))]).toEqual([]);
 });
 
+test("Space presses the settings menu's rows for the keyboard, and pauses after a click", async ({ page }) => {
+  const button = page.locator(".player").getByRole("button", { name: "Settings", exact: true });
+  const menu = page.getByRole("dialog", { name: "Settings" });
+  const more = menu.getByRole("button", { name: /^More$/ });
+  const loop = menu.getByRole("button", { name: /^A–B loop/ });
+
+  await button.click();
+  await more.click();
+  await expect(loop).toBeVisible();
+  await expect(menu).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect.poll(() => calls(page, "toggle_pause")).toHaveLength(1);
+  await expect(loop).toBeVisible();
+
+  // To More with the arrow keys, and on with Return and Space only.
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowUp");
+  await expect(more).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(loop).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(menu.getByRole("button", { name: /^Set to/ }).first()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(loop).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(menu.getByRole("button", { name: /^Set to/ }).first()).toBeFocused();
+  expect(await calls(page, "toggle_pause")).toHaveLength(1);
+});
+
 test("active states behind More stay discoverable on the root menu", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   const menu = page.getByRole("dialog", { name: "Settings" });

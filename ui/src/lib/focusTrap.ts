@@ -28,8 +28,8 @@ export function focusTrap(dialog: HTMLElement) {
 }
 
 // Track whether the currently focused element was reached via keyboard
-// navigation (Tab / arrow keys / Home / End) or restored to one that was,
-// versus focused by a pointer press.
+// navigation (Tab / arrow keys / Home / End, or pressing a button the keyboard
+// was on) or restored to one that was, versus focused by a pointer press.
 let keyboardEl: EventTarget | null = null;
 let pointerEl: EventTarget | null = null;
 let movingByKey = false;
@@ -38,8 +38,11 @@ let lastInputPointer = false;
 
 const FOCUS_KEYS = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
 
+// Move focus too, from where the keyboard has it: into a menu's page, say.
+const PRESS_KEYS = new Set(["Enter", " ", "Escape"]);
+
 export function noteKeyDown(e: KeyboardEvent) {
-  movingByKey = FOCUS_KEYS.has(e.key);
+  movingByKey = FOCUS_KEYS.has(e.key) || (PRESS_KEYS.has(e.key) && isKeyboardFocus(document.activeElement));
   pressingPointer = false;
   lastInputPointer = false;
 }

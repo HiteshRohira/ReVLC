@@ -323,6 +323,33 @@ test("Background automatic sync shows an Undo notice and restores delay on click
   await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 0 });
 });
 
+test("The menu opened after an automatic sync can still undo and fine-tune it", async ({ page }) => {
+  const synced = (delay: number) =>
+    page.evaluate((delay) => {
+      window.__mock.setState({ subtitleDelay: delay });
+      window.__mock.emit("player://subsync", { status: "synced", offsetMs: 2200, previousDelayMs: 0, applied: true, confidence: 0.9, auto: true });
+    }, delay);
+  await synced(2200);
+  await page.keyboard.press("Shift+H");
+  const auto = autoBar(page);
+  await expect(auto.getByRole("status")).toHaveText("Auto-synced: moved 2.20 s later");
+  await auto.getByRole("button", { name: "0.1 s later" }).click();
+  await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 2300 });
+  await auto.getByRole("button", { name: "Undo" }).click();
+  await expect.poll(() => lastCall(page, "set_subtitle_delay")).toEqual({ ms: 0 });
+  await page.keyboard.press("Escape");
+
+  // Undone or set by hand since: nothing to take back.
+  for (const delay of [0, 9000]) {
+    await synced(delay);
+    await page.keyboard.press("Shift+H");
+    await expect(auto).toBeVisible();
+    await expect(auto.getByRole("button", { name: "Undo" })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(auto).toHaveCount(0);
+  }
+});
+
 test("Subtitles settings toggle controls automatic subtitle sync", async ({ page }) => {
   await open(page, "home", { settings: true });
   await page.getByRole("button", { name: "Subtitles", exact: true }).click();

@@ -1233,7 +1233,6 @@ impl Session {
         }
         let active_subs: Vec<&engine::Track> = tracks.subtitles.iter().filter(|t| t.id >= 0).collect();
         let selected_pos = active_subs.iter().position(|t| t.id == tracks.subtitle_current)?;
-        let selected = active_subs[selected_pos];
 
         let mut ext_files: Vec<PathBuf> = self
             .engine
@@ -1252,23 +1251,12 @@ impl Session {
             }
         }
 
-        // 1. Direct filename/stem match in track label.
-        let track_lower = selected.name.to_ascii_lowercase();
-        for p in &ext_files {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && !stem.is_empty()
-                && track_lower.contains(&stem.to_ascii_lowercase())
-            {
-                return Some(subsync::SubtitleSource::External(p.clone()));
-            }
-        }
-
-        // 2. If only one active subtitle track and one external file, it must be that file.
+        // 1. If only one active subtitle track and one external file, it must be that file.
         if active_subs.len() == 1 && ext_files.len() == 1 {
             return Some(subsync::SubtitleSource::External(ext_files[0].clone()));
         }
 
-        // 3. Most recently added local subtitle file if the last track is selected.
+        // 2. Most recently added local subtitle file if the last track is selected.
         if selected_pos + 1 == active_subs.len()
             && let Some((generation, path)) = self.subsync.last_added.lock().unwrap_or_else(|e| e.into_inner()).clone()
             && generation == self.engine.generation()
@@ -1277,7 +1265,8 @@ impl Session {
             return Some(subsync::SubtitleSource::External(path));
         }
 
-        // 4. libVLC lists embedded container subtitle tracks first, then external slave files.
+        // 3. libVLC lists embedded container subtitle tracks first, then external
+        // slave files. Names don't say which: "en.srt" is in "Track 1 - [English]".
         let n_embedded = active_subs.len().saturating_sub(ext_files.len());
         if selected_pos >= n_embedded
             && let Some(ext) = ext_files.get(selected_pos - n_embedded)
@@ -10579,13 +10568,14 @@ mod tests {
         let (core, mock, _ui, dir) = test_core("subsync-session");
         let track = |id, name: &str| engine::Track { id, name: name.into() };
 
-        // Remote streams fail gracefully on manual auto-sync without changing delay,
-        // and stay quiet on automatic trigger.
-        core.add(vec!["https://example.org/live.m3u8".into()], true).unwrap();
+        // What can't be heard but by playing it fails gracefully when asked for,
+        // and stays quiet on automatic trigger.
+        core.add(vec!["rtsp://example.org/live".into()], true).unwrap();
+        *mock.tracks.lock().unwrap() = Tracks { subtitles: vec![track(-1, "Disable"), track(2, "English")], subtitle_current: 2, ..Tracks::default() };
         core.start_subsync(true, None);
         assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Idle);
         core.start_subsync(false, None);
-        assert!(matches!(core.subsync_status(), subsync::SubSyncStatus::Failed { auto: false, .. }));
+        assert_eq!(core.subsync_status(), subsync::SubSyncStatus::Failed { reason: subsync::SyncError::RemoteStream.user_message(), auto: false });
 
         // Switch to a local video resets subsync status and resolves embedded vs external tracks.
         let video = dir.join("movie.mkv");
@@ -10605,6 +10595,15 @@ mod tests {
 
         mock.tracks.lock().unwrap().subtitle_current = 3;
         assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::External(sub.clone())));
+
+        // A file named like the language of a track inside isn't that track.
+        let named = dir.join("English.srt");
+        std::fs::copy(&sub, &named).unwrap();
+        *mock.subtitle_files.lock().unwrap() = vec![file_uri(&named.to_string_lossy())];
+        mock.tracks.lock().unwrap().subtitle_current = 2;
+        assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::Embedded { stream_index: 0 }));
+        mock.tracks.lock().unwrap().subtitle_current = 3;
+        assert_eq!(core.resolve_active_subtitle(), Some(subsync::SubtitleSource::External(named)));
 
         // Turning subtitles off resolves to None.
         mock.tracks.lock().unwrap().subtitle_current = -1;
