@@ -98,6 +98,11 @@ fn minis() -> Minis {
     Minis(minis)
 }
 
+/// Whether window `label` is a mini player now.
+pub fn is_on(label: &str) -> bool {
+    ANY.load(Ordering::Acquire) && minis().contains_key(label)
+}
+
 fn file(shared: &Shared) -> PathBuf {
     shared.data_dir.join("mini-player.json")
 }
@@ -216,12 +221,18 @@ fn enter(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result
 }
 
 fn exit(window: &Window, session: &Arc<Session>, fullscreen: bool) -> Result<(), String> {
-    // Out of the list first, so its moves aren't taken for the mini player's.
-    let Some(mini) = minis().remove(window.label()) else { return Ok(()) };
+    if !minis().contains_key(window.label()) {
+        return Ok(());
+    }
     let on_top = session.settings().always_on_top;
-    // Fullscreen was for the video: with nothing playing, not for Home.
-    let fullscreen = fullscreen || (mini.fullscreen && session.is_busy());
+    let busy = session.is_busy();
     on_main(window, move |window| {
+        // Out of the list before it's put back, so its moves aren't taken for
+        // the mini player's. Not sooner: what moves it until then still is the
+        // mini player, whose place isn't the window's own.
+        let Some(mini) = minis().remove(window.label()) else { return };
+        // Fullscreen was for the video: with nothing playing, not for Home.
+        let fullscreen = fullscreen || (mini.fullscreen && busy);
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
@@ -283,6 +294,10 @@ fn fit(window: &Window, session: &Arc<Session>, chosen: Option<f64>) -> Result<(
         mini.aspect = aspect;
     }
     on_main(window, move |window| {
+        // It may have been put back meanwhile, and the whole window isn't to be reshaped.
+        if !minis().contains_key(window.label()) {
+            return;
+        }
         // Minimised, it gets the shape once it's back (see `settle`).
         let Some(frame) = visible_frame(window) else { return };
         if let Some(screen) = geometry::screen_of(&frame, &platform::screens(window)) {

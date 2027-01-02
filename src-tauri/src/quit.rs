@@ -194,6 +194,10 @@ pub enum Way {
 
 /// All there is to do before ReVLC ends. Can run more than once.
 pub fn clean_up(app: &AppHandle, way: Way) {
+    // Without the engine too: its window can be moved all the same.
+    if let Ok(dir) = app.path().app_data_dir() {
+        crate::placement::save(&dir);
+    }
     let shared = crate::shared_of(app);
     if let Some(shared) = &shared {
         // The window used last saves last, so where two windows have
