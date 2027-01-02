@@ -5893,10 +5893,7 @@ fn open_player_as(
             // It opens in front, but the focus event for that can come before
             // Tauri knows the window, and is lost.
             if let Some(window) = app.get_window(label) {
-                if let Some(spot) = &spot {
-                    spot.settle(&window);
-                }
-                placement::note(&window);
+                placement::opened(&window, spot.as_ref());
                 placement::tracker().focus(label);
             }
             sp_win.end_with(serde_json::json!({ "label": label }));
@@ -5919,18 +5916,28 @@ fn open_player_as(
 }
 
 /// Where a new player window goes: next to the player window used last, at
-/// its size (the one it had before, if it's fullscreen now).
+/// its size. If that one is fullscreen or a mini player now, its normal
+/// place and size count, also for which screen that's on.
 fn next_spot(app: &AppHandle, min: (f64, f64)) -> Option<placement::Spot> {
     let label = placement::tracker().last()?.0.to_string();
     let front = app.get_window(&label)?;
     placement::note(&front);
     let at = placement::tracker().last().filter(|(l, _)| *l == label)?.1;
     let scale = front.scale_factor().ok()?;
-    let screen = placement::Area::of(&front.current_monitor().ok()??);
+    let screens: Vec<_> = app.available_monitors().unwrap_or_default().iter().map(placement::Area::of).collect();
+    let screen = match placement::screen_of(&at, &screens) {
+        Some(screen) => screen,
+        None => placement::Area::of(&front.current_monitor().ok()??),
+    };
     // The size is the inside of the window; its frame (a few pixels of border
     // on Windows) comes on top and has to fit too.
-    let (outer, inner) = (front.outer_size().ok()?, front.inner_size().ok()?);
-    let frame = (outer.width.saturating_sub(inner.width) as f64 / scale, outer.height.saturating_sub(inner.height) as f64 / scale);
+    // Minimized on Windows, it's a small box with no inside.
+    let frame = if front.is_minimized().unwrap_or(false) {
+        (0.0, 0.0)
+    } else {
+        let (outer, inner) = (front.outer_size().ok()?, front.inner_size().ok()?);
+        (outer.width.saturating_sub(inner.width) as f64 / scale, outer.height.saturating_sub(inner.height) as f64 / scale)
+    };
     placement::cascade(at, screen, frame, min)
 }
 
@@ -6112,13 +6119,15 @@ fn close_window_gracefully(window: tauri::Window, shared: Arc<Shared>) {
 }
 
 /// Takes a window that's about to close out of the roster, so opens and
-/// menu actions stop going to it, and marks its session as closing.
+/// menu actions stop going to it, and marks its session as closing. New
+/// windows don't open next to it any more, nor is its place the one saved.
 fn leave_roster(shared: &Shared, label: &str) -> Option<Arc<Session>> {
     let session = {
         let mut registry = shared.registry();
         registry.windows.close(label);
         registry.sessions.get(label).cloned()
     };
+    placement::tracker().leave(label);
     if let Some(session) = &session {
         session.closing.store(true, Ordering::Release);
     }
@@ -6552,8 +6561,9 @@ fn start_macos_direct_playback(
     }
 
     let sp_win = perf::Span::start("early_native_window");
-    let (config, _) = first_window_config(app)?;
+    let (config, spot) = first_window_config(app)?;
     let window = tauri::WindowBuilder::from_config(app, &config)?.build()?;
+    placement::opened(&window, spot.as_ref());
     sp_win.end();
 
     let (Ok(vlc), Some(first_player)) = (p.engine, p.first_player) else {
@@ -6854,9 +6864,7 @@ fn setup(
             wb = wb.center();
         }
         let win = wb.build()?;
-        if let Some(spot) = spot {
-            spot.settle(&win);
-        }
+        placement::opened(&win, spot.as_ref());
         sp_nwin.end();
         let video_hwnd = surface_windows::attach(win.hwnd()?.0)?;
         perf::mark("surface_attached", None, serde_json::json!({ "label": roster::MAIN, "direct": true }));
@@ -7304,8 +7312,8 @@ fn main_window(app: &tauri::App, init_script: &str) -> Result<(), Box<dyn std::e
         }
         b.build()
     })?;
-    if let (Some(spot), Some(window)) = (spot, app.get_window(roster::MAIN)) {
-        spot.settle(&window);
+    if let Some(window) = app.get_window(roster::MAIN) {
+        placement::opened(&window, spot.as_ref());
     }
     Ok(())
 }

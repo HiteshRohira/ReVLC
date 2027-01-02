@@ -68,14 +68,19 @@ impl Area {
 #[derive(Default)]
 pub struct Tracker {
     windows: Vec<(String, Placement)>,
+    /// Windows that are closing but still there while their player stops.
+    closing: Vec<String>,
 }
 
 impl Tracker {
     pub const fn new() -> Self {
-        Self { windows: Vec::new() }
+        Self { windows: Vec::new(), closing: Vec::new() }
     }
 
     pub fn note(&mut self, label: &str, placement: Placement) {
+        if self.closing.iter().any(|l| l == label) {
+            return;
+        }
         match self.windows.iter_mut().find(|(l, _)| l == label) {
             Some((_, p)) => *p = placement,
             None => self.windows.push((label.to_string(), placement)),
@@ -90,12 +95,20 @@ impl Tracker {
         }
     }
 
+    /// Forgets one of several windows as it starts to close, which can take a
+    /// while. What it does until it's gone isn't noted.
+    pub fn leave(&mut self, label: &str) {
+        self.windows.retain(|(l, _)| l != label);
+        self.closing.push(label.to_string());
+    }
+
     /// Forgets a closed window, unless it was the last one: closing that
     /// quits the app, which then saves where it was.
     pub fn close(&mut self, label: &str) {
         if self.windows.len() > 1 {
             self.windows.retain(|(l, _)| l != label);
         }
+        self.closing.retain(|l| l != label);
     }
 
     /// The player window used last.
@@ -127,6 +140,21 @@ pub fn note(window: &tauri::Window) {
     let (at, size) = (at.to_logical::<f64>(scale / unit(scale)), size.to_logical::<f64>(scale));
     if size.width > 0.0 && size.height > 0.0 {
         tracker().note(window.label(), Placement { x: at.x, y: at.y, width: size.width, height: size.height });
+    }
+}
+
+/// Settles a window that was just made in its spot and notes it there. Its own
+/// events can come before Tauri knows the window, or only once it's maximized.
+pub fn opened(window: &tauri::Window, spot: Option<&Spot>) {
+    if let Some(spot) = spot {
+        spot.settle(window);
+        // On Linux the window itself only knows once the system has placed it.
+        if let Some((x, y)) = spot.at {
+            tracker().note(window.label(), Placement { x, y, width: spot.size.0, height: spot.size.1 });
+        }
+    }
+    if !cfg!(target_os = "linux") || spot.is_none_or(|s| s.at.is_none()) {
+        note(window);
     }
 }
 
@@ -191,27 +219,43 @@ impl Spot {
         if window.outer_position().is_ok_and(|at| at != to) {
             let _ = window.set_position(to);
             let _ = window.set_size(tauri::LogicalSize::new(self.size.0, self.size.1));
+            // Going to a screen with another scaling can move it as well.
+            let _ = window.set_position(to);
         }
     }
 }
 
+/// The screen a window at `p` is on: of those its top edge can be grabbed on,
+/// the one with the most of it.
+pub fn screen_of(p: &Placement, screens: &[Area]) -> Option<Area> {
+    // In logical pixels, so a denser screen doesn't count for more.
+    let overlap = |a: &Area| {
+        let w = (p.x + p.width * a.unit).min(a.x + a.width) - p.x.max(a.x);
+        let h = (p.y + p.height * a.unit).min(a.y + a.height) - p.y.max(a.y);
+        w.max(0.0) * h.max(0.0) / (a.unit * a.unit)
+    };
+    screens.iter().filter(|a| a.reaches(p)).max_by(|a, b| overlap(a).total_cmp(&overlap(b))).copied()
+}
+
 /// Fits a saved placement to the screens there are now (the main one first).
 /// It's centred when the saved position is on a screen that's gone. The size
-/// is at least `min`, and no larger than the screen otherwise.
+/// is at least `min`, and no larger than the screen otherwise. A window made
+/// smaller for its screen is moved to be all on it: where it was only made
+/// sense at its old size, and could now be off the screen.
 pub fn fit(saved: Placement, screens: &[Area], min: (f64, f64)) -> Spot {
-    let overlap = |a: &Area| {
-        let (width, height) = (saved.width * a.unit, saved.height * a.unit);
-        let w = (saved.x + width).min(a.x + a.width) - saved.x.max(a.x);
-        let h = (saved.y + height).min(a.y + a.height) - saved.y.max(a.y);
-        w.max(0.0) * h.max(0.0)
+    let on = screen_of(&saved, screens);
+    let Some(screen) = on.or(screens.first().copied()) else {
+        return Spot { at: None, size: (saved.width.max(min.0), saved.height.max(min.1)), unit: 1.0 };
     };
-    let on = screens.iter().filter(|a| a.reaches(&saved)).max_by(|a, b| overlap(a).total_cmp(&overlap(b)));
-    let screen = on.or(screens.first());
-    let (mut w, mut h) = (saved.width, saved.height);
-    if let Some(screen) = screen {
-        (w, h) = (w.min(screen.width / screen.unit), h.min(screen.height / screen.unit));
-    }
-    Spot { at: on.map(|_| (saved.x, saved.y)), size: (w.max(min.0), h.max(min.1)), unit: screen.map_or(1.0, |s| s.unit) }
+    // One axis: where it starts and how long it is, on a screen's.
+    let axis = |at: f64, length: f64, from: f64, room: f64, min: f64| {
+        let fitted = length.min(room / screen.unit).max(min);
+        let at = if fitted < length { at.min(from + room - fitted * screen.unit).max(from) } else { at };
+        (at, fitted)
+    };
+    let (x, w) = axis(saved.x, saved.width, screen.x, screen.width, min.0);
+    let (y, h) = axis(saved.y, saved.height, screen.y, screen.height, min.1);
+    Spot { at: on.map(|_| (x, y)), size: (w, h), unit: screen.unit }
 }
 
 /// Where a new window goes: the size of the one in use, `front`, a step down
@@ -299,6 +343,13 @@ mod tests {
         // Only a sliver, or the top edge out of reach.
         assert_eq!(fit(at(1900.0, 100.0, 900.0, 600.0), &[SCREEN]).0, None);
         assert_eq!(fit(at(100.0, -300.0, 900.0, 600.0), &[SCREEN]).0, None);
+        // On the screen that's left, but too large for it: moved to be all on it.
+        let laptop = Area { x: 0.0, y: 33.0, width: 1512.0, height: 949.0, unit: 1.0 };
+        assert_eq!(fit(at(700.0, 300.0, 1700.0, 1000.0), &[laptop]), (Some((0.0, 33.0)), (1512.0, 949.0)));
+        // Mostly on a screen to the left that's gone. At its old place it would be off this one.
+        assert_eq!(fit(at(-1850.0, 50.0, 2000.0, 800.0), &[laptop]), (Some((0.0, 50.0)), (1512.0, 800.0)));
+        // Only too tall: it stays where it was across.
+        assert_eq!(fit(at(900.0, 300.0, 900.0, 1000.0), &[laptop]), (Some((900.0, 33.0)), (900.0, 949.0)));
         // Smaller than the app allows, and no screens known.
         assert_eq!(fit(at(0.0, 0.0, 10.0, 10.0), &[]), (None, MIN));
     }
@@ -313,6 +364,12 @@ mod tests {
         assert_eq!(fit(saved, &[plain, dense], MIN), Spot { at: Some((2100.0, 300.0)), size: (900.0, 600.0), unit: 1.5 });
         // Sizes are logical, so they're held against what the screen has room for.
         assert_eq!(fit(at(2100.0, 300.0, 2500.0, 600.0), &[plain, dense], MIN).size, (1920.0, 600.0));
+        // Most of this one is on the first, though it'd cover more pixels of the second.
+        let straddling = at(1300.0, 100.0, 800.0, 600.0);
+        assert_eq!(screen_of(&straddling, &[plain, Area { unit: 2.0, ..dense }]), Some(plain));
+        // Made smaller, it's moved by as many pixels as its scaling makes of its size.
+        let large = fit(at(2100.0, 300.0, 1800.0, 1200.0), &[plain, dense], MIN);
+        assert_eq!((large.at, large.size), (Some((2100.0, 0.0)), (1800.0, 1040.0)));
         // The step is as long on both.
         assert_eq!(cascade(saved, dense, (0.0, 0.0), MIN), Some(Spot { at: Some((2142.0, 342.0)), size: (900.0, 600.0), unit: 1.5 }));
     }
@@ -336,6 +393,25 @@ mod tests {
         // The last one is kept after it closes, for the quit to save.
         t.close("player-2");
         assert_eq!(t.last(), Some(("player-2", at(9.0, 9.0, 800.0, 500.0))));
+    }
+
+    #[test]
+    fn a_window_still_closing_is_not_the_one_kept() {
+        let (a, b) = (at(1.0, 1.0, 800.0, 500.0), at(2.0, 2.0, 800.0, 500.0));
+        let mut t = Tracker::new();
+        t.note("main", a);
+        t.note("player-2", b);
+        // "main" is closed, and its player takes a while to stop.
+        t.focus("main");
+        t.leave("main");
+        assert_eq!(t.last(), Some(("player-2", b)));
+        t.note("main", a);
+        t.focus("main");
+        assert_eq!(t.last(), Some(("player-2", b)));
+        // The last one goes first, then the one that was still closing.
+        t.close("player-2");
+        t.close("main");
+        assert_eq!(t.last(), Some(("player-2", b)));
     }
 
     #[test]
